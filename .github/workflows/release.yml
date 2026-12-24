@@ -1,0 +1,178 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+          - os: windows-latest
+            target_name: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev \
+            libpipewire-0.3-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libclang-dev \
+            pkg-config \
+            nasm
+
+      - name: Install NASM on Windows (optional OpenH264 SIMD acceleration)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          if (Test-Path "C:\Program Files\NASM") {
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\NASM"
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux binaries (client + server)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release -p relaydesk-app --features wayland-pipewire
+          cargo build --release -p relaydesk-server
+
+      - name: Package Linux archives
+        if: runner.os == 'Linux'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p dist stage-app stage-server
+          cp target/release/relaydesk-app README.md stage-app/
+          tar -czf "dist/relaydesk-app-${TAG}-linux-x86_64.tar.gz" -C stage-app .
+
+          cp target/release/relaydesk-server README.md stage-server/
+          mkdir -p stage-server/deploy
+          cp deploy/Caddyfile stage-server/deploy/
+          tar -czf "dist/relaydesk-server-${TAG}-linux-x86_64.tar.gz" -C stage-server .
+
+      - name: Build Windows binaries (client + server)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release -p relaydesk-app
+          cargo build --release -p relaydesk-server
+
+      - name: Package Windows archives
+        if: runner.os == 'Windows'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage-app, stage-server, stage-server\deploy | Out-Null
+          Copy-Item target\release\relaydesk-app.exe, README.md -Destination stage-app\
+          Compress-Archive -Path stage-app\* -DestinationPath "dist\relaydesk-app-${env:TAG}-windows-x86_64.zip"
+
+          Copy-Item target\release\relaydesk-server.exe, README.md -Destination stage-server\
+          Copy-Item deploy\Caddyfile -Destination stage-server\deploy\
+          Compress-Archive -Path stage-server\* -DestinationPath "dist\relaydesk-server-${env:TAG}-windows-x86_64.zip"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Extract Chinese changelog notes for tag
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+
+          tag = os.environ["TAG"]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^##\s+{re.escape(tag)}\b.*?(?=^##\s+|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          if match:
+              body = match.group(0).strip() + "\n"
+          else:
+              body = f"## {tag}\n\nRelayDesk {tag} 发行版（包含 Windows / Linux 客户端与服务端）。\n"
+          pathlib.Path("release_notes.md").write_text(body, encoding="utf-8")
+          print(body)
+          PY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: RelayDesk ${{ steps.meta.outputs.tag }}
+          body_path: release_notes.md
+          files: release-assets/*
+          fail_on_unmatched_files: true
