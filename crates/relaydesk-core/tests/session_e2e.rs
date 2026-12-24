@@ -309,3 +309,104 @@ async fn e2e_relay_wss_session_streams_h264_and_input() {
     host.stop();
     server_task.abort();
 }
+
+#[tokio::test]
+async fn e2e_file_browse_upload_download_and_displays() {
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(MockFactory {
+        recorded: Arc::clone(&recorded),
+    });
+
+    let host = HostEngine::start(
+        HostConfig {
+            device_id: "ft-host".into(),
+            device_name: "File Host".into(),
+            server: None,
+            auth_token: None,
+            direct_port: 0,
+            direct_token: Some("ft-pin".into()),
+            encoder_cfg: EncoderConfig {
+                bitrate_bps: 1_000_000,
+                max_fps: 15.0,
+                skip_identical_frames: true,
+                preference: Default::default(),
+            },
+            enable_lan_discovery: false,
+            advertise_lan: false,
+        },
+        factory,
+    )
+    .await
+    .unwrap();
+
+    let (viewer_handle, mut events) =
+        ViewerSession::connect_direct_lan("127.0.0.1", host.direct_port(), "ft-pin")
+            .await
+            .unwrap();
+
+    let root = std::env::temp_dir().join(format!("relaydesk-e2e-ft-{}", uuid::Uuid::new_v4()));
+    let local_src = root.join("client_src");
+    let remote_dir = root.join("remote_dir");
+    let local_dl = root.join("client_dl");
+    std::fs::create_dir_all(&local_src).unwrap();
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    std::fs::create_dir_all(&local_dl).unwrap();
+
+    let payload: Vec<u8> = (0..(150 * 1024)).map(|i| ((i * 7) % 256) as u8).collect();
+    let src_file = local_src.join("design.bin");
+    std::fs::write(&src_file, &payload).unwrap();
+
+    // 1. Wait for DisplayList, then upload `design.bin` -> `remote_dir`.
+    let mut saw_displays = false;
+    let mut upload_done = false;
+    let mut list_saw_uploaded = false;
+    let mut download_done = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+
+    while !(saw_displays && upload_done && list_saw_uploaded && download_done) {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for E2E file transfer")
+            .expect("event channel closed");
+        match ev {
+            ViewerEvent::Displays { displays, .. } if !saw_displays => {
+                assert_eq!(displays.len(), 1);
+                saw_displays = true;
+                viewer_handle.upload_file(src_file.clone(), remote_dir.to_string_lossy().to_string());
+            }
+            ViewerEvent::TransferFinished {
+                ok, is_upload: true, ..
+            } if !upload_done => {
+                assert!(ok, "upload should succeed");
+                upload_done = true;
+                viewer_handle.list_files(remote_dir.to_string_lossy().to_string());
+            }
+            ViewerEvent::FileList { entries, error, .. } if upload_done && !list_saw_uploaded => {
+                assert!(error.is_none());
+                let uploaded = entries
+                    .iter()
+                    .find(|e| e.name == "design.bin")
+                    .expect("uploaded file should appear in remote listing");
+                assert_eq!(uploaded.size, payload.len() as u64);
+                list_saw_uploaded = true;
+                viewer_handle.download_file(uploaded.path.clone(), local_dl.clone());
+            }
+            ViewerEvent::TransferFinished {
+                ok,
+                is_upload: false,
+                ..
+            } if list_saw_uploaded => {
+                assert!(ok, "download should succeed");
+                download_done = true;
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(std::fs::read(remote_dir.join("design.bin")).unwrap(), payload);
+    assert_eq!(std::fs::read(local_dl.join("design.bin")).unwrap(), payload);
+
+    viewer_handle.disconnect();
+    host.stop();
+    let _ = std::fs::remove_dir_all(&root);
+}

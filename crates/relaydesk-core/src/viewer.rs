@@ -1,5 +1,6 @@
-use crate::clipboard::ClipboardSync;
+use crate::clipboard::{ClipboardChange, ClipboardSync};
 use crate::codec::{BgraFrame, CodecPreference, create_decoder};
+use crate::file_transfer::{FileTransferEngine, TransferEvent};
 use crate::transport::{
     DualSessionTransport, TransportKind,
     api_client::RelayApiClient,
@@ -7,7 +8,8 @@ use crate::transport::{
     ws_client::connect_relay_session,
 };
 use anyhow::Result;
-use relaydesk_proto::{ControlMsg, DisplayInfo, WireFrame};
+use relaydesk_proto::{ControlMsg, DisplayInfo, FileEntry, FileTransferPurpose, WireFrame};
+use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -46,6 +48,27 @@ pub enum ViewerEvent {
         visible: bool,
     },
     Clipboard(String),
+    FileList {
+        path: String,
+        parent: Option<String>,
+        entries: Vec<FileEntry>,
+        error: Option<String>,
+    },
+    TransferProgress {
+        id: u64,
+        name: String,
+        done_bytes: u64,
+        total_bytes: u64,
+        is_upload: bool,
+    },
+    TransferFinished {
+        id: u64,
+        name: String,
+        ok: bool,
+        detail: String,
+        is_upload: bool,
+    },
+    Notice(String),
     Stats {
         fps: f32,
         rtt_ms: u64,
@@ -54,16 +77,29 @@ pub enum ViewerEvent {
     Disconnected(String),
 }
 
+enum ViewerCommand {
+    SendControl(ControlMsg),
+    UploadFile {
+        local_path: PathBuf,
+        remote_dest_dir: String,
+    },
+    DownloadFile {
+        remote_path: String,
+        local_dest_dir: PathBuf,
+    },
+    CancelTransfer(u64),
+}
+
 #[derive(Clone)]
 pub struct ViewerHandle {
-    ctrl_tx: mpsc::Sender<ControlMsg>,
+    cmd_tx: mpsc::Sender<ViewerCommand>,
     closed: Arc<AtomicBool>,
 }
 
 impl ViewerHandle {
     pub fn send_control(&self, msg: ControlMsg) {
         if !self.closed.load(Ordering::Relaxed) {
-            let _ = self.ctrl_tx.try_send(msg);
+            let _ = self.cmd_tx.try_send(ViewerCommand::SendControl(msg));
         }
     }
 
@@ -73,6 +109,42 @@ impl ViewerHandle {
 
     pub fn select_display(&self, index: u32) {
         self.send_control(ControlMsg::SelectDisplay { index });
+    }
+
+    pub fn list_files(&self, path: String) {
+        self.send_control(ControlMsg::FileListRequest { path });
+    }
+
+    pub fn mkdir(&self, path: String) {
+        self.send_control(ControlMsg::FileMkdirRequest { path });
+    }
+
+    pub fn delete_remote(&self, path: String) {
+        self.send_control(ControlMsg::FileDeleteRequest { path });
+    }
+
+    pub fn upload_file(&self, local_path: PathBuf, remote_dest_dir: String) {
+        if !self.closed.load(Ordering::Relaxed) {
+            let _ = self.cmd_tx.try_send(ViewerCommand::UploadFile {
+                local_path,
+                remote_dest_dir,
+            });
+        }
+    }
+
+    pub fn download_file(&self, remote_path: String, local_dest_dir: PathBuf) {
+        if !self.closed.load(Ordering::Relaxed) {
+            let _ = self.cmd_tx.try_send(ViewerCommand::DownloadFile {
+                remote_path,
+                local_dest_dir,
+            });
+        }
+    }
+
+    pub fn cancel_transfer(&self, id: u64) {
+        if !self.closed.load(Ordering::Relaxed) {
+            let _ = self.cmd_tx.try_send(ViewerCommand::CancelTransfer(id));
+        }
     }
 
     pub fn disconnect(&self) {
@@ -174,11 +246,11 @@ impl ViewerSession {
         transport: DualSessionTransport,
         codec_pref: CodecPreference,
     ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
-        let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(8);
-        let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(128);
+        let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(16);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ViewerCommand>(256);
         let closed = Arc::new(AtomicBool::new(false));
         let handle = ViewerHandle {
-            ctrl_tx: ctrl_out_tx.clone(),
+            cmd_tx: cmd_tx.clone(),
             closed: Arc::clone(&closed),
         };
 
@@ -209,7 +281,7 @@ impl ViewerSession {
             let (raw_nal_tx, raw_nal_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(4);
             let (label_tx, label_rx) = tokio::sync::oneshot::channel::<&'static str>();
             let event_tx_dec = event_tx.clone();
-            let ctrl_tx_dec = ctrl_out_tx.clone();
+            let cmd_tx_dec = cmd_tx.clone();
             let frames_dec = Arc::clone(&frames_decoded);
 
             let decode_thread = std::thread::spawn(move || {
@@ -234,7 +306,9 @@ impl ViewerSession {
                         Ok(None) => {}
                         Err(e) => {
                             warn!(error = %e, "H.264 decode error; requesting keyframe");
-                            let _ = ctrl_tx_dec.try_send(ControlMsg::RequestKeyframe);
+                            let _ = cmd_tx_dec.try_send(ViewerCommand::SendControl(
+                                ControlMsg::RequestKeyframe,
+                            ));
                         }
                     }
                 }
@@ -244,24 +318,28 @@ impl ViewerSession {
 
             // Video receive task
             let bytes_in_v = Arc::clone(&bytes_in);
-            let ctrl_for_idr = ctrl_out_tx.clone();
+            let cmd_for_idr = cmd_tx.clone();
             let video_task = tokio::spawn(async move {
                 while let Ok(Some(frame)) = video_rx.recv().await {
                     if let WireFrame::Video(vf) = frame {
                         bytes_in_v.fetch_add(vf.data.len() as u64, Ordering::Relaxed);
                         if raw_nal_tx.try_send(vf.data).is_err() {
                             // Decoder fell behind: ask for a fresh keyframe once caught up.
-                            let _ = ctrl_for_idr.try_send(ControlMsg::RequestKeyframe);
+                            let _ = cmd_for_idr.try_send(ViewerCommand::SendControl(
+                                ControlMsg::RequestKeyframe,
+                            ));
                         }
                     }
                 }
             });
 
-            // Control + Ping + Stats + Clipboard loop
+            // Control + Ping + Stats + Clipboard + File Transfer loop
             let mut ping_tick = tokio::time::interval(Duration::from_secs(2));
             let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
             let mut last_stats_at = Instant::now();
             let mut clipboard = ClipboardSync::new();
+            let mut file_engine = FileTransferEngine::new();
+            let mut next_transfer_id: u64 = 1;
             let mut clip_tick = tokio::time::interval(Duration::from_millis(750));
 
             let reason = loop {
@@ -286,13 +364,101 @@ impl ViewerSession {
                         });
                     }
                     _ = clip_tick.tick(), if clipboard.is_available() => {
-                        if let Some(text) = clipboard.poll_local_change() {
-                            let _ = ctrl_out_tx.try_send(ControlMsg::ClipboardText { text });
+                        match clipboard.poll_local_change() {
+                            Some(ClipboardChange::Text(text)) => {
+                                let _ = cmd_tx.try_send(ViewerCommand::SendControl(
+                                    ControlMsg::ClipboardText { text },
+                                ));
+                            }
+                            Some(ClipboardChange::ImagePng(png)) => {
+                                let _ = cmd_tx.try_send(ViewerCommand::SendControl(
+                                    ControlMsg::ClipboardImage { png },
+                                ));
+                                let _ = event_tx.try_send(ViewerEvent::Notice(
+                                    "Clipboard image synced to remote".into(),
+                                ));
+                            }
+                            Some(ClipboardChange::Files(paths)) => {
+                                let batch_id = now_ms();
+                                let batch_total = paths.len() as u32;
+                                let mut send_failed = false;
+                                for path in paths {
+                                    next_transfer_id += 1;
+                                    let (msgs, evs) = file_engine.start_outgoing(
+                                        next_transfer_id,
+                                        &path,
+                                        String::new(),
+                                        FileTransferPurpose::ClipboardStage {
+                                            batch_id,
+                                            batch_total,
+                                        },
+                                        true,
+                                    );
+                                    dispatch_transfer_events(&event_tx, &mut clipboard, evs).await;
+                                    for m in msgs {
+                                        if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
+                                            send_failed = true;
+                                            break;
+                                        }
+                                    }
+                                    if send_failed {
+                                        break;
+                                    }
+                                }
+                                if send_failed {
+                                    break "control send failed".to_string();
+                                }
+                                let _ = event_tx.try_send(ViewerEvent::Notice(format!(
+                                    "Syncing {batch_total} clipboard file(s) to remote..."
+                                )));
+                            }
+                            None => {}
                         }
                     }
-                    Some(out_msg) = ctrl_out_rx.recv() => {
-                        if ctrl_tx.send(&WireFrame::Control(out_msg)).await.is_err() {
-                            break "control send failed".to_string();
+                    Some(cmd) = cmd_rx.recv() => {
+                        match cmd {
+                            ViewerCommand::SendControl(out_msg) => {
+                                if ctrl_tx.send(&WireFrame::Control(out_msg)).await.is_err() {
+                                    break "control send failed".to_string();
+                                }
+                            }
+                            ViewerCommand::UploadFile { local_path, remote_dest_dir } => {
+                                next_transfer_id += 1;
+                                let (msgs, evs) = file_engine.start_outgoing(
+                                    next_transfer_id,
+                                    &local_path,
+                                    remote_dest_dir,
+                                    FileTransferPurpose::DirectSave,
+                                    true,
+                                );
+                                dispatch_transfer_events(&event_tx, &mut clipboard, evs).await;
+                                let mut failed = false;
+                                for m in msgs {
+                                    if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                                if failed {
+                                    break "control send failed".to_string();
+                                }
+                            }
+                            ViewerCommand::DownloadFile { remote_path, local_dest_dir } => {
+                                next_transfer_id += 1;
+                                let id = next_transfer_id;
+                                file_engine.register_download_dest(id, local_dest_dir);
+                                let req = ControlMsg::FileDownloadRequest {
+                                    remote_path,
+                                    transfer_id: id,
+                                };
+                                if ctrl_tx.send(&WireFrame::Control(req)).await.is_err() {
+                                    break "control send failed".to_string();
+                                }
+                            }
+                            ViewerCommand::CancelTransfer(id) => {
+                                let cancel_msg = file_engine.cancel(id);
+                                let _ = ctrl_tx.send(&WireFrame::Control(cancel_msg)).await;
+                            }
                         }
                     }
                     incoming = ctrl_rx.recv() => {
@@ -351,6 +517,46 @@ impl ViewerSession {
                                     clipboard.set_from_remote(&text);
                                     let _ = event_tx.try_send(ViewerEvent::Clipboard(text));
                                 }
+                                ControlMsg::ClipboardImage { png } => {
+                                    if clipboard.set_image_png_from_remote(&png) {
+                                        let _ = event_tx.try_send(ViewerEvent::Notice(
+                                            "Clipboard image received from remote".into(),
+                                        ));
+                                    }
+                                }
+                                ControlMsg::FileListResponse {
+                                    path,
+                                    parent,
+                                    entries,
+                                    error,
+                                } => {
+                                    let _ = event_tx
+                                        .send(ViewerEvent::FileList {
+                                            path,
+                                            parent,
+                                            entries,
+                                            error,
+                                        })
+                                        .await;
+                                }
+                                msg @ (ControlMsg::FileTransferStart { .. }
+                                | ControlMsg::FileTransferChunk { .. }
+                                | ControlMsg::FileTransferAck { .. }
+                                | ControlMsg::FileTransferFinish { .. }
+                                | ControlMsg::FileTransferCancel { .. }) => {
+                                    let (replies, evs) = file_engine.handle_message(msg);
+                                    dispatch_transfer_events(&event_tx, &mut clipboard, evs).await;
+                                    let mut failed = false;
+                                    for r in replies {
+                                        if ctrl_tx.send(&WireFrame::Control(r)).await.is_err() {
+                                            failed = true;
+                                            break;
+                                        }
+                                    }
+                                    if failed {
+                                        break "control send failed".to_string();
+                                    }
+                                }
                                 ControlMsg::Pong(sent_ms) => {
                                     let rtt = now_ms().saturating_sub(sent_ms);
                                     rtt_ms.store(rtt, Ordering::Relaxed);
@@ -376,6 +582,76 @@ impl ViewerSession {
         });
 
         (handle, event_rx)
+    }
+}
+
+async fn dispatch_transfer_events(
+    event_tx: &mpsc::Sender<ViewerEvent>,
+    clipboard: &mut ClipboardSync,
+    events: Vec<TransferEvent>,
+) {
+    for ev in events {
+        match ev {
+            TransferEvent::Progress {
+                id,
+                name,
+                done_bytes,
+                total_bytes,
+                is_upload,
+            } => {
+                let _ = event_tx.try_send(ViewerEvent::TransferProgress {
+                    id,
+                    name,
+                    done_bytes,
+                    total_bytes,
+                    is_upload,
+                });
+            }
+            TransferEvent::Completed {
+                id,
+                name,
+                saved_path,
+                is_upload,
+            } => {
+                let detail = match saved_path {
+                    Some(p) => format!("Saved to {}", p.display()),
+                    None => "Transfer complete".to_string(),
+                };
+                let _ = event_tx
+                    .send(ViewerEvent::TransferFinished {
+                        id,
+                        name,
+                        ok: true,
+                        detail,
+                        is_upload,
+                    })
+                    .await;
+            }
+            TransferEvent::Failed {
+                id,
+                name,
+                error,
+                is_upload,
+            } => {
+                let _ = event_tx
+                    .send(ViewerEvent::TransferFinished {
+                        id,
+                        name,
+                        ok: false,
+                        detail: error,
+                        is_upload,
+                    })
+                    .await;
+            }
+            TransferEvent::ClipboardFilesReady(paths) => {
+                let count = paths.len();
+                if clipboard.set_files_from_remote(&paths) {
+                    let _ = event_tx.try_send(ViewerEvent::Notice(format!(
+                        "{count} clipboard file(s) ready to paste (Ctrl+V)"
+                    )));
+                }
+            }
+        }
     }
 }
 

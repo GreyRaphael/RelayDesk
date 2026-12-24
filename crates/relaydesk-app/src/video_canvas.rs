@@ -238,7 +238,11 @@ impl RemoteViewerView {
                             ViewerEvent::Clipboard(_)
                             | ViewerEvent::Displays { .. }
                             | ViewerEvent::CursorShape { .. }
-                            | ViewerEvent::CursorPos { .. } => {}
+                            | ViewerEvent::CursorPos { .. }
+                            | ViewerEvent::FileList { .. }
+                            | ViewerEvent::TransferProgress { .. }
+                            | ViewerEvent::TransferFinished { .. }
+                            | ViewerEvent::Notice(_) => {}
                             ViewerEvent::Disconnected(reason) => {
                                 view.status_text = format!("Disconnected: {reason}");
                             }

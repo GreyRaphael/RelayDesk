@@ -2,6 +2,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod codec;
 pub mod config;
+pub mod file_transfer;
 pub mod host;
 pub mod input;
 pub mod platform;

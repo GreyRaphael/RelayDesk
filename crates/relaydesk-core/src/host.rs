@@ -1,6 +1,7 @@
 use crate::capture::{CursorUpdate, ScreenCapturer};
-use crate::clipboard::ClipboardSync;
+use crate::clipboard::{ClipboardChange, ClipboardSync};
 use crate::codec::{EncoderConfig, create_encoder};
+use crate::file_transfer::{FileTransferEngine, TransferEvent};
 use crate::input::InputInjector;
 use crate::transport::{
     DualSessionTransport,
@@ -10,7 +11,7 @@ use crate::transport::{
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use relaydesk_proto::{
-    AgentToServer, ControlMsg, PROTOCOL_VERSION, ServerToAgent, WireFrame,
+    AgentToServer, ControlMsg, FileTransferPurpose, PROTOCOL_VERSION, ServerToAgent, WireFrame,
 };
 use std::sync::{
     Arc,
@@ -557,6 +558,8 @@ pub async fn run_host_session(
     let mut ctrl_tx = transport.ctrl.tx;
     let mut ctrl_rx = transport.ctrl.rx;
     let mut clipboard = ClipboardSync::new();
+    let mut file_engine = FileTransferEngine::new();
+    let mut next_transfer_id: u64 = 1_000_000;
     let mut clip_tick = tokio::time::interval(Duration::from_millis(750));
 
     loop {
@@ -567,10 +570,48 @@ pub async fn run_host_session(
                 }
             }
             _ = clip_tick.tick(), if clipboard.is_available() => {
-                if let Some(text) = clipboard.poll_local_change() {
-                    if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardText { text })).await.is_err() {
-                        break;
+                match clipboard.poll_local_change() {
+                    Some(ClipboardChange::Text(text)) => {
+                        if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardText { text })).await.is_err() {
+                            break;
+                        }
                     }
+                    Some(ClipboardChange::ImagePng(png)) => {
+                        if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardImage { png })).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(ClipboardChange::Files(paths)) => {
+                        let batch_id = now_ms();
+                        let batch_total = paths.len() as u32;
+                        let mut failed = false;
+                        for path in paths {
+                            next_transfer_id += 1;
+                            let (msgs, _) = file_engine.start_outgoing(
+                                next_transfer_id,
+                                &path,
+                                String::new(),
+                                FileTransferPurpose::ClipboardStage {
+                                    batch_id,
+                                    batch_total,
+                                },
+                                false,
+                            );
+                            for m in msgs {
+                                if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            if failed {
+                                break;
+                            }
+                        }
+                        if failed {
+                            break;
+                        }
+                    }
+                    None => {}
                 }
             }
             incoming = ctrl_rx.recv() => {
@@ -588,8 +629,37 @@ pub async fn run_host_session(
                         ControlMsg::ClipboardText { text } => {
                             clipboard.set_from_remote(&text);
                         }
+                        ControlMsg::ClipboardImage { png } => {
+                            let _ = clipboard.set_image_png_from_remote(&png);
+                        }
                         ControlMsg::Ping(ts) => {
                             if ctrl_tx.send(&WireFrame::Control(ControlMsg::Pong(ts))).await.is_err() {
+                                break;
+                            }
+                        }
+                        msg @ (ControlMsg::FileListRequest { .. }
+                        | ControlMsg::FileMkdirRequest { .. }
+                        | ControlMsg::FileDeleteRequest { .. }
+                        | ControlMsg::FileDownloadRequest { .. }
+                        | ControlMsg::FileTransferStart { .. }
+                        | ControlMsg::FileTransferChunk { .. }
+                        | ControlMsg::FileTransferAck { .. }
+                        | ControlMsg::FileTransferFinish { .. }
+                        | ControlMsg::FileTransferCancel { .. }) => {
+                            let (replies, events) = file_engine.handle_message(msg);
+                            for ev in events {
+                                if let TransferEvent::ClipboardFilesReady(paths) = ev {
+                                    let _ = clipboard.set_files_from_remote(&paths);
+                                }
+                            }
+                            let mut failed = false;
+                            for r in replies {
+                                if ctrl_tx.send(&WireFrame::Control(r)).await.is_err() {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            if failed {
                                 break;
                             }
                         }

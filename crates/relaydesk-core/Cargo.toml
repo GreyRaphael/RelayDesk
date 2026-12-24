@@ -14,6 +14,7 @@ anyhow.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 if-addrs = "0.16"
+image = { version = "0.25", default-features = false, features = ["png"] }
 openh264.workspace = true
 relaydesk-proto.workspace = true
 reqwest.workspace = true
@@ -31,14 +32,14 @@ webpki-roots = "1"
 yuvutils-rs.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 # Use `async-io` instead of `tokio` to match gpui_platform's ashpd feature unification.
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
 kodecs-vaapi = "0.7"
 pipewire = { version = "0.10", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -64,7 +65,7 @@ windows = { version = "0.61", features = [
 windows-service = "0.8"
 
 [target.'cfg(not(any(target_os = "linux", target_os = "windows")))'.dependencies]
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 
 [dev-dependencies]
 relaydesk-server = { path = "../relaydesk-server" }

@@ -1,8 +1,27 @@
+use anyhow::{Context, Result};
+use image::{ImageEncoder, codecs::png::PngEncoder};
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::time::UNIX_EPOCH;
 
-/// Text clipboard synchronizer with loop prevention.
-/// Initializes lazily and degrades gracefully on headless environments.
+/// Maximum compressed PNG image size synchronized over clipboard (8 MiB).
+pub const MAX_CLIPBOARD_IMAGE_PNG_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum total size of files auto-synchronized when copied via Ctrl+C / Ctrl+V (25 MiB).
+pub const MAX_CLIPBOARD_FILES_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
+/// Maximum file count auto-synchronized via clipboard.
+pub const MAX_CLIPBOARD_FILES_COUNT: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardChange {
+    Text(String),
+    ImagePng(Vec<u8>),
+    Files(Vec<PathBuf>),
+}
+
+/// Text, PNG image, and file-list clipboard synchronizer with loop prevention.
+/// Degrades gracefully on headless environments where no OS clipboard is present.
 pub struct ClipboardSync {
     inner: Option<arboard::Clipboard>,
     last_hash: u64,
@@ -16,10 +35,12 @@ impl Default for ClipboardSync {
 
 impl ClipboardSync {
     pub fn new() -> Self {
-        let inner = arboard::Clipboard::new().ok();
+        let mut inner = arboard::Clipboard::new().ok();
+        // Seed initial hash from current clipboard so newly opened sessions don't re-broadcast
+        // stale clipboard contents until the user actually copies something new.
         let last_hash = inner
-            .as_ref()
-            .and_then(|_| None)
+            .as_mut()
+            .and_then(snapshot_current_hash)
             .unwrap_or(0);
         Self { inner, last_hash }
     }
@@ -28,10 +49,9 @@ impl ClipboardSync {
         self.inner.is_some()
     }
 
-    /// Apply text received from the remote peer, recording its hash so `poll_local_change`
-    /// will not echo it back.
+    /// Apply text received from the remote peer, recording its hash to prevent echo loops.
     pub fn set_from_remote(&mut self, text: &str) {
-        let h = hash_str(text);
+        let h = hash_tagged(1, text.as_bytes());
         if h == self.last_hash {
             return;
         }
@@ -42,24 +62,188 @@ impl ClipboardSync {
         }
     }
 
-    /// Returns `Some(text)` if the local system clipboard text changed since last check.
-    pub fn poll_local_change(&mut self) -> Option<String> {
+    /// Apply a PNG-encoded image received from the remote peer onto the local OS clipboard.
+    pub fn set_image_png_from_remote(&mut self, png: &[u8]) -> bool {
+        let Ok((w, h, rgba)) = decode_png_to_rgba(png) else {
+            return false;
+        };
+        let hash = hash_image(w, h, &rgba);
+        if hash == self.last_hash {
+            return false;
+        }
+        if let Some(cb) = self.inner.as_mut() {
+            let img = arboard::ImageData {
+                width: w,
+                height: h,
+                bytes: Cow::Owned(rgba),
+            };
+            if cb.set_image(img).is_ok() {
+                self.last_hash = hash;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Publish received staged files onto the local OS file clipboard so `Ctrl+V` pastes them.
+    pub fn set_files_from_remote(&mut self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let hash = hash_files(paths);
+        if hash == self.last_hash {
+            return false;
+        }
+        if let Some(cb) = self.inner.as_mut() {
+            if cb.set().file_list(paths).is_ok() {
+                self.last_hash = hash;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Poll for any local clipboard change (file list, text, or image).
+    pub fn poll_local_change(&mut self) -> Option<ClipboardChange> {
         let cb = self.inner.as_mut()?;
-        let text = cb.get_text().ok()?;
-        if text.is_empty() {
-            return None;
+
+        // 1. Check file list first (OS file copies often also place file paths as plain text).
+        if let Ok(paths) = cb.get().file_list() {
+            let regular_files: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|p| p.is_file())
+                .take(MAX_CLIPBOARD_FILES_COUNT)
+                .collect();
+            if !regular_files.is_empty() {
+                let total_bytes: u64 = regular_files
+                    .iter()
+                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                let h = hash_files(&regular_files);
+                if h != self.last_hash {
+                    self.last_hash = h;
+                    if total_bytes <= MAX_CLIPBOARD_FILES_TOTAL_BYTES {
+                        return Some(ClipboardChange::Files(regular_files));
+                    }
+                }
+                return None;
+            }
         }
-        let h = hash_str(&text);
-        if h == self.last_hash {
-            return None;
+
+        // 2. Check plain text.
+        if let Ok(text) = cb.get_text() {
+            if !text.is_empty() {
+                let h = hash_tagged(1, text.as_bytes());
+                if h != self.last_hash {
+                    self.last_hash = h;
+                    return Some(ClipboardChange::Text(text));
+                }
+                return None;
+            }
         }
-        self.last_hash = h;
-        Some(text)
+
+        // 3. Check image data and compress to PNG.
+        if let Ok(img) = cb.get_image() {
+            if img.width > 0 && img.height > 0 && !img.bytes.is_empty() {
+                let h = hash_image(img.width, img.height, img.bytes.as_ref());
+                if h != self.last_hash {
+                    self.last_hash = h;
+                    if let Ok(png) = encode_rgba_to_png(img.width, img.height, img.bytes.as_ref()) {
+                        if png.len() <= MAX_CLIPBOARD_IMAGE_PNG_BYTES {
+                            return Some(ClipboardChange::ImagePng(png));
+                        }
+                    }
+                }
+            }
+        }
+
+        None
     }
 }
 
-fn hash_str(s: &str) -> u64 {
+pub fn encode_rgba_to_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let encoder = PngEncoder::new(&mut out);
+    encoder
+        .write_image(rgba, width as u32, height as u32, image::ExtendedColorType::Rgba8)
+        .context("failed to encode clipboard RGBA image to PNG")?;
+    Ok(out)
+}
+
+pub fn decode_png_to_rgba(png: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .context("failed to decode clipboard PNG image")?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    Ok((w as usize, h as usize, img.into_raw()))
+}
+
+fn snapshot_current_hash(cb: &mut arboard::Clipboard) -> Option<u64> {
+    if let Ok(paths) = cb.get().file_list() {
+        let regular: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+        if !regular.is_empty() {
+            return Some(hash_files(&regular));
+        }
+    }
+    if let Ok(text) = cb.get_text() {
+        if !text.is_empty() {
+            return Some(hash_tagged(1, text.as_bytes()));
+        }
+    }
+    if let Ok(img) = cb.get_image() {
+        if img.width > 0 && img.height > 0 {
+            return Some(hash_image(img.width, img.height, img.bytes.as_ref()));
+        }
+    }
+    None
+}
+
+fn hash_tagged(tag: u8, bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    s.hash(&mut hasher);
+    tag.hash(&mut hasher);
+    bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+fn hash_image(width: usize, height: usize, rgba: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    2u8.hash(&mut hasher);
+    width.hash(&mut hasher);
+    height.hash(&mut hasher);
+    rgba.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_files(paths: &[PathBuf]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    3u8.hash(&mut hasher);
+    for p in paths {
+        p.hash(&mut hasher);
+        if let Ok(meta) = std::fs::metadata(p) {
+            meta.len().hash(&mut hasher);
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
+                    dur.as_secs().hash(&mut hasher);
+                }
+            }
+        }
+    }
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_png_roundtrip_preserves_rgba_pixels() {
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 128,
+        ];
+        let png = encode_rgba_to_png(2, 2, &rgba).unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        let (w, h, decoded) = decode_png_to_rgba(&png).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, rgba);
+    }
 }
