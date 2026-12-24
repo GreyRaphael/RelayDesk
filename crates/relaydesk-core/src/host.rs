@@ -1,5 +1,5 @@
 use crate::capture::{CursorUpdate, ScreenCapturer};
-use crate::clipboard::{ClipboardChange, ClipboardSync};
+use crate::clipboard::{ClipboardChange, ClipboardWorker};
 use crate::codec::{EncoderConfig, create_encoder};
 use crate::file_transfer::{FileTransferEngine, TransferEvent};
 use crate::input::InputInjector;
@@ -587,10 +587,11 @@ async fn run_host_session_with_shutdown(
 
     let mut ctrl_tx = transport.ctrl.tx;
     let mut ctrl_rx = transport.ctrl.rx;
-    let mut clipboard = ClipboardSync::new();
+    let (clipboard, mut clip_rx) = ClipboardWorker::spawn();
+    let mut clip_open = true;
+    let mut cap_ctrl_open = true;
     let mut file_engine = FileTransferEngine::new();
     let mut next_transfer_id: u64 = 1_000_000;
-    let mut clip_tick = tokio::time::interval(Duration::from_millis(750));
 
     loop {
         if *shutdown.borrow() {
@@ -598,24 +599,32 @@ async fn run_host_session_with_shutdown(
         }
         tokio::select! {
             _ = shutdown.changed() => break,
-            Some(cap_msg) = cap_ctrl_rx.recv() => {
+            maybe_cap = cap_ctrl_rx.recv(), if cap_ctrl_open => {
+                let Some(cap_msg) = maybe_cap else {
+                    cap_ctrl_open = false;
+                    continue;
+                };
                 if ctrl_tx.send(&WireFrame::Control(cap_msg)).await.is_err() {
                     break;
                 }
             }
-            _ = clip_tick.tick(), if clipboard.is_available() => {
-                match clipboard.poll_local_change() {
-                    Some(ClipboardChange::Text(text)) => {
+            maybe_change = clip_rx.recv(), if clip_open => {
+                let Some(change) = maybe_change else {
+                    clip_open = false;
+                    continue;
+                };
+                match change {
+                    ClipboardChange::Text(text) => {
                         if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardText { text })).await.is_err() {
                             break;
                         }
                     }
-                    Some(ClipboardChange::ImagePng(png)) => {
+                    ClipboardChange::ImagePng(png) => {
                         if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardImage { png })).await.is_err() {
                             break;
                         }
                     }
-                    Some(ClipboardChange::Files(paths)) => {
+                    ClipboardChange::Files(paths) => {
                         let batch_id = now_ms();
                         let batch_total = paths.len() as u32;
                         let mut failed = false;
@@ -645,7 +654,6 @@ async fn run_host_session_with_shutdown(
                             break;
                         }
                     }
-                    None => {}
                 }
             }
             incoming = ctrl_rx.recv() => {
@@ -667,10 +675,10 @@ async fn run_host_session_with_shutdown(
                             }
                         }
                         ControlMsg::ClipboardText { text } => {
-                            clipboard.set_from_remote(&text);
+                            clipboard.apply_text(text);
                         }
                         ControlMsg::ClipboardImage { png } => {
-                            let _ = clipboard.set_image_png_from_remote(&png);
+                            clipboard.apply_image_png(png);
                         }
                         ControlMsg::Ping(ts) => {
                             if ctrl_tx.send(&WireFrame::Control(ControlMsg::Pong(ts))).await.is_err() {
@@ -689,7 +697,7 @@ async fn run_host_session_with_shutdown(
                             let (replies, events) = file_engine.handle_message(msg);
                             for ev in events {
                                 if let TransferEvent::ClipboardFilesReady(paths) = ev {
-                                    let _ = clipboard.set_files_from_remote(&paths);
+                                    clipboard.apply_files(paths);
                                 }
                             }
                             let mut failed = false;

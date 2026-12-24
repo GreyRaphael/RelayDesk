@@ -4,7 +4,12 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::time::UNIX_EPOCH;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::sync::mpsc;
 
 /// Maximum compressed PNG image size synchronized over clipboard (8 MiB).
 pub const MAX_CLIPBOARD_IMAGE_PNG_BYTES: usize = 8 * 1024 * 1024;
@@ -196,6 +201,96 @@ fn snapshot_current_hash(cb: &mut arboard::Clipboard) -> Option<u64> {
         }
     }
     None
+}
+
+enum RemoteClipboardApply {
+    Text(String),
+    ImagePng(Vec<u8>),
+    Files(Vec<PathBuf>),
+}
+
+/// Non-blocking clipboard worker running OS clipboard I/O and PNG image compression/decompression
+/// on a dedicated background thread so the async control loop (mouse/keyboard/ping) never stalls.
+pub struct ClipboardWorker {
+    apply_tx: Option<std::sync::mpsc::SyncSender<RemoteClipboardApply>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ClipboardWorker {
+    pub fn spawn() -> (Self, mpsc::Receiver<ClipboardChange>) {
+        let (local_tx, local_rx) = mpsc::channel::<ClipboardChange>(4);
+        let (apply_tx, apply_rx) = std::sync::mpsc::sync_channel::<RemoteClipboardApply>(8);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let thread = std::thread::Builder::new()
+            .name("relaydesk-clipboard".into())
+            .spawn(move || {
+                let mut sync = ClipboardSync::new();
+                if !sync.is_available() {
+                    return;
+                }
+                while !stop_bg.load(Ordering::Acquire) {
+                    match apply_rx.recv_timeout(Duration::from_millis(750)) {
+                        Ok(RemoteClipboardApply::Text(t)) => sync.set_from_remote(&t),
+                        Ok(RemoteClipboardApply::ImagePng(png)) => {
+                            let _ = sync.set_image_png_from_remote(&png);
+                        }
+                        Ok(RemoteClipboardApply::Files(paths)) => {
+                            let _ = sync.set_files_from_remote(&paths);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(change) = sync.poll_local_change() {
+                                if local_tx.blocking_send(change).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .ok();
+
+        (
+            Self {
+                apply_tx: Some(apply_tx),
+                stop,
+                thread,
+            },
+            local_rx,
+        )
+    }
+
+    pub fn apply_text(&self, text: String) {
+        if let Some(tx) = &self.apply_tx {
+            let _ = tx.try_send(RemoteClipboardApply::Text(text));
+        }
+    }
+
+    pub fn apply_image_png(&self, png: Vec<u8>) {
+        if let Some(tx) = &self.apply_tx {
+            let _ = tx.try_send(RemoteClipboardApply::ImagePng(png));
+        }
+    }
+
+    pub fn apply_files(&self, paths: Vec<PathBuf>) {
+        if let Some(tx) = &self.apply_tx {
+            let _ = tx.try_send(RemoteClipboardApply::Files(paths));
+        }
+    }
+}
+
+impl Drop for ClipboardWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Dropping the sender immediately wakes `apply_rx.recv_timeout`.
+        self.apply_tx.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 fn hash_tagged(tag: u8, bytes: &[u8]) -> u64 {

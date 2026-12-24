@@ -1,4 +1,4 @@
-use crate::clipboard::{ClipboardChange, ClipboardSync};
+use crate::clipboard::{ClipboardChange, ClipboardWorker};
 use crate::codec::{BgraFrame, CodecPreference, create_decoder};
 use crate::file_transfer::{FileTransferEngine, TransferEvent};
 use crate::transport::{
@@ -11,7 +11,7 @@ use anyhow::Result;
 use relaydesk_proto::{ControlMsg, DisplayInfo, FileEntry, FileTransferPurpose, WireFrame};
 use std::path::PathBuf;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +19,9 @@ use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
 
 const LAN_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+/// Minimum spacing between coalesced `MouseMove` wire packets (~125 Hz cap).
+/// Mouse clicks always flush any pending coordinate immediately before the click.
+const MOUSE_MOVE_MIN_INTERVAL: Duration = Duration::from_millis(8);
 
 /// Viewer video quality preset (sent to host via `ControlMsg::SetQuality`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -205,6 +208,8 @@ enum ViewerCommand {
 #[derive(Clone)]
 pub struct ViewerHandle {
     cmd_tx: mpsc::Sender<ViewerCommand>,
+    latest_mouse: Arc<Mutex<Option<(f32, f32)>>>,
+    mouse_wake: Arc<Notify>,
     closed: Arc<AtomicBool>,
     auto_reconnect: Arc<AtomicBool>,
     reconnect_wake: Arc<Notify>,
@@ -212,9 +217,19 @@ pub struct ViewerHandle {
 
 impl ViewerHandle {
     pub fn send_control(&self, msg: ControlMsg) {
-        if !self.closed.load(Ordering::Relaxed) {
-            let _ = self.cmd_tx.try_send(ViewerCommand::SendControl(msg));
+        if self.closed.load(Ordering::Relaxed) {
+            return;
         }
+        // Coalesce high-frequency pointer moves (e.g. 500–1000 Hz mice) into a single
+        // latest-coordinate slot so the control channel never backs up with stale moves.
+        if let ControlMsg::MouseMove { x_norm, y_norm } = msg {
+            if let Ok(mut slot) = self.latest_mouse.lock() {
+                *slot = Some((x_norm, y_norm));
+            }
+            self.mouse_wake.notify_one();
+            return;
+        }
+        let _ = self.cmd_tx.try_send(ViewerCommand::SendControl(msg));
     }
 
     pub fn request_keyframe(&self) {
@@ -297,11 +312,15 @@ impl ViewerSession {
     ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
         let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(16);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ViewerCommand>(256);
+        let latest_mouse = Arc::new(Mutex::new(None));
+        let mouse_wake = Arc::new(Notify::new());
         let closed = Arc::new(AtomicBool::new(false));
         let auto_reconnect = Arc::new(AtomicBool::new(true));
         let reconnect_wake = Arc::new(Notify::new());
         let handle = ViewerHandle {
             cmd_tx: cmd_tx.clone(),
+            latest_mouse: Arc::clone(&latest_mouse),
+            mouse_wake: Arc::clone(&mouse_wake),
             closed: Arc::clone(&closed),
             auto_reconnect: Arc::clone(&auto_reconnect),
             reconnect_wake: Arc::clone(&reconnect_wake),
@@ -329,6 +348,8 @@ impl ViewerSession {
                             &event_tx,
                             &cmd_tx,
                             &mut cmd_rx,
+                            &latest_mouse,
+                            &mouse_wake,
                             &closed,
                             &mut quality_preset,
                         )
@@ -441,11 +462,15 @@ impl ViewerSession {
     ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
         let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(16);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ViewerCommand>(256);
+        let latest_mouse = Arc::new(Mutex::new(None));
+        let mouse_wake = Arc::new(Notify::new());
         let closed = Arc::new(AtomicBool::new(false));
         let auto_reconnect = Arc::new(AtomicBool::new(false));
         let reconnect_wake = Arc::new(Notify::new());
         let handle = ViewerHandle {
             cmd_tx: cmd_tx.clone(),
+            latest_mouse: Arc::clone(&latest_mouse),
+            mouse_wake: Arc::clone(&mouse_wake),
             closed: Arc::clone(&closed),
             auto_reconnect,
             reconnect_wake,
@@ -459,6 +484,8 @@ impl ViewerSession {
                 &event_tx,
                 &cmd_tx,
                 &mut cmd_rx,
+                &latest_mouse,
+                &mouse_wake,
                 &closed,
                 &mut preset,
             )
@@ -541,12 +568,15 @@ async fn connect_relay_or_lan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_viewer_transport(
     transport: DualSessionTransport,
     codec_pref: CodecPreference,
     event_tx: &mpsc::Sender<ViewerEvent>,
     cmd_tx: &mpsc::Sender<ViewerCommand>,
     cmd_rx: &mut mpsc::Receiver<ViewerCommand>,
+    latest_mouse: &Arc<Mutex<Option<(f32, f32)>>>,
+    mouse_wake: &Arc<Notify>,
     closed: &Arc<AtomicBool>,
     quality_preset: &mut QualityPreset,
 ) -> String {
@@ -634,22 +664,40 @@ async fn run_viewer_transport(
         }
     });
 
-    // Control + Ping + Stats + ABR + Clipboard + File Transfer loop
+    // Control + Ping + Stats + ABR + Coalesced Mouse + Background Clipboard + File Transfer loop
     let mut ping_tick = tokio::time::interval(Duration::from_secs(2));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
     let mut abr_tick = tokio::time::interval(Duration::from_secs(2));
     let mut abr = AbrController::new(init_bps);
     let mut last_stats_at = Instant::now();
-    let mut clipboard = ClipboardSync::new();
+    let mut last_mouse_sent = Instant::now() - MOUSE_MOVE_MIN_INTERVAL;
+    let (clipboard, mut clip_rx) = ClipboardWorker::spawn();
+    let mut clip_open = true;
     let mut file_engine = FileTransferEngine::new();
     let mut next_transfer_id: u64 = 1;
-    let mut clip_tick = tokio::time::interval(Duration::from_millis(750));
 
     let reason = loop {
         if closed.load(Ordering::Acquire) {
             break "disconnected by user".to_string();
         }
         tokio::select! {
+            _ = mouse_wake.notified() => {
+                let elapsed = last_mouse_sent.elapsed();
+                if elapsed < MOUSE_MOVE_MIN_INTERVAL {
+                    tokio::time::sleep(MOUSE_MOVE_MIN_INTERVAL - elapsed).await;
+                }
+                let pending = latest_mouse.lock().ok().and_then(|mut g| g.take());
+                if let Some((x_norm, y_norm)) = pending {
+                    last_mouse_sent = Instant::now();
+                    if ctrl_tx
+                        .send(&WireFrame::Control(ControlMsg::MouseMove { x_norm, y_norm }))
+                        .await
+                        .is_err()
+                    {
+                        break "control send failed".to_string();
+                    }
+                }
+            }
             _ = ping_tick.tick() => {
                 if ctrl_tx.send(&WireFrame::Control(ControlMsg::Ping(now_ms()))).await.is_err() {
                     break "control channel closed".to_string();
@@ -679,14 +727,18 @@ async fn run_viewer_transport(
                     }
                 }
             }
-            _ = clip_tick.tick(), if clipboard.is_available() => {
-                match clipboard.poll_local_change() {
-                    Some(ClipboardChange::Text(text)) => {
+            maybe_change = clip_rx.recv(), if clip_open => {
+                let Some(change) = maybe_change else {
+                    clip_open = false;
+                    continue;
+                };
+                match change {
+                    ClipboardChange::Text(text) => {
                         let _ = cmd_tx.try_send(ViewerCommand::SendControl(
                             ControlMsg::ClipboardText { text },
                         ));
                     }
-                    Some(ClipboardChange::ImagePng(png)) => {
+                    ClipboardChange::ImagePng(png) => {
                         let _ = cmd_tx.try_send(ViewerCommand::SendControl(
                             ControlMsg::ClipboardImage { png },
                         ));
@@ -694,7 +746,7 @@ async fn run_viewer_transport(
                             "Clipboard image synced to remote".into(),
                         ));
                     }
-                    Some(ClipboardChange::Files(paths)) => {
+                    ClipboardChange::Files(paths) => {
                         let batch_id = now_ms();
                         let batch_total = paths.len() as u32;
                         let mut send_failed = false;
@@ -710,7 +762,7 @@ async fn run_viewer_transport(
                                 },
                                 true,
                             );
-                            dispatch_transfer_events(event_tx, &mut clipboard, evs).await;
+                            dispatch_transfer_events(event_tx, &clipboard, evs).await;
                             for m in msgs {
                                 if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
                                     send_failed = true;
@@ -728,12 +780,33 @@ async fn run_viewer_transport(
                             "Syncing {batch_total} clipboard file(s) to remote..."
                         )));
                     }
-                    None => {}
                 }
             }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     ViewerCommand::SendControl(out_msg) => {
+                        // Before sending a click or wheel event, flush any pending mouse coordinate
+                        // so the click always lands at the exact latest cursor position.
+                        if matches!(
+                            out_msg,
+                            ControlMsg::MouseButton { .. } | ControlMsg::MouseWheel { .. }
+                        ) {
+                            if let Some((x_norm, y_norm)) =
+                                latest_mouse.lock().ok().and_then(|mut g| g.take())
+                            {
+                                last_mouse_sent = Instant::now();
+                                if ctrl_tx
+                                    .send(&WireFrame::Control(ControlMsg::MouseMove {
+                                        x_norm,
+                                        y_norm,
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    break "control send failed".to_string();
+                                }
+                            }
+                        }
                         if ctrl_tx.send(&WireFrame::Control(out_msg)).await.is_err() {
                             break "control send failed".to_string();
                         }
@@ -762,7 +835,7 @@ async fn run_viewer_transport(
                             FileTransferPurpose::DirectSave,
                             true,
                         );
-                        dispatch_transfer_events(event_tx, &mut clipboard, evs).await;
+                        dispatch_transfer_events(event_tx, &clipboard, evs).await;
                         let mut failed = false;
                         for m in msgs {
                             if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
@@ -845,15 +918,14 @@ async fn run_viewer_transport(
                             });
                         }
                         ControlMsg::ClipboardText { text } => {
-                            clipboard.set_from_remote(&text);
+                            clipboard.apply_text(text.clone());
                             let _ = event_tx.try_send(ViewerEvent::Clipboard(text));
                         }
                         ControlMsg::ClipboardImage { png } => {
-                            if clipboard.set_image_png_from_remote(&png) {
-                                let _ = event_tx.try_send(ViewerEvent::Notice(
-                                    "Clipboard image received from remote".into(),
-                                ));
-                            }
+                            clipboard.apply_image_png(png);
+                            let _ = event_tx.try_send(ViewerEvent::Notice(
+                                "Clipboard image received from remote".into(),
+                            ));
                         }
                         ControlMsg::FileListResponse {
                             path,
@@ -876,7 +948,7 @@ async fn run_viewer_transport(
                         | ControlMsg::FileTransferFinish { .. }
                         | ControlMsg::FileTransferCancel { .. }) => {
                             let (replies, evs) = file_engine.handle_message(msg);
-                            dispatch_transfer_events(event_tx, &mut clipboard, evs).await;
+                            dispatch_transfer_events(event_tx, &clipboard, evs).await;
                             let mut failed = false;
                             for r in replies {
                                 if ctrl_tx.send(&WireFrame::Control(r)).await.is_err() {
@@ -913,7 +985,7 @@ async fn run_viewer_transport(
 
 async fn dispatch_transfer_events(
     event_tx: &mpsc::Sender<ViewerEvent>,
-    clipboard: &mut ClipboardSync,
+    clipboard: &ClipboardWorker,
     events: Vec<TransferEvent>,
 ) {
     for ev in events {
@@ -971,11 +1043,10 @@ async fn dispatch_transfer_events(
             }
             TransferEvent::ClipboardFilesReady(paths) => {
                 let count = paths.len();
-                if clipboard.set_files_from_remote(&paths) {
-                    let _ = event_tx.try_send(ViewerEvent::Notice(format!(
-                        "{count} clipboard file(s) ready to paste (Ctrl+V)"
-                    )));
-                }
+                clipboard.apply_files(paths);
+                let _ = event_tx.try_send(ViewerEvent::Notice(format!(
+                    "{count} clipboard file(s) ready to paste (Ctrl+V)"
+                )));
             }
         }
     }
