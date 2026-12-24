@@ -1,4 +1,4 @@
-use crate::capture::ScreenCapturer;
+use crate::capture::{CursorUpdate, ScreenCapturer};
 use crate::clipboard::ClipboardSync;
 use crate::codec::{EncoderConfig, create_encoder};
 use crate::input::InputInjector;
@@ -14,7 +14,7 @@ use relaydesk_proto::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
@@ -400,6 +400,8 @@ pub async fn run_host_session(
 ) -> Result<()> {
     let (mut capturer, mut injector) = backend.create_session_io()?;
     let (init_w, init_h) = capturer.dimensions();
+    let init_displays = capturer.displays();
+    let init_active_display = capturer.active_display_index();
 
     transport
         .ctrl
@@ -412,16 +414,27 @@ pub async fn run_host_session(
             os: std::env::consts::OS.to_string(),
         }))
         .await?;
+    transport
+        .ctrl
+        .tx
+        .send(&WireFrame::Control(ControlMsg::DisplayList {
+            displays: init_displays,
+            active_index: init_active_display,
+        }))
+        .await?;
 
     let force_idr = Arc::new(AtomicBool::new(true));
     let target_bitrate = Arc::new(AtomicU32::new(enc_cfg.bitrate_bps));
+    let pending_display = Arc::new(AtomicI32::new(-1));
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    // Bounded channel between blocking capture/encode thread and async video sender.
+    // Bounded channels between blocking capture/encode thread and async senders.
     let (video_tx, mut video_rx) = mpsc::channel::<WireFrame>(4);
+    let (cap_ctrl_tx, mut cap_ctrl_rx) = mpsc::channel::<ControlMsg>(64);
 
     let force_idr_cap = Arc::clone(&force_idr);
     let bitrate_cap = Arc::clone(&target_bitrate);
+    let display_cap = Arc::clone(&pending_display);
     let stop_cap = Arc::clone(&stop_flag);
 
     let capture_thread = std::thread::spawn(move || {
@@ -450,6 +463,20 @@ pub async fn run_host_session(
                 applied_bitrate = desired_bps;
             }
 
+            let req_display = display_cap.swap(-1, Ordering::AcqRel);
+            if req_display >= 0 {
+                if let Err(e) = capturer.select_display(req_display as u32) {
+                    warn!(display = req_display, error = %e, "failed to switch display");
+                } else {
+                    cached_frame = None;
+                    force_idr_cap.store(true, Ordering::Release);
+                    let _ = cap_ctrl_tx.try_send(ControlMsg::DisplayList {
+                        displays: capturer.displays(),
+                        active_index: capturer.active_display_index(),
+                    });
+                }
+            }
+
             let frame_to_encode = match capturer.capture_frame() {
                 Ok(Some(bgra)) => {
                     cached_frame = Some(bgra);
@@ -470,6 +497,28 @@ pub async fn run_host_session(
                     None
                 }
             };
+
+            for upd in capturer.take_cursor_updates() {
+                let msg = match upd {
+                    CursorUpdate::Shape(s) => ControlMsg::CursorShape {
+                        width: s.width,
+                        height: s.height,
+                        hotspot_x: s.hotspot_x,
+                        hotspot_y: s.hotspot_y,
+                        bgra: s.bgra,
+                    },
+                    CursorUpdate::Position {
+                        x_norm,
+                        y_norm,
+                        visible,
+                    } => ControlMsg::CursorPos {
+                        x_norm,
+                        y_norm,
+                        visible,
+                    },
+                };
+                let _ = cap_ctrl_tx.try_send(msg);
+            }
 
             if let Some(bgra) = frame_to_encode {
                 let idr = force_idr_cap.swap(false, Ordering::AcqRel);
@@ -512,6 +561,11 @@ pub async fn run_host_session(
 
     loop {
         tokio::select! {
+            Some(cap_msg) = cap_ctrl_rx.recv() => {
+                if ctrl_tx.send(&WireFrame::Control(cap_msg)).await.is_err() {
+                    break;
+                }
+            }
             _ = clip_tick.tick(), if clipboard.is_available() => {
                 if let Some(text) = clipboard.poll_local_change() {
                     if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardText { text })).await.is_err() {
@@ -524,6 +578,9 @@ pub async fn run_host_session(
                     Ok(Some(WireFrame::Control(msg))) => match msg {
                         ControlMsg::RequestKeyframe => {
                             force_idr.store(true, Ordering::Release);
+                        }
+                        ControlMsg::SelectDisplay { index } => {
+                            pending_display.store(index as i32, Ordering::Release);
                         }
                         ControlMsg::SetQuality { bitrate_bps, .. } => {
                             target_bitrate.store(bitrate_bps.clamp(250_000, 20_000_000), Ordering::Relaxed);

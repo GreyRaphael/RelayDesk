@@ -235,7 +235,10 @@ impl RemoteViewerView {
                                 view.kbps = kbps;
                                 tracing::debug!(fps, rtt_ms, kbps, "RemoteViewerView stats");
                             }
-                            ViewerEvent::Clipboard(_) => {}
+                            ViewerEvent::Clipboard(_)
+                            | ViewerEvent::Displays { .. }
+                            | ViewerEvent::CursorShape { .. }
+                            | ViewerEvent::CursorPos { .. } => {}
                             ViewerEvent::Disconnected(reason) => {
                                 view.status_text = format!("Disconnected: {reason}");
                             }

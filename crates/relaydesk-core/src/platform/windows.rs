@@ -1,13 +1,17 @@
 #![cfg(target_os = "windows")]
 
-use crate::capture::ScreenCapturer;
+use crate::capture::{CursorShapeData, CursorUpdate, ScreenCapturer};
 use crate::codec::BgraFrame;
 use crate::input::InputInjector;
-use crate::platform::{norm_to_win32_abs, windows_service};
+use crate::platform::{
+    MonitorRect, convert_dxgi_pointer_to_bgra, monitor_norm_to_virtual_abs, norm_to_win32_abs,
+    windows_service,
+};
 use anyhow::{Context, Result};
-use relaydesk_proto::{MouseButton, UnifiedKeyCode};
+use relaydesk_proto::{DisplayInfo, MouseButton, UnifiedKeyCode};
 use std::cell::Cell;
 use std::mem::size_of;
+use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HMODULE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
@@ -18,8 +22,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
-    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput, IDXGIOutput1,
+    IDXGIOutputDuplication,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
@@ -38,8 +43,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 use windows::core::{BOOL, Interface, s, w};
 
@@ -199,14 +207,40 @@ struct DuplicationState {
     staging: ID3D11Texture2D,
     width: u32,
     height: u32,
+    rect: MonitorRect,
+    displays: Vec<DisplayInfo>,
+    active_index: u32,
+}
+
+/// Shared active monitor rectangle updated by `WindowsDxgiCapturer` whenever the user
+/// switches displays and read by `WindowsInputInjector` to map mouse coordinates accurately.
+type ActiveMonitorShared = Arc<Mutex<MonitorRect>>;
+
+/// Create a paired DXGI multi-monitor capturer and virtual-desktop-aware Win32 input injector.
+pub fn open_windows_host_session() -> Result<(WindowsDxgiCapturer, WindowsInputInjector)> {
+    let shared_mon: ActiveMonitorShared = Arc::new(Mutex::new(MonitorRect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    }));
+    let capturer = WindowsDxgiCapturer::new_with_shared(Arc::clone(&shared_mon))?;
+    let injector = WindowsInputInjector::with_shared_monitor(shared_mon);
+    Ok((capturer, injector))
 }
 
 /// Low-latency Windows 10+ screen capturer using DXGI Desktop Duplication.
-/// Automatically switches to the active input desktop (including UAC / Winlogon lock screen
-/// when run by `RelayDeskService`) and reinitializes on `DXGI_ERROR_ACCESS_LOST`.
+/// Supports multi-monitor enumeration/switching, hardware cursor shape & position capture,
+/// and automatic secure-desktop switching (UAC / Winlogon lock screen) under `RelayDeskService`.
 pub struct WindowsDxgiCapturer {
     state: Option<DuplicationState>,
     last_dims: (u32, u32),
+    displays: Vec<DisplayInfo>,
+    active_index: u32,
+    shared_monitor: ActiveMonitorShared,
+    captured_first_frame: bool,
+    pointer_buf: Vec<u8>,
+    cursor_updates: Vec<CursorUpdate>,
 }
 
 // DXGI/D3D11 handles are used exclusively on the dedicated capture OS thread.
@@ -214,20 +248,47 @@ unsafe impl Send for WindowsDxgiCapturer {}
 
 impl WindowsDxgiCapturer {
     pub fn new() -> Result<Self> {
+        let shared_mon = Arc::new(Mutex::new(MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }));
+        Self::new_with_shared(shared_mon)
+    }
+
+    fn new_with_shared(shared_monitor: ActiveMonitorShared) -> Result<Self> {
         let _ = sync_thread_to_input_desktop();
-        let state = init_duplication()?;
+        let state = init_duplication(0)?;
         let last_dims = (state.width, state.height);
+        let displays = state.displays.clone();
+        let active_index = state.active_index;
+        if let Ok(mut g) = shared_monitor.lock() {
+            *g = state.rect;
+        }
         Ok(Self {
             state: Some(state),
             last_dims,
+            displays,
+            active_index,
+            shared_monitor,
+            captured_first_frame: false,
+            pointer_buf: Vec::new(),
+            cursor_updates: Vec::new(),
         })
     }
 
     fn ensure_state(&mut self) -> Result<&mut DuplicationState> {
         if self.state.is_none() {
             let _ = sync_thread_to_input_desktop();
-            let rebuilt = init_duplication()?;
+            let rebuilt = init_duplication(self.active_index)?;
             self.last_dims = (rebuilt.width, rebuilt.height);
+            self.displays = rebuilt.displays.clone();
+            self.active_index = rebuilt.active_index;
+            self.captured_first_frame = false;
+            if let Ok(mut g) = self.shared_monitor.lock() {
+                *g = rebuilt.rect;
+            }
             self.state = Some(rebuilt);
         }
         self.state
@@ -236,7 +297,7 @@ impl WindowsDxgiCapturer {
     }
 }
 
-fn init_duplication() -> Result<DuplicationState> {
+fn init_duplication(requested_index: u32) -> Result<DuplicationState> {
     unsafe {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
@@ -261,10 +322,55 @@ fn init_duplication() -> Result<DuplicationState> {
         let adapter: IDXGIAdapter = dxgi_device
             .GetAdapter()
             .context("IDXGIDevice::GetAdapter failed")?;
-        let output = adapter
-            .EnumOutputs(0)
-            .context("no primary display output found")?;
-        let output1: IDXGIOutput1 = output.cast().context("cast IDXGIOutput1 failed")?;
+
+        let mut outputs: Vec<(IDXGIOutput, DisplayInfo, MonitorRect)> = Vec::new();
+        for raw_idx in 0u32..16 {
+            let Ok(output) = adapter.EnumOutputs(raw_idx) else {
+                break;
+            };
+            let Ok(desc) = output.GetDesc() else {
+                continue;
+            };
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let r = desc.DesktopCoordinates;
+            let w = (r.right - r.left).max(1) as u32;
+            let h = (r.bottom - r.top).max(1) as u32;
+            let idx = outputs.len() as u32;
+            let primary = r.left == 0 && r.top == 0;
+            let display = DisplayInfo {
+                index: idx,
+                name: if primary {
+                    format!("Display {} (Primary)", idx + 1)
+                } else {
+                    format!("Display {}", idx + 1)
+                },
+                width: w,
+                height: h,
+                x: r.left,
+                y: r.top,
+                primary,
+            };
+            let rect = MonitorRect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            };
+            outputs.push((output, display, rect));
+        }
+
+        if outputs.is_empty() {
+            anyhow::bail!("no attached display output found");
+        }
+
+        let active_index = (requested_index as usize).min(outputs.len() - 1) as u32;
+        let displays: Vec<DisplayInfo> = outputs.iter().map(|(_, d, _)| d.clone()).collect();
+        let (selected_output, _, selected_rect) = outputs.swap_remove(active_index as usize);
+        let output1: IDXGIOutput1 = selected_output
+            .cast()
+            .context("cast IDXGIOutput1 failed")?;
 
         let duplication = output1
             .DuplicateOutput(&device)
@@ -296,7 +402,13 @@ fn init_duplication() -> Result<DuplicationState> {
             .context("CreateTexture2D staging failed")?;
         let staging = staging.context("staging texture is null")?;
 
-        info!(width, height, "DXGI Desktop Duplication initialized");
+        info!(
+            active_index,
+            total_displays = displays.len(),
+            width,
+            height,
+            "DXGI Desktop Duplication initialized"
+        );
         Ok(DuplicationState {
             _device: device,
             context,
@@ -304,6 +416,9 @@ fn init_duplication() -> Result<DuplicationState> {
             staging,
             width,
             height,
+            rect: selected_rect,
+            displays,
+            active_index,
         })
     }
 }
@@ -313,87 +428,219 @@ impl ScreenCapturer for WindowsDxgiCapturer {
         self.last_dims
     }
 
+    fn displays(&self) -> Vec<DisplayInfo> {
+        self.displays.clone()
+    }
+
+    fn active_display_index(&self) -> u32 {
+        self.active_index
+    }
+
+    fn select_display(&mut self, index: u32) -> Result<()> {
+        let clamped = if self.displays.is_empty() {
+            0
+        } else {
+            index.min((self.displays.len() - 1) as u32)
+        };
+        if clamped != self.active_index || self.state.is_none() {
+            self.active_index = clamped;
+            self.state = None;
+            self.captured_first_frame = false;
+            let _ = self.ensure_state()?;
+        }
+        Ok(())
+    }
+
+    fn take_cursor_updates(&mut self) -> Vec<CursorUpdate> {
+        std::mem::take(&mut self.cursor_updates)
+    }
+
     fn capture_frame(&mut self) -> Result<Option<BgraFrame>> {
         // Proactively detect UAC / Winlogon desktop switches and rebind DXGI.
         if sync_thread_to_input_desktop() {
             self.state = None;
         }
-        let state = self.ensure_state()?;
-        unsafe {
-            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut desktop_resource = None;
+        let _ = self.ensure_state()?;
 
-            match state
-                .duplication
-                .AcquireNextFrame(33, &mut frame_info, &mut desktop_resource)
-            {
-                Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    return Ok(None);
+        // Borrow disjoint fields cleanly so cursor buffers and state can be mutated together.
+        let mut access_lost = false;
+        let mut frame_captured = false;
+        let captured_first = self.captured_first_frame;
+        let result = {
+            let state = self
+                .state
+                .as_mut()
+                .context("DXGI duplication state unavailable")?;
+            let pointer_buf = &mut self.pointer_buf;
+            let cursor_updates = &mut self.cursor_updates;
+            let state_w = state.width;
+            let state_h = state.height;
+
+            unsafe {
+                let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut desktop_resource = None;
+
+                match state
+                    .duplication
+                    .AcquireNextFrame(33, &mut frame_info, &mut desktop_resource)
+                {
+                    Ok(()) => {}
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        return Ok(None);
+                    }
+                    Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                        warn!(
+                            "DXGI_ERROR_ACCESS_LOST (resolution/UAC/lock-screen switch); reinitializing"
+                        );
+                        access_lost = true;
+                        desktop_resource = None;
+                    }
+                    Err(e) => {
+                        return Err(e).context("AcquireNextFrame failed");
+                    }
                 }
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    warn!("DXGI_ERROR_ACCESS_LOST (resolution/UAC/lock-screen switch); reinitializing");
-                    self.state = None;
-                    let _ = sync_thread_to_input_desktop();
-                    return Ok(None);
-                }
-                Err(e) => {
-                    return Err(e).context("AcquireNextFrame failed");
+
+                if access_lost {
+                    Ok(None)
+                } else {
+                    // 1. Capture hardware cursor shape change when DXGI reports a new pointer shape.
+                    if frame_info.PointerShapeBufferSize > 0 {
+                        let needed = frame_info.PointerShapeBufferSize as usize;
+                        if pointer_buf.len() < needed {
+                            pointer_buf.resize(needed, 0);
+                        }
+                        let mut req_size = 0u32;
+                        let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                        if state
+                            .duplication
+                            .GetFramePointerShape(
+                                frame_info.PointerShapeBufferSize,
+                                pointer_buf.as_mut_ptr().cast(),
+                                &mut req_size,
+                                &mut shape_info,
+                            )
+                            .is_ok()
+                        {
+                            let len = (req_size as usize).min(pointer_buf.len());
+                            if let Some((cw, ch, bgra)) = convert_dxgi_pointer_to_bgra(
+                                shape_info.Type,
+                                shape_info.Width,
+                                shape_info.Height,
+                                shape_info.Pitch,
+                                &pointer_buf[..len],
+                            ) {
+                                cursor_updates.push(CursorUpdate::Shape(CursorShapeData {
+                                    width: cw,
+                                    height: ch,
+                                    hotspot_x: shape_info.HotSpot.x,
+                                    hotspot_y: shape_info.HotSpot.y,
+                                    bgra,
+                                }));
+                            }
+                        }
+                    }
+
+                    // 2. Capture hardware cursor position & visibility updates (even on mouse-only ticks).
+                    if frame_info.LastMouseUpdateTime != 0 {
+                        let visible = frame_info.PointerPosition.Visible.as_bool();
+                        let x_norm = (frame_info.PointerPosition.Position.x as f32
+                            / (state_w.max(1) as f32))
+                            .clamp(0.0, 1.0);
+                        let y_norm = (frame_info.PointerPosition.Position.y as f32
+                            / (state_h.max(1) as f32))
+                            .clamp(0.0, 1.0);
+                        cursor_updates.push(CursorUpdate::Position {
+                            x_norm,
+                            y_norm,
+                            visible,
+                        });
+                    }
+
+                    // Skip GPU staging readback on pure mouse-move ticks once we already sent a frame.
+                    let desktop_changed =
+                        frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
+                    if !desktop_changed && captured_first {
+                        let _ = state.duplication.ReleaseFrame();
+                        Ok(None)
+                    } else if let Some(resource) = desktop_resource {
+                        let copy_result = (|| -> Result<BgraFrame> {
+                            let frame_tex: ID3D11Texture2D = resource
+                                .cast()
+                                .context("cast acquired resource to Texture2D")?;
+                            state.context.CopyResource(&state.staging, &frame_tex);
+
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            state
+                                .context
+                                .Map(&state.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                .context("D3D11 Map staging failed")?;
+
+                            let width = state_w as usize;
+                            let height = state_h as usize;
+                            let row_bytes = width * 4;
+                            let pitch = mapped.RowPitch as usize;
+                            let mut bgra = vec![0u8; row_bytes * height];
+
+                            let src_base = mapped.pData as *const u8;
+                            for y in 0..height {
+                                let src_row =
+                                    std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
+                                bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+                            }
+
+                            state.context.Unmap(&state.staging, 0);
+
+                            Ok(BgraFrame {
+                                width: state_w,
+                                height: state_h,
+                                stride: row_bytes,
+                                data: bgra,
+                            })
+                        })();
+
+                        let _ = state.duplication.ReleaseFrame();
+                        if copy_result.is_ok() {
+                            frame_captured = true;
+                        }
+                        copy_result.map(Some)
+                    } else {
+                        let _ = state.duplication.ReleaseFrame();
+                        Ok(None)
+                    }
                 }
             }
+        };
 
-            let Some(resource) = desktop_resource else {
-                let _ = state.duplication.ReleaseFrame();
-                return Ok(None);
-            };
-
-            let copy_result = (|| -> Result<BgraFrame> {
-                let frame_tex: ID3D11Texture2D =
-                    resource.cast().context("cast acquired resource to Texture2D")?;
-                state.context.CopyResource(&state.staging, &frame_tex);
-
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                state
-                    .context
-                    .Map(&state.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .context("D3D11 Map staging failed")?;
-
-                let width = state.width as usize;
-                let height = state.height as usize;
-                let row_bytes = width * 4;
-                let pitch = mapped.RowPitch as usize;
-                let mut bgra = vec![0u8; row_bytes * height];
-
-                let src_base = mapped.pData as *const u8;
-                for y in 0..height {
-                    let src_row = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
-                    bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
-                }
-
-                state.context.Unmap(&state.staging, 0);
-
-                Ok(BgraFrame {
-                    width: state.width,
-                    height: state.height,
-                    stride: row_bytes,
-                    data: bgra,
-                })
-            })();
-
-            let _ = state.duplication.ReleaseFrame();
-            copy_result.map(Some)
+        if access_lost {
+            self.state = None;
+            let _ = sync_thread_to_input_desktop();
         }
+        if frame_captured {
+            self.captured_first_frame = true;
+        }
+        result
     }
 }
 
-/// Windows input injector backed by Win32 `SendInput`, with automatic secure-desktop
-/// switching (`Winlogon` / UAC) and `SendSAS` support via `RelayDeskService`.
-pub struct WindowsInputInjector;
+/// Windows input injector backed by Win32 `SendInput`, with multi-monitor virtual desktop
+/// coordinate mapping, automatic secure-desktop switching (`Winlogon` / UAC), and `SendSAS`.
+pub struct WindowsInputInjector {
+    active_monitor: ActiveMonitorShared,
+}
 
 impl WindowsInputInjector {
     pub fn new() -> Self {
+        Self::with_shared_monitor(Arc::new(Mutex::new(MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        })))
+    }
+
+    fn with_shared_monitor(active_monitor: ActiveMonitorShared) -> Self {
         let _ = sync_thread_to_input_desktop();
-        Self
+        Self { active_monitor }
     }
 
     fn send_mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, mouse_data: u32) {
@@ -444,11 +691,43 @@ impl Default for WindowsInputInjector {
 
 impl InputInjector for WindowsInputInjector {
     fn mouse_move(&mut self, x_norm: f32, y_norm: f32) -> Result<()> {
-        let dx = norm_to_win32_abs(x_norm);
-        let dy = norm_to_win32_abs(y_norm);
-        // Without MOUSEEVENTF_VIRTUALDESK, 0..=65535 maps 1:1 onto the primary monitor
-        // (`EnumOutputs(0)`), matching the DXGI-captured display even on multi-monitor setups.
-        Self::send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx, dy, 0);
+        let mon = self
+            .active_monitor
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(MonitorRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            });
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        if vw > 0 && vh > 0 {
+            let virtual_desk = MonitorRect {
+                left: vx,
+                top: vy,
+                right: vx + vw,
+                bottom: vy + vh,
+            };
+            let (dx, dy) = monitor_norm_to_virtual_abs(x_norm, y_norm, mon, virtual_desk);
+            Self::send_mouse(
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                dx,
+                dy,
+                0,
+            );
+        } else {
+            let dx = norm_to_win32_abs(x_norm);
+            let dy = norm_to_win32_abs(y_norm);
+            Self::send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx, dy, 0);
+        }
         Ok(())
     }
 

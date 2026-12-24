@@ -10,19 +10,37 @@ use ashpd::desktop::{
     remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions},
     screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
 };
-use relaydesk_proto::{MouseButton, UnifiedKeyCode};
+use relaydesk_proto::{DisplayInfo, MouseButton, UnifiedKeyCode};
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use tracing::info;
 
+#[derive(Debug, Clone)]
+struct WaylandStreamInfo {
+    node_id: u32,
+    display: DisplayInfo,
+}
+
 /// Shared handle keeping the combined Wayland `RemoteDesktop` + `ScreenCast` portal session alive
-/// for both video capture and input injection.
+/// for both multi-monitor video capture and input injection.
 struct PortalSessionGuard {
     remote_desktop: RemoteDesktop,
     session: Session<RemoteDesktop>,
-    stream_node_id: u32,
-    width: f64,
-    height: f64,
+    streams: Vec<WaylandStreamInfo>,
+    active_index: AtomicUsize,
+}
+
+impl PortalSessionGuard {
+    fn active_stream(&self) -> &WaylandStreamInfo {
+        let idx = self
+            .active_index
+            .load(Ordering::Relaxed)
+            .min(self.streams.len().saturating_sub(1));
+        &self.streams[idx]
+    }
 }
 
 /// Opens a combined Wayland XDG Desktop Portal session (`RemoteDesktop` + `ScreenCast`),
@@ -58,7 +76,7 @@ pub fn open_wayland_host_session(
         let src_opts = SelectSourcesOptions::default()
             .set_sources(SourceType::MONITOR)
             .set_cursor_mode(CursorMode::EMBEDDED)
-            .set_multiple(false)
+            .set_multiple(true)
             .set_persist_mode(PersistMode::ExplicitlyRevoked);
         screencast
             .select_sources(&session, src_opts)
@@ -73,16 +91,37 @@ pub fn open_wayland_host_session(
             .context("Wayland portal permission denied or canceled")?;
 
         let new_token = started.restore_token().map(str::to_owned);
-        let stream = started
+        let streams: Vec<WaylandStreamInfo> = started
             .streams()
-            .first()
-            .ok_or_else(|| anyhow!("Wayland portal returned no screencast streams"))?;
-
-        let stream_node_id = stream.pipe_wire_node_id();
-        let (width, height) = stream
-            .size()
-            .map(|(w, h)| (w.max(1) as f64, h.max(1) as f64))
-            .unwrap_or((1920.0, 1080.0));
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                let (w, h) = s
+                    .size()
+                    .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32))
+                    .unwrap_or((1920, 1080));
+                let (x, y) = s.position().unwrap_or((0, 0));
+                WaylandStreamInfo {
+                    node_id: s.pipe_wire_node_id(),
+                    display: DisplayInfo {
+                        index: idx as u32,
+                        name: if idx == 0 {
+                            "Display 1 (Primary)".to_string()
+                        } else {
+                            format!("Display {}", idx + 1)
+                        },
+                        width: w,
+                        height: h,
+                        x,
+                        y,
+                        primary: idx == 0,
+                    },
+                }
+            })
+            .collect();
+        if streams.is_empty() {
+            return Err(anyhow!("Wayland portal returned no screencast streams"));
+        }
 
         let pw_fd = screencast
             .open_pipe_wire_remote(&session, Default::default())
@@ -90,9 +129,10 @@ pub fn open_wayland_host_session(
             .context("Screencast::open_pipe_wire_remote failed")?;
 
         info!(
-            node_id = stream_node_id,
-            width = width as u32,
-            height = height as u32,
+            stream_count = streams.len(),
+            first_node_id = streams[0].node_id,
+            width = streams[0].display.width,
+            height = streams[0].display.height,
             has_restore_token = new_token.is_some(),
             "Wayland RemoteDesktop + ScreenCast portal session established"
         );
@@ -100,9 +140,8 @@ pub fn open_wayland_host_session(
         let guard = Arc::new(PortalSessionGuard {
             remote_desktop,
             session,
-            stream_node_id,
-            width,
-            height,
+            streams,
+            active_index: AtomicUsize::new(0),
         });
 
         Ok::<_, anyhow::Error>((guard, pw_fd, new_token))
@@ -121,12 +160,13 @@ pub struct WaylandPortalInjector {
 
 impl InputInjector for WaylandPortalInjector {
     fn mouse_move(&mut self, x_norm: f32, y_norm: f32) -> Result<()> {
-        let x = (x_norm.clamp(0.0, 1.0) as f64) * self.guard.width;
-        let y = (y_norm.clamp(0.0, 1.0) as f64) * self.guard.height;
+        let active = self.guard.active_stream();
+        let x = (x_norm.clamp(0.0, 1.0) as f64) * (active.display.width as f64);
+        let y = (y_norm.clamp(0.0, 1.0) as f64) * (active.display.height as f64);
         self.rt.block_on(
             self.guard.remote_desktop.notify_pointer_motion_absolute(
                 &self.guard.session,
-                self.guard.stream_node_id,
+                active.node_id,
                 x,
                 y,
                 Default::default(),
@@ -202,8 +242,22 @@ impl InputInjector for WaylandPortalInjector {
         Ok(())
     }
 
-    fn text_input(&mut self, _text: &str) -> Result<()> {
-        // Wayland portal relies on evdev keycodes; UTF-8 text fallback is handled via clipboard.
+    fn text_input(&mut self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        // Wayland RemoteDesktop portal only exposes evdev keycodes (no Unicode string API).
+        // Inject committed IME/Unicode text cleanly by setting the Wayland clipboard and
+        // triggering Ctrl+V.
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if cb.set_text(text.to_owned()).is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                let _ = self.key_event(UnifiedKeyCode::ControlLeft, true);
+                let _ = self.key_event(UnifiedKeyCode::KeyV, true);
+                let _ = self.key_event(UnifiedKeyCode::KeyV, false);
+                let _ = self.key_event(UnifiedKeyCode::ControlLeft, false);
+            }
+        }
         Ok(())
     }
 }
@@ -227,7 +281,8 @@ mod pw_capture {
     }
 
     pub struct WaylandCapturer {
-        _guard: Arc<PortalSessionGuard>,
+        guard: Arc<PortalSessionGuard>,
+        pw_fd: OwnedFd,
         dims: (u32, u32),
         mailbox: Arc<Mailbox>,
         quit_tx: Option<pw::channel::Sender<()>>,
@@ -236,36 +291,26 @@ mod pw_capture {
 
     impl WaylandCapturer {
         pub(super) fn start(guard: Arc<PortalSessionGuard>, pw_fd: OwnedFd) -> Result<Self> {
-            let dims = (guard.width as u32, guard.height as u32);
-            let node_id = guard.stream_node_id;
+            let active = guard.active_stream();
+            let dims = (active.display.width, active.display.height);
+            let node_id = active.node_id;
             let mailbox = Arc::new(Mailbox {
                 latest: Mutex::new(None),
                 notify: Condvar::new(),
             });
-            let (quit_tx, quit_rx) = pw::channel::channel::<()>();
-            let mb = Arc::clone(&mailbox);
-
-            let thread = std::thread::Builder::new()
-                .name("relaydesk-pipewire".into())
-                .spawn(move || {
-                    if let Err(e) = run_pipewire_loop(pw_fd, node_id, mb, quit_rx) {
-                        warn!(error = %e, "PipeWire capture loop exited");
-                    }
-                })
-                .context("failed to spawn PipeWire capture thread")?;
-
-            Ok(Self {
-                _guard: guard,
+            let mut cap = Self {
+                guard,
+                pw_fd,
                 dims,
                 mailbox,
-                quit_tx: Some(quit_tx),
-                thread: Some(thread),
-            })
+                quit_tx: None,
+                thread: None,
+            };
+            cap.spawn_stream_thread(node_id)?;
+            Ok(cap)
         }
-    }
 
-    impl Drop for WaylandCapturer {
-        fn drop(&mut self) {
+        fn stop_stream_thread(&mut self) {
             if let Some(tx) = self.quit_tx.take() {
                 let _ = tx.send(());
             }
@@ -273,11 +318,61 @@ mod pw_capture {
                 let _ = t.join();
             }
         }
+
+        fn spawn_stream_thread(&mut self, node_id: u32) -> Result<()> {
+            self.stop_stream_thread();
+            if let Ok(mut slot) = self.mailbox.latest.lock() {
+                *slot = None;
+            }
+            let fd_dup = self
+                .pw_fd
+                .try_clone()
+                .context("failed to duplicate PipeWire remote fd")?;
+            let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+            let mb = Arc::clone(&self.mailbox);
+
+            let thread = std::thread::Builder::new()
+                .name("relaydesk-pipewire".into())
+                .spawn(move || {
+                    if let Err(e) = run_pipewire_loop(fd_dup, node_id, mb, quit_rx) {
+                        warn!(error = %e, "PipeWire capture loop exited");
+                    }
+                })
+                .context("failed to spawn PipeWire capture thread")?;
+            self.quit_tx = Some(quit_tx);
+            self.thread = Some(thread);
+            Ok(())
+        }
+    }
+
+    impl Drop for WaylandCapturer {
+        fn drop(&mut self) {
+            self.stop_stream_thread();
+        }
     }
 
     impl ScreenCapturer for WaylandCapturer {
         fn dimensions(&self) -> (u32, u32) {
             self.dims
+        }
+
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.guard.streams.iter().map(|s| s.display.clone()).collect()
+        }
+
+        fn active_display_index(&self) -> u32 {
+            self.guard.active_index.load(Ordering::Relaxed) as u32
+        }
+
+        fn select_display(&mut self, index: u32) -> Result<()> {
+            let clamped = (index as usize).min(self.guard.streams.len().saturating_sub(1));
+            let prev = self.guard.active_index.swap(clamped, Ordering::AcqRel);
+            if prev != clamped || self.thread.is_none() {
+                let stream = &self.guard.streams[clamped];
+                self.dims = (stream.display.width, stream.display.height);
+                self.spawn_stream_thread(stream.node_id)?;
+            }
+            Ok(())
         }
 
         fn capture_frame(&mut self) -> Result<Option<BgraFrame>> {
@@ -456,16 +551,17 @@ mod pw_capture {
     use super::*;
 
     pub struct WaylandCapturer {
-        _guard: Arc<PortalSessionGuard>,
+        guard: Arc<PortalSessionGuard>,
         _pw_fd: OwnedFd,
         dims: (u32, u32),
     }
 
     impl WaylandCapturer {
         pub(super) fn start(guard: Arc<PortalSessionGuard>, pw_fd: OwnedFd) -> Result<Self> {
-            let dims = (guard.width as u32, guard.height as u32);
+            let active = guard.active_stream();
+            let dims = (active.display.width, active.display.height);
             Ok(Self {
-                _guard: guard,
+                guard,
                 _pw_fd: pw_fd,
                 dims,
             })
@@ -475,6 +571,14 @@ mod pw_capture {
     impl ScreenCapturer for WaylandCapturer {
         fn dimensions(&self) -> (u32, u32) {
             self.dims
+        }
+
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.guard.streams.iter().map(|s| s.display.clone()).collect()
+        }
+
+        fn active_display_index(&self) -> u32 {
+            self.guard.active_index.load(Ordering::Relaxed) as u32
         }
 
         fn capture_frame(&mut self) -> Result<Option<BgraFrame>> {

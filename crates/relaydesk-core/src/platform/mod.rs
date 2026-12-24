@@ -240,8 +240,7 @@ impl HostBackendFactory for PlatformHostBackendFactory {
     fn create_session_io(&self) -> Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>)> {
         #[cfg(target_os = "windows")]
         {
-            let capturer = windows::WindowsDxgiCapturer::new()?;
-            let injector = windows::WindowsInputInjector::new();
+            let (capturer, injector) = windows::open_windows_host_session()?;
             Ok((Box::new(capturer), Box::new(injector)))
         }
         #[cfg(target_os = "linux")]

@@ -7,7 +7,7 @@ use crate::transport::{
     ws_client::connect_relay_session,
 };
 use anyhow::Result;
-use relaydesk_proto::{ControlMsg, WireFrame};
+use relaydesk_proto::{ControlMsg, DisplayInfo, WireFrame};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -29,6 +29,22 @@ pub enum ViewerEvent {
         decoder_backend: &'static str,
     },
     Frame(BgraFrame),
+    Displays {
+        displays: Vec<DisplayInfo>,
+        active_index: u32,
+    },
+    CursorShape {
+        width: u32,
+        height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+        bgra: Vec<u8>,
+    },
+    CursorPos {
+        x_norm: f32,
+        y_norm: f32,
+        visible: bool,
+    },
     Clipboard(String),
     Stats {
         fps: f32,
@@ -53,6 +69,10 @@ impl ViewerHandle {
 
     pub fn request_keyframe(&self) {
         self.send_control(ControlMsg::RequestKeyframe);
+    }
+
+    pub fn select_display(&self, index: u32) {
+        self.send_control(ControlMsg::SelectDisplay { index });
     }
 
     pub fn disconnect(&self) {
@@ -287,6 +307,45 @@ impl ViewerSession {
                                         height,
                                         decoder_backend: decoder_label,
                                     }).await;
+                                }
+                                ControlMsg::DisplayList {
+                                    displays,
+                                    active_index,
+                                } => {
+                                    let _ = event_tx
+                                        .send(ViewerEvent::Displays {
+                                            displays,
+                                            active_index,
+                                        })
+                                        .await;
+                                }
+                                ControlMsg::CursorShape {
+                                    width,
+                                    height,
+                                    hotspot_x,
+                                    hotspot_y,
+                                    bgra,
+                                } => {
+                                    let _ = event_tx
+                                        .send(ViewerEvent::CursorShape {
+                                            width,
+                                            height,
+                                            hotspot_x,
+                                            hotspot_y,
+                                            bgra,
+                                        })
+                                        .await;
+                                }
+                                ControlMsg::CursorPos {
+                                    x_norm,
+                                    y_norm,
+                                    visible,
+                                } => {
+                                    let _ = event_tx.try_send(ViewerEvent::CursorPos {
+                                        x_norm,
+                                        y_norm,
+                                        visible,
+                                    });
                                 }
                                 ControlMsg::ClipboardText { text } => {
                                     clipboard.set_from_remote(&text);
