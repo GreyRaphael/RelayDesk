@@ -1,6 +1,10 @@
 mod openh264_codec;
+#[cfg(target_os = "linux")]
+mod vaapi_codec;
 
 pub use openh264_codec::{OpenH264Decoder, OpenH264Encoder};
+#[cfg(target_os = "linux")]
+pub use vaapi_codec::{VaapiH264Decoder, VaapiH264Encoder};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -147,7 +151,9 @@ impl Default for EncoderConfig {
 }
 
 /// Abstraction over H.264 video encoders (OpenH264 software, MediaFoundation HW, VA-API HW).
-pub trait VideoEncoder: Send {
+/// Always constructed and used on the dedicated encode thread (no `Send` bound needed for
+/// platform GPU/COM handles).
+pub trait VideoEncoder {
     fn encode(
         &mut self,
         frame: &BgraFrame,
@@ -158,7 +164,8 @@ pub trait VideoEncoder: Send {
 }
 
 /// Abstraction over H.264 video decoders (OpenH264 software, MediaFoundation DXVA, VA-API HW).
-pub trait VideoDecoder: Send {
+/// Always constructed and used on the dedicated decode thread.
+pub trait VideoDecoder {
     fn decode(&mut self, nal_annex_b: &[u8]) -> Result<Option<BgraFrame>, CodecError>;
 }
 
@@ -201,16 +208,28 @@ pub fn create_decoder(
 }
 
 fn try_create_hw_encoder(
-    _cfg: EncoderConfig,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] cfg: EncoderConfig,
 ) -> Result<(Box<dyn VideoEncoder>, CodecBackend), CodecError> {
+    #[cfg(target_os = "linux")]
+    {
+        let enc = VaapiH264Encoder::new(cfg)?;
+        return Ok((Box::new(enc), CodecBackend::Vaapi));
+    }
+    #[cfg(not(target_os = "linux"))]
     Err(CodecError::HardwareUnavailable(
-        "no hardware H.264 encoder registered for this build".into(),
+        "no hardware H.264 encoder registered for this platform".into(),
     ))
 }
 
 fn try_create_hw_decoder() -> Result<(Box<dyn VideoDecoder>, CodecBackend), CodecError> {
+    #[cfg(target_os = "linux")]
+    {
+        let dec = VaapiH264Decoder::new()?;
+        return Ok((Box::new(dec), CodecBackend::Vaapi));
+    }
+    #[cfg(not(target_os = "linux"))]
     Err(CodecError::HardwareUnavailable(
-        "no hardware H.264 decoder registered for this build".into(),
+        "no hardware H.264 decoder registered for this platform".into(),
     ))
 }
 
@@ -340,10 +359,25 @@ mod tests {
     }
 
     #[test]
-    fn factory_auto_falls_back_to_openh264() {
-        let (_, enc_backend) = create_encoder(EncoderConfig::default()).unwrap();
-        let (_, dec_backend) = create_decoder(CodecPreference::Auto).unwrap();
-        assert_eq!(enc_backend, CodecBackend::OpenH264);
-        assert_eq!(dec_backend, CodecBackend::OpenH264);
+    fn factory_auto_selects_working_codec_and_software_only_uses_openh264() {
+        let (_, sw_enc) = create_encoder(EncoderConfig {
+            preference: CodecPreference::SoftwareOnly,
+            ..Default::default()
+        })
+        .unwrap();
+        let (_, sw_dec) = create_decoder(CodecPreference::SoftwareOnly).unwrap();
+        assert_eq!(sw_enc, CodecBackend::OpenH264);
+        assert_eq!(sw_dec, CodecBackend::OpenH264);
+
+        let (_, auto_enc) = create_encoder(EncoderConfig::default()).unwrap();
+        let (_, auto_dec) = create_decoder(CodecPreference::Auto).unwrap();
+        assert!(matches!(
+            auto_enc,
+            CodecBackend::OpenH264 | CodecBackend::Vaapi | CodecBackend::MediaFoundation
+        ));
+        assert!(matches!(
+            auto_dec,
+            CodecBackend::OpenH264 | CodecBackend::Vaapi | CodecBackend::MediaFoundation
+        ));
     }
 }

@@ -184,25 +184,26 @@ impl ViewerSession {
             let frames_decoded = Arc::new(AtomicU64::new(0));
 
             // Dedicated blocking H.264 decode thread so UI & Tokio tasks never block.
+            // The decoder is created *inside* this thread so VA-API (`!Send`) and Windows COM
+            // Media Foundation handles stay bound to their owning OS thread.
             let (raw_nal_tx, raw_nal_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(4);
+            let (label_tx, label_rx) = tokio::sync::oneshot::channel::<&'static str>();
             let event_tx_dec = event_tx.clone();
             let ctrl_tx_dec = ctrl_out_tx.clone();
             let frames_dec = Arc::clone(&frames_decoded);
 
-            let (decoder_pair_result, decoder_label) = match create_decoder(codec_pref) {
-                Ok((dec, backend)) => {
-                    info!(decoder = backend.label(), "viewer H.264 decoder initialized");
-                    (Ok(dec), backend.label())
-                }
-                Err(e) => {
-                    warn!(error = %e, "failed to initialize requested decoder");
-                    (Err(e), "Unavailable")
-                }
-            };
-
             let decode_thread = std::thread::spawn(move || {
-                let Ok(mut decoder) = decoder_pair_result else {
-                    return;
+                let mut decoder = match create_decoder(codec_pref) {
+                    Ok((dec, backend)) => {
+                        info!(decoder = backend.label(), "viewer H.264 decoder initialized");
+                        let _ = label_tx.send(backend.label());
+                        dec
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "failed to initialize requested decoder");
+                        let _ = label_tx.send("Unavailable");
+                        return;
+                    }
                 };
                 while let Ok(nal) = raw_nal_rx.recv() {
                     match decoder.decode(&nal) {
@@ -218,6 +219,8 @@ impl ViewerSession {
                     }
                 }
             });
+
+            let decoder_label = label_rx.await.unwrap_or("Unavailable");
 
             // Video receive task
             let bytes_in_v = Arc::clone(&bytes_in);
