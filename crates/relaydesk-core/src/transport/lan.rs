@@ -14,26 +14,140 @@ use tracing::{debug, warn};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HANDSHAKE_LEN: usize = 2048;
+/// Admin-scoped IPv4 multicast group used alongside subnet directed & limited broadcasts
+/// so LAN discovery works reliably across multi-NIC Windows/Linux hosts and Wi-Fi routers.
+const LAN_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
 
-/// Discover non-loopback, non-link-local IPv4 addresses on this host.
-pub fn local_lan_ipv4s() -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LanInterface {
+    name: String,
+    ip: Ipv4Addr,
+    broadcast: Ipv4Addr,
+    is_virtual: bool,
+}
+
+fn is_virtual_interface_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    const VIRTUAL_PATTERNS: &[&str] = &[
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "docker",
+        "podman",
+        "veth",
+        "br-",
+        "cni",
+        "flannel",
+        "virbr",
+        "vbox",
+        "virtualbox",
+        "vmware",
+        "vmnet",
+        "utun",
+        "tailscale",
+        "zerotier",
+        "hamachi",
+        "radmin",
+        "npcap",
+        "bluetooth",
+        "local area connection*",
+    ];
+    if VIRTUAL_PATTERNS.iter().any(|pat| n.contains(pat)) {
+        return true;
+    }
+    n.starts_with("tun")
+        || n.starts_with("tap")
+        || n.starts_with("wg")
+        || n.starts_with("zt")
+        || n.starts_with("ts")
+}
+
+fn subnet_rank(ip: Ipv4Addr) -> u8 {
+    let o = ip.octets();
+    if o[0] == 192 && o[1] == 168 {
+        0
+    } else if o[0] == 10 {
+        1
+    } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+        2
+    } else {
+        3
+    }
+}
+
+fn interface_sort_key(name: &str, ip: Ipv4Addr, is_p2p: bool) -> (u8, u8, String) {
+    let virtual_rank = if is_p2p || is_virtual_interface_name(name) {
+        1
+    } else {
+        0
+    };
+    (virtual_rank, subnet_rank(ip), ip.to_string())
+}
+
+fn compute_directed_broadcast(
+    ip: Ipv4Addr,
+    netmask: Ipv4Addr,
+    reported: Option<Ipv4Addr>,
+) -> Ipv4Addr {
+    if let Some(b) = reported {
+        if !b.is_unspecified() && !b.is_loopback() && b != ip {
+            return b;
+        }
+    }
+    let mask = u32::from(netmask);
+    if mask != 0 && mask != u32::MAX {
+        Ipv4Addr::from(u32::from(ip) | !mask)
+    } else {
+        Ipv4Addr::BROADCAST
+    }
+}
+
+fn local_lan_interfaces() -> Vec<LanInterface> {
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
-    let mut addrs = Vec::new();
+    let mut ranked: Vec<((u8, u8, String), LanInterface)> = Vec::new();
     for iface in ifaces {
-        if iface.is_loopback() {
+        if iface.is_loopback() || matches!(iface.oper_status, if_addrs::IfOperStatus::Down) {
             continue;
         }
-        if let IpAddr::V4(v4) = iface.ip() {
-            if !v4.is_link_local() && !v4.is_unspecified() {
-                addrs.push(v4.to_string());
+        if let if_addrs::IfAddr::V4(v4) = iface.addr {
+            if v4.ip.is_link_local() || v4.ip.is_unspecified() {
+                continue;
             }
+            let key = interface_sort_key(&iface.name, v4.ip, iface.is_p2p);
+            let is_virtual = key.0 > 0;
+            let broadcast = compute_directed_broadcast(v4.ip, v4.netmask, v4.broadcast);
+            ranked.push((
+                key,
+                LanInterface {
+                    name: iface.name,
+                    ip: v4.ip,
+                    broadcast,
+                    is_virtual,
+                },
+            ));
         }
     }
-    addrs.sort();
-    addrs.dedup();
-    addrs
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (_, item) in ranked {
+        if seen.insert(item.ip) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Discover non-loopback, non-link-local IPv4 addresses on this host, ordered with physical
+/// Wi-Fi/Ethernet LAN interfaces first and virtual adapters (WSL/Hyper-V/Docker/VPN) last.
+pub fn local_lan_ipv4s() -> Vec<String> {
+    local_lan_interfaces()
+        .into_iter()
+        .map(|iface| iface.ip.to_string())
+        .collect()
 }
 
 struct PartialDirect {
@@ -190,7 +304,8 @@ async fn handle_incoming_direct(
     Ok(())
 }
 
-/// Attempt a direct LAN TCP connection to any of `addrs` on `port` within `timeout`.
+/// Attempt direct LAN TCP connections to all candidate `addrs` concurrently,
+/// returning the fastest successful dual-channel transport within `timeout`.
 pub async fn connect_direct_lan(
     addrs: &[String],
     port: u16,
@@ -200,19 +315,42 @@ pub async fn connect_direct_lan(
     if addrs.is_empty() {
         bail!("no LAN addresses available");
     }
+    if addrs.len() == 1 {
+        let target = format!("{}:{port}", addrs[0]);
+        return tokio::time::timeout(timeout, connect_direct_pair(&target, session_token))
+            .await
+            .map_err(|_| anyhow::anyhow!("LAN direct connect to {target} timed out"))?;
+    }
 
-    let mut last_err = anyhow::anyhow!("all LAN direct attempts failed");
+    let mut set = tokio::task::JoinSet::new();
     for addr in addrs {
         let target = format!("{addr}:{port}");
-        match tokio::time::timeout(
-            timeout,
-            connect_direct_pair(&target, session_token),
-        )
-        .await
-        {
-            Ok(Ok(transport)) => return Ok(transport),
-            Ok(Err(e)) => last_err = e,
-            Err(_) => last_err = anyhow::anyhow!("LAN direct connect to {target} timed out"),
+        let tok = session_token.to_string();
+        set.spawn(async move { connect_direct_pair(&target, &tok).await });
+    }
+
+    let mut last_err = anyhow::anyhow!("all LAN direct attempts failed");
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok(Ok(transport)))) => {
+                set.abort_all();
+                return Ok(transport);
+            }
+            Ok(Some(Ok(Err(e)))) => {
+                last_err = e;
+            }
+            Ok(Some(Err(e))) => {
+                last_err = anyhow::anyhow!("LAN probe task failed: {e}");
+            }
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                return Err(anyhow::anyhow!(
+                    "LAN direct connect timed out across {} address(es)",
+                    addrs.len()
+                ));
+            }
         }
     }
     Err(last_err)
@@ -288,15 +426,40 @@ pub async fn spawn_lan_discovery_responder(
     os: String,
     direct_port: u16,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, LAN_DISCOVERY_PORT)).await {
+    spawn_lan_discovery_responder_on(LAN_DISCOVERY_PORT, device_id, name, os, direct_port)
+        .await
+        .map(|(handle, _)| handle)
+}
+
+async fn spawn_lan_discovery_responder_on(
+    listen_port: u16,
+    device_id: String,
+    name: String,
+    os: String,
+    direct_port: u16,
+) -> Option<(tokio::task::JoinHandle<()>, u16)> {
+    let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, listen_port)).await {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "LAN discovery responder port unavailable (another instance running?)");
             return None;
         }
     };
+    let bound_port = socket.local_addr().map(|a| a.port()).unwrap_or(listen_port);
+    let _ = socket.set_broadcast(true);
 
-    Some(tokio::spawn(async move {
+    // Join the admin-scoped multicast group on every active IPv4 interface (physical first)
+    // so discovery succeeds even when a router or Windows multi-NIC setup drops 255.255.255.255.
+    let ifaces = local_lan_interfaces();
+    if ifaces.is_empty() {
+        let _ = socket.join_multicast_v4(LAN_MULTICAST_ADDR, Ipv4Addr::UNSPECIFIED);
+    } else {
+        for iface in &ifaces {
+            let _ = socket.join_multicast_v4(LAN_MULTICAST_ADDR, iface.ip);
+        }
+    }
+
+    let handle = tokio::spawn(async move {
         let mut buf = [0u8; 1024];
         loop {
             let Ok((n, from)) = socket.recv_from(&mut buf).await else {
@@ -317,35 +480,131 @@ pub async fn spawn_lan_discovery_responder(
                 }
             }
         }
-    }))
+    });
+    Some((handle, bound_port))
 }
 
-/// Broadcast a LAN discovery ping and collect all replies within `timeout`.
+/// Broadcast LAN discovery pings across every active IPv4 interface (using subnet directed
+/// broadcast, per-NIC limited broadcast, and IPv4 multicast with retransmissions) and collect
+/// all replies within `timeout`.
 pub async fn scan_lan_peers(
     self_device_id: &str,
     timeout: Duration,
 ) -> Result<Vec<DiscoveredLanPeer>> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-    socket.set_broadcast(true)?;
-    let ping = LanBeacon::Ping {
-        device_id: self_device_id.to_string(),
+    scan_lan_peers_on(self_device_id, LAN_DISCOVERY_PORT, timeout, false).await
+}
+
+async fn scan_lan_peers_on(
+    self_device_id: &str,
+    discovery_port: u16,
+    timeout: Duration,
+    include_loopback: bool,
+) -> Result<Vec<DiscoveredLanPeer>> {
+    let ping = Arc::new(
+        LanBeacon::Ping {
+            device_id: self_device_id.to_string(),
+        }
+        .encode()?,
+    );
+
+    // Build one UDP socket bound to each active IPv4 interface so Windows never routes all
+    // broadcasts into a lower-metric virtual NIC (such as `vEthernet (WSL)`).
+    let mut probe_sockets: Vec<(Arc<UdpSocket>, Vec<SocketAddr>)> = Vec::new();
+    let ifaces = local_lan_interfaces();
+
+    for iface in &ifaces {
+        if let Ok(sock) = UdpSocket::bind((iface.ip, 0)).await {
+            let _ = sock.set_broadcast(true);
+            let mut targets = Vec::with_capacity(3);
+            let directed = SocketAddr::from((iface.broadcast, discovery_port));
+            targets.push(directed);
+            let limited = SocketAddr::from((Ipv4Addr::BROADCAST, discovery_port));
+            if limited != directed {
+                targets.push(limited);
+            }
+            if !iface.is_virtual {
+                targets.push(SocketAddr::from((LAN_MULTICAST_ADDR, discovery_port)));
+            }
+            debug!(
+                iface = %iface.name,
+                ip = %iface.ip,
+                broadcast = %iface.broadcast,
+                virtual_nic = iface.is_virtual,
+                "bound per-interface LAN discovery socket"
+            );
+            probe_sockets.push((Arc::new(sock), targets));
+        }
     }
-    .encode()?;
-    let broadcast_addr = SocketAddr::from((Ipv4Addr::BROADCAST, LAN_DISCOVERY_PORT));
-    let _ = socket.send_to(&ping, broadcast_addr).await;
+
+    if include_loopback {
+        if let Ok(sock) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await {
+            probe_sockets.push((
+                Arc::new(sock),
+                vec![SocketAddr::from((Ipv4Addr::LOCALHOST, discovery_port))],
+            ));
+        }
+    }
+
+    if probe_sockets.is_empty() {
+        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+        let _ = sock.set_broadcast(true);
+        probe_sockets.push((
+            Arc::new(sock),
+            vec![
+                SocketAddr::from((Ipv4Addr::BROADCAST, discovery_port)),
+                SocketAddr::from((LAN_MULTICAST_ADDR, discovery_port)),
+            ],
+        ));
+    }
+
+    let (reply_tx, mut reply_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(64);
+    let mut tasks = tokio::task::JoinSet::new();
+
+    for (sock, targets) in probe_sockets {
+        let ping_send = Arc::clone(&ping);
+        let sock_send = Arc::clone(&sock);
+        let tx = reply_tx.clone();
+
+        // Reader task for this interface socket.
+        tasks.spawn(async move {
+            let mut buf = [0u8; 1024];
+            loop {
+                match sock.recv_from(&mut buf).await {
+                    Ok((n, from)) => {
+                        if tx.send((buf[..n].to_vec(), from)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Retransmit 3 waves across the scan window to overcome Wi-Fi DTIM broadcast loss.
+        tasks.spawn(async move {
+            let wave_interval = (timeout / 4).clamp(Duration::from_millis(80), Duration::from_millis(300));
+            for wave in 0..3 {
+                for &dst in &targets {
+                    let _ = sock_send.send_to(&ping_send, dst).await;
+                }
+                if wave < 2 {
+                    tokio::time::sleep(wave_interval).await;
+                }
+            }
+        });
+    }
+    drop(reply_tx);
 
     let mut peers = HashMap::<String, DiscoveredLanPeer>::new();
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut buf = [0u8; 1024];
 
-    while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await
-    {
+    while let Ok(Some((pkt, from))) = tokio::time::timeout_at(deadline, reply_rx.recv()).await {
         if let Some(LanBeacon::Pong {
             device_id,
             name,
             os,
             direct_port,
-        }) = LanBeacon::decode(&buf[..n])
+        }) = LanBeacon::decode(&pkt)
         {
             if device_id == self_device_id {
                 continue;
@@ -363,7 +622,103 @@ pub async fn scan_lan_peers(
         }
     }
 
+    tasks.abort_all();
+
     let mut out: Vec<_> = peers.into_values().collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interface_ranking_prioritizes_physical_wifi_over_wsl_virtual_nic() {
+        let mut candidates = vec![
+            ("vEthernet (WSL)", Ipv4Addr::new(172, 29, 112, 1), false),
+            ("docker0", Ipv4Addr::new(172, 17, 0, 1), false),
+            ("Wi-Fi", Ipv4Addr::new(192, 168, 1, 37), false),
+            ("utun3", Ipv4Addr::new(10, 8, 0, 2), true),
+        ];
+        candidates.sort_by_key(|(name, ip, p2p)| interface_sort_key(name, *ip, *p2p));
+
+        assert_eq!(candidates[0].0, "Wi-Fi");
+        assert_eq!(candidates[0].1, Ipv4Addr::new(192, 168, 1, 37));
+        assert!(is_virtual_interface_name("vEthernet (WSL)"));
+        assert!(is_virtual_interface_name("Local Area Connection* 1"));
+        assert!(!is_virtual_interface_name("Wi-Fi"));
+        assert!(!is_virtual_interface_name("Ethernet"));
+    }
+
+    #[test]
+    fn directed_broadcast_computes_exact_subnet_broadcast() {
+        assert_eq!(
+            compute_directed_broadcast(
+                Ipv4Addr::new(192, 168, 1, 37),
+                Ipv4Addr::new(255, 255, 255, 0),
+                None,
+            ),
+            Ipv4Addr::new(192, 168, 1, 255)
+        );
+        assert_eq!(
+            compute_directed_broadcast(
+                Ipv4Addr::new(172, 29, 112, 1),
+                Ipv4Addr::new(255, 255, 240, 0),
+                None,
+            ),
+            Ipv4Addr::new(172, 29, 127, 255)
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_connect_direct_lan_succeeds_when_first_candidate_unreachable() {
+        let (listener, mut rx) = DirectTcpListener::bind(0, Some("pin-42".into()))
+            .await
+            .unwrap();
+        let live_port = listener.port();
+
+        // Pick an unused port on a non-routable/closed candidate first (127.0.0.2 or closed addr),
+        // paired with live 127.0.0.1. Using a TEST-NET-1 IP (192.0.2.1) simulates a silent drop
+        // like an unreachable WSL virtual subnet.
+        let addrs = vec!["192.0.2.1".to_string(), "127.0.0.1".to_string()];
+        let start = Instant::now();
+        let client_transport =
+            connect_direct_lan(&addrs, live_port, "pin-42", Duration::from_secs(2))
+                .await
+                .expect("concurrent probe should win immediately on 127.0.0.1");
+        assert_eq!(client_transport.kind, TransportKind::LanDirect);
+        // Should finish well before any silent-drop timeout on 192.0.2.1.
+        assert!(start.elapsed() < Duration::from_millis(800));
+
+        let server_transport = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(server_transport.kind, TransportKind::LanDirect);
+        listener.shutdown();
+    }
+
+    #[tokio::test]
+    async fn lan_discovery_responder_and_scanner_find_peer() {
+        let (handle, port) = spawn_lan_discovery_responder_on(
+            0,
+            "peer-win10-b".into(),
+            "Office-Win10-B".into(),
+            "windows".into(),
+            21121,
+        )
+        .await
+        .expect("bind ephemeral discovery responder");
+
+        let peers = scan_lan_peers_on("self-win10-a", port, Duration::from_millis(350), true)
+            .await
+            .unwrap();
+        handle.abort();
+
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].device_id, "peer-win10-b");
+        assert_eq!(peers[0].name, "Office-Win10-B");
+        assert_eq!(peers[0].direct_port, 21121);
+    }
 }

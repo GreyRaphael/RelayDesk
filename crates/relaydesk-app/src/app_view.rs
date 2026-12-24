@@ -801,7 +801,7 @@ impl RelayDeskApp {
 
         cx.spawn(async move |weak, cx| {
             let res = rt
-                .spawn(async move { scan_lan_peers(&self_id, Duration::from_millis(900)).await })
+                .spawn(async move { scan_lan_peers(&self_id, Duration::from_millis(1200)).await })
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
