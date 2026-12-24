@@ -149,7 +149,7 @@ impl WireFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::MouseButton;
+    use crate::control::{DisplayInfo, FileEntry, FileTransferPurpose, MouseButton};
     use crate::key::UnifiedKeyCode;
 
     #[test]
@@ -194,6 +194,89 @@ mod tests {
             },
             ControlMsg::SendCtrlAltDel,
             ControlMsg::RequestKeyframe,
+            ControlMsg::CursorShape {
+                width: 16,
+                height: 16,
+                hotspot_x: 1,
+                hotspot_y: 2,
+                bgra: vec![255; 16 * 16 * 4],
+            },
+            ControlMsg::CursorPos {
+                x_norm: 0.3,
+                y_norm: 0.7,
+                visible: true,
+            },
+            ControlMsg::DisplayList {
+                displays: vec![
+                    DisplayInfo {
+                        index: 0,
+                        name: "Display 1".into(),
+                        width: 1920,
+                        height: 1080,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                    },
+                    DisplayInfo {
+                        index: 1,
+                        name: "Display 2".into(),
+                        width: 2560,
+                        height: 1440,
+                        x: 1920,
+                        y: 0,
+                        primary: false,
+                    },
+                ],
+                active_index: 0,
+            },
+            ControlMsg::SelectDisplay { index: 1 },
+            ControlMsg::ClipboardImage {
+                png: vec![0x89, b'P', b'N', b'G'],
+            },
+            ControlMsg::FileListRequest {
+                path: "/home/gewei".into(),
+            },
+            ControlMsg::FileListResponse {
+                path: "/home/gewei".into(),
+                parent: Some("/home".into()),
+                entries: vec![FileEntry {
+                    name: "report.pdf".into(),
+                    path: "/home/gewei/report.pdf".into(),
+                    is_dir: false,
+                    size: 12345,
+                    modified_unix: 1_700_000_000,
+                }],
+                error: None,
+            },
+            ControlMsg::FileDownloadRequest {
+                remote_path: "/home/gewei/report.pdf".into(),
+                transfer_id: 7,
+            },
+            ControlMsg::FileTransferStart {
+                id: 7,
+                name: "report.pdf".into(),
+                total_bytes: 12345,
+                dest_dir: "/tmp".into(),
+                purpose: FileTransferPurpose::ClipboardStage {
+                    batch_id: 99,
+                    batch_total: 2,
+                },
+            },
+            ControlMsg::FileTransferChunk {
+                id: 7,
+                offset: 0,
+                data: vec![1, 2, 3, 4],
+            },
+            ControlMsg::FileTransferAck {
+                id: 7,
+                next_offset: 4,
+            },
+            ControlMsg::FileTransferFinish {
+                id: 7,
+                ok: true,
+                error: None,
+            },
+            ControlMsg::FileTransferCancel { id: 7 },
         ];
 
         for msg in samples {

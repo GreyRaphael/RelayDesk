@@ -10,6 +10,34 @@ pub enum MouseButton {
     Forward,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_unix: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileTransferPurpose {
+    /// Save directly into the requested destination directory.
+    DirectSave,
+    /// Stage into a temporary clipboard folder and publish onto the remote OS file clipboard.
+    ClipboardStage { batch_id: u64, batch_total: u32 },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMsg {
     SessionHello {
@@ -37,7 +65,7 @@ pub enum ControlMsg {
         code: UnifiedKeyCode,
         down: bool,
     },
-    /// Optional Unicode text fallback (e.g. for IME commits).
+    /// Unicode text commit (e.g. for Chinese/CJK IME or composed characters).
     TextInput {
         text: String,
     },
@@ -53,4 +81,77 @@ pub enum ControlMsg {
     },
     Ping(u64),
     Pong(u64),
+    /// Remote hardware cursor shape (tightly-packed BGRA pixels + hotspot).
+    CursorShape {
+        width: u32,
+        height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+        bgra: Vec<u8>,
+    },
+    /// Remote hardware cursor position normalized to the active display `[0.0, 1.0]`.
+    CursorPos {
+        x_norm: f32,
+        y_norm: f32,
+        visible: bool,
+    },
+    /// Advertise available monitors and currently active display index.
+    DisplayList {
+        displays: Vec<DisplayInfo>,
+        active_index: u32,
+    },
+    /// Switch active capture & input display on the host.
+    SelectDisplay {
+        index: u32,
+    },
+    /// Synchronize clipboard image encoded as PNG.
+    ClipboardImage {
+        png: Vec<u8>,
+    },
+    /// Browse a remote directory (`""` selects default home/drives).
+    FileListRequest {
+        path: String,
+    },
+    FileListResponse {
+        path: String,
+        parent: Option<String>,
+        entries: Vec<FileEntry>,
+        error: Option<String>,
+    },
+    /// Request the remote peer to start sending a file with `transfer_id`.
+    FileDownloadRequest {
+        remote_path: String,
+        transfer_id: u64,
+    },
+    FileMkdirRequest {
+        path: String,
+    },
+    FileDeleteRequest {
+        path: String,
+    },
+    /// Chunked bidirectional file transfer messages (used for both file manager & clipboard files).
+    FileTransferStart {
+        id: u64,
+        name: String,
+        total_bytes: u64,
+        dest_dir: String,
+        purpose: FileTransferPurpose,
+    },
+    FileTransferChunk {
+        id: u64,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    FileTransferAck {
+        id: u64,
+        next_offset: u64,
+    },
+    FileTransferFinish {
+        id: u64,
+        ok: bool,
+        error: Option<String>,
+    },
+    FileTransferCancel {
+        id: u64,
+    },
 }

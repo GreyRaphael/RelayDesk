@@ -12,9 +12,185 @@ use anyhow::Result;
 use relaydesk_proto::MouseButton;
 use std::sync::{Arc, Mutex};
 
+/// Rectangle in OS virtual desktop pixel coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl MonitorRect {
+    pub fn width(self) -> i32 {
+        (self.right - self.left).max(1)
+    }
+
+    pub fn height(self) -> i32 {
+        (self.bottom - self.top).max(1)
+    }
+}
+
 /// Normalize a `[0.0, 1.0]` coordinate to Windows `SendInput` absolute space `0..=65535`.
 pub fn norm_to_win32_abs(v: f32) -> i32 {
     (v.clamp(0.0, 1.0) * 65535.0).round() as i32
+}
+
+/// Map normalized `[0.0, 1.0]` coordinates on `mon` into Windows virtual desktop
+/// absolute `SendInput` space `0..=65535` (used with `MOUSEEVENTF_VIRTUALDESK`).
+pub fn monitor_norm_to_virtual_abs(
+    x_norm: f32,
+    y_norm: f32,
+    mon: MonitorRect,
+    virtual_desk: MonitorRect,
+) -> (i32, i32) {
+    let vw = virtual_desk.width();
+    let vh = virtual_desk.height();
+    let px = mon.left as f64 + (x_norm.clamp(0.0, 1.0) as f64) * ((mon.width() - 1).max(0) as f64);
+    let py = mon.top as f64 + (y_norm.clamp(0.0, 1.0) as f64) * ((mon.height() - 1).max(0) as f64);
+    let vx_norm = if vw > 1 {
+        ((px - virtual_desk.left as f64) / ((vw - 1) as f64)).clamp(0.0, 1.0)
+    } else {
+        x_norm.clamp(0.0, 1.0) as f64
+    };
+    let vy_norm = if vh > 1 {
+        ((py - virtual_desk.top as f64) / ((vh - 1) as f64)).clamp(0.0, 1.0)
+    } else {
+        y_norm.clamp(0.0, 1.0) as f64
+    };
+    (
+        (vx_norm * 65535.0).round() as i32,
+        (vy_norm * 65535.0).round() as i32,
+    )
+}
+
+pub const DXGI_POINTER_MONOCHROME: u32 = 1;
+pub const DXGI_POINTER_COLOR: u32 = 2;
+pub const DXGI_POINTER_MASKED_COLOR: u32 = 4;
+
+/// Convert raw DXGI `GetFramePointerShape` pixel data into tightly-packed BGRA pixels
+/// ready for GPUI `RenderImage` overlay rendering.
+/// Returns `(out_width, out_height, bgra_bytes)`.
+pub fn convert_dxgi_pointer_to_bgra(
+    shape_type: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    raw: &[u8],
+) -> Option<(u32, u32, Vec<u8>)> {
+    if width == 0 || height == 0 || pitch == 0 {
+        return None;
+    }
+    let w = width as usize;
+    let p = pitch as usize;
+
+    match shape_type {
+        DXGI_POINTER_MONOCHROME => {
+            // DXGI monochrome cursor encodes AND mask in the top half and XOR mask in the bottom half.
+            let h = (height / 2) as usize;
+            if h == 0 || raw.len() < p * h * 2 {
+                return None;
+            }
+            let mut bgra = vec![0u8; w * h * 4];
+            let mut xor_only = vec![false; w * h];
+            for y in 0..h {
+                let and_row = &raw[y * p..y * p + p];
+                let xor_row = &raw[(y + h) * p..(y + h) * p + p];
+                for x in 0..w {
+                    let byte_idx = x / 8;
+                    if byte_idx >= p {
+                        continue;
+                    }
+                    let mask = 0x80u8 >> (x % 8);
+                    let and_bit = (and_row[byte_idx] & mask) != 0;
+                    let xor_bit = (xor_row[byte_idx] & mask) != 0;
+                    let dst = (y * w + x) * 4;
+                    match (and_bit, xor_bit) {
+                        (false, false) => {
+                            // Opaque black
+                            bgra[dst..dst + 4].copy_from_slice(&[0, 0, 0, 255]);
+                        }
+                        (false, true) => {
+                            // Opaque white
+                            bgra[dst..dst + 4].copy_from_slice(&[255, 255, 255, 255]);
+                        }
+                        (true, false) => {
+                            // Transparent
+                        }
+                        (true, true) => {
+                            // Inverted pixel (e.g. text I-beam): draw crisp dark stroke and mark for halo.
+                            bgra[dst..dst + 4].copy_from_slice(&[20, 20, 20, 255]);
+                            xor_only[y * w + x] = true;
+                        }
+                    }
+                }
+            }
+            // Add a 1px white outline on transparent neighbors of XOR pixels so I-beams
+            // stay clearly visible over dark terminals as well as white editors.
+            for y in 0..h {
+                for x in 0..w {
+                    if !xor_only[y * w + x] {
+                        continue;
+                    }
+                    for (dy, dx) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                        let ny = y as i32 + dy;
+                        let nx = x as i32 + dx;
+                        if ny >= 0 && ny < h as i32 && nx >= 0 && nx < w as i32 {
+                            let idx = (ny as usize * w + nx as usize) * 4;
+                            if bgra[idx + 3] == 0 {
+                                bgra[idx..idx + 4].copy_from_slice(&[255, 255, 255, 220]);
+                            }
+                        }
+                    }
+                }
+            }
+            Some((width, h as u32, bgra))
+        }
+        DXGI_POINTER_COLOR => {
+            let h = height as usize;
+            let row_bytes = w * 4;
+            if p < row_bytes || raw.len() < p * h {
+                return None;
+            }
+            let mut bgra = vec![0u8; row_bytes * h];
+            for y in 0..h {
+                bgra[y * row_bytes..(y + 1) * row_bytes]
+                    .copy_from_slice(&raw[y * p..y * p + row_bytes]);
+            }
+            Some((width, height, bgra))
+        }
+        DXGI_POINTER_MASKED_COLOR => {
+            let h = height as usize;
+            let row_bytes = w * 4;
+            if p < row_bytes || raw.len() < p * h {
+                return None;
+            }
+            let mut bgra = vec![0u8; row_bytes * h];
+            for y in 0..h {
+                let src_row = &raw[y * p..y * p + row_bytes];
+                let dst_row = &mut bgra[y * row_bytes..(y + 1) * row_bytes];
+                for x in 0..w {
+                    let i = x * 4;
+                    let b = src_row[i];
+                    let g = src_row[i + 1];
+                    let r = src_row[i + 2];
+                    let a = src_row[i + 3];
+                    if a == 0 {
+                        // Replace desktop pixel directly -> opaque color
+                        dst_row[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+                    } else if (r | g | b) == 0 {
+                        // XOR with 0 -> transparent
+                        dst_row[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        // Visible XOR mask pixel -> render opaque so it stays crisp
+                        dst_row[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+                    }
+                }
+            }
+            Some((width, height, bgra))
+        }
+        _ => None,
+    }
 }
 
 /// Map `MouseButton` to Linux `evdev` button code (`linux/input-event-codes.h`),
@@ -108,5 +284,83 @@ mod tests {
         assert_eq!(mouse_button_to_linux_evdev(MouseButton::Left), 0x110);
         assert_eq!(mouse_button_to_linux_evdev(MouseButton::Right), 0x111);
         assert_eq!(mouse_button_to_linux_evdev(MouseButton::Middle), 0x112);
+    }
+
+    #[test]
+    fn multi_monitor_virtual_desktop_mapping_handles_negative_and_secondary_screens() {
+        let left_mon = MonitorRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let primary_mon = MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let virtual_desk = MonitorRect {
+            left: -1920,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+
+        // Top-left of left monitor maps to (0, 0)
+        assert_eq!(
+            monitor_norm_to_virtual_abs(0.0, 0.0, left_mon, virtual_desk),
+            (0, 0)
+        );
+        // Center of left monitor maps to ~25% of virtual width, 50% of height
+        let (lx, ly) = monitor_norm_to_virtual_abs(0.5, 0.5, left_mon, virtual_desk);
+        assert!((lx - 16384).abs() <= 20, "lx={lx}");
+        assert!((ly - 32768).abs() <= 20, "ly={ly}");
+
+        // Center of primary monitor maps to ~75% of virtual width
+        let (px, py) = monitor_norm_to_virtual_abs(0.5, 0.5, primary_mon, virtual_desk);
+        assert!((px - 49151).abs() <= 20, "px={px}");
+        assert!((py - 32768).abs() <= 20, "py={py}");
+
+        // Bottom-right of primary maps to (65535, 65535)
+        assert_eq!(
+            monitor_norm_to_virtual_abs(1.0, 1.0, primary_mon, virtual_desk),
+            (65535, 65535)
+        );
+    }
+
+    #[test]
+    fn dxgi_pointer_conversion_handles_monochrome_color_and_masked_color() {
+        // Monochrome 8x2 actual (height=4 in DXGI: 2 AND rows + 2 XOR rows)
+        // Row 0: bit0=(and=0,xor=0 -> black), bit1=(and=0,xor=1 -> white), bit2=(and=1,xor=0 -> trans), bit3=(and=1,xor=1 -> inverted)
+        let raw_mono = [
+            0b0011_1111u8, // AND row 0
+            0b1111_1111u8, // AND row 1 (all transparent unless halo)
+            0b0101_0000u8, // XOR row 0
+            0b0000_0000u8, // XOR row 1
+        ];
+        let (w, h, bgra) =
+            convert_dxgi_pointer_to_bgra(DXGI_POINTER_MONOCHROME, 8, 4, 1, &raw_mono).unwrap();
+        assert_eq!((w, h), (8, 2));
+        assert_eq!(&bgra[0..4], &[0, 0, 0, 255]); // black
+        assert_eq!(&bgra[4..8], &[255, 255, 255, 255]); // white
+        assert_eq!(&bgra[12..16], &[20, 20, 20, 255]); // inverted caret stroke
+        // Neighbor bit2 (index 2) gets white halo because bit3 is XOR
+        assert_eq!(&bgra[8..12], &[255, 255, 255, 220]);
+
+        // Color 2x1
+        let raw_color = [10u8, 20, 30, 255, 40, 50, 60, 128];
+        let (cw, ch, cbgra) =
+            convert_dxgi_pointer_to_bgra(DXGI_POINTER_COLOR, 2, 1, 8, &raw_color).unwrap();
+        assert_eq!((cw, ch), (2, 1));
+        assert_eq!(cbgra, raw_color);
+
+        // Masked color 2x1: px0 alpha=0 -> opaque, px1 alpha=0xff & rgb=0 -> transparent
+        let raw_masked = [10u8, 20, 30, 0, 0, 0, 0, 255];
+        let (mw, mh, mbgra) =
+            convert_dxgi_pointer_to_bgra(DXGI_POINTER_MASKED_COLOR, 2, 1, 8, &raw_masked).unwrap();
+        assert_eq!((mw, mh), (2, 1));
+        assert_eq!(&mbgra[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&mbgra[4..8], &[0, 0, 0, 0]);
     }
 }
