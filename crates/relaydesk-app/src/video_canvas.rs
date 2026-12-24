@@ -1,3 +1,4 @@
+use crate::key_grab::{SystemKeyGrabber, send_shortcut, supports_os_key_grab};
 use gpui_kit::{
     base::StyledExt,
     component::{
@@ -19,6 +20,7 @@ use relaydesk_proto::{
     ControlMsg, DisplayInfo, FileEntry, MouseButton as ProtoMouseButton, UnifiedKeyCode,
 };
 use std::cell::Cell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -83,6 +85,7 @@ struct VideoSurfaceElement {
     cursor: Option<CursorOverlay>,
     frame_dims: (u32, u32),
     fitted_bounds_out: Rc<Cell<Bounds<Pixels>>>,
+    ime_handler: Option<(FocusHandle, Entity<RemoteViewerView>)>,
 }
 
 impl Element for VideoSurfaceElement {
@@ -132,8 +135,11 @@ impl Element for VideoSurfaceElement {
         _request_layout: &mut Self::RequestLayoutState,
         fitted: &mut Self::PrepaintState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) {
+        if let Some((focus, entity)) = &self.ime_handler {
+            window.handle_input(focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+        }
         window.paint_quad(fill(bounds, rgb(0x0b0d12)));
         if let Some(img) = &self.image {
             let _ = window.paint_image(
@@ -266,6 +272,16 @@ pub struct RemoteViewerView {
     displays: Vec<DisplayInfo>,
     active_display: u32,
 
+    // Native Chinese/CJK IME & system shortcut passthrough state
+    ime_preedit: String,
+    last_mouse_window_pos: Rc<Cell<Point<Pixels>>>,
+    show_shortcuts_bar: bool,
+    grab_system_keys: bool,
+    canvas_focused: bool,
+    key_grabber: SystemKeyGrabber,
+    _focus_sub: Subscription,
+    _blur_sub: Subscription,
+
     // File transfer drawer state
     show_files_panel: bool,
     remote_dir: String,
@@ -298,6 +314,20 @@ impl RemoteViewerView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+
+        let key_grabber = SystemKeyGrabber::new(handle.clone());
+        let focus_sub = cx.on_focus(&focus_handle, window, |this, _window, cx| {
+            this.canvas_focused = true;
+            this.sync_key_grab();
+            cx.notify();
+        });
+        let blur_sub = cx.on_blur(&focus_handle, window, |this, _window, cx| {
+            this.canvas_focused = false;
+            this.ime_preedit.clear();
+            this.release_modifiers();
+            this.sync_key_grab();
+            cx.notify();
+        });
 
         let new_folder_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("New folder name")
@@ -501,6 +531,14 @@ impl RemoteViewerView {
             cursor_visible: false,
             displays: Vec::new(),
             active_display: 0,
+            ime_preedit: String::new(),
+            last_mouse_window_pos: Rc::new(Cell::new(point(px(200.0), px(200.0)))),
+            show_shortcuts_bar: false,
+            grab_system_keys: false,
+            canvas_focused: true,
+            key_grabber,
+            _focus_sub: focus_sub,
+            _blur_sub: blur_sub,
             show_files_panel: false,
             remote_dir: String::new(),
             remote_parent: None,
@@ -523,6 +561,95 @@ impl RemoteViewerView {
 
     pub fn release_modifiers(&mut self) {
         self.sync_modifiers(Modifiers::default());
+    }
+
+    fn sync_key_grab(&mut self) {
+        self.key_grabber
+            .set_active(self.grab_system_keys && self.canvas_focused);
+    }
+
+    fn toggle_key_grab(&mut self, cx: &mut Context<Self>) {
+        self.grab_system_keys = !self.grab_system_keys;
+        self.sync_key_grab();
+        self.status_text = if self.grab_system_keys {
+            "System key grab ON (Win / Alt+Tab forwarded to remote)".to_string()
+        } else {
+            "System key grab OFF".to_string()
+        };
+        cx.notify();
+    }
+
+    fn render_shortcuts_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let shortcuts: &[(&str, &[UnifiedKeyCode])] = &[
+            ("Win", &[UnifiedKeyCode::MetaLeft]),
+            ("Alt+Tab", &[UnifiedKeyCode::AltLeft, UnifiedKeyCode::Tab]),
+            ("Win+D", &[UnifiedKeyCode::MetaLeft, UnifiedKeyCode::KeyD]),
+            ("Win+E", &[UnifiedKeyCode::MetaLeft, UnifiedKeyCode::KeyE]),
+            ("Win+R", &[UnifiedKeyCode::MetaLeft, UnifiedKeyCode::KeyR]),
+            ("Win+L", &[UnifiedKeyCode::MetaLeft, UnifiedKeyCode::KeyL]),
+            (
+                "TaskMgr",
+                &[
+                    UnifiedKeyCode::ControlLeft,
+                    UnifiedKeyCode::ShiftLeft,
+                    UnifiedKeyCode::Escape,
+                ],
+            ),
+            ("PrtSc", &[UnifiedKeyCode::PrintScreen]),
+        ];
+
+        let handle_cad = self.handle.clone();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py_1()
+            .gap_2()
+            .bg(theme.background)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(Label::new("Send Shortcut:").text_xs())
+                    .children(shortcuts.iter().enumerate().map(|(idx, (label, keys))| {
+                        let h = self.handle.clone();
+                        let seq: Vec<UnifiedKeyCode> = keys.to_vec();
+                        Button::new(("sc-btn", idx))
+                            .label(*label)
+                            .on_click(move |_, _, _| {
+                                send_shortcut(&h, &seq);
+                            })
+                    }))
+                    .child(
+                        Button::new("sc-cad")
+                            .label("Ctrl+Alt+Del")
+                            .on_click(move |_, _, _| {
+                                handle_cad.send_control(ControlMsg::SendCtrlAltDel);
+                            }),
+                    ),
+            )
+            .children(supports_os_key_grab().then(|| {
+                let btn = Button::new("btn-grab-keys").label(if self.grab_system_keys {
+                    "Grab Win/Alt+Tab: ON"
+                } else {
+                    "Grab Win/Alt+Tab: OFF"
+                });
+                let btn = if self.grab_system_keys {
+                    btn.primary()
+                } else {
+                    btn
+                };
+                btn.on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_key_grab(cx);
+                }))
+            }))
     }
 
     fn sync_modifiers(&mut self, next: Modifiers) {
@@ -589,6 +716,9 @@ impl RemoteViewerView {
     }
 
     pub fn cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.grab_system_keys = false;
+        self.sync_key_grab();
+        self.ime_preedit.clear();
         self.release_modifiers();
         self.handle.disconnect();
         if let Some(old) = self.current_frame.take() {
@@ -813,21 +943,133 @@ impl RemoteViewerView {
     }
 }
 
+impl EntityInputHandler for RemoteViewerView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let utf16: Vec<u16> = self.ime_preedit.encode_utf16().collect();
+        let start = range.start.min(utf16.len());
+        let end = range.end.min(utf16.len()).max(start);
+        *adjusted_range = Some(start..end);
+        Some(String::from_utf16_lossy(&utf16[start..end]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self.ime_preedit.encode_utf16().count();
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let len = self.ime_preedit.encode_utf16().count();
+        (len > 0).then_some(0..len)
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ime_preedit.is_empty() {
+            self.ime_preedit.clear();
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_composing = !self.ime_preedit.is_empty();
+        self.ime_preedit.clear();
+        // Forward IME commits (Chinese/CJK/Unicode, multi-character commits, or post-composition
+        // words) via `ControlMsg::TextInput`. Single ASCII keystrokes without active composition
+        // are already delivered as hardware `UnifiedKeyCode` down/up pairs in `on_key_down`.
+        if !text.is_empty() && (was_composing || !text.is_ascii() || text.chars().count() > 1) {
+            self.handle.send_control(ControlMsg::TextInput {
+                text: text.to_string(),
+            });
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_preedit = new_text.to_string();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Position the OS Chinese IME candidate window near the active cursor inside the canvas.
+        let pos = self.last_mouse_window_pos.get();
+        let px_x: f32 = pos.x.into();
+        let px_y: f32 = pos.y.into();
+        let ox: f32 = element_bounds.origin.x.into();
+        let oy: f32 = element_bounds.origin.y.into();
+        let w: f32 = element_bounds.size.width.into();
+        let h: f32 = element_bounds.size.height.into();
+        let x = px_x.clamp(ox + 12.0, (ox + w - 24.0).max(ox + 12.0));
+        let y = px_y.clamp(oy + 12.0, (oy + h - 32.0).max(oy + 12.0));
+        Some(Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(2.0), px(22.0)),
+        })
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.ime_preedit.encode_utf16().count())
+    }
+}
+
 impl Render for RemoteViewerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let bg_color = cx.theme().background;
+        let secondary_color = cx.theme().secondary;
+        let border_color = cx.theme().border;
         let handle_move = self.handle.clone();
         let handle_down = self.handle.clone();
         let handle_up = self.handle.clone();
         let handle_wheel = self.handle.clone();
-        let handle_kdown = self.handle.clone();
-        let handle_kup = self.handle.clone();
         let handle_idr = self.handle.clone();
         let handle_cad = self.handle.clone();
         let fitted_move = Rc::clone(&self.fitted_bounds);
         let fitted_down = Rc::clone(&self.fitted_bounds);
+        let mouse_pos_move = Rc::clone(&self.last_mouse_window_pos);
+        let mouse_pos_down = Rc::clone(&self.last_mouse_window_pos);
         let focus_click = self.focus_handle.clone();
         let on_close = Rc::clone(&self.on_close);
+        let self_entity = cx.entity();
 
         let transport_label = self
             .transport
@@ -882,7 +1124,7 @@ impl Render for RemoteViewerView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.background)
+            .bg(bg_color)
             .child(
                 // Compact floating-style top toolbar
                 div()
@@ -893,9 +1135,9 @@ impl Render for RemoteViewerView {
                     .px_3()
                     .py_2()
                     .gap_2()
-                    .bg(theme.secondary)
+                    .bg(secondary_color)
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(border_color)
                     .child(
                         div()
                             .flex()
@@ -912,6 +1154,20 @@ impl Render for RemoteViewerView {
                             .items_center()
                             .gap_2()
                             .child(Label::new(self.status_text.clone()).text_xs())
+                            .child(
+                                {
+                                    let btn = Button::new("btn-keys").label("Keys");
+                                    if self.show_shortcuts_bar || self.grab_system_keys {
+                                        btn.primary()
+                                    } else {
+                                        btn
+                                    }
+                                }
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_shortcuts_bar = !this.show_shortcuts_bar;
+                                    cx.notify();
+                                })),
+                            )
                             .child(
                                 {
                                     let btn = Button::new("btn-files").label("Files");
@@ -950,6 +1206,7 @@ impl Render for RemoteViewerView {
                             ),
                     ),
             )
+            .children(self.show_shortcuts_bar.then(|| self.render_shortcuts_bar(cx)))
             .child(
                 // Main body: Interactive remote desktop canvas + optional Files drawer
                 div()
@@ -961,10 +1218,12 @@ impl Render for RemoteViewerView {
                     .child(
                         div()
                             .id("remote-video-canvas")
+                            .relative()
                             .flex_1()
                             .size_full()
                             .track_focus(&self.focus_handle)
                             .on_mouse_move(move |ev: &MouseMoveEvent, _, _| {
+                                mouse_pos_move.set(ev.position);
                                 if let Some((x_norm, y_norm)) =
                                     point_to_norm(ev.position, fitted_move.get())
                                 {
@@ -975,8 +1234,10 @@ impl Render for RemoteViewerView {
                             .on_mouse_down(MouseButton::Left, {
                                 let h = handle_down.clone();
                                 let fb = Rc::clone(&fitted_down);
+                                let mp = Rc::clone(&mouse_pos_down);
                                 let fc = focus_click.clone();
                                 move |ev: &MouseDownEvent, window, cx| {
+                                    mp.set(ev.position);
                                     fc.focus(window, cx);
                                     if let Some((x_norm, y_norm)) =
                                         point_to_norm(ev.position, fb.get())
@@ -1057,34 +1318,56 @@ impl Render for RemoteViewerView {
                             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, _| {
                                 this.sync_modifiers(ev.modifiers);
                             }))
-                            .on_key_down(move |ev: &KeyDownEvent, _, _| {
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, _| {
+                                // While OS IME is composing Chinese/CJK characters, let
+                                // `EntityInputHandler` receive and commit the final string.
+                                if !this.ime_preedit.is_empty() {
+                                    return;
+                                }
                                 if let Some(code) = UnifiedKeyCode::from_gpui_key(&ev.keystroke.key) {
-                                    handle_kdown.send_control(ControlMsg::KeyEvent {
+                                    this.handle.send_control(ControlMsg::KeyEvent {
                                         code,
                                         down: true,
                                     });
                                 } else if let Some(ch) = &ev.keystroke.key_char {
                                     if !ch.is_empty() {
-                                        handle_kdown.send_control(ControlMsg::TextInput {
+                                        this.handle.send_control(ControlMsg::TextInput {
                                             text: ch.clone(),
                                         });
                                     }
                                 }
-                            })
-                            .on_key_up(move |ev: &KeyUpEvent, _, _| {
+                            }))
+                            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| {
+                                if !this.ime_preedit.is_empty() {
+                                    return;
+                                }
                                 if let Some(code) = UnifiedKeyCode::from_gpui_key(&ev.keystroke.key) {
-                                    handle_kup.send_control(ControlMsg::KeyEvent {
+                                    this.handle.send_control(ControlMsg::KeyEvent {
                                         code,
                                         down: false,
                                     });
                                 }
-                            })
+                            }))
                             .child(VideoSurfaceElement {
                                 image: self.current_frame.clone(),
                                 cursor: cursor_overlay,
                                 frame_dims: self.frame_dims,
                                 fitted_bounds_out: Rc::clone(&self.fitted_bounds),
-                            }),
+                                ime_handler: Some((self.focus_handle.clone(), self_entity)),
+                            })
+                            .children((!self.ime_preedit.is_empty()).then(|| {
+                                div()
+                                    .absolute()
+                                    .bottom_3()
+                                    .left_3()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(secondary_color)
+                                    .border_1()
+                                    .border_color(border_color)
+                                    .child(Label::new(format!("IME: {}", self.ime_preedit)).text_sm())
+                            })),
                     )
                     .children(self.show_files_panel.then(|| self.render_files_drawer(cx))),
             )
