@@ -9,10 +9,15 @@ use openh264::encoder::{
     RateControlMode, UsageType,
 };
 use openh264::formats::YUVSource;
+use std::time::{Duration, Instant};
 use yuvutils_rs::{
     YuvConversionMode, YuvPlanarImage, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
     bgra_to_yuv420, yuv420_to_bgra,
 };
+
+/// Minimum interval between software OpenH264 encoder re-initializations on ABR bitrate tweaks
+/// so small adaptive adjustments do not trigger disruptive IDR spikes.
+const OPENH264_REINIT_COOLDOWN: Duration = Duration::from_secs(4);
 
 /// H.264 YUV420 requires even width and height.
 #[inline]
@@ -54,6 +59,8 @@ impl YUVSource for PlanarYuvRef<'_> {
 /// Low-latency software H.264 encoder backed by Cisco OpenH264 + SIMD `yuvutils-rs`.
 pub struct OpenH264Encoder {
     cfg: EncoderConfig,
+    applied_bitrate_bps: u32,
+    last_reinit_at: Instant,
     encoder: Option<Encoder>,
     enc_width: u32,
     enc_height: u32,
@@ -68,6 +75,8 @@ pub struct OpenH264Encoder {
 impl OpenH264Encoder {
     pub fn new(cfg: EncoderConfig) -> Self {
         Self {
+            applied_bitrate_bps: cfg.bitrate_bps,
+            last_reinit_at: Instant::now() - OPENH264_REINIT_COOLDOWN,
             cfg,
             encoder: None,
             enc_width: 0,
@@ -106,6 +115,8 @@ impl OpenH264Encoder {
         self.last_frame.clear();
         self.enc_width = width;
         self.enc_height = height;
+        self.applied_bitrate_bps = self.cfg.bitrate_bps;
+        self.last_reinit_at = Instant::now();
         self.encoder = Some(encoder);
         Ok(())
     }
@@ -134,6 +145,16 @@ impl VideoEncoder for OpenH264Encoder {
         }
 
         let resolution_changed = self.enc_width != w || self.enc_height != h;
+        // Apply pending software bitrate change only when delta is substantial (>=15%)
+        // and cooldown has elapsed, preventing ABR stutter storms.
+        let bitrate_delta = self.cfg.bitrate_bps.abs_diff(self.applied_bitrate_bps);
+        let threshold = (self.applied_bitrate_bps / 7).max(200_000);
+        if self.encoder.is_some()
+            && bitrate_delta >= threshold
+            && self.last_reinit_at.elapsed() >= OPENH264_REINIT_COOLDOWN
+        {
+            self.encoder = None;
+        }
         self.ensure_encoder(w, h)?;
 
         let row_bytes = (w as usize) * 4;
@@ -150,9 +171,11 @@ impl VideoEncoder for OpenH264Encoder {
             &self.tight_bgra
         };
 
-        let changed = update_if_changed(&mut self.last_frame, bgra_slice);
-        if self.cfg.skip_identical_frames && !changed && !force_idr && !resolution_changed {
-            return Ok(None);
+        if self.cfg.skip_identical_frames {
+            let changed = update_if_changed(&mut self.last_frame, bgra_slice);
+            if !changed && !force_idr && !resolution_changed {
+                return Ok(None);
+            }
         }
 
         let mut planar = YuvPlanarImageMut {
@@ -216,11 +239,7 @@ impl VideoEncoder for OpenH264Encoder {
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) {
-        if self.cfg.bitrate_bps != bitrate_bps {
-            self.cfg.bitrate_bps = bitrate_bps;
-            // Re-init on next frame so OpenH264 applies the new target cleanly.
-            self.encoder = None;
-        }
+        self.cfg.bitrate_bps = bitrate_bps;
     }
 }
 

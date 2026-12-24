@@ -241,6 +241,7 @@ pub struct WindowsDxgiCapturer {
     captured_first_frame: bool,
     pointer_buf: Vec<u8>,
     cursor_updates: Vec<CursorUpdate>,
+    recycled_bgra: Option<Vec<u8>>,
 }
 
 // DXGI/D3D11 handles are used exclusively on the dedicated capture OS thread.
@@ -275,6 +276,7 @@ impl WindowsDxgiCapturer {
             captured_first_frame: false,
             pointer_buf: Vec::new(),
             cursor_updates: Vec::new(),
+            recycled_bgra: None,
         })
     }
 
@@ -455,6 +457,14 @@ impl ScreenCapturer for WindowsDxgiCapturer {
         std::mem::take(&mut self.cursor_updates)
     }
 
+    fn reports_idle_frames(&self) -> bool {
+        true
+    }
+
+    fn recycle_frame(&mut self, frame: BgraFrame) {
+        self.recycled_bgra = Some(frame.data);
+    }
+
     fn capture_frame(&mut self) -> Result<Option<BgraFrame>> {
         // Proactively detect UAC / Winlogon desktop switches and rebind DXGI.
         if sync_thread_to_input_desktop() {
@@ -473,6 +483,7 @@ impl ScreenCapturer for WindowsDxgiCapturer {
                 .context("DXGI duplication state unavailable")?;
             let pointer_buf = &mut self.pointer_buf;
             let cursor_updates = &mut self.cursor_updates;
+            let recycled_bgra = &mut self.recycled_bgra;
             let state_w = state.width;
             let state_h = state.height;
 
@@ -578,14 +589,24 @@ impl ScreenCapturer for WindowsDxgiCapturer {
                             let width = state_w as usize;
                             let height = state_h as usize;
                             let row_bytes = width * 4;
+                            let total_bytes = row_bytes * height;
                             let pitch = mapped.RowPitch as usize;
-                            let mut bgra = vec![0u8; row_bytes * height];
+                            // Reuse previously returned BGRA heap buffer to avoid 8–33 MB alloc/zero per frame.
+                            let mut bgra = recycled_bgra.take().unwrap_or_default();
+                            if bgra.len() != total_bytes {
+                                bgra.resize(total_bytes, 0);
+                            }
 
                             let src_base = mapped.pData as *const u8;
-                            for y in 0..height {
-                                let src_row =
-                                    std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
-                                bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+                            if pitch == row_bytes {
+                                let src_all = std::slice::from_raw_parts(src_base, total_bytes);
+                                bgra.copy_from_slice(src_all);
+                            } else {
+                                for y in 0..height {
+                                    let src_row =
+                                        std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
+                                    bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+                                }
                             }
 
                             state.context.Unmap(&state.staging, 0);

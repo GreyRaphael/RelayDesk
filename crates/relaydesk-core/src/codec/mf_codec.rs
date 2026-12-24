@@ -1,8 +1,8 @@
 #![cfg(target_os = "windows")]
 
 use crate::codec::{
-    BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoDecoder, VideoEncoder, bgra_to_nv12,
-    nv12_to_bgra, update_if_changed,
+    BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoDecoder, VideoEncoder,
+    bgra_to_nv12_packed, nv12_to_bgra, update_if_changed,
 };
 use bytes::Bytes;
 use std::mem::ManuallyDrop;
@@ -217,6 +217,42 @@ fn create_sample_from_bytes(
     }
 }
 
+/// Convert a Media Foundation NV12 output sample directly to BGRA from its locked
+/// contiguous buffer pointer, avoiding an intermediate 3–12 MB NV12 `Vec<u8>` copy.
+fn decode_nv12_sample_to_bgra(
+    sample: &IMFSample,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Result<Option<BgraFrame>, CodecError> {
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    unsafe {
+        let buffer = sample
+            .ConvertToContiguousBuffer()
+            .map_err(|e| CodecError::H264(format!("ConvertToContiguousBuffer failed: {e}")))?;
+        let mut ptr = std::ptr::null_mut();
+        let mut cur_len = 0u32;
+        buffer
+            .Lock(&mut ptr, None, Some(&mut cur_len))
+            .map_err(|e| CodecError::H264(format!("output buffer Lock failed: {e}")))?;
+
+        let stride = stride.max(width);
+        let y_bytes = (stride as usize) * (height as usize);
+        let uv_bytes = (stride as usize) * ((height as usize) / 2);
+        let frame_res = if (cur_len as usize) >= y_bytes + uv_bytes {
+            let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
+            let (y, uv) = raw.split_at(y_bytes);
+            nv12_to_bgra(y, stride, &uv[..uv_bytes], stride, width, height).map(Some)
+        } else {
+            Ok(None)
+        };
+        let _ = buffer.Unlock();
+        frame_res
+    }
+}
+
 fn copy_sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, CodecError> {
     unsafe {
         let buffer = sample
@@ -266,8 +302,6 @@ pub struct MfH264Encoder {
     active: Option<ActiveMfEncoder>,
     last_frame: Vec<u8>,
     tight_bgra: Vec<u8>,
-    y_plane: Vec<u8>,
-    uv_plane: Vec<u8>,
     nv12_buf: Vec<u8>,
 }
 
@@ -284,8 +318,6 @@ impl MfH264Encoder {
             active: None,
             last_frame: Vec::new(),
             tight_bgra: Vec::new(),
-            y_plane: Vec::new(),
-            uv_plane: Vec::new(),
             nv12_buf: Vec::new(),
         })
     }
@@ -462,23 +494,14 @@ impl VideoEncoder for MfH264Encoder {
                 &self.tight_bgra
             };
 
-        let changed = update_if_changed(&mut self.last_frame, bgra_slice);
-        if self.cfg.skip_identical_frames && !changed && !force_idr && !resolution_changed {
-            return Ok(None);
+        if self.cfg.skip_identical_frames {
+            let changed = update_if_changed(&mut self.last_frame, bgra_slice);
+            if !changed && !force_idr && !resolution_changed {
+                return Ok(None);
+            }
         }
 
-        bgra_to_nv12(
-            bgra_slice,
-            row_bytes,
-            w,
-            h,
-            &mut self.y_plane,
-            &mut self.uv_plane,
-        )?;
-        self.nv12_buf.clear();
-        self.nv12_buf.reserve(self.y_plane.len() + self.uv_plane.len());
-        self.nv12_buf.extend_from_slice(&self.y_plane);
-        self.nv12_buf.extend_from_slice(&self.uv_plane);
+        bgra_to_nv12_packed(bgra_slice, row_bytes, w, h, &mut self.nv12_buf)?;
 
         let active = self
             .active
@@ -767,15 +790,13 @@ impl VideoDecoder for MfH264Decoder {
                 match res {
                     Ok(()) => {
                         if let Some(sample) = sample_opt {
-                            let raw = copy_sample_bytes(&sample)?;
-                            let (w, h) = (self.width, self.height);
-                            let stride = self.stride.max(w);
-                            let y_bytes = (stride as usize) * (h as usize);
-                            let uv_bytes = (stride as usize) * ((h as usize) / 2);
-                            if w > 0 && h > 0 && raw.len() >= y_bytes + uv_bytes {
-                                let (y, uv) = raw.split_at(y_bytes);
-                                latest_frame =
-                                    Some(nv12_to_bgra(y, stride, &uv[..uv_bytes], stride, w, h)?);
+                            if let Some(frame) = decode_nv12_sample_to_bgra(
+                                &sample,
+                                self.width,
+                                self.height,
+                                self.stride,
+                            )? {
+                                latest_frame = Some(frame);
                             }
                         }
                     }

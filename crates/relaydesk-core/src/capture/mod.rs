@@ -57,4 +57,14 @@ pub trait ScreenCapturer: Send {
     fn take_cursor_updates(&mut self) -> Vec<CursorUpdate> {
         Vec::new()
     }
+
+    /// Returns `true` if this capturer already filters unchanged desktop frames at the OS level
+    /// (e.g. Windows DXGI `LastPresentTime`), allowing encoders to skip redundant full-frame memcmp.
+    fn reports_idle_frames(&self) -> bool {
+        false
+    }
+
+    /// Return a previously captured `BgraFrame` so the capturer can reuse its heap allocation
+    /// on the next frame instead of allocating/zeroing 8–33 MB per frame.
+    fn recycle_frame(&mut self, _frame: BgraFrame) {}
 }

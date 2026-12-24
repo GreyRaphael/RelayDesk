@@ -277,6 +277,7 @@ mod pw_capture {
 
     struct Mailbox {
         latest: Mutex<Option<BgraFrame>>,
+        recycled: Mutex<Option<Vec<u8>>>,
         notify: Condvar,
     }
 
@@ -296,6 +297,7 @@ mod pw_capture {
             let node_id = active.node_id;
             let mailbox = Arc::new(Mailbox {
                 latest: Mutex::new(None),
+                recycled: Mutex::new(None),
                 notify: Condvar::new(),
             });
             let mut cap = Self {
@@ -373,6 +375,12 @@ mod pw_capture {
                 self.spawn_stream_thread(stream.node_id)?;
             }
             Ok(())
+        }
+
+        fn recycle_frame(&mut self, frame: BgraFrame) {
+            if let Ok(mut slot) = self.mailbox.recycled.lock() {
+                *slot = Some(frame.data);
+            }
         }
 
         fn capture_frame(&mut self) -> Result<Option<BgraFrame>> {
@@ -472,30 +480,49 @@ mod pw_capture {
                 }
 
                 let is_rgba = matches!(info.format(), VideoFormat::RGBA | VideoFormat::RGBx);
-                let mut bgra = vec![0u8; row_bytes * (h as usize)];
-                for y in 0..(h as usize) {
-                    let src = &raw[y * stride..y * stride + row_bytes];
-                    let dst = &mut bgra[y * row_bytes..(y + 1) * row_bytes];
-                    if is_rgba {
-                        for px in 0..(w as usize) {
-                            let i = px * 4;
-                            dst[i] = src[i + 2];
-                            dst[i + 1] = src[i + 1];
-                            dst[i + 2] = src[i];
-                            dst[i + 3] = 255;
+                let total_bytes = row_bytes * (h as usize);
+                // Reuse recycled heap buffer inside PipeWire's real-time callback.
+                let mut bgra = mailbox
+                    .recycled
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .unwrap_or_default();
+                if bgra.len() != total_bytes {
+                    bgra.resize(total_bytes, 0);
+                }
+
+                if !is_rgba && stride == row_bytes {
+                    bgra.copy_from_slice(&raw[..total_bytes]);
+                } else {
+                    for y in 0..(h as usize) {
+                        let src = &raw[y * stride..y * stride + row_bytes];
+                        let dst = &mut bgra[y * row_bytes..(y + 1) * row_bytes];
+                        if is_rgba {
+                            for (dst_px, src_px) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                                dst_px[0] = src_px[2];
+                                dst_px[1] = src_px[1];
+                                dst_px[2] = src_px[0];
+                                dst_px[3] = 255;
+                            }
+                        } else {
+                            dst.copy_from_slice(src);
                         }
-                    } else {
-                        dst.copy_from_slice(src);
                     }
                 }
 
                 if let Ok(mut slot) = mailbox.latest.lock() {
-                    *slot = Some(BgraFrame {
+                    let evicted = slot.replace(BgraFrame {
                         width: w,
                         height: h,
                         stride: row_bytes,
                         data: bgra,
                     });
+                    if let Some(old) = evicted {
+                        if let Ok(mut rec) = mailbox.recycled.lock() {
+                            *rec = Some(old.data);
+                        }
+                    }
                     mailbox.notify.notify_one();
                 }
             })
@@ -579,6 +606,12 @@ mod pw_capture {
 
         fn active_display_index(&self) -> u32 {
             self.guard.active_index.load(Ordering::Relaxed) as u32
+        }
+
+        fn recycle_frame(&mut self, frame: BgraFrame) {
+            if let Ok(mut slot) = self.mailbox.recycled.lock() {
+                *slot = Some(frame.data);
+            }
         }
 
         fn capture_frame(&mut self) -> Result<Option<BgraFrame>> {

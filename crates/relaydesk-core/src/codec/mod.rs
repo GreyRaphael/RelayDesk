@@ -259,8 +259,56 @@ pub(crate) fn update_if_changed(prev: &mut Vec<u8>, curr: &[u8]) -> bool {
     true
 }
 
-/// Convert BGRA frame (even width/height) to tightly packed NV12 (`y_out` + interleaved `uv_out`)
-/// using SIMD `yuvutils-rs`, shared by both Windows Media Foundation and Linux VA-API codecs.
+/// Convert BGRA frame (even width/height) directly into a single contiguous NV12 buffer
+/// (`Y` plane followed immediately by interleaved `UV` plane) using SIMD `yuvutils-rs`.
+/// Avoids intermediate `y_plane` + `uv_plane` allocations and copies.
+pub fn bgra_to_nv12_packed(
+    bgra: &[u8],
+    bgra_stride: usize,
+    width: u32,
+    height: u32,
+    nv12_out: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    let w = width & !1;
+    let h = height & !1;
+    if w == 0 || h == 0 {
+        return Err(CodecError::InvalidDimensions { width, height });
+    }
+    let min_bytes = bgra_stride.saturating_mul(h as usize);
+    if bgra.len() < min_bytes || bgra_stride < (w as usize) * 4 {
+        return Err(CodecError::BufferTooSmall {
+            expected: min_bytes,
+            actual: bgra.len(),
+        });
+    }
+
+    let y_len = (w as usize) * (h as usize);
+    let uv_len = (w as usize) * ((h as usize) / 2);
+    nv12_out.resize(y_len + uv_len, 0);
+    let (y_slice, uv_slice) = nv12_out.split_at_mut(y_len);
+
+    let mut bi_planar = YuvBiPlanarImageMut {
+        y_plane: BufferStoreMut::Borrowed(y_slice),
+        y_stride: w,
+        uv_plane: BufferStoreMut::Borrowed(uv_slice),
+        uv_stride: w,
+        width: w,
+        height: h,
+    };
+
+    bgra_to_yuv_nv12(
+        &mut bi_planar,
+        bgra,
+        bgra_stride as u32,
+        YuvRange::Limited,
+        YuvStandardMatrix::Bt601,
+        YuvConversionMode::Fast,
+    )
+    .map_err(|e| CodecError::YuvConversion(format!("{e:?}")))
+}
+
+/// Convert BGRA frame (even width/height) to separate Y and UV planes (`bgra_to_nv12_packed` is
+/// preferred when feeding contiguous NV12 encoders).
 pub fn bgra_to_nv12(
     bgra: &[u8],
     bgra_stride: usize,
@@ -367,6 +415,11 @@ mod tests {
         let mut y = Vec::new();
         let mut uv = Vec::new();
         bgra_to_nv12(&src, stride, w, h, &mut y, &mut uv).unwrap();
+        let mut packed = Vec::new();
+        bgra_to_nv12_packed(&src, stride, w, h, &mut packed).unwrap();
+        assert_eq!(packed.len(), y.len() + uv.len());
+        assert_eq!(&packed[..y.len()], y.as_slice());
+        assert_eq!(&packed[y.len()..], uv.as_slice());
         let dst = nv12_to_bgra(&y, w, &uv, w, w, h).unwrap();
         assert_eq!((dst.width, dst.height), (w, h));
         // Green channel must stay dominant after BT.601 limited roundtrip.

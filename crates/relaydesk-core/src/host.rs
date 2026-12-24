@@ -15,7 +15,7 @@ use relaydesk_proto::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
@@ -444,6 +444,7 @@ async fn run_host_session_with_shutdown(
 
     let force_idr = Arc::new(AtomicBool::new(true));
     let target_bitrate = Arc::new(AtomicU32::new(enc_cfg.bitrate_bps));
+    let target_fps = Arc::new(AtomicU8::new((enc_cfg.max_fps.round() as u8).clamp(5, 120)));
     let pending_display = Arc::new(AtomicI32::new(-1));
     let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -453,26 +454,31 @@ async fn run_host_session_with_shutdown(
 
     let force_idr_cap = Arc::clone(&force_idr);
     let bitrate_cap = Arc::clone(&target_bitrate);
+    let fps_cap = Arc::clone(&target_fps);
     let display_cap = Arc::clone(&pending_display);
     let stop_cap = Arc::clone(&stop_flag);
 
     let capture_thread = std::thread::spawn(move || {
-        let (mut encoder, backend_kind) = match create_encoder(enc_cfg) {
+        // When the OS capturer already filters idle frames (Windows DXGI `LastPresentTime`),
+        // skip the encoder's redundant 8–33 MB full-frame memcmp + memcpy on every frame.
+        let mut effective_enc_cfg = enc_cfg;
+        if capturer.reports_idle_frames() {
+            effective_enc_cfg.skip_identical_frames = false;
+        }
+        let (mut encoder, backend_kind) = match create_encoder(effective_enc_cfg) {
             Ok(pair) => pair,
             Err(e) => {
                 warn!(error = %e, "failed to initialize requested H.264 encoder; falling back to OpenH264");
                 (
-                    Box::new(crate::codec::OpenH264Encoder::new(enc_cfg))
+                    Box::new(crate::codec::OpenH264Encoder::new(effective_enc_cfg))
                         as Box<dyn crate::codec::VideoEncoder>,
                     crate::codec::CodecBackend::OpenH264,
                 )
             }
         };
         info!(encoder = backend_kind.label(), "host H.264 encoder started");
-        let mut applied_bitrate = enc_cfg.bitrate_bps;
+        let mut applied_bitrate = effective_enc_cfg.bitrate_bps;
         let mut cached_frame: Option<crate::codec::BgraFrame> = None;
-        let frame_interval =
-            Duration::from_secs_f32(1.0 / enc_cfg.max_fps.max(1.0));
 
         while !stop_cap.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
@@ -481,13 +487,17 @@ async fn run_host_session_with_shutdown(
                 encoder.set_bitrate(desired_bps);
                 applied_bitrate = desired_bps;
             }
+            let cur_fps = fps_cap.load(Ordering::Relaxed).clamp(5, 120) as f32;
+            let frame_interval = Duration::from_secs_f32(1.0 / cur_fps);
 
             let req_display = display_cap.swap(-1, Ordering::AcqRel);
             if req_display >= 0 {
                 if let Err(e) = capturer.select_display(req_display as u32) {
                     warn!(display = req_display, error = %e, "failed to switch display");
                 } else {
-                    cached_frame = None;
+                    if let Some(old) = cached_frame.take() {
+                        capturer.recycle_frame(old);
+                    }
                     force_idr_cap.store(true, Ordering::Release);
                     let _ = cap_ctrl_tx.try_send(ControlMsg::DisplayList {
                         displays: capturer.displays(),
@@ -498,7 +508,9 @@ async fn run_host_session_with_shutdown(
 
             let frame_to_encode = match capturer.capture_frame() {
                 Ok(Some(bgra)) => {
-                    cached_frame = Some(bgra);
+                    if let Some(old) = cached_frame.replace(bgra) {
+                        capturer.recycle_frame(old);
+                    }
                     cached_frame.as_ref()
                 }
                 Ok(None) => {
@@ -645,8 +657,14 @@ async fn run_host_session_with_shutdown(
                         ControlMsg::SelectDisplay { index } => {
                             pending_display.store(index as i32, Ordering::Release);
                         }
-                        ControlMsg::SetQuality { bitrate_bps, .. } => {
+                        ControlMsg::SetQuality {
+                            bitrate_bps,
+                            max_fps,
+                        } => {
                             target_bitrate.store(bitrate_bps.clamp(250_000, 20_000_000), Ordering::Relaxed);
+                            if max_fps > 0 {
+                                target_fps.store(max_fps.clamp(5, 120), Ordering::Relaxed);
+                            }
                         }
                         ControlMsg::ClipboardText { text } => {
                             clipboard.set_from_remote(&text);

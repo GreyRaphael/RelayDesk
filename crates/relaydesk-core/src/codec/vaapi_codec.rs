@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use crate::codec::{
-    BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoDecoder, VideoEncoder, bgra_to_nv12,
-    nv12_to_bgra, update_if_changed,
+    BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoDecoder, VideoEncoder,
+    bgra_to_nv12_packed, nv12_to_bgra, update_if_changed,
 };
 use bytes::Bytes;
 use kodecs_vaapi::{
@@ -42,8 +42,6 @@ pub struct VaapiH264Encoder {
     enc_height: u32,
     last_frame: Vec<u8>,
     tight_bgra: Vec<u8>,
-    y_plane: Vec<u8>,
-    uv_plane: Vec<u8>,
     nv12_buf: Vec<u8>,
 }
 
@@ -59,8 +57,6 @@ impl VaapiH264Encoder {
             enc_height: 0,
             last_frame: Vec::new(),
             tight_bgra: Vec::new(),
-            y_plane: Vec::new(),
-            uv_plane: Vec::new(),
             nv12_buf: Vec::new(),
         })
     }
@@ -139,23 +135,14 @@ impl VideoEncoder for VaapiH264Encoder {
                 &self.tight_bgra
             };
 
-        let changed = update_if_changed(&mut self.last_frame, bgra_slice);
-        if self.cfg.skip_identical_frames && !changed && !force_idr && !resolution_changed {
-            return Ok(None);
+        if self.cfg.skip_identical_frames {
+            let changed = update_if_changed(&mut self.last_frame, bgra_slice);
+            if !changed && !force_idr && !resolution_changed {
+                return Ok(None);
+            }
         }
 
-        bgra_to_nv12(
-            bgra_slice,
-            row_bytes,
-            w,
-            h,
-            &mut self.y_plane,
-            &mut self.uv_plane,
-        )?;
-        self.nv12_buf.clear();
-        self.nv12_buf.reserve(self.y_plane.len() + self.uv_plane.len());
-        self.nv12_buf.extend_from_slice(&self.y_plane);
-        self.nv12_buf.extend_from_slice(&self.uv_plane);
+        bgra_to_nv12_packed(bgra_slice, row_bytes, w, h, &mut self.nv12_buf)?;
 
         let encoder = self
             .encoder
