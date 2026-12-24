@@ -2,16 +2,19 @@ mod app_view;
 mod video_canvas;
 
 use anyhow::Result;
-use app_view::RelayDeskApp;
+use app_view::{AutoConnect, RelayDeskApp};
 use clap::Parser;
 use gpui_kit::*;
 use relaydesk_core::{
-    codec::EncoderConfig,
+    capture::ScreenCapturer,
+    codec::{BgraFrame, EncoderConfig},
     config::AppConfig,
-    host::{HostConfig, HostEngine},
+    host::{HostBackendFactory, HostConfig, HostEngine},
+    input::InputInjector,
     platform::PlatformHostBackendFactory,
     transport::ws_client::ServerEndpoint,
 };
+use relaydesk_proto::{MouseButton as ProtoMouseButton, UnifiedKeyCode};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::info;
@@ -22,6 +25,22 @@ struct Cli {
     /// Run headless host agent without GUI (also serves as the Phase-2 Windows Service worker entrypoint).
     #[arg(long)]
     host_only: bool,
+
+    /// Stream an animated synthetic 1280x720 test pattern instead of OS screen capture (for headless/WSL2 testing).
+    #[arg(long)]
+    test_pattern: bool,
+
+    /// Automatically open a direct LAN viewer session on startup (`IP:PORT`).
+    #[arg(long)]
+    connect_lan: Option<String>,
+
+    /// Automatically connect to a device via the configured relay server (`DEVICE_ID`).
+    #[arg(long)]
+    connect_relay: Option<String>,
+
+    /// PIN/token used with `--connect-lan`.
+    #[arg(long, default_value = "")]
+    pin: String,
 
     /// Optional custom config file path.
     #[arg(long)]
@@ -43,8 +62,23 @@ fn main() -> Result<()> {
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
 
     if cli.host_only {
-        return run_host_only(rt, config_path);
+        return run_host_only(rt, config_path, cli.test_pattern);
     }
+
+    let auto_connect = if let Some(raw) = cli.connect_lan {
+        let (ip, port) = match raw.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(21121)),
+            None => (raw, 21121),
+        };
+        Some(AutoConnect::Lan {
+            ip,
+            port,
+            pin: cli.pin.clone(),
+        })
+    } else {
+        cli.connect_relay
+            .map(|device_id| AutoConnect::Relay { device_id })
+    };
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -60,8 +94,9 @@ fn main() -> Result<()> {
             };
             let rt_clone = Arc::clone(&rt);
             let cfg_path = config_path.clone();
+            let auto_conn = auto_connect.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| RelayDeskApp::new(rt_clone, cfg_path, window, cx))
+                cx.new(|cx| RelayDeskApp::new(rt_clone, cfg_path, auto_conn, window, cx))
             })
             .detach_and_log_err(cx);
         });
@@ -69,18 +104,27 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_host_only(rt: Arc<tokio::runtime::Runtime>, config_path: PathBuf) -> Result<()> {
+fn run_host_only(
+    rt: Arc<tokio::runtime::Runtime>,
+    config_path: PathBuf,
+    test_pattern: bool,
+) -> Result<()> {
     let config = AppConfig::load_or_default(&config_path);
     let save_path = config_path.clone();
-    let backend = Arc::new(PlatformHostBackendFactory::new(
-        rt.handle().clone(),
-        config.wayland_restore_token.clone(),
-        Some(Arc::new(move |new_tok| {
-            let mut updated = AppConfig::load_or_default(&save_path);
-            updated.wayland_restore_token = Some(new_tok);
-            let _ = updated.save(&save_path);
-        })),
-    ));
+    let backend: Arc<dyn HostBackendFactory> = if test_pattern {
+        info!("starting host-only worker with synthetic 1280x720 test pattern");
+        Arc::new(TestPatternBackendFactory)
+    } else {
+        Arc::new(PlatformHostBackendFactory::new(
+            rt.handle().clone(),
+            config.wayland_restore_token.clone(),
+            Some(Arc::new(move |new_tok| {
+                let mut updated = AppConfig::load_or_default(&save_path);
+                updated.wayland_restore_token = Some(new_tok);
+                let _ = updated.save(&save_path);
+            })),
+        ))
+    };
 
     let server = (!config.server_host.is_empty()).then(|| ServerEndpoint {
         host: config.server_host.clone(),
@@ -114,4 +158,93 @@ fn run_host_only(rt: Arc<tokio::runtime::Runtime>, config_path: PathBuf) -> Resu
         engine.stop();
         Ok(())
     })
+}
+
+struct TestPatternBackendFactory;
+
+impl HostBackendFactory for TestPatternBackendFactory {
+    fn create_session_io(&self) -> Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>)> {
+        Ok((
+            Box::new(TestPatternCapturer {
+                w: 1280,
+                h: 720,
+                tick: 0,
+            }),
+            Box::new(LoggingInjector),
+        ))
+    }
+}
+
+struct TestPatternCapturer {
+    w: u32,
+    h: u32,
+    tick: u32,
+}
+
+impl ScreenCapturer for TestPatternCapturer {
+    fn dimensions(&self) -> (u32, u32) {
+        (self.w, self.h)
+    }
+
+    fn capture_frame(&mut self) -> Result<Option<BgraFrame>> {
+        self.tick = self.tick.wrapping_add(1);
+        let stride = (self.w as usize) * 4;
+        let mut data = vec![0u8; stride * (self.h as usize)];
+        let bar_x = (self.tick * 16) % self.w;
+        for y in 0..self.h {
+            let row_off = (y as usize) * stride;
+            let bg_b = ((y * 255) / self.h) as u8;
+            let bg_g = 48u8;
+            let bg_r = (255 - bg_b) / 2;
+            for x in 0..self.w {
+                let i = row_off + (x as usize) * 4;
+                if x >= bar_x && x < bar_x + 48 {
+                    data[i] = 240;
+                    data[i + 1] = 220;
+                    data[i + 2] = 60;
+                    data[i + 3] = 255;
+                } else {
+                    data[i] = bg_b;
+                    data[i + 1] = bg_g;
+                    data[i + 2] = bg_r;
+                    data[i + 3] = 255;
+                }
+            }
+        }
+        Ok(Some(BgraFrame {
+            width: self.w,
+            height: self.h,
+            stride,
+            data,
+        }))
+    }
+}
+
+struct LoggingInjector;
+
+impl InputInjector for LoggingInjector {
+    fn mouse_move(&mut self, x_norm: f32, y_norm: f32) -> Result<()> {
+        tracing::debug!(x_norm, y_norm, "test-pattern mouse_move");
+        Ok(())
+    }
+
+    fn mouse_button(&mut self, button: ProtoMouseButton, down: bool) -> Result<()> {
+        info!(?button, down, "test-pattern mouse_button");
+        Ok(())
+    }
+
+    fn mouse_wheel(&mut self, dx: f32, dy: f32) -> Result<()> {
+        info!(dx, dy, "test-pattern mouse_wheel");
+        Ok(())
+    }
+
+    fn key_event(&mut self, code: UnifiedKeyCode, down: bool) -> Result<()> {
+        info!(?code, down, "test-pattern key_event");
+        Ok(())
+    }
+
+    fn text_input(&mut self, text: &str) -> Result<()> {
+        info!(%text, "test-pattern text_input");
+        Ok(())
+    }
 }

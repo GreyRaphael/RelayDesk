@@ -27,6 +27,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[derive(Debug, Clone)]
+pub enum AutoConnect {
+    Lan { ip: String, port: u16, pin: String },
+    Relay { device_id: String },
+}
+
 pub struct RelayDeskApp {
     rt: Arc<tokio::runtime::Runtime>,
     config_path: PathBuf,
@@ -55,6 +61,7 @@ impl RelayDeskApp {
     pub fn new(
         rt: Arc<tokio::runtime::Runtime>,
         config_path: PathBuf,
+        auto_connect: Option<AutoConnect>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -75,10 +82,15 @@ impl RelayDeskApp {
         ));
         let host_runtime = InProcessHostRuntime::new(rt.handle().clone(), backend);
 
+        let server_display = if config.use_tls || config.server_host.is_empty() {
+            config.server_host.clone()
+        } else {
+            format!("http://{}", config.server_host)
+        };
         let server_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("remote.gewei.fun")
-                .default_value(config.server_host.clone())
+                .default_value(server_display)
         });
         let username_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -140,6 +152,15 @@ impl RelayDeskApp {
 
         if app.config.auth_token.is_some() {
             app.refresh_relay_devices(cx);
+        }
+        match auto_connect {
+            Some(AutoConnect::Lan { ip, port, pin }) => {
+                app.connect_direct(ip, port, pin, window, cx);
+            }
+            Some(AutoConnect::Relay { device_id }) => {
+                app.connect_relay_device(device_id, window, cx);
+            }
+            None => {}
         }
         app
     }

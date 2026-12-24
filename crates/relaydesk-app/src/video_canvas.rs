@@ -212,6 +212,14 @@ impl RemoteViewerView {
                                 view.os = os;
                                 view.frame_dims = (width, height);
                                 view.status_text = format!("Connected ({})", transport.label());
+                                tracing::info!(
+                                    transport = transport.label(),
+                                    hostname = %view.hostname,
+                                    os = %view.os,
+                                    width,
+                                    height,
+                                    "RemoteViewerView connected"
+                                );
                             }
                             ViewerEvent::Frame(bgra) => {
                                 latest_bgra = Some(bgra);
@@ -220,6 +228,7 @@ impl RemoteViewerView {
                                 view.fps = fps;
                                 view.rtt_ms = rtt_ms;
                                 view.kbps = kbps;
+                                tracing::debug!(fps, rtt_ms, kbps, "RemoteViewerView stats");
                             }
                             ViewerEvent::Clipboard(_) => {}
                             ViewerEvent::Disconnected(reason) => {

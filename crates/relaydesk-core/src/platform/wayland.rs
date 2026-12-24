@@ -306,9 +306,9 @@ mod pw_capture {
         quit_rx: pw::channel::Receiver<()>,
     ) -> Result<()> {
         pw::init();
-        let mainloop = pw::main_loop::MainLoop::new(None)?;
-        let context = pw::context::Context::new(&mainloop)?;
-        let core = context.connect_fd(pw_fd, None)?;
+        let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+        let context = pw::context::ContextRc::new(&mainloop, None)?;
+        let core = context.connect_fd_rc(pw_fd, None)?;
 
         let loop_weak = mainloop.downgrade();
         let _quit_attach = quit_rx.attach(mainloop.loop_(), move |_| {
@@ -317,7 +317,7 @@ mod pw_capture {
             }
         });
 
-        let stream = pw::stream::Stream::new(
+        let stream = pw::stream::StreamBox::new(
             &core,
             "relaydesk-capture",
             pw::properties::properties! {
