@@ -14,7 +14,7 @@ use relaydesk_core::{
     codec::BgraFrame,
     file_transfer::default_downloads_dir,
     transport::TransportKind,
-    viewer::{ViewerEvent, ViewerHandle},
+    viewer::{QualityPreset, ViewerEvent, ViewerHandle},
 };
 use relaydesk_proto::{
     ControlMsg, DisplayInfo, FileEntry, MouseButton as ProtoMouseButton, UnifiedKeyCode,
@@ -24,6 +24,47 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleMode {
+    Fit,
+    Original,
+}
+
+impl ScaleMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit",
+            Self::Original => "1:1",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Fit => Self::Original,
+            Self::Original => Self::Fit,
+        }
+    }
+}
+
+/// Computes 1:1 native-pixel rectangle centered inside `container` (or pinned at origin when larger).
+pub fn original_scale_bounds(container: Bounds<Pixels>, src_w: u32, src_h: u32) -> Bounds<Pixels> {
+    if src_w == 0 || src_h == 0 {
+        return container;
+    }
+    let cw: f32 = container.size.width.into();
+    let ch: f32 = container.size.height.into();
+    let w = src_w as f32;
+    let h = src_h as f32;
+    let ox: f32 = container.origin.x.into();
+    let oy: f32 = container.origin.y.into();
+    let x = if cw > w { ox + (cw - w) * 0.5 } else { ox };
+    let y = if ch > h { oy + (ch - h) * 0.5 } else { oy };
+    Bounds {
+        origin: point(px(x), px(y)),
+        size: size(px(w), px(h)),
+    }
+}
 
 /// Computes aspect-ratio-preserving destination rectangle inside `container`.
 pub fn fit_aspect_bounds(container: Bounds<Pixels>, src_w: u32, src_h: u32) -> Bounds<Pixels> {
@@ -84,6 +125,7 @@ struct VideoSurfaceElement {
     image: Option<Arc<RenderImage>>,
     cursor: Option<CursorOverlay>,
     frame_dims: (u32, u32),
+    scale_mode: ScaleMode,
     fitted_bounds_out: Rc<Cell<Bounds<Pixels>>>,
     ime_handler: Option<(FocusHandle, Entity<RemoteViewerView>)>,
 }
@@ -108,8 +150,18 @@ impl Element for VideoSurfaceElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
-        style.size.width = relative(1.0).into();
-        style.size.height = relative(1.0).into();
+        match self.scale_mode {
+            ScaleMode::Fit => {
+                style.size.width = relative(1.0).into();
+                style.size.height = relative(1.0).into();
+            }
+            ScaleMode::Original => {
+                style.size.width = px(self.frame_dims.0.max(1) as f32).into();
+                style.size.height = px(self.frame_dims.1.max(1) as f32).into();
+                style.min_size.width = relative(1.0).into();
+                style.min_size.height = relative(1.0).into();
+            }
+        }
         (window.request_layout(style, [], cx), ())
     }
 
@@ -122,7 +174,12 @@ impl Element for VideoSurfaceElement {
         _window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let fitted = fit_aspect_bounds(bounds, self.frame_dims.0, self.frame_dims.1);
+        let fitted = match self.scale_mode {
+            ScaleMode::Fit => fit_aspect_bounds(bounds, self.frame_dims.0, self.frame_dims.1),
+            ScaleMode::Original => {
+                original_scale_bounds(bounds, self.frame_dims.0, self.frame_dims.1)
+            }
+        };
         self.fitted_bounds_out.set(fitted);
         fitted
     }
@@ -291,6 +348,11 @@ pub struct RemoteViewerView {
     new_folder_input: Entity<InputState>,
     transfers: Vec<TransferRow>,
 
+    // View & quality state
+    scale_mode: ScaleMode,
+    quality_preset: QualityPreset,
+    reconnecting: Option<(u32, u64, String)>,
+
     // Session info
     hostname: String,
     os: String,
@@ -360,6 +422,7 @@ impl RemoteViewerView {
                                 view.os = os;
                                 view.decoder_backend = decoder_backend;
                                 view.frame_dims = (width, height);
+                                view.reconnecting = None;
                                 view.status_text = format!("Connected ({})", transport.label());
                                 let title = format!("{} ({})", view.hostname, transport.label());
                                 let cb = Rc::clone(&view.on_title_changed);
@@ -500,11 +563,16 @@ impl RemoteViewerView {
                                 delay_secs,
                                 reason,
                             } => {
+                                view.reconnecting = Some((attempt, delay_secs, reason.clone()));
                                 view.status_text = format!(
                                     "Reconnecting (#{attempt} in {delay_secs}s): {reason}"
                                 );
+                                let title = format!("{} (Reconnecting...)", view.hostname);
+                                let cb = Rc::clone(&view.on_title_changed);
+                                cb(title, cx);
                             }
                             ViewerEvent::Disconnected(reason) => {
+                                view.reconnecting = None;
                                 view.status_text = format!("Disconnected: {reason}");
                                 let title = format!("{} (Offline)", view.hostname);
                                 let cb = Rc::clone(&view.on_title_changed);
@@ -563,6 +631,9 @@ impl RemoteViewerView {
             files_error: None,
             new_folder_input,
             transfers: Vec::new(),
+            scale_mode: ScaleMode::Fit,
+            quality_preset: QualityPreset::AutoAbr,
+            reconnecting: None,
             hostname: "Connecting...".to_string(),
             os: String::new(),
             decoder_backend: "H.264",
@@ -598,6 +669,19 @@ impl RemoteViewerView {
     fn sync_key_grab(&mut self) {
         self.key_grabber
             .set_active(self.grab_system_keys && self.canvas_focused);
+    }
+
+    fn cycle_quality(&mut self, cx: &mut Context<Self>) {
+        self.quality_preset = self.quality_preset.next();
+        self.handle.set_quality_preset(self.quality_preset);
+        self.status_text = self.quality_preset.label().to_string();
+        cx.notify();
+    }
+
+    fn toggle_scale_mode(&mut self, cx: &mut Context<Self>) {
+        self.scale_mode = self.scale_mode.toggle();
+        self.status_text = format!("View scale: {}", self.scale_mode.label());
+        cx.notify();
     }
 
     fn toggle_key_grab(&mut self, cx: &mut Context<Self>) {
@@ -1085,7 +1169,8 @@ impl EntityInputHandler for RemoteViewerView {
 }
 
 impl Render for RemoteViewerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_fullscreen = window.is_fullscreen();
         let bg_color = cx.theme().background;
         let secondary_color = cx.theme().secondary;
         let border_color = cx.theme().border;
@@ -1095,6 +1180,8 @@ impl Render for RemoteViewerView {
         let handle_wheel = self.handle.clone();
         let handle_idr = self.handle.clone();
         let handle_cad = self.handle.clone();
+        let handle_reconn = self.handle.clone();
+        let on_close_banner = Rc::clone(&self.on_close);
         let fitted_move = Rc::clone(&self.fitted_bounds);
         let fitted_down = Rc::clone(&self.fitted_bounds);
         let mouse_pos_move = Rc::clone(&self.last_mouse_window_pos);
@@ -1187,6 +1274,27 @@ impl Render for RemoteViewerView {
                             .gap_2()
                             .child(Label::new(self.status_text.clone()).text_xs())
                             .child(
+                                Button::new("btn-quality")
+                                    .label(self.quality_preset.label())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_quality(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-scale")
+                                    .label(self.scale_mode.label())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_scale_mode(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-fullscreen")
+                                    .label(if is_fullscreen { "Exit Full" } else { "Full" })
+                                    .on_click(|_, window, _| {
+                                        window.toggle_fullscreen();
+                                    }),
+                            )
+                            .child(
                                 {
                                     let btn = Button::new("btn-keys").label("Keys");
                                     if self.show_shortcuts_bar || self.grab_system_keys {
@@ -1248,12 +1356,19 @@ impl Render for RemoteViewerView {
                     .size_full()
                     .overflow_hidden()
                     .child(
-                        div()
-                            .id("remote-video-canvas")
-                            .relative()
-                            .flex_1()
-                            .size_full()
-                            .track_focus(&self.focus_handle)
+                        {
+                            let canvas = div()
+                                .id("remote-video-canvas")
+                                .relative()
+                                .flex_1()
+                                .size_full()
+                                .track_focus(&self.focus_handle);
+                            if self.scale_mode == ScaleMode::Original {
+                                canvas.overflow_scroll()
+                            } else {
+                                canvas
+                            }
+                        }
                             .on_mouse_move(move |ev: &MouseMoveEvent, _, _| {
                                 mouse_pos_move.set(ev.position);
                                 if let Some((x_norm, y_norm)) =
@@ -1384,9 +1499,51 @@ impl Render for RemoteViewerView {
                                 image: self.current_frame.clone(),
                                 cursor: cursor_overlay,
                                 frame_dims: self.frame_dims,
+                                scale_mode: self.scale_mode,
                                 fitted_bounds_out: Rc::clone(&self.fitted_bounds),
                                 ime_handler: Some((self.focus_handle.clone(), self_entity)),
                             })
+                            .children(self.reconnecting.as_ref().map(|(attempt, delay_secs, reason)| {
+                                let h_now = handle_reconn.clone();
+                                let on_cancel = Rc::clone(&on_close_banner);
+                                div()
+                                    .absolute()
+                                    .top_4()
+                                    .left_4()
+                                    .px_4()
+                                    .py_3()
+                                    .rounded_md()
+                                    .bg(secondary_color)
+                                    .border_1()
+                                    .border_color(border_color)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        Label::new(format!(
+                                            "Connection lost ({reason}) — reconnecting #{attempt} in {delay_secs}s..."
+                                        ))
+                                        .text_sm(),
+                                    )
+                                    .child(
+                                        Button::new("btn-reconn-now")
+                                            .primary()
+                                            .label("Reconnect Now")
+                                            .on_click(move |_, _, _| {
+                                                h_now.reconnect_now();
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("btn-reconn-cancel")
+                                            .danger()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.cleanup(window, cx);
+                                                (on_cancel)(window, cx);
+                                            })),
+                                    )
+                            }))
                             .children((!self.ime_preedit.is_empty()).then(|| {
                                 div()
                                     .absolute()
@@ -1408,7 +1565,9 @@ impl Render for RemoteViewerView {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_aspect_bounds, format_bytes, join_remote_path, point_to_norm};
+    use super::{
+        fit_aspect_bounds, format_bytes, join_remote_path, original_scale_bounds, point_to_norm,
+    };
     use gpui_kit::{Bounds, point, px, size};
 
     #[test]
@@ -1437,5 +1596,12 @@ mod tests {
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(join_remote_path(r"C:\Users\gewei", "docs"), r"C:\Users\gewei\docs");
         assert_eq!(join_remote_path("/home/gewei/", "docs"), "/home/gewei/docs");
+
+        // 1:1 original scale pins to origin when frame exceeds container, centers when smaller.
+        let orig_big = original_scale_bounds(container, 3840, 2160);
+        assert_eq!(f32::from(orig_big.size.width), 3840.0);
+        assert_eq!(f32::from(orig_big.origin.x), 0.0);
+        let orig_small = original_scale_bounds(container, 800, 600);
+        assert!((f32::from(orig_small.origin.x) - 600.0).abs() < 0.1);
     }
 }
