@@ -410,3 +410,128 @@ async fn e2e_file_browse_upload_download_and_displays() {
     host.stop();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_managed_viewer_auto_reconnects_after_host_restart() {
+    use relaydesk_core::codec::CodecPreference;
+    use relaydesk_core::viewer::ConnectTarget;
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(MockFactory {
+        recorded: Arc::clone(&recorded),
+    });
+
+    let host1 = HostEngine::start(
+        HostConfig {
+            device_id: "rc-host".into(),
+            device_name: "Reboot Box".into(),
+            server: None,
+            auth_token: None,
+            direct_port: 0,
+            direct_token: Some("rc-pin".into()),
+            encoder_cfg: EncoderConfig {
+                bitrate_bps: 1_500_000,
+                max_fps: 20.0,
+                skip_identical_frames: false,
+                preference: Default::default(),
+            },
+            enable_lan_discovery: false,
+            advertise_lan: false,
+        },
+        Arc::clone(&factory) as Arc<dyn HostBackendFactory>,
+    )
+    .await
+    .unwrap();
+    let port = host1.direct_port();
+
+    let (handle, mut events) = ViewerSession::connect_managed(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port,
+            direct_token: "rc-pin".into(),
+        },
+        CodecPreference::SoftwareOnly,
+    );
+
+    // 1. Confirm first connection succeeds.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for initial connect")
+            .unwrap();
+        if matches!(ev, ViewerEvent::Connected { .. }) {
+            break;
+        }
+    }
+
+    // 2. Stop host1 (simulating remote reboot) and wait for `Reconnecting`.
+    host1.stop();
+    drop(host1);
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ev = tokio::time::timeout_at(deadline2, events.recv())
+            .await
+            .expect("timed out waiting for Reconnecting event")
+            .unwrap();
+        if matches!(ev, ViewerEvent::Reconnecting { .. }) {
+            break;
+        }
+    }
+
+    // 3. Start host2 on the same port and trigger `reconnect_now()` to verify instant recovery.
+    let mut host2 = None;
+    for _ in 0..20 {
+        match HostEngine::start(
+            HostConfig {
+                device_id: "rc-host".into(),
+                device_name: "Reboot Box 2".into(),
+                server: None,
+                auth_token: None,
+                direct_port: port,
+                direct_token: Some("rc-pin".into()),
+                encoder_cfg: EncoderConfig {
+                    bitrate_bps: 1_500_000,
+                    max_fps: 20.0,
+                    skip_identical_frames: false,
+                    preference: Default::default(),
+                },
+                enable_lan_discovery: false,
+                advertise_lan: false,
+            },
+            Arc::clone(&factory) as Arc<dyn HostBackendFactory>,
+        )
+        .await
+        {
+            Ok(h) => {
+                host2 = Some(h);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    let host2 = host2.expect("host2 should rebind port after host1 stop");
+    handle.reconnect_now();
+
+    let mut reconnected = false;
+    let mut got_new_frame = false;
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(6);
+    while !(reconnected && got_new_frame) {
+        let ev = tokio::time::timeout_at(deadline3, events.recv())
+            .await
+            .expect("timed out waiting for auto-reconnect recovery")
+            .unwrap();
+        match ev {
+            ViewerEvent::Connected { hostname, .. } if hostname == "Reboot Box 2" => {
+                reconnected = true;
+            }
+            ViewerEvent::Frame(_) if reconnected => {
+                got_new_frame = true;
+            }
+            _ => {}
+        }
+    }
+
+    handle.disconnect();
+    host2.stop();
+}

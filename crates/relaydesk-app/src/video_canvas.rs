@@ -495,6 +495,15 @@ impl RemoteViewerView {
                                 tracing::debug!(fps, rtt_ms, kbps, "RemoteViewerView stats");
                             }
                             ViewerEvent::Clipboard(_) => {}
+                            ViewerEvent::Reconnecting {
+                                attempt,
+                                delay_secs,
+                                reason,
+                            } => {
+                                view.status_text = format!(
+                                    "Reconnecting (#{attempt} in {delay_secs}s): {reason}"
+                                );
+                            }
                             ViewerEvent::Disconnected(reason) => {
                                 view.status_text = format!("Disconnected: {reason}");
                                 let title = format!("{} (Offline)", view.hostname);

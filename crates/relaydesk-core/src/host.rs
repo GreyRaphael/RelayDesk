@@ -66,6 +66,7 @@ pub trait HostRuntime: Send {
 /// Running host engine handle; dropping or calling `stop()` cleanly shuts down background tasks.
 pub struct HostEngine {
     direct_port: u16,
+    direct_listener: DirectTcpListener,
     shutdown_tx: watch::Sender<bool>,
     relay_connected: Arc<AtomicBool>,
     active_sessions: Arc<AtomicUsize>,
@@ -116,9 +117,10 @@ impl HostEngine {
                             let b = Arc::clone(&backend_lan);
                             let sc = Arc::clone(&sessions_cnt);
                             let hn = host_name.clone();
+                            let sess_sd = sd.clone();
                             tokio::spawn(async move {
                                 sc.fetch_add(1, Ordering::Relaxed);
-                                if let Err(e) = run_host_session(transport, b, cfg_enc, &hn).await {
+                                if let Err(e) = run_host_session_with_shutdown(transport, b, cfg_enc, &hn, sess_sd).await {
                                     warn!(error = %e, "LAN direct host session ended with error");
                                 }
                                 sc.fetch_sub(1, Ordering::Relaxed);
@@ -144,6 +146,7 @@ impl HostEngine {
 
         Ok(Self {
             direct_port: actual_port,
+            direct_listener,
             shutdown_tx,
             relay_connected,
             active_sessions,
@@ -168,6 +171,7 @@ impl HostEngine {
 
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.direct_listener.shutdown();
     }
 }
 
@@ -305,10 +309,11 @@ async fn run_agent_loop(
                                             let sc = Arc::clone(&active_sessions);
                                             let enc_cfg = cfg.encoder_cfg;
                                             let hn = cfg.device_name.clone();
+                                            let sess_sd = shutdown.clone();
                                             tokio::spawn(async move {
                                                 sc.fetch_add(1, Ordering::Relaxed);
                                                 if let Err(e) = accept_invited_session(
-                                                    ep, dl, session_id, session_token, b, enc_cfg, &hn
+                                                    ep, dl, session_id, session_token, b, enc_cfg, &hn, sess_sd
                                                 ).await {
                                                     warn!(error = %e, "invited session ended");
                                                 }
@@ -350,6 +355,7 @@ async fn run_agent_loop(
 
 /// Race LAN direct upgrade vs WSS relay so LAN traffic stays off the VPS while
 /// off-LAN viewers connect over WSS without any extra round-trip.
+#[allow(clippy::too_many_arguments)]
 async fn accept_invited_session(
     endpoint: ServerEndpoint,
     direct_listener: DirectTcpListener,
@@ -358,6 +364,7 @@ async fn accept_invited_session(
     backend: Arc<dyn HostBackendFactory>,
     enc_cfg: EncoderConfig,
     hostname: &str,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let lan_rx = direct_listener
         .register_invite_token(session_token.clone())
@@ -390,14 +397,25 @@ async fn accept_invited_session(
         }
     };
 
-    run_host_session(chosen, backend, enc_cfg, hostname).await
+    run_host_session_with_shutdown(chosen, backend, enc_cfg, hostname, shutdown).await
 }
 
 pub async fn run_host_session(
+    transport: DualSessionTransport,
+    backend: Arc<dyn HostBackendFactory>,
+    enc_cfg: EncoderConfig,
+    hostname: &str,
+) -> Result<()> {
+    let (_tx, rx) = watch::channel(false);
+    run_host_session_with_shutdown(transport, backend, enc_cfg, hostname, rx).await
+}
+
+async fn run_host_session_with_shutdown(
     mut transport: DualSessionTransport,
     backend: Arc<dyn HostBackendFactory>,
     enc_cfg: EncoderConfig,
     hostname: &str,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let (mut capturer, mut injector) = backend.create_session_io()?;
     let (init_w, init_h) = capturer.dimensions();
@@ -563,7 +581,11 @@ pub async fn run_host_session(
     let mut clip_tick = tokio::time::interval(Duration::from_millis(750));
 
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         tokio::select! {
+            _ = shutdown.changed() => break,
             Some(cap_msg) = cap_ctrl_rx.recv() => {
                 if ctrl_tx.send(&WireFrame::Control(cap_msg)).await.is_err() {
                     break;
@@ -677,6 +699,7 @@ pub async fn run_host_session(
     }
 
     stop_flag.store(true, Ordering::Release);
+    ctrl_tx.close().await;
     video_send_task.abort();
     let _ = tokio::task::spawn_blocking(move || {
         let _ = capture_thread.join();

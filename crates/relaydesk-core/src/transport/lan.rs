@@ -56,6 +56,7 @@ struct DirectRegistry {
 pub struct DirectTcpListener {
     local_addr: SocketAddr,
     registry: Arc<Mutex<DirectRegistry>>,
+    accept_abort: tokio::task::AbortHandle,
 }
 
 impl DirectTcpListener {
@@ -77,7 +78,7 @@ impl DirectTcpListener {
         let (standalone_tx, standalone_rx) = mpsc::channel(8);
 
         let reg_clone = Arc::clone(&registry);
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             loop {
                 let Ok((stream, peer)) = listener.accept().await else {
                     break;
@@ -96,9 +97,15 @@ impl DirectTcpListener {
             Self {
                 local_addr,
                 registry,
+                accept_abort: handle.abort_handle(),
             },
             standalone_rx,
         ))
+    }
+
+    /// Stop accepting new LAN connections and release the bound TCP port immediately.
+    pub fn shutdown(&self) {
+        self.accept_abort.abort();
     }
 
     pub fn port(&self) -> u16 {

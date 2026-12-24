@@ -2,12 +2,79 @@ use crate::codec::CodecPreference;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_SAVED_DEVICES: usize = 50;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SavedDeviceKind {
+    Relay {
+        device_id: String,
+    },
+    DirectLan {
+        ip: String,
+        port: u16,
+        pin: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDevice {
+    /// Stable deduplication key (`relay:<device_id>` or `lan:<ip>:<port>`).
+    pub key: String,
+    pub name: String,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub os: String,
+    pub kind: SavedDeviceKind,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub last_connected_unix: u64,
+}
+
+impl SavedDevice {
+    pub fn display_name(&self) -> &str {
+        self.alias
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.name)
+    }
+
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if self.name.to_ascii_lowercase().contains(&q)
+            || self.os.to_ascii_lowercase().contains(&q)
+            || self
+                .alias
+                .as_deref()
+                .is_some_and(|a| a.to_ascii_lowercase().contains(&q))
+        {
+            return true;
+        }
+        match &self.kind {
+            SavedDeviceKind::Relay { device_id } => device_id.to_ascii_lowercase().contains(&q),
+            SavedDeviceKind::DirectLan { ip, port, .. } => {
+                format!("{ip}:{port}").to_ascii_lowercase().contains(&q)
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// Relay server domain or host:port, e.g. `remote.gewei.fun`.
+    /// Relay server domain or host:port, e.g. `remote.gewei.fun` or `remote.gewei.fun:8443`.
     pub server_host: String,
-    /// Use HTTPS/WSS (true in production behind Caddy 443; false for local plain HTTP testing).
+    /// Use HTTPS/WSS (true in production behind Caddy; false for local plain HTTP testing).
     pub use_tls: bool,
     pub username: String,
     /// Saved JWT token after login.
@@ -29,6 +96,12 @@ pub struct AppConfig {
     /// Hardware/software H.264 codec preference (defaults to `Auto`).
     #[serde(default)]
     pub codec_preference: CodecPreference,
+    /// Keep RelayDesk running in the system tray when closing the main window.
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    /// Recent and favorite remote connections persisted locally.
+    #[serde(default)]
+    pub saved_devices: Vec<SavedDevice>,
 }
 
 impl Default for AppConfig {
@@ -50,6 +123,8 @@ impl Default for AppConfig {
             bitrate_bps: 3_000_000,
             max_fps: 30,
             codec_preference: CodecPreference::Auto,
+            minimize_to_tray: true,
+            saved_devices: Vec::new(),
         }
     }
 }
@@ -75,9 +150,7 @@ impl AppConfig {
         let base = std::env::var_os("APPDATA")
             .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
-            })
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("relaydesk").join("config.json")
     }
@@ -98,5 +171,115 @@ impl AppConfig {
         std::fs::write(path, json)
             .with_context(|| format!("failed to write config to {}", path.display()))?;
         Ok(())
+    }
+
+    /// Upsert a recent connection record (preserving existing favorite status and alias).
+    pub fn record_connection(&mut self, key: String, name: String, os: String, kind: SavedDeviceKind) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(existing) = self.saved_devices.iter_mut().find(|d| d.key == key) {
+            if !name.is_empty() {
+                existing.name = name;
+            }
+            if !os.is_empty() {
+                existing.os = os;
+            }
+            existing.kind = kind;
+            existing.last_connected_unix = now;
+        } else {
+            self.saved_devices.push(SavedDevice {
+                key,
+                name,
+                alias: None,
+                os,
+                kind,
+                favorite: false,
+                last_connected_unix: now,
+            });
+        }
+        self.sort_and_trim_saved_devices();
+    }
+
+    pub fn toggle_favorite(&mut self, key: &str) -> bool {
+        let mut new_state = false;
+        if let Some(dev) = self.saved_devices.iter_mut().find(|d| d.key == key) {
+            dev.favorite = !dev.favorite;
+            new_state = dev.favorite;
+        }
+        self.sort_and_trim_saved_devices();
+        new_state
+    }
+
+    pub fn remove_saved_device(&mut self, key: &str) {
+        self.saved_devices.retain(|d| d.key != key);
+    }
+
+    fn sort_and_trim_saved_devices(&mut self) {
+        self.saved_devices.sort_by(|a, b| {
+            b.favorite
+                .cmp(&a.favorite)
+                .then_with(|| b.last_connected_unix.cmp(&a.last_connected_unix))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        if self.saved_devices.len() > MAX_SAVED_DEVICES {
+            self.saved_devices.truncate(MAX_SAVED_DEVICES);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_devices_upsert_favorite_sort_and_filter() {
+        let mut cfg = AppConfig::default();
+        cfg.record_connection(
+            "relay:dev-1".into(),
+            "Office Win10".into(),
+            "windows".into(),
+            SavedDeviceKind::Relay {
+                device_id: "dev-1".into(),
+            },
+        );
+        cfg.record_connection(
+            "lan:192.168.1.50:21121".into(),
+            "Lab Linux".into(),
+            "linux".into(),
+            SavedDeviceKind::DirectLan {
+                ip: "192.168.1.50".into(),
+                port: 21121,
+                pin: "1234".into(),
+            },
+        );
+        assert_eq!(cfg.saved_devices.len(), 2);
+
+        // Favoriting Office Win10 pins it to the top and survives subsequent reconnect upserts.
+        assert!(cfg.toggle_favorite("relay:dev-1"));
+        assert_eq!(cfg.saved_devices[0].key, "relay:dev-1");
+        cfg.record_connection(
+            "relay:dev-1".into(),
+            "Office Win10 Pro".into(),
+            "windows".into(),
+            SavedDeviceKind::Relay {
+                device_id: "dev-1".into(),
+            },
+        );
+        assert!(cfg.saved_devices[0].favorite);
+        assert_eq!(cfg.saved_devices[0].name, "Office Win10 Pro");
+
+        assert!(cfg.saved_devices[1].matches_query("192.168.1.50"));
+        assert!(!cfg.saved_devices[1].matches_query("nonexistent"));
+
+        // JSON roundtrip preserves defaults and saved devices.
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.saved_devices, cfg.saved_devices);
+        assert!(parsed.minimize_to_tray);
+
+        cfg.remove_saved_device("lan:192.168.1.50:21121");
+        assert_eq!(cfg.saved_devices.len(), 1);
     }
 }
