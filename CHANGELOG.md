@@ -1,5 +1,19 @@
 # 更新日志 (Changelog)
 
+## Unreleased (Phase 2)
+
+### 新增特性
+
+- **Windows 远程锁屏解锁与 UAC 穿透**：
+  - 新增 Session 0 Windows Service（`RelayDeskService`，支持 `--install-service` / `--uninstall-service` / `--service`），自动跟随活跃控制台会话拉起 `LocalSystem` 权限被控进程。
+  - DXGI 抓屏与 `SendInput` 注入自动检测并切换至当前活动输入桌面（`Default` / `Winlogon`），完整支持锁屏界面与 UAC 提权弹窗。
+  - 协议新增 `ControlMsg::SendCtrlAltDel`，控制端工具栏新增 **`Ctrl+Alt+Del`** 按钮，通过 Named Pipe IPC 调用服务侧 `sas.dll` 的 `SendSAS(FALSE)` 唤醒登录框。
+  - 客户端 GUI 自动检测运行中的 Windows Service，共享 `C:\ProgramData\relaydesk\config.json` 配置并支持热重载，避免与系统服务发生端口冲突。
+- **跨平台 H.264 硬编硬解与自动回落**：
+  - **Windows**：基于 Media Foundation（`MFTEnumEx` 硬件编码器 + `CMSH264DecoderMFT` DXVA 硬件解码器 + `IMFDXGIDeviceManager` + `CODECAPI_AVLowLatencyMode`）实现硬件 H.264 编解码，支持 NVENC / Intel QSV / AMD AMF。
+  - **Linux**：基于 `kodecs-vaapi` 运行时动态加载 `libva.so.2` 实现 VA-API 硬件 H.264 编解码，零编译期 C 头文件依赖。
+  - 新增 `CodecPreference`（`Auto (HW -> SW)` / `Software (OpenH264)` / `Hardware Only`）与 SIMD `BGRA <-> NV12` 转换；硬编硬解不可用时自动无缝回落至 `OpenH264`，并在远程查看器状态栏实时显示当前解码后端。
+
 ## v0.1.0
 
 首次发布 **RelayDesk v0.1.0** —— 面向仅开放 443 端口内网环境的轻量级 Rust 远程桌面工具。

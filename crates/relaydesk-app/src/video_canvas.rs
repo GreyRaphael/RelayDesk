@@ -321,6 +321,7 @@ impl Render for RemoteViewerView {
         let handle_kdown = self.handle.clone();
         let handle_kup = self.handle.clone();
         let handle_idr = self.handle.clone();
+        let handle_cad = self.handle.clone();
         let fitted_move = Rc::clone(&self.fitted_bounds);
         let fitted_down = Rc::clone(&self.fitted_bounds);
         let focus_click = self.focus_handle.clone();
@@ -368,6 +369,13 @@ impl Render for RemoteViewerView {
                             .items_center()
                             .gap_2()
                             .child(Label::new(self.status_text.clone()).text_xs())
+                            .child(
+                                Button::new("btn-cad")
+                                    .label("Ctrl+Alt+Del")
+                                    .on_click(move |_, _, _| {
+                                        handle_cad.send_control(ControlMsg::SendCtrlAltDel);
+                                    }),
+                            )
                             .child(
                                 Button::new("btn-idr")
                                     .label("Refresh Keyframe")

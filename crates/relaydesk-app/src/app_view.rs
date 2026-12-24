@@ -33,12 +33,35 @@ pub enum AutoConnect {
     Relay { device_id: String },
 }
 
+fn is_windows_service_running() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        relaydesk_core::platform::windows_service::IpcHostRuntime::is_service_running()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn reload_windows_service() -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        relaydesk_core::platform::windows_service::request_service_reload()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(())
+    }
+}
+
 pub struct RelayDeskApp {
     rt: Arc<tokio::runtime::Runtime>,
     config_path: PathBuf,
     config: AppConfig,
     host_runtime: InProcessHostRuntime,
     host_enabled: bool,
+    service_managed: bool,
 
     // Form inputs
     server_input: Entity<InputState>,
@@ -124,7 +147,13 @@ impl RelayDeskApp {
             InputState::new(window, cx).placeholder("Target LAN PIN")
         });
 
-        let status_message = if config.auth_token.is_some() {
+        let service_managed = is_windows_service_running();
+        let status_message = if service_managed {
+            format!(
+                "Windows Service active (Lock/UAC ready). Config: {}",
+                config_path.display()
+            )
+        } else if config.auth_token.is_some() {
             format!("Loaded saved session for {}", config.server_host)
         } else {
             "Configure your relay domain and sign in, or scan LAN devices.".to_string()
@@ -136,6 +165,7 @@ impl RelayDeskApp {
             config,
             host_runtime,
             host_enabled: false,
+            service_managed,
             server_input,
             username_input,
             password_input,
@@ -190,7 +220,40 @@ impl RelayDeskApp {
         }
         let pin = self.direct_pin_input.read(cx).value().trim().to_string();
         self.config.direct_token = (!pin.is_empty()).then_some(pin);
-        let _ = self.config.save(&self.config_path);
+        if let Err(e) = self.config.save(&self.config_path) {
+            self.status_message = format!(
+                "Failed to save config ({}): {e}",
+                self.config_path.display()
+            );
+        }
+    }
+
+    fn cycle_codec_preference(&mut self, cx: &mut Context<Self>) {
+        self.config.codec_preference = self.config.codec_preference.next();
+        if let Err(e) = self.config.save(&self.config_path) {
+            self.status_message = format!("Failed to save codec preference: {e}");
+        } else if self.service_managed {
+            match reload_windows_service() {
+                Ok(()) => {
+                    self.status_message = format!(
+                        "Codec set to {} (service reloaded)",
+                        self.config.codec_preference.label()
+                    );
+                }
+                Err(e) => {
+                    self.status_message = format!(
+                        "Codec set to {} (service reload failed: {e})",
+                        self.config.codec_preference.label()
+                    );
+                }
+            }
+        } else {
+            self.status_message = format!("Video codec: {}", self.config.codec_preference.label());
+            if self.host_enabled {
+                self.restart_host();
+            }
+        }
+        cx.notify();
     }
 
     fn current_endpoint(&self) -> ServerEndpoint {
@@ -223,12 +286,32 @@ impl RelayDeskApp {
                     Ok(Ok(resp)) => {
                         this.config.auth_token = Some(resp.token);
                         this.config.username = resp.username;
-                        let _ = this.config.save(&this.config_path);
-                        this.status_message = format!("Signed in as {}", this.config.username);
-                        this.refresh_relay_devices(cx);
-                        if this.host_enabled {
-                            this.restart_host();
+                        if let Err(e) = this.config.save(&this.config_path) {
+                            this.status_message = format!(
+                                "Signed in, but failed to save config (run as Admin if service is active): {e}"
+                            );
+                        } else if this.service_managed {
+                            match reload_windows_service() {
+                                Ok(()) => {
+                                    this.status_message = format!(
+                                        "Signed in as {} (Windows Service reloaded)",
+                                        this.config.username
+                                    );
+                                }
+                                Err(e) => {
+                                    this.status_message = format!(
+                                        "Signed in as {} (service reload warning: {e})",
+                                        this.config.username
+                                    );
+                                }
+                            }
+                        } else {
+                            this.status_message = format!("Signed in as {}", this.config.username);
+                            if this.host_enabled {
+                                this.restart_host();
+                            }
                         }
+                        this.refresh_relay_devices(cx);
                     }
                     Ok(Err(e)) => {
                         this.status_message = format!("Login failed: {e}");
@@ -310,6 +393,13 @@ impl RelayDeskApp {
     }
 
     fn toggle_host(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if self.service_managed {
+            self.status_message =
+                "Host is managed by RelayDeskService (use --uninstall-service to disable)."
+                    .to_string();
+            cx.notify();
+            return;
+        }
         self.sync_inputs_to_config(cx);
         self.host_enabled = enable;
         if enable {
@@ -360,6 +450,7 @@ impl RelayDeskApp {
             return;
         };
         let endpoint = self.current_endpoint();
+        let codec_pref = self.config.codec_preference;
         let rt = Arc::clone(&self.rt);
         self.status_message = format!("Connecting to {device_id}...");
         cx.notify();
@@ -368,7 +459,8 @@ impl RelayDeskApp {
             let res = rt
                 .spawn(async move {
                     let api = RelayApiClient::new(endpoint)?;
-                    ViewerSession::connect_via_relay(&api, &token, &device_id).await
+                    ViewerSession::connect_via_relay_with_codec(&api, &token, &device_id, codec_pref)
+                        .await
                 })
                 .await;
 
@@ -408,12 +500,15 @@ impl RelayDeskApp {
 
     fn connect_direct(&mut self, ip: String, port: u16, pin: String, window: &mut Window, cx: &mut Context<Self>) {
         let rt = Arc::clone(&self.rt);
+        let codec_pref = self.config.codec_preference;
         self.status_message = format!("Connecting directly to {ip}:{port}...");
         cx.notify();
 
         cx.spawn_in(window, async move |weak, cx| {
             let res = rt
-                .spawn(async move { ViewerSession::connect_direct_lan(&ip, port, &pin).await })
+                .spawn(async move {
+                    ViewerSession::connect_direct_lan_with_codec(&ip, port, &pin, codec_pref).await
+                })
                 .await;
 
             let _ = weak.update_in(cx, |this, window, cx| match res {
@@ -458,16 +553,23 @@ impl Render for RelayDeskApp {
         }
 
         let theme = cx.theme();
-        let host_status_text = match self.host_runtime.status() {
-            HostStatus::Stopped => "Host Stopped".to_string(),
-            HostStatus::Running {
-                direct_port,
-                relay_connected,
-                active_sessions,
-            } => format!(
-                "Host Active | LAN :{direct_port} | Relay: {} | Sessions: {active_sessions}",
-                if relay_connected { "Online" } else { "Offline" }
-            ),
+        let host_status_text = if self.service_managed {
+            format!(
+                "Host: Windows Service Active (Lock/UAC Ready) | LAN :{}",
+                self.config.direct_port
+            )
+        } else {
+            match self.host_runtime.status() {
+                HostStatus::Stopped => "Host Stopped".to_string(),
+                HostStatus::Running {
+                    direct_port,
+                    relay_connected,
+                    active_sessions,
+                } => format!(
+                    "Host Active | LAN :{direct_port} | Relay: {} | Sessions: {active_sessions}",
+                    if relay_connected { "Online" } else { "Offline" }
+                ),
+            }
         };
 
         let self_device_id = self.config.device_id.clone();
@@ -500,8 +602,13 @@ impl Render for RelayDeskApp {
                     )
                     .child(
                         Switch::new("host-toggle")
-                            .checked(self.host_enabled)
-                            .label("Allow Remote Control")
+                            .checked(self.service_managed || self.host_enabled)
+                            .disabled(self.service_managed)
+                            .label(if self.service_managed {
+                                "Managed by Windows Service"
+                            } else {
+                                "Allow Remote Control"
+                            })
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.toggle_host(*checked, cx);
                             })),
@@ -522,7 +629,7 @@ impl Render for RelayDeskApp {
                             .flex_col()
                             .w(px(340.0))
                             .p_4()
-                            .gap_3()
+                            .gap_2()
                             .border_r_1()
                             .border_color(theme.border)
                             .child(Label::new("Relay Server (HTTPS / WSS 443)").font_semibold())
@@ -538,6 +645,22 @@ impl Render for RelayDeskApp {
                             .child(Input::new(&self.device_name_input))
                             .child(Label::new("LAN Direct PIN").text_xs())
                             .child(Input::new(&self.direct_pin_input))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .pt_1()
+                                    .child(Label::new("Video Codec (H.264)").text_xs())
+                                    .child(
+                                        Button::new("btn-codec")
+                                            .label(self.config.codec_preference.label())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cycle_codec_preference(cx);
+                                            })),
+                                    ),
+                            )
                             .child(
                                 Button::new("btn-login")
                                     .primary()

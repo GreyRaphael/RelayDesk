@@ -20,11 +20,27 @@ use std::sync::Arc;
 use tracing::info;
 
 #[derive(Debug, Parser)]
-#[command(name = "relaydesk", about = "RelayDesk remote desktop client (GUI & --host-only worker)")]
+#[command(name = "relaydesk", about = "RelayDesk remote desktop client (GUI, --host-only, & Windows Service)")]
 struct Cli {
-    /// Run headless host agent without GUI (also serves as the Phase-2 Windows Service worker entrypoint).
+    /// Run headless host agent without GUI.
     #[arg(long)]
     host_only: bool,
+
+    /// Internal flag used by RelayDeskService when launching the SYSTEM console session worker.
+    #[arg(long, hide = true)]
+    service_worker: bool,
+
+    /// Run as Windows Session-0 Service (`RelayDeskService`, invoked by Windows SCM).
+    #[arg(long)]
+    service: bool,
+
+    /// Install and start `RelayDeskService` (Windows Administrator required; enables lock-screen unlock & UAC).
+    #[arg(long)]
+    install_service: bool,
+
+    /// Stop and remove `RelayDeskService` (Windows Administrator required).
+    #[arg(long)]
+    uninstall_service: bool,
 
     /// Stream an animated synthetic 1280x720 test pattern instead of OS screen capture (for headless/WSL2 testing).
     #[arg(long)]
@@ -47,6 +63,16 @@ struct Cli {
     config: Option<PathBuf>,
 }
 
+fn default_effective_config_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if relaydesk_core::platform::windows_service::IpcHostRuntime::is_service_running() {
+            return AppConfig::shared_service_path();
+        }
+    }
+    AppConfig::default_path()
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -58,10 +84,40 @@ fn main() -> Result<()> {
     relaydesk_core::init_tls_provider();
 
     let cli = Cli::parse();
-    let config_path = cli.config.unwrap_or_else(AppConfig::default_path);
+
+    if cli.install_service || cli.uninstall_service || cli.service {
+        #[cfg(target_os = "windows")]
+        {
+            if cli.install_service {
+                let exe = std::env::current_exe()?;
+                relaydesk_core::platform::windows_service::install_service(&exe)?;
+                println!(
+                    "RelayDeskService installed and started.\nShared config: {}",
+                    AppConfig::shared_service_path().display()
+                );
+                return Ok(());
+            }
+            if cli.uninstall_service {
+                relaydesk_core::platform::windows_service::uninstall_service()?;
+                println!("RelayDeskService stopped and removed.");
+                return Ok(());
+            }
+            if cli.service {
+                return relaydesk_core::platform::windows_service::run_windows_service();
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            anyhow::bail!(
+                "--service, --install-service, and --uninstall-service are only supported on Windows"
+            );
+        }
+    }
+
+    let config_path = cli.config.unwrap_or_else(default_effective_config_path);
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
 
-    if cli.host_only {
+    if cli.host_only || cli.service_worker {
         return run_host_only(rt, config_path, cli.test_pattern);
     }
 

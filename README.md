@@ -4,9 +4,9 @@
 
 - **原生 HTTPS / WSS 443 穿透**：被控端与控制端全部主动出站连接 `wss://remote.gewei.fun`（通过 VPS 上 Caddy 443 反代），无需额外部署 `wstunnel` 或配置端口转发；同时支持企业 HTTP `CONNECT` 代理。
 - **局域网免中继直连**：同局域网自动探测直连 TCP（400ms 超时自动回落 WSS 中继），并支持纯局域网 UDP 发现及手动 `IP:Port` 直连。
-- **视频编解码**：H.264（MVP 使用 `OpenH264` + SIMD `yuvutils-rs` 软编软解，预留 `VideoEncoder`/`VideoDecoder` trait 后期接入硬编硬解）。
+- **视频编解码（硬编硬解 + 自动回落）**：H.264 支持平台硬件加速（Windows Media Foundation NVENC/QSV/AMF/DXVA、Linux 运行时动态探测 VA-API），不可用时自动无缝回落至 `OpenH264` + SIMD `yuvutils-rs` 软编软解；可在界面切换 `Auto (HW -> SW)` / `Software (OpenH264)` / `Hardware Only`。
 - **双平台互控**：
-  - **Windows 10+**：DXGI Desktop Duplication 抓屏 + Win32 `SendInput` 注入（MVP 管理员运行；架构上已通过 `HostRuntime` 与 `--host-only` 预留后期 Windows Service / 锁屏 / UAC 扩展口子）。
+  - **Windows 10+**：DXGI Desktop Duplication 抓屏 + Win32 `SendInput` 注入；支持以 **Windows Service (`LocalSystem`)** 托管运行，实现**远程锁屏解锁、`Ctrl+Alt+Del` (`SendSAS`) 与 UAC 安全桌面穿透**。
   - **Linux（Wayland）**：基于 `xdg-desktop-portal`（`RemoteDesktop` + `ScreenCast` 联合会话 + `restore_token` 持久化）+ PipeWire 画面采集，无需 root 权限。
 - **桌面 GUI**：`gpui` + `gpui-kit v1.1`。
 
@@ -61,12 +61,28 @@ remote.gewei.fun {
 cargo build --release -p relaydesk-app
 .\target\release\relaydesk-app.exe
 ```
-> 被控端需要操控管理员窗口时，请右键“以管理员身份运行”。
+
+#### 启用远程锁屏解锁与 UAC 穿透（Windows Service）
+以**管理员身份**打开 PowerShell / CMD：
+```powershell
+# 1. 先在 GUI 中登录你的中继账号并保存配置（或直接编辑 C:\ProgramData\relaydesk\config.json）
+# 2. 安装并启动 LocalSystem 后台服务（开机自启）
+.\relaydesk-app.exe --install-service
+
+# 如需卸载服务：
+.\relaydesk-app.exe --uninstall-service
+```
+服务启动后：
+- Session 0 守护进程会自动在当前活跃控制台会话拉起 `SYSTEM` 权限的被控工作进程，并在 `Default` 与 `Winlogon`（锁屏/UAC）桌面之间自动切换抓屏与键鼠注入；
+- 控制端顶部工具栏可直接点击 **`Ctrl+Alt+Del`** 触发安全注意序列（`SendSAS`）唤醒锁屏登录框；
+- 再次打开桌面 GUI 会自动识别服务状态，并可通过 Named Pipe 通知服务热重载配置。
 
 ### Linux（Wayland 桌面）
 编译 GUI 与 PipeWire 实时抓屏需要安装对应开发库：
 - Fedora / CentOS Stream: `sudo dnf install libxkbcommon-devel pipewire-devel fontconfig-devel freetype-devel`
 - Ubuntu / Debian: `sudo apt install libxkbcommon-dev libpipewire-0.3-dev libfontconfig1-dev libfreetype6-dev`
+
+> 硬件编解码采用运行时动态加载 `libva.so.2`（无需编译期 `libva-dev`）。在安装了 VA-API 驱动（如 Intel `intel-media-driver` / AMD `mesa-va-drivers`）的机器上会自动启用硬编硬解，否则自动回落 `OpenH264`。
 
 ```bash
 cargo build --release -p relaydesk-app --features wayland-pipewire
