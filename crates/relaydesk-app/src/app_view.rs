@@ -1,13 +1,15 @@
+use crate::i18n::Tr;
 use crate::tray::{SystemTray, TrayAction};
 use crate::video_canvas::RemoteViewerView;
 use gpui_kit::{
+    assets::IconName,
     base::{Disableable, StyledExt},
     component::{
+        ActiveTheme, Icon, Sizable, Theme, ThemeMode,
         button::{Button, ButtonVariants},
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         label::Label,
         switch::Switch,
-        ActiveTheme,
     },
     *,
 };
@@ -18,7 +20,7 @@ use relaydesk_core::{
     platform::PlatformHostBackendFactory,
     transport::{
         api_client::RelayApiClient,
-        lan::{DiscoveredLanPeer, scan_lan_peers},
+        lan::{DiscoveredLanPeer, local_lan_ipv4s, scan_lan_peers},
         ws_client::ServerEndpoint,
     },
     viewer::{ConnectTarget, ViewerSession},
@@ -75,6 +77,53 @@ fn launch_windows_service_uac(flag: &str) -> anyhow::Result<()> {
     }
 }
 
+fn os_icon(os: &str) -> IconName {
+    match os.trim().to_ascii_lowercase().as_str() {
+        "linux" => IconName::Terminal,
+        "macos" | "darwin" => IconName::Laptop,
+        _ => IconName::Monitor,
+    }
+}
+
+/// Snapshot of theme colors copied out of `cx.theme()` so helper render methods can
+/// accept `cx: &mut Context<Self>` freely without borrow conflicts.
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Hsla,
+    fg: Hsla,
+    muted: Hsla,
+    muted_fg: Hsla,
+    secondary: Hsla,
+    border: Hsla,
+    primary: Hsla,
+    primary_fg: Hsla,
+    success: Hsla,
+    warning: Hsla,
+    danger: Hsla,
+    tab_bar: Hsla,
+    tab_active: Hsla,
+}
+
+impl Palette {
+    fn from_theme(theme: &Theme) -> Self {
+        Self {
+            bg: theme.background,
+            fg: theme.foreground,
+            muted: theme.muted,
+            muted_fg: theme.muted_foreground,
+            secondary: theme.secondary,
+            border: theme.border,
+            primary: theme.primary,
+            primary_fg: theme.primary_foreground,
+            success: theme.success,
+            warning: theme.warning,
+            danger: theme.danger,
+            tab_bar: theme.tab_bar,
+            tab_active: theme.tab_active,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Home,
@@ -95,6 +144,7 @@ pub struct RelayDeskApp {
     host_runtime: InProcessHostRuntime,
     host_enabled: bool,
     service_managed: bool,
+    local_lan_ip: Option<String>,
 
     // Form inputs
     server_input: Entity<InputState>,
@@ -106,6 +156,18 @@ pub struct RelayDeskApp {
     manual_ip_input: Entity<InputState>,
     manual_pin_input: Entity<InputState>,
     search_input: Entity<InputState>,
+    _password_enter_sub: Subscription,
+
+    // UI state
+    lan_only_mode: bool,
+    show_settings: bool,
+    show_direct_bar: bool,
+    show_login_advanced: bool,
+    logging_in: bool,
+    scanning_lan: bool,
+    refreshing_devices: bool,
+    login_error: Option<String>,
+    copied_lan_hint: bool,
 
     // Runtime state
     relay_devices: Vec<DeviceInfo>,
@@ -131,6 +193,7 @@ impl RelayDeskApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let config = AppConfig::load_or_default(&config_path);
+        let tr = Tr(config.language);
         let save_path = config_path.clone();
         let cfg_for_cb = config.clone();
         let backend = Arc::new(PlatformHostBackendFactory::new(
@@ -146,6 +209,7 @@ impl RelayDeskApp {
             })),
         ));
         let host_runtime = InProcessHostRuntime::new(rt.handle().clone(), backend);
+        let local_lan_ip = local_lan_ipv4s().into_iter().next();
 
         let server_display = if config.use_tls || config.server_host.is_empty() {
             config.server_host.clone()
@@ -154,54 +218,58 @@ impl RelayDeskApp {
         };
         let server_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("remote.gewei.fun or https://remote.gewei.fun:8443")
+                .placeholder(tr.server_placeholder())
                 .default_value(server_display)
         });
         let username_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Username")
+                .placeholder(tr.username())
                 .default_value(config.username.clone())
         });
         let password_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Password")
+                .placeholder(tr.password())
                 .masked(true)
         });
         let proxy_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional HTTP proxy, e.g. http://127.0.0.1:1080")
+                .placeholder(tr.http_proxy_placeholder())
                 .default_value(config.http_proxy.clone().unwrap_or_default())
         });
         let device_name_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("This computer name")
+                .placeholder(tr.device_name_placeholder())
                 .default_value(config.device_name.clone())
         });
         let direct_pin_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("LAN direct PIN (optional)")
+                .placeholder(tr.lan_pin_placeholder())
                 .default_value(config.direct_token.clone().unwrap_or_default())
         });
         let manual_ip_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("192.168.1.50:21121")
+            InputState::new(window, cx).placeholder(tr.direct_ip_placeholder())
         });
         let manual_pin_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Target LAN PIN")
+            InputState::new(window, cx).placeholder(tr.direct_pin_placeholder())
         });
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search devices, IP, or ID...")
+            InputState::new(window, cx).placeholder(tr.search_placeholder())
         });
+
+        let password_enter_sub =
+            cx.subscribe_in(&password_input, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) && !this.logging_in {
+                    this.login(cx);
+                }
+            });
 
         let service_managed = is_windows_service_running();
         let status_message = if service_managed {
-            format!(
-                "Windows Service active (Lock/UAC ready). Config: {}",
-                config_path.display()
-            )
+            tr.service_active_badge().to_string()
         } else if config.auth_token.is_some() {
-            format!("Loaded saved session for {}", config.server_host)
+            tr.signed_in_as(&config.username, &config.server_host)
         } else {
-            "Configure your relay domain and sign in, or scan LAN devices.".to_string()
+            tr.welcome_subtitle().to_string()
         };
 
         let (tray, mut tray_rx) = SystemTray::spawn(config.language);
@@ -250,6 +318,14 @@ impl RelayDeskApp {
             }
         });
 
+        let has_saved_lan = config
+            .saved_devices
+            .iter()
+            .any(|d| matches!(d.kind, SavedDeviceKind::DirectLan { .. }));
+        let show_login_advanced = config.http_proxy.is_some();
+        let lan_only_mode =
+            config.auth_token.is_none() && (has_saved_lan || matches!(auto_connect, Some(AutoConnect::Lan { .. })));
+
         let mut app = Self {
             rt,
             config_path,
@@ -257,6 +333,7 @@ impl RelayDeskApp {
             host_runtime,
             host_enabled: false,
             service_managed,
+            local_lan_ip,
             server_input,
             username_input,
             password_input,
@@ -266,6 +343,16 @@ impl RelayDeskApp {
             manual_ip_input,
             manual_pin_input,
             search_input,
+            _password_enter_sub: password_enter_sub,
+            lan_only_mode,
+            show_settings: false,
+            show_direct_bar: false,
+            show_login_advanced,
+            logging_in: false,
+            scanning_lan: false,
+            refreshing_devices: false,
+            login_error: None,
+            copied_lan_hint: false,
             relay_devices: Vec::new(),
             lan_peers: Vec::new(),
             status_message,
@@ -293,6 +380,147 @@ impl RelayDeskApp {
         app
     }
 
+    fn tr(&self) -> Tr {
+        Tr(self.config.language)
+    }
+
+    fn is_signed_in(&self) -> bool {
+        self.config.auth_token.is_some()
+    }
+
+    fn lan_endpoint_display(&self) -> String {
+        match &self.local_lan_ip {
+            Some(ip) => format!("{ip}:{}", self.config.direct_port),
+            None => format!(":{}", self.config.direct_port),
+        }
+    }
+
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.dark_mode = !self.config.dark_mode;
+        Theme::change(
+            if self.config.dark_mode {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            Some(window),
+            cx,
+        );
+        let _ = self.config.save(&self.config_path);
+        cx.notify();
+    }
+
+    fn toggle_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.language = self.config.language.toggle();
+        let tr = self.tr();
+        let _ = self.config.save(&self.config_path);
+        self.server_input.update(cx, |s, cx| {
+            s.set_placeholder(tr.server_placeholder(), window, cx);
+        });
+        self.username_input.update(cx, |s, cx| {
+            s.set_placeholder(tr.username(), window, cx);
+        });
+        self.password_input.update(cx, |s, cx| {
+            s.set_placeholder(tr.password(), window, cx);
+        });
+        self.proxy_input.update(cx, |s, cx| {
+            s.set_placeholder(tr.http_proxy_placeholder(), window, cx);
+        });
+        self.device_name_input.update(cx, |s, cx| {
+            s.set_placeholder(tr.device_name_placeholder(), window, cx);
+        });
+        self.direct_pin_input.update(cx, |s, cx| {
+            s.set_placeholder(tr.lan_pin_placeholder(), window, cx);
+        });
+        self.manual_ip_input.update(cx, |s, cx| {
+            s.set_placeholder(tr.direct_ip_placeholder(), window, cx);
+        });
+        self.manual_pin_input.update(cx, |s, cx| {
+            s.set_placeholder(tr.direct_pin_placeholder(), window, cx);
+        });
+        self.search_input.update(cx, |s, cx| {
+            s.set_placeholder(tr.search_placeholder(), window, cx);
+        });
+        self.status_message = tr.pick("界面语言已切换为简体中文", "Language switched to English").to_string();
+        cx.notify();
+    }
+
+    fn copy_lan_address(&mut self, cx: &mut Context<Self>) {
+        let addr = self.lan_endpoint_display();
+        cx.write_to_clipboard(ClipboardItem::new_string(addr.clone()));
+        self.copied_lan_hint = true;
+        let tr = self.tr();
+        self.status_message = if tr.is_zh() {
+            format!("已复制局域网地址：{addr}")
+        } else {
+            format!("Copied LAN address: {addr}")
+        };
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(2))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.copied_lan_hint = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_settings_explicit(&mut self, cx: &mut Context<Self>) {
+        let tr = self.tr();
+        if let Err(e) = self.sync_inputs_to_config_result(cx) {
+            self.status_message = if tr.is_zh() {
+                format!("保存配置失败：{e}")
+            } else {
+                format!("Failed to save config: {e}")
+            };
+        } else if self.service_managed {
+            match reload_windows_service() {
+                Ok(()) => {
+                    self.status_message = tr
+                        .pick("设置已保存并热重载 Windows 服务", "Settings saved & service reloaded")
+                        .to_string();
+                }
+                Err(e) => {
+                    self.status_message = if tr.is_zh() {
+                        format!("设置已保存，但重载服务失败：{e}")
+                    } else {
+                        format!("Settings saved, service reload failed: {e}")
+                    };
+                }
+            }
+        } else {
+            if self.host_enabled {
+                self.restart_host();
+            }
+            self.status_message = tr.pick("设置已保存", "Settings saved").to_string();
+        }
+        cx.notify();
+    }
+
+    fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tr = self.tr();
+        self.config.auth_token = None;
+        self.relay_devices.clear();
+        self.lan_only_mode = false;
+        self.show_settings = false;
+        self.login_error = None;
+        self.password_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        let _ = self.config.save(&self.config_path);
+        if self.service_managed {
+            let _ = reload_windows_service();
+        } else if self.host_enabled {
+            self.restart_host();
+        }
+        self.status_message = tr.pick("已退出当前账号", "Signed out").to_string();
+        cx.notify();
+    }
+
     fn shutdown_all_and_quit(
         &mut self,
         allow_quit: &AtomicBool,
@@ -308,21 +536,24 @@ impl RelayDeskApp {
         cx.quit();
     }
 
-    fn toggle_minimize_to_tray(&mut self, cx: &mut Context<Self>) {
-        self.config.minimize_to_tray = !self.config.minimize_to_tray;
-        self.minimize_to_tray_flag
-            .store(self.config.minimize_to_tray, Ordering::Release);
+    fn toggle_minimize_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let tr = self.tr();
+        self.config.minimize_to_tray = enabled;
+        self.minimize_to_tray_flag.store(enabled, Ordering::Release);
         let _ = self.config.save(&self.config_path);
-        self.status_message = if self.config.minimize_to_tray {
-            "Closing window will minimize to system tray.".to_string()
+        self.status_message = if enabled {
+            tr.pick("关闭窗口时将最小化到系统托盘", "Closing window will minimize to system tray")
+                .to_string()
         } else {
-            "Closing window will exit RelayDesk.".to_string()
+            tr.pick("关闭窗口时将直接退出 RelayDesk", "Closing window will exit RelayDesk")
+                .to_string()
         };
         cx.notify();
     }
 
     fn trigger_windows_service_action(&mut self, install: bool, cx: &mut Context<Self>) {
-        self.sync_inputs_to_config(cx);
+        let tr = self.tr();
+        let _ = self.sync_inputs_to_config_result(cx);
         let flag = if install {
             "--install-service"
         } else {
@@ -331,34 +562,47 @@ impl RelayDeskApp {
         match launch_windows_service_uac(flag) {
             Ok(()) => {
                 self.status_message = if install {
-                    "Launched UAC installer for RelayDeskService — click Refresh Status once done."
-                        .to_string()
+                    tr.pick(
+                        "已请求管理员权限安装服务，完成后请点击「刷新状态」",
+                        "Launched UAC installer — click Check once complete",
+                    )
+                    .to_string()
                 } else {
-                    "Launched UAC uninstaller for RelayDeskService — click Refresh Status once done."
-                        .to_string()
+                    tr.pick(
+                        "已请求管理员权限卸载服务，完成后请点击「刷新状态」",
+                        "Launched UAC uninstaller — click Check once complete",
+                    )
+                    .to_string()
                 };
             }
             Err(e) => {
-                self.status_message = format!("Service action failed: {e}");
+                self.status_message = if tr.is_zh() {
+                    format!("服务操作失败：{e}")
+                } else {
+                    format!("Service action failed: {e}")
+                };
             }
         }
         cx.notify();
     }
 
     fn refresh_service_status(&mut self, cx: &mut Context<Self>) {
+        let tr = self.tr();
         self.service_managed = is_windows_service_running();
         if self.service_managed {
             self.host_runtime.stop();
             self.host_enabled = false;
             self.config_path = AppConfig::shared_service_path();
-            self.status_message = "RelayDeskService is active (Lock/UAC ready).".to_string();
+            self.status_message = tr.service_active_badge().to_string();
         } else {
-            self.status_message = "RelayDeskService is not running.".to_string();
+            self.status_message = tr
+                .pick("RelayDesk Windows 服务当前未运行", "RelayDeskService is not running")
+                .to_string();
         }
         cx.notify();
     }
 
-    fn sync_inputs_to_config(&mut self, cx: &App) {
+    fn sync_inputs_to_config_result(&mut self, cx: &App) -> anyhow::Result<()> {
         let host = self.server_input.read(cx).value().to_string();
         if let Some((normalized_host, use_tls)) = ServerEndpoint::parse_user_input(&host) {
             self.config.server_host = normalized_host;
@@ -374,35 +618,28 @@ impl RelayDeskApp {
         }
         let pin = self.direct_pin_input.read(cx).value().trim().to_string();
         self.config.direct_token = (!pin.is_empty()).then_some(pin);
-        if let Err(e) = self.config.save(&self.config_path) {
-            self.status_message = format!(
-                "Failed to save config ({}): {e}",
-                self.config_path.display()
-            );
-        }
+        self.config.save(&self.config_path)
     }
 
     fn cycle_codec_preference(&mut self, cx: &mut Context<Self>) {
+        let tr = self.tr();
         self.config.codec_preference = self.config.codec_preference.next();
+        let label = tr.codec_label_value(self.config.codec_preference);
         if let Err(e) = self.config.save(&self.config_path) {
-            self.status_message = format!("Failed to save codec preference: {e}");
+            self.status_message = format!("{e}");
         } else if self.service_managed {
-            match reload_windows_service() {
-                Ok(()) => {
-                    self.status_message = format!(
-                        "Codec set to {} (service reloaded)",
-                        self.config.codec_preference.label()
-                    );
-                }
-                Err(e) => {
-                    self.status_message = format!(
-                        "Codec set to {} (service reload failed: {e})",
-                        self.config.codec_preference.label()
-                    );
-                }
-            }
+            let _ = reload_windows_service();
+            self.status_message = if tr.is_zh() {
+                format!("编解码策略已切换为：{label}（已重载服务）")
+            } else {
+                format!("Video codec: {label} (service reloaded)")
+            };
         } else {
-            self.status_message = format!("Video codec: {}", self.config.codec_preference.label());
+            self.status_message = if tr.is_zh() {
+                format!("编解码策略已切换为：{label}")
+            } else {
+                format!("Video codec: {label}")
+            };
             if self.host_enabled {
                 self.restart_host();
             }
@@ -419,12 +656,29 @@ impl RelayDeskApp {
     }
 
     fn login(&mut self, cx: &mut Context<Self>) {
-        self.sync_inputs_to_config(cx);
+        let tr = self.tr();
+        let _ = self.sync_inputs_to_config_result(cx);
         let username = self.config.username.clone();
         let password = self.password_input.read(cx).value().to_string();
         let endpoint = self.current_endpoint();
+
+        if endpoint.host.is_empty() || username.is_empty() || password.is_empty() {
+            self.login_error = Some(
+                tr.pick("请填写服务器地址、用户名和密码", "Please enter server, username, and password")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
         let rt = Arc::clone(&self.rt);
-        self.status_message = format!("Signing in to {}...", endpoint.host);
+        self.logging_in = true;
+        self.login_error = None;
+        self.status_message = if tr.is_zh() {
+            format!("正在连接 {}...", endpoint.host)
+        } else {
+            format!("Signing in to {}...", endpoint.host)
+        };
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
@@ -436,31 +690,25 @@ impl RelayDeskApp {
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
+                this.logging_in = false;
+                let tr = this.tr();
                 match res {
                     Ok(Ok(resp)) => {
                         this.config.auth_token = Some(resp.token);
                         this.config.username = resp.username;
+                        this.lan_only_mode = false;
+                        this.login_error = None;
                         if let Err(e) = this.config.save(&this.config_path) {
-                            this.status_message = format!(
-                                "Signed in, but failed to save config (run as Admin if service is active): {e}"
-                            );
+                            this.status_message = if tr.is_zh() {
+                                format!("登录成功，但保存配置失败（服务模式下请以管理员运行）：{e}")
+                            } else {
+                                format!("Signed in, failed to save config: {e}")
+                            };
                         } else if this.service_managed {
-                            match reload_windows_service() {
-                                Ok(()) => {
-                                    this.status_message = format!(
-                                        "Signed in as {} (Windows Service reloaded)",
-                                        this.config.username
-                                    );
-                                }
-                                Err(e) => {
-                                    this.status_message = format!(
-                                        "Signed in as {} (service reload warning: {e})",
-                                        this.config.username
-                                    );
-                                }
-                            }
+                            let _ = reload_windows_service();
+                            this.status_message = tr.signed_in_as(&this.config.username, &this.config.server_host);
                         } else {
-                            this.status_message = format!("Signed in as {}", this.config.username);
+                            this.status_message = tr.signed_in_as(&this.config.username, &this.config.server_host);
                             if this.host_enabled {
                                 this.restart_host();
                             }
@@ -468,10 +716,18 @@ impl RelayDeskApp {
                         this.refresh_relay_devices(cx);
                     }
                     Ok(Err(e)) => {
-                        this.status_message = format!("Login failed: {e}");
+                        let msg = if tr.is_zh() {
+                            format!("登录失败：{e}")
+                        } else {
+                            format!("Sign-in failed: {e}")
+                        };
+                        this.login_error = Some(msg.clone());
+                        this.status_message = msg;
                     }
                     Err(e) => {
-                        this.status_message = format!("Login task failed: {e}");
+                        let msg = format!("{e}");
+                        this.login_error = Some(msg.clone());
+                        this.status_message = msg;
                     }
                 }
                 cx.notify();
@@ -481,13 +737,16 @@ impl RelayDeskApp {
     }
 
     fn refresh_relay_devices(&mut self, cx: &mut Context<Self>) {
+        let tr = self.tr();
         let Some(token) = self.config.auth_token.clone() else {
-            self.status_message = "Sign in first to list relay devices.".to_string();
+            self.status_message = tr.not_signed_in().to_string();
             cx.notify();
             return;
         };
         let endpoint = self.current_endpoint();
         let rt = Arc::clone(&self.rt);
+        self.refreshing_devices = true;
+        cx.notify();
 
         cx.spawn(async move |weak, cx| {
             let res = rt
@@ -498,16 +757,26 @@ impl RelayDeskApp {
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
+                this.refreshing_devices = false;
+                let tr = this.tr();
                 match res {
                     Ok(Ok(devs)) => {
-                        this.status_message = format!("{} online relay device(s)", devs.len());
+                        this.status_message = if tr.is_zh() {
+                            format!("已同步 {} 台在线设备", devs.len())
+                        } else {
+                            format!("{} online device(s)", devs.len())
+                        };
                         this.relay_devices = devs;
                     }
                     Ok(Err(e)) => {
-                        this.status_message = format!("Refresh failed: {e}");
+                        this.status_message = if tr.is_zh() {
+                            format!("刷新设备列表失败：{e}")
+                        } else {
+                            format!("Refresh failed: {e}")
+                        };
                     }
                     Err(e) => {
-                        this.status_message = format!("Refresh task failed: {e}");
+                        this.status_message = format!("{e}");
                     }
                 }
                 cx.notify();
@@ -517,9 +786,13 @@ impl RelayDeskApp {
     }
 
     fn scan_lan(&mut self, cx: &mut Context<Self>) {
+        let tr = self.tr();
         let self_id = self.config.device_id.clone();
         let rt = Arc::clone(&self.rt);
-        self.status_message = "Scanning local network...".to_string();
+        self.scanning_lan = true;
+        self.status_message = tr
+            .pick("正在扫描局域网设备...", "Scanning local network...")
+            .to_string();
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
@@ -528,16 +801,26 @@ impl RelayDeskApp {
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
+                this.scanning_lan = false;
+                let tr = this.tr();
                 match res {
                     Ok(Ok(peers)) => {
-                        this.status_message = format!("Found {} LAN peer(s)", peers.len());
+                        this.status_message = if tr.is_zh() {
+                            format!("扫描完成，发现 {} 台局域网设备", peers.len())
+                        } else {
+                            format!("Found {} LAN peer(s)", peers.len())
+                        };
                         this.lan_peers = peers;
                     }
                     Ok(Err(e)) => {
-                        this.status_message = format!("LAN scan failed: {e}");
+                        this.status_message = if tr.is_zh() {
+                            format!("局域网扫描失败：{e}")
+                        } else {
+                            format!("LAN scan failed: {e}")
+                        };
                     }
                     Err(e) => {
-                        this.status_message = format!("LAN scan task failed: {e}");
+                        this.status_message = format!("{e}");
                     }
                 }
                 cx.notify();
@@ -547,25 +830,25 @@ impl RelayDeskApp {
     }
 
     fn toggle_host(&mut self, enable: bool, cx: &mut Context<Self>) {
+        let tr = self.tr();
         if self.service_managed {
-            self.status_message =
-                "Host is managed by RelayDeskService (use --uninstall-service to disable)."
-                    .to_string();
+            self.status_message = tr.service_active_badge().to_string();
             cx.notify();
             return;
         }
-        self.sync_inputs_to_config(cx);
+        let _ = self.sync_inputs_to_config_result(cx);
         self.host_enabled = enable;
         if enable {
             self.restart_host();
         } else {
             self.host_runtime.stop();
-            self.status_message = "Host sharing stopped.".to_string();
+            self.status_message = tr.host_stopped().to_string();
         }
         cx.notify();
     }
 
     fn restart_host(&mut self) {
+        let tr = self.tr();
         let server = (!self.config.server_host.is_empty()).then(|| self.current_endpoint());
         let cfg = HostConfig {
             device_id: self.config.device_id.clone(),
@@ -585,14 +868,19 @@ impl RelayDeskApp {
         };
         match self.host_runtime.start(cfg) {
             Ok(()) => {
-                self.status_message = format!(
-                    "Host active on LAN port {} (and relay if signed in)",
-                    self.config.direct_port
-                );
+                self.status_message = if tr.is_zh() {
+                    format!("已开启远程控制（局域网端口 {}）", self.config.direct_port)
+                } else {
+                    format!("Host active on LAN port {}", self.config.direct_port)
+                };
             }
             Err(e) => {
                 self.host_enabled = false;
-                self.status_message = format!("Failed to start host: {e}");
+                self.status_message = if tr.is_zh() {
+                    format!("开启远程控制失败：{e}")
+                } else {
+                    format!("Failed to start host: {e}")
+                };
             }
         }
     }
@@ -607,6 +895,7 @@ impl RelayDeskApp {
         cx: &mut Context<Self>,
     ) {
         self.deactivate_current_session(cx);
+        self.show_settings = false;
         let tab_id = self.next_session_id;
         self.next_session_id += 1;
 
@@ -626,7 +915,6 @@ impl RelayDeskApp {
                 },
                 move |window, cx| {
                     let _ = parent_close.update(cx, |app, cx| {
-                        // Viewer already ran cleanup before invoking `on_close`.
                         app.close_session_tab(tab_id, false, window, cx);
                     });
                 },
@@ -696,25 +984,32 @@ impl RelayDeskApp {
                 self.active_tab = ActiveTab::Home;
             }
         }
-        self.status_message = format!("Closed session: {}", removed.title);
+        let tr = self.tr();
+        self.status_message = if tr.is_zh() {
+            format!("已断开：{}", removed.title)
+        } else {
+            format!("Closed session: {}", removed.title)
+        };
         cx.notify();
     }
 
     fn toggle_saved_favorite(&mut self, key: &str, cx: &mut Context<Self>) {
+        let tr = self.tr();
         let fav = self.config.toggle_favorite(key);
         let _ = self.config.save(&self.config_path);
         self.status_message = if fav {
-            "Pinned device to favorites.".to_string()
+            tr.pick("已置顶收藏设备", "Pinned device to favorites").to_string()
         } else {
-            "Removed device from favorites.".to_string()
+            tr.pick("已取消收藏", "Removed from favorites").to_string()
         };
         cx.notify();
     }
 
     fn remove_saved_device(&mut self, key: &str, cx: &mut Context<Self>) {
+        let tr = self.tr();
         self.config.remove_saved_device(key);
         let _ = self.config.save(&self.config_path);
-        self.status_message = "Removed device from history.".to_string();
+        self.status_message = tr.pick("已从历史记录移除", "Removed from history").to_string();
         cx.notify();
     }
 
@@ -734,7 +1029,12 @@ impl RelayDeskApp {
         }
     }
 
-    fn connect_relay_device(&mut self, device_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn connect_relay_device(
+        &mut self,
+        device_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target_key = format!("relay:{device_id}");
         if let Some(existing) = self.sessions.iter().find(|t| t.target_key == target_key) {
             let id = existing.id;
@@ -742,8 +1042,10 @@ impl RelayDeskApp {
             return;
         }
 
+        let tr = self.tr();
         let Some(token) = self.config.auth_token.clone() else {
-            self.status_message = "Sign in first.".to_string();
+            self.lan_only_mode = false;
+            self.status_message = tr.not_signed_in().to_string();
             cx.notify();
             return;
         };
@@ -782,11 +1084,22 @@ impl RelayDeskApp {
             let _guard = self.rt.enter();
             ViewerSession::connect_managed(target, codec_pref)
         };
-        self.status_message = format!("Connecting to {initial_title}...");
+        self.status_message = if tr.is_zh() {
+            format!("正在连接 {initial_title}...")
+        } else {
+            format!("Connecting to {initial_title}...")
+        };
         self.open_session_tab(target_key, initial_title, handle, rx, window, cx);
     }
 
-    fn connect_direct(&mut self, ip: String, port: u16, pin: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn connect_direct(
+        &mut self,
+        ip: String,
+        port: u16,
+        pin: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target_key = format!("lan:{ip}:{port}");
         if let Some(existing) = self.sessions.iter().find(|t| t.target_key == target_key) {
             let id = existing.id;
@@ -830,30 +1143,36 @@ impl RelayDeskApp {
             let _guard = self.rt.enter();
             ViewerSession::connect_managed(target, codec_pref)
         };
-        self.status_message = format!("Connecting directly to {ip}:{port}...");
+        let tr = self.tr();
+        self.status_message = if tr.is_zh() {
+            format!("正在局域网直连 {ip}:{port}...")
+        } else {
+            format!("Connecting directly to {ip}:{port}...")
+        };
         self.open_session_tab(target_key, initial_title, handle, rx, window, cx);
     }
 
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let secondary_bg = cx.theme().secondary;
-        let border_col = cx.theme().border;
+    fn render_tab_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tr = self.tr();
         let home_active = self.active_tab == ActiveTab::Home;
 
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_1()
+            .gap_1p5()
             .px_3()
-            .py_1()
-            .bg(secondary_bg)
+            .py_1p5()
+            .bg(p.tab_bar)
             .border_b_1()
-            .border_color(border_col)
+            .border_color(p.border)
             .child(
                 {
                     let btn = Button::new("tab-home")
-                        .label(format!("Devices ({})", self.sessions.len()));
-                    if home_active { btn.primary() } else { btn }
+                        .small()
+                        .icon(IconName::Monitor)
+                        .label(tr.tab_devices());
+                    if home_active { btn.primary() } else { btn.ghost() }
                 }
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.switch_tab(ActiveTab::Home, window, cx);
@@ -867,68 +1186,584 @@ impl RelayDeskApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1()
+                    .pl_2p5()
+                    .pr_1()
+                    .py_0p5()
+                    .gap_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if is_active { p.primary } else { p.border })
+                    .bg(if is_active { p.tab_active } else { p.bg })
                     .child(
-                        {
-                            let btn = Button::new(("tab-session", idx)).label(title);
-                            if is_active { btn.primary() } else { btn }
-                        }
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.switch_tab(ActiveTab::Session(id), window, cx);
-                        })),
+                        div()
+                            .id(("tab-session-hit", idx))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.switch_tab(ActiveTab::Session(id), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(if is_active { p.success } else { p.muted_fg }),
+                            )
+                            .child(
+                                Label::new(title)
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(if is_active { p.fg } else { p.muted_fg }),
+                            ),
                     )
                     .child(
                         Button::new(("tab-close", idx))
-                            .label("×")
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .icon(IconName::X)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.close_session_tab(id, true, window, cx);
                             })),
                     )
             }))
     }
-}
 
-impl Render for RelayDeskApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_tabs = !self.sessions.is_empty();
-        if let ActiveTab::Session(active_id) = self.active_tab {
-            if let Some(tab) = self.sessions.iter().find(|t| t.id == active_id) {
-                let viewer = tab.viewer.clone();
-                return div()
+    fn render_top_header(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tr = self.tr();
+        let signed_in = self.is_signed_in();
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_5()
+            .py_3()
+            .bg(p.bg)
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                // Brand identity
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .rounded_lg()
+                            .bg(p.primary)
+                            .text_color(p.primary_fg)
+                            .child(Icon::new(IconName::MonitorCloud).small()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(Label::new("RelayDesk").text_base().font_semibold()),
+                    ),
+            )
+            .child(
+                // Right quick utilities
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Button::new("btn-lang")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Languages)
+                            .label(self.config.language.short_label())
+                            .tooltip(tr.switch_lang_tip())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_language(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-theme")
+                            .ghost()
+                            .small()
+                            .icon(if self.config.dark_mode {
+                                IconName::Sun
+                            } else {
+                                IconName::Moon
+                            })
+                            .tooltip(tr.switch_theme_tip())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_theme(window, cx);
+                            })),
+                    )
+                    .child(
+                        {
+                            let btn = Button::new("btn-settings")
+                                .small()
+                                .icon(IconName::Settings)
+                                .label(tr.settings());
+                            if self.show_settings {
+                                btn.primary()
+                            } else {
+                                btn.ghost()
+                            }
+                        }
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_settings = !this.show_settings;
+                            cx.notify();
+                        })),
+                    )
+                    .children(if signed_in {
+                        let user = self.config.username.clone();
+                        vec![
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .pl_2p5()
+                                .pr_1()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(p.secondary)
+                                .border_1()
+                                .border_color(p.border)
+                                .child(Icon::new(IconName::User).xsmall().text_color(p.muted_fg))
+                                .child(Label::new(user).text_xs().font_medium())
+                                .child(
+                                    Button::new("btn-header-signout")
+                                        .ghost()
+                                        .xsmall()
+                                        .compact()
+                                        .icon(IconName::LogOut)
+                                        .tooltip(tr.sign_out())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.sign_out(window, cx);
+                                        })),
+                                )
+                                .into_any_element(),
+                        ]
+                    } else if self.lan_only_mode {
+                        vec![
+                            Button::new("btn-header-signin")
+                                .primary()
+                                .small()
+                                .icon(IconName::LogIn)
+                                .label(tr.sign_in())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.lan_only_mode = false;
+                                    this.show_settings = false;
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        ]
+                    } else {
+                        Vec::new()
+                    }),
+            )
+    }
+
+    fn render_login_view(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tr = self.tr();
+        let show_adv = self.show_login_advanced;
+
+        div()
+            .id("login-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .overflow_y_scroll()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
                     .flex()
                     .flex_col()
-                    .size_full()
-                    .child(self.render_tab_bar(cx))
-                    .child(div().flex_1().size_full().overflow_hidden().child(viewer))
-                    .into_any_element();
-            }
-        }
-
-        let bg_color = cx.theme().background;
-        let fg_color = cx.theme().foreground;
-        let border_color = cx.theme().border;
-        let host_status_text = if self.service_managed {
-            format!(
-                "Host: Windows Service Active (Lock/UAC Ready) | LAN :{}",
-                self.config.direct_port
+                    .w(px(420.0))
+                    .p_6()
+                    .gap_4()
+                    .rounded_xl()
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow_sm()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .pb_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(48.0))
+                                    .h(px(48.0))
+                                    .rounded_xl()
+                                    .bg(p.primary)
+                                    .text_color(p.primary_fg)
+                                    .child(Icon::new(IconName::MonitorCloud).large()),
+                            )
+                            .child(Label::new(tr.sign_in()).text_xl().font_semibold())
+                            .child(
+                                Label::new(tr.welcome_subtitle())
+                                    .text_xs()
+                                    .text_color(p.muted_fg),
+                            ),
+                    )
+                    .children(self.login_error.clone().map(|err| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.danger)
+                            .bg(p.secondary)
+                            .child(Icon::new(IconName::CircleAlert).small().text_color(p.danger))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Label::new(err).text_xs().text_color(p.danger)),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(Label::new(tr.server_address()).text_xs().font_medium())
+                                    .child(
+                                        Input::new(&self.server_input).prefix(
+                                            Icon::new(IconName::Server)
+                                                .xsmall()
+                                                .text_color(p.muted_fg),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(Label::new(tr.username()).text_xs().font_medium())
+                                    .child(
+                                        Input::new(&self.username_input).prefix(
+                                            Icon::new(IconName::User)
+                                                .xsmall()
+                                                .text_color(p.muted_fg),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(Label::new(tr.password()).text_xs().font_medium())
+                                    .child(
+                                        Input::new(&self.password_input)
+                                            .prefix(
+                                                Icon::new(IconName::Lock)
+                                                    .xsmall()
+                                                    .text_color(p.muted_fg),
+                                            )
+                                            .mask_toggle(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("btn-login-adv")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(if show_adv {
+                                                IconName::ChevronUp
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .label(tr.advanced_network())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_login_advanced =
+                                                    !this.show_login_advanced;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .children(show_adv.then(|| {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                Label::new(tr.http_proxy())
+                                                    .text_xs()
+                                                    .text_color(p.muted_fg),
+                                            )
+                                            .child(Input::new(&self.proxy_input))
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("btn-login-submit")
+                            .primary()
+                            .w_full()
+                            .loading(self.logging_in)
+                            .label(if self.logging_in {
+                                tr.signing_in()
+                            } else {
+                                tr.sign_in_action()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.login(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(p.border)
+                            .child(
+                                Button::new("btn-lan-only")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Wifi)
+                                    .label(tr.use_lan_only())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.lan_only_mode = true;
+                                        this.scan_lan(cx);
+                                    })),
+                            ),
+                    ),
             )
+    }
+
+    fn render_this_pc_card(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tr = self.tr();
+        let (dot_color, status_label, active_sessions) = if self.service_managed {
+            (p.primary, tr.service_active_badge().to_string(), 0usize)
         } else {
             match self.host_runtime.status() {
-                HostStatus::Stopped => "Host Stopped".to_string(),
+                HostStatus::Stopped => (p.muted_fg, tr.host_stopped().to_string(), 0usize),
                 HostStatus::Running {
-                    direct_port,
                     relay_connected,
                     active_sessions,
-                } => format!(
-                    "Host Active | LAN :{direct_port} | Relay: {} | Sessions: {active_sessions}",
-                    if relay_connected { "Online" } else { "Offline" }
-                ),
+                    ..
+                } => {
+                    let lbl = if relay_connected {
+                        tr.host_running_online()
+                    } else {
+                        tr.host_running_lan_only()
+                    };
+                    (p.success, lbl.to_string(), active_sessions)
+                }
             }
         };
 
+        let is_running = self.service_managed || self.host_enabled;
+        let lan_addr = self.lan_endpoint_display();
+        let has_pin = self.config.direct_token.is_some();
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .p_4()
+            .rounded_xl()
+            .bg(p.secondary)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(42.0))
+                            .h(px(42.0))
+                            .rounded_lg()
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_color(if is_running { p.primary } else { p.muted_fg })
+                            .child(Icon::new(if is_running {
+                                IconName::MonitorCheck
+                            } else {
+                                IconName::MonitorOff
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Label::new(self.config.device_name.clone())
+                                            .text_base()
+                                            .font_semibold(),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(p.bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .child(
+                                                div()
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(dot_color),
+                                            )
+                                            .child(
+                                                Label::new(status_label)
+                                                    .text_xs()
+                                                    .text_color(p.muted_fg),
+                                            ),
+                                    )
+                                    .children((active_sessions > 0).then(|| {
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(p.primary)
+                                            .text_color(p.primary_fg)
+                                            .child(
+                                                Label::new(tr.active_sessions_count(active_sessions))
+                                                    .text_xs(),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Label::new(format!("{}: {}", tr.lan_address_label(), lan_addr))
+                                            .text_xs()
+                                            .text_color(p.muted_fg),
+                                    )
+                                    .child(
+                                        Button::new("btn-copy-lan")
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .icon(if self.copied_lan_hint {
+                                                IconName::Check
+                                            } else {
+                                                IconName::Copy
+                                            })
+                                            .label(if self.copied_lan_hint {
+                                                tr.copied()
+                                            } else {
+                                                tr.copy()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.copy_lan_address(cx);
+                                            })),
+                                    )
+                                    .children(has_pin.then(|| {
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(p.bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .child(
+                                                Label::new(tr.pick("已设 PIN", "PIN Set"))
+                                                    .text_xs()
+                                                    .text_color(p.muted_fg),
+                                            )
+                                    }))
+                                    .children(
+                                        (supports_windows_service_controls() && !self.service_managed)
+                                            .then(|| {
+                                                Button::new("btn-open-svc-settings")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Shield)
+                                                    .label(tr.pick("启用锁屏/UAC 服务", "Enable Lock/UAC Service"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.show_settings = true;
+                                                        cx.notify();
+                                                    }))
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Switch::new("host-toggle")
+                            .checked(is_running)
+                            .disabled(self.service_managed)
+                            .label(tr.allow_remote_control())
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.toggle_host(*checked, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_dashboard(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tr = self.tr();
+        let signed_in = self.is_signed_in();
         let self_device_id = self.config.device_id.clone();
         let search_query = self.search_input.read(cx).value().trim().to_string();
         let search_lower = search_query.to_ascii_lowercase();
+
         let filtered_saved: Vec<SavedDevice> = self
             .config
             .saved_devices
@@ -947,433 +1782,1120 @@ impl Render for RelayDeskApp {
             })
             .cloned()
             .collect();
+        let filtered_lan: Vec<DiscoveredLanPeer> = self
+            .lan_peers
+            .iter()
+            .filter(|peer| {
+                search_lower.is_empty()
+                    || peer.name.to_ascii_lowercase().contains(&search_lower)
+                    || peer.ip.to_ascii_lowercase().contains(&search_lower)
+                    || peer.os.to_ascii_lowercase().contains(&search_lower)
+            })
+            .cloned()
+            .collect();
 
         div()
+            .id("dashboard-scroll")
             .flex()
             .flex_col()
+            .flex_1()
             .size_full()
-            .bg(bg_color)
-            .text_color(fg_color)
-            .children(show_tabs.then(|| self.render_tab_bar(cx)))
+            .overflow_y_scroll()
+            .items_center()
+            .p_5()
             .child(
-                // Top Header Bar
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(border_color)
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(940.0))
+                    .gap_5()
+                    .child(self.render_this_pc_card(p, cx))
+                    .child(
+                        // Search + Action Toolbar
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div().flex_1().child(
+                                            Input::new(&self.search_input)
+                                                .prefix(
+                                                    Icon::new(IconName::Search)
+                                                        .small()
+                                                        .text_color(p.muted_fg),
+                                                )
+                                                .cleanable(true),
+                                        ),
+                                    )
+                                    .children(signed_in.then(|| {
+                                        Button::new("btn-refresh-relay")
+                                            .outline()
+                                            .loading(self.refreshing_devices)
+                                            .icon(IconName::RefreshCw)
+                                            .label(tr.refresh())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_relay_devices(cx);
+                                            }))
+                                    }))
+                                    .child(
+                                        Button::new("btn-scan-lan")
+                                            .outline()
+                                            .loading(self.scanning_lan)
+                                            .icon(IconName::Radar)
+                                            .label(tr.scan_lan())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.scan_lan(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        {
+                                            let btn = Button::new("btn-toggle-direct")
+                                                .icon(IconName::Network)
+                                                .label(tr.direct_connect_btn());
+                                            if self.show_direct_bar {
+                                                btn.primary()
+                                            } else {
+                                                btn.outline()
+                                            }
+                                        }
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_direct_bar = !this.show_direct_bar;
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .children(self.show_direct_bar.then(|| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .bg(p.secondary)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(div().flex_1().child(Input::new(&self.manual_ip_input)))
+                                    .child(div().w(px(170.0)).child(Input::new(&self.manual_pin_input)))
+                                    .child(
+                                        Button::new("btn-connect-manual")
+                                            .primary()
+                                            .icon(IconName::Plug)
+                                            .label(tr.connect_now())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let raw = this
+                                                    .manual_ip_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                let pin = this
+                                                    .manual_pin_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                let (ip, port) = match raw.rsplit_once(':') {
+                                                    Some((h, port_s)) => (
+                                                        h.to_string(),
+                                                        port_s.parse::<u16>().unwrap_or(21121),
+                                                    ),
+                                                    None => (raw, 21121),
+                                                };
+                                                if !ip.is_empty() {
+                                                    this.connect_direct(ip, port, pin, window, cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-close-direct")
+                                            .ghost()
+                                            .small()
+                                            .compact()
+                                            .icon(IconName::X)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_direct_bar = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                            })),
+                    )
+                    // Section 1: Favorites & Recent
+                    .children((!filtered_saved.is_empty()).then(|| {
+                        let count = filtered_saved.len();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Icon::new(IconName::StarFill).small().text_color(p.warning))
+                                    .child(
+                                        Label::new(tr.section_recent_favorites())
+                                            .text_sm()
+                                            .font_semibold(),
+                                    )
+                                    .child(
+                                        Label::new(format!("{count}"))
+                                            .text_xs()
+                                            .text_color(p.muted_fg),
+                                    ),
+                            )
+                            .children(filtered_saved.into_iter().enumerate().map(|(idx, dev)| {
+                                let key_fav = dev.key.clone();
+                                let key_del = dev.key.clone();
+                                let is_open =
+                                    self.sessions.iter().any(|t| t.target_key == dev.key);
+                                let title = dev.display_name().to_string();
+                                let is_fav = dev.favorite;
+                                let icon_name = os_icon(&dev.os);
+                                let os_label = tr.format_os(&dev.os);
+                                let (is_online, mode_badge, subtitle) = match &dev.kind {
+                                    SavedDeviceKind::Relay { device_id } => {
+                                        let online = self
+                                            .relay_devices
+                                            .iter()
+                                            .any(|r| r.device_id == *device_id);
+                                        let status = if online {
+                                            tr.badge_online()
+                                        } else {
+                                            tr.badge_offline()
+                                        };
+                                        (online, tr.badge_relay(), format!("{os_label} · {status}"))
+                                    }
+                                    SavedDeviceKind::DirectLan { ip, port, .. } => {
+                                        (true, tr.badge_lan(), format!("{os_label} · {ip}:{port}"))
+                                    }
+                                };
+                                let dev_conn = dev.clone();
+
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .rounded_lg()
+                                    .bg(p.bg)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(
+                                                Button::new(("saved-fav", idx))
+                                                    .ghost()
+                                                    .small()
+                                                    .compact()
+                                                    .icon(if is_fav {
+                                                        Icon::new(IconName::StarFill)
+                                                            .text_color(p.warning)
+                                                    } else {
+                                                        Icon::new(IconName::Star)
+                                                            .text_color(p.muted_fg)
+                                                    })
+                                                    .tooltip(tr.favorite_tip(is_fav))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.toggle_saved_favorite(&key_fav, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .w(px(34.0))
+                                                    .h(px(34.0))
+                                                    .rounded_md()
+                                                    .bg(p.secondary)
+                                                    .text_color(if is_online {
+                                                        p.fg
+                                                    } else {
+                                                        p.muted_fg
+                                                    })
+                                                    .child(Icon::new(icon_name).small()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(7.0))
+                                                                    .h(px(7.0))
+                                                                    .rounded_full()
+                                                                    .bg(if is_online {
+                                                                        p.success
+                                                                    } else {
+                                                                        p.muted_fg
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                Label::new(title)
+                                                                    .text_sm()
+                                                                    .font_semibold(),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded_sm()
+                                                                    .bg(p.secondary)
+                                                                    .child(
+                                                                        Label::new(mode_badge)
+                                                                            .text_xs()
+                                                                            .text_color(p.muted_fg),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Label::new(subtitle)
+                                                            .text_xs()
+                                                            .text_color(p.muted_fg),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new(("saved-conn", idx))
+                                                    .primary()
+                                                    .small()
+                                                    .label(if is_open {
+                                                        tr.switch_to_tab()
+                                                    } else {
+                                                        tr.connect()
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.connect_saved_device(
+                                                                dev_conn.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(("saved-del", idx))
+                                                    .ghost()
+                                                    .small()
+                                                    .compact()
+                                                    .icon(IconName::X)
+                                                    .tooltip(tr.remove_history_tip())
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.remove_saved_device(&key_del, cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                            }))
+                    }))
+                    // Section 2: My Online Relay Devices (when signed in)
+                    .children(signed_in.then(|| {
+                        let count = filtered_relay.len();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Icon::new(IconName::Globe).small().text_color(p.primary))
+                                    .child(
+                                        Label::new(tr.section_my_devices())
+                                            .text_sm()
+                                            .font_semibold(),
+                                    )
+                                    .child(
+                                        Label::new(format!("{count}"))
+                                            .text_xs()
+                                            .text_color(p.muted_fg),
+                                    ),
+                            )
+                            .children(if filtered_relay.is_empty() {
+                                vec![
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2()
+                                        .py_6()
+                                        .px_4()
+                                        .rounded_xl()
+                                        .bg(p.secondary)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .child(
+                                            Icon::new(IconName::Monitor)
+                                                .large()
+                                                .text_color(p.muted_fg),
+                                        )
+                                        .child(
+                                            Label::new(if search_query.is_empty() {
+                                                tr.empty_devices_title()
+                                            } else {
+                                                tr.no_search_matches()
+                                            })
+                                            .text_sm()
+                                            .font_medium(),
+                                        )
+                                        .children(search_query.is_empty().then(|| {
+                                            Label::new(tr.empty_devices_hint())
+                                                .text_xs()
+                                                .text_color(p.muted_fg)
+                                        }))
+                                        .into_any_element(),
+                                ]
+                            } else {
+                                filtered_relay
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, dev)| {
+                                        let dev_id = dev.device_id.clone();
+                                        let is_self = dev_id == self_device_id;
+                                        let target_key = format!("relay:{dev_id}");
+                                        let is_open = self
+                                            .sessions
+                                            .iter()
+                                            .any(|t| t.target_key == target_key);
+                                        let subtitle = tr
+                                            .format_device_lan_summary(&dev.os, &dev.lan_addrs);
+                                        let icon_name = os_icon(&dev.os);
+
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_3p5()
+                                            .py_3()
+                                            .rounded_lg()
+                                            .bg(p.bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_3()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .w(px(36.0))
+                                                            .h(px(36.0))
+                                                            .rounded_md()
+                                                            .bg(p.secondary)
+                                                            .child(Icon::new(icon_name).small()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .w(px(7.0))
+                                                                            .h(px(7.0))
+                                                                            .rounded_full()
+                                                                            .bg(p.success),
+                                                                    )
+                                                                    .child(
+                                                                        Label::new(dev.name.clone())
+                                                                            .text_sm()
+                                                                            .font_semibold(),
+                                                                    )
+                                                                    .children(is_self.then(|| {
+                                                                        div()
+                                                                            .px_1p5()
+                                                                            .py_0p5()
+                                                                            .rounded_sm()
+                                                                            .bg(p.secondary)
+                                                                            .child(
+                                                                                Label::new(
+                                                                                    tr.this_pc_badge(),
+                                                                                )
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    p.muted_fg,
+                                                                                ),
+                                                                            )
+                                                                    })),
+                                                            )
+                                                            .child(
+                                                                Label::new(subtitle)
+                                                                    .text_xs()
+                                                                    .text_color(p.muted_fg),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                {
+                                                    let btn = Button::new(("connect-relay", idx))
+                                                        .small()
+                                                        .disabled(is_self)
+                                                        .label(if is_self {
+                                                            tr.this_pc_badge()
+                                                        } else if is_open {
+                                                            tr.switch_to_tab()
+                                                        } else {
+                                                            tr.connect()
+                                                        });
+                                                    if is_self { btn.outline() } else { btn.primary() }
+                                                }
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.connect_relay_device(
+                                                            dev_id.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    .collect()
+                            })
+                    }))
+                    // Section 3: Discovered LAN peers (always shown in LAN-only mode, or whenever peers exist)
+                    .children((!filtered_lan.is_empty() || !signed_in).then(|| {
+                        let count = filtered_lan.len();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Icon::new(IconName::Wifi).small().text_color(p.success))
+                                    .child(
+                                        Label::new(tr.section_lan_devices())
+                                            .text_sm()
+                                            .font_semibold(),
+                                    )
+                                    .child(
+                                        Label::new(format!("{count}"))
+                                            .text_xs()
+                                            .text_color(p.muted_fg),
+                                    ),
+                            )
+                            .children(if filtered_lan.is_empty() {
+                                vec![
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap_2()
+                                        .py_6()
+                                        .px_4()
+                                        .rounded_xl()
+                                        .bg(p.secondary)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .child(
+                                            Icon::new(IconName::Wifi)
+                                                .large()
+                                                .text_color(p.muted_fg),
+                                        )
+                                        .child(
+                                            Label::new(tr.empty_lan_hint())
+                                                .text_xs()
+                                                .text_color(p.muted_fg),
+                                        )
+                                        .into_any_element(),
+                                ]
+                            } else {
+                                filtered_lan
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, peer)| {
+                                        let ip = peer.ip.clone();
+                                        let port = peer.direct_port;
+                                        let os_str = tr.format_os(&peer.os);
+                                        let info = format!("{os_str} · {ip}:{port}");
+                                        let icon_name = os_icon(&peer.os);
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_3p5()
+                                            .py_3()
+                                            .rounded_lg()
+                                            .bg(p.bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_3()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .w(px(36.0))
+                                                            .h(px(36.0))
+                                                            .rounded_md()
+                                                            .bg(p.secondary)
+                                                            .child(Icon::new(icon_name).small()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                Label::new(peer.name.clone())
+                                                                    .text_sm()
+                                                                    .font_semibold(),
+                                                            )
+                                                            .child(
+                                                                Label::new(info)
+                                                                    .text_xs()
+                                                                    .text_color(p.muted_fg),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new(("connect-lan", idx))
+                                                    .primary()
+                                                    .small()
+                                                    .label(tr.connect())
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let pin = this
+                                                                .manual_pin_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .trim()
+                                                                .to_string();
+                                                            this.connect_direct(
+                                                                ip.clone(),
+                                                                port,
+                                                                pin,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    .collect()
+                            })
+                    })),
+            )
+    }
+
+    fn render_settings_drawer(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tr = self.tr();
+        let signed_in = self.is_signed_in();
+        let account_summary = if signed_in {
+            tr.signed_in_as(&self.config.username, &self.config.server_host)
+        } else {
+            tr.not_signed_in().to_string()
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_row()
+            .child(
+                // Semi-transparent click-to-dismiss backdrop
+                div()
+                    .id("settings-backdrop")
+                    .flex_1()
+                    .h_full()
+                    .bg(rgba(0x00000055))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_settings = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                // Right slide-over drawer with independent vertical scroll (never clips on 720p/150% DPI)
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(400.0))
+                    .h_full()
+                    .bg(p.bg)
+                    .border_l_1()
+                    .border_color(p.border)
+                    .shadow_lg()
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_3()
-                            .child(Label::new("RelayDesk").text_lg().font_semibold())
-                            .child(Label::new(host_status_text).text_xs()),
-                    )
-                    .child(
-                        Switch::new("host-toggle")
-                            .checked(self.service_managed || self.host_enabled)
-                            .disabled(self.service_managed)
-                            .label(if self.service_managed {
-                                "Managed by Windows Service"
-                            } else {
-                                "Allow Remote Control"
-                            })
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.toggle_host(*checked, cx);
-                            })),
-                    ),
-            )
-            .child(
-                // Main Two-Column Body
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .size_full()
-                    .overflow_hidden()
-                    .child(
-                        // Left Column: Relay Server & Host Settings
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w(px(340.0))
-                            .p_4()
-                            .gap_2()
-                            .border_r_1()
-                            .border_color(border_color)
-                            .child(Label::new("Relay Server (HTTPS / WSS)").font_semibold())
-                            .child(Label::new("Server Address (host or host:port)").text_xs())
-                            .child(Input::new(&self.server_input))
-                            .child(Label::new("Username").text_xs())
-                            .child(Input::new(&self.username_input))
-                            .child(Label::new("Password").text_xs())
-                            .child(Input::new(&self.password_input).mask_toggle())
-                            .child(Label::new("HTTP Proxy (Optional)").text_xs())
-                            .child(Input::new(&self.proxy_input))
-                            .child(Label::new("This Device Name").text_xs())
-                            .child(Input::new(&self.device_name_input))
-                            .child(Label::new("LAN Direct PIN").text_xs())
-                            .child(Input::new(&self.direct_pin_input))
+                            .justify_between()
+                            .px_4()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(p.border)
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .justify_between()
-                                    .pt_1()
-                                    .child(Label::new("Video Codec (H.264)").text_xs())
-                                    .child(
-                                        Button::new("btn-codec")
-                                            .label(self.config.codec_preference.label())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.cycle_codec_preference(cx);
-                                            })),
-                                    ),
+                                    .gap_2()
+                                    .child(Icon::new(IconName::Settings).small())
+                                    .child(Label::new(tr.settings_title()).font_semibold()),
                             )
-                            .children(self.tray_active.then(|| {
+                            .child(
+                                Button::new("btn-close-settings")
+                                    .ghost()
+                                    .small()
+                                    .compact()
+                                    .icon(IconName::X)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_settings = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-drawer-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .p_4()
+                            .gap_4()
+                            // Group 1: This Device & Access
+                            .child(
                                 div()
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(Label::new("Close to System Tray").text_xs())
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .p_3p5()
+                                    .rounded_lg()
+                                    .bg(p.secondary)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(Label::new(tr.group_device()).text_sm().font_semibold())
                                     .child(
-                                        Button::new("btn-tray-toggle")
-                                            .label(if self.config.minimize_to_tray {
-                                                "ON"
-                                            } else {
-                                                "OFF"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_minimize_to_tray(cx);
-                                            })),
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                Label::new(tr.device_name_label())
+                                                    .text_xs()
+                                                    .text_color(p.muted_fg),
+                                            )
+                                            .child(Input::new(&self.device_name_input)),
                                     )
-                            }))
-                            .children(supports_windows_service_controls().then(|| {
-                                let installed = self.service_managed;
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1()
-                                    .child(Label::new("Windows Service").text_xs())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                Label::new(tr.lan_pin_label())
+                                                    .text_xs()
+                                                    .text_color(p.muted_fg),
+                                            )
+                                            .child(Input::new(&self.direct_pin_input)),
+                                    )
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
+                                            .justify_end()
+                                            .pt_1()
+                                            .child(
+                                                Button::new("btn-save-device")
+                                                    .primary()
+                                                    .small()
+                                                    .icon(IconName::Check)
+                                                    .label(tr.save_settings())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.save_settings_explicit(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            // Group 2: Relay Server & Account
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .p_3p5()
+                                    .rounded_lg()
+                                    .bg(p.secondary)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(Label::new(tr.group_server()).text_sm().font_semibold())
+                                    .child(
+                                        Label::new(account_summary)
+                                            .text_xs()
+                                            .text_color(p.muted_fg),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
                                             .gap_1()
                                             .child(
-                                                Button::new("btn-win-svc")
-                                                    .label(if installed {
-                                                        "Uninstall (UAC)"
-                                                    } else {
-                                                        "Install (UAC)"
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.trigger_windows_service_action(
-                                                            !installed, cx,
-                                                        );
+                                                Label::new(tr.server_address())
+                                                    .text_xs()
+                                                    .text_color(p.muted_fg),
+                                            )
+                                            .child(Input::new(&self.server_input)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                Label::new(tr.http_proxy())
+                                                    .text_xs()
+                                                    .text_color(p.muted_fg),
+                                            )
+                                            .child(Input::new(&self.proxy_input)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .pt_1()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("btn-save-net")
+                                                    .outline()
+                                                    .small()
+                                                    .label(tr.save_settings())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.save_settings_explicit(cx);
                                                     })),
+                                            )
+                                            .child(if signed_in {
+                                                Button::new("btn-settings-signout")
+                                                    .danger()
+                                                    .small()
+                                                    .icon(IconName::LogOut)
+                                                    .label(tr.sign_out())
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.sign_out(window, cx);
+                                                    }))
+                                            } else {
+                                                Button::new("btn-settings-signin")
+                                                    .primary()
+                                                    .small()
+                                                    .icon(IconName::LogIn)
+                                                    .label(tr.back_to_sign_in())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.lan_only_mode = false;
+                                                        this.show_settings = false;
+                                                        cx.notify();
+                                                    }))
+                                            }),
+                                    ),
+                            )
+                            // Group 3: Video & System
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .p_3p5()
+                                    .rounded_lg()
+                                    .bg(p.secondary)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        Label::new(tr.group_video_system())
+                                            .text_sm()
+                                            .font_semibold(),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(Label::new(tr.codec_label()).text_xs())
+                                            .child(
+                                                Button::new("btn-codec")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::Cpu)
+                                                    .label(
+                                                        tr.codec_label_value(
+                                                            self.config.codec_preference,
+                                                        ),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.cycle_codec_preference(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(Label::new(tr.appearance_dark()).text_xs())
+                                            .child(
+                                                Switch::new("sw-dark-mode")
+                                                    .checked(self.config.dark_mode)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.toggle_theme(window, cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .children(self.tray_active.then(|| {
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(Label::new(tr.close_to_tray()).text_xs())
+                                            .child(
+                                                Switch::new("sw-tray-close")
+                                                    .checked(self.config.minimize_to_tray)
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.toggle_minimize_to_tray(
+                                                                *checked, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                    })),
+                            )
+                            // Group 4: Windows Background Service (Windows only)
+                            .children(supports_windows_service_controls().then(|| {
+                                let installed = self.service_managed;
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .p_3p5()
+                                    .rounded_lg()
+                                    .bg(p.secondary)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                Label::new(tr.group_windows_service())
+                                                    .text_sm()
+                                                    .font_semibold(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(if installed { p.success } else { p.muted })
+                                                    .child(
+                                                        Label::new(if installed {
+                                                            tr.pick("运行中", "Running")
+                                                        } else {
+                                                            tr.pick("未运行", "Stopped")
+                                                        })
+                                                        .text_xs()
+                                                        .text_color(if installed {
+                                                            p.primary_fg
+                                                        } else {
+                                                            p.muted_fg
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        Label::new(tr.windows_service_desc())
+                                            .text_xs()
+                                            .text_color(p.muted_fg),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_2()
+                                            .child(
+                                                {
+                                                    let btn = Button::new("btn-win-svc")
+                                                        .small()
+                                                        .icon(IconName::ShieldCheck)
+                                                        .label(if installed {
+                                                            tr.uninstall_service()
+                                                        } else {
+                                                            tr.install_service()
+                                                        });
+                                                    if installed {
+                                                        btn.danger()
+                                                    } else {
+                                                        btn.primary()
+                                                    }
+                                                }
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_windows_service_action(
+                                                        !installed, cx,
+                                                    );
+                                                })),
                                             )
                                             .child(
                                                 Button::new("btn-win-svc-check")
-                                                    .label("Check")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::RefreshCw)
+                                                    .label(tr.check_status())
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.refresh_service_status(cx);
                                                     })),
                                             ),
                                     )
-                            }))
-                            .child(
-                                Button::new("btn-login")
-                                    .primary()
-                                    .label("Sign In & Save")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.login(cx);
-                                    })),
-                            ),
+                            })),
                     )
                     .child(
-                        // Right Column: Search, Recent & Favorites, Online Relay Devices, Direct LAN
                         div()
-                            .id("devices-pane-scroll")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .p_4()
-                            .gap_4()
-                            .child(Input::new(&self.search_input))
-                            .children((!filtered_saved.is_empty()).then(|| {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(Label::new("Recent & Favorites").font_semibold())
-                                    .children(filtered_saved.into_iter().enumerate().map(|(idx, dev)| {
-                                        let key_fav = dev.key.clone();
-                                        let key_del = dev.key.clone();
-                                        let is_open = self
-                                            .sessions
-                                            .iter()
-                                            .any(|t| t.target_key == dev.key);
-                                        let title = dev.display_name().to_string();
-                                        let subtitle = match &dev.kind {
-                                            SavedDeviceKind::Relay { device_id } => {
-                                                let online = self
-                                                    .relay_devices
-                                                    .iter()
-                                                    .any(|r| r.device_id == *device_id);
-                                                format!(
-                                                    "Relay | {} | {}",
-                                                    if dev.os.is_empty() { "-" } else { &dev.os },
-                                                    if online { "Online" } else { "Offline / Saved" }
-                                                )
-                                            }
-                                            SavedDeviceKind::DirectLan { ip, port, .. } => {
-                                                format!("LAN | {ip}:{port}")
-                                            }
-                                        };
-                                        let is_fav = dev.favorite;
-                                        let dev_conn = dev.clone();
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .p_3()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(border_color)
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        {
-                                                            let btn = Button::new(("saved-fav", idx))
-                                                                .label(if is_fav { "★" } else { "☆" });
-                                                            if is_fav { btn.primary() } else { btn }
-                                                        }
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.toggle_saved_favorite(&key_fav, cx);
-                                                        })),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .child(Label::new(title).font_semibold())
-                                                            .child(Label::new(subtitle).text_xs()),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .gap_1()
-                                                    .child(
-                                                        Button::new(("saved-conn", idx))
-                                                            .primary()
-                                                            .label(if is_open { "Switch" } else { "Connect" })
-                                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                                this.connect_saved_device(dev_conn.clone(), window, cx);
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        Button::new(("saved-del", idx))
-                                                            .label("×")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.remove_saved_device(&key_del, cx);
-                                                            })),
-                                                    ),
-                                            )
-                                    }))
-                            }))
+                            .px_4()
+                            .py_2p5()
+                            .border_t_1()
+                            .border_color(p.border)
                             .child(
-                                // Online Relay Devices
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(Label::new("My Devices (Auto LAN / WSS Relay)").font_semibold())
-                                            .child(
-                                                Button::new("btn-refresh-relay")
-                                                    .label("Refresh")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.refresh_relay_devices(cx);
-                                                    })),
-                                            ),
-                                    )
-                                    .children(if filtered_relay.is_empty() {
-                                        vec![
-                                            div()
-                                                .p_3()
-                                                .rounded_md()
-                                                .border_1()
-                                                .border_color(border_color)
-                                                .child(Label::new("No matching online devices.").text_sm())
-                                                .into_any_element(),
-                                        ]
-                                    } else {
-                                        filtered_relay
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(idx, dev)| {
-                                                let dev_id = dev.device_id.clone();
-                                                let is_self = dev_id == self_device_id;
-                                                let target_key = format!("relay:{dev_id}");
-                                                let is_open = self
-                                                    .sessions
-                                                    .iter()
-                                                    .any(|t| t.target_key == target_key);
-                                                let subtitle = format!(
-                                                    "{} | LAN: {:?}",
-                                                    dev.os, dev.lan_addrs
-                                                );
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .p_3()
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .border_color(border_color)
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .child(Label::new(dev.name.clone()).font_semibold())
-                                                            .child(Label::new(subtitle).text_xs()),
-                                                    )
-                                                    .child(
-                                                        Button::new(("connect-relay", idx))
-                                                            .primary()
-                                                            .disabled(is_self)
-                                                            .label(if is_self {
-                                                                "This PC"
-                                                            } else if is_open {
-                                                                "Switch"
-                                                            } else {
-                                                                "Connect"
-                                                            })
-                                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                                this.connect_relay_device(dev_id.clone(), window, cx);
-                                                            })),
-                                                    )
-                                                    .into_any_element()
-                                            })
-                                            .collect()
-                                    }),
-                            )
-                            .child(
-                                // LAN Discovery & Direct IP (Zero-Relay)
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(Label::new("LAN Direct (No Relay Server Needed)").font_semibold())
-                                            .child(
-                                                Button::new("btn-scan-lan")
-                                                    .label("Scan LAN")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.scan_lan(cx);
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().flex_1().child(Input::new(&self.manual_ip_input)))
-                                            .child(div().w(px(160.0)).child(Input::new(&self.manual_pin_input)))
-                                            .child(
-                                                Button::new("btn-connect-manual")
-                                                    .label("Direct Connect")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        let raw = this.manual_ip_input.read(cx).value().trim().to_string();
-                                                        let pin = this.manual_pin_input.read(cx).value().trim().to_string();
-                                                        let (ip, port) = match raw.rsplit_once(':') {
-                                                            Some((h, p)) => (
-                                                                h.to_string(),
-                                                                p.parse::<u16>().unwrap_or(21121),
-                                                            ),
-                                                            None => (raw, 21121),
-                                                        };
-                                                        if !ip.is_empty() {
-                                                            this.connect_direct(ip, port, pin, window, cx);
-                                                        }
-                                                    })),
-                                            ),
-                                    )
-                                    .children(self.lan_peers.iter().enumerate().map(|(idx, peer)| {
-                                        let ip = peer.ip.clone();
-                                        let port = peer.direct_port;
-                                        let info = format!("{} | {}:{}", peer.os, peer.ip, peer.direct_port);
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .p_3()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(border_color)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .child(Label::new(peer.name.clone()).font_semibold())
-                                                    .child(Label::new(info).text_xs()),
-                                            )
-                                            .child(
-                                                Button::new(("connect-lan", idx))
-                                                    .label("Connect LAN")
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        let pin = this.manual_pin_input.read(cx).value().trim().to_string();
-                                                        this.connect_direct(ip.clone(), port, pin, window, cx);
-                                                    })),
-                                            )
-                                            .into_any_element()
-                                    })),
+                                Label::new(format!(
+                                    "RelayDesk v{} · {}",
+                                    env!("CARGO_PKG_VERSION"),
+                                    self.config_path.display()
+                                ))
+                                .text_xs()
+                                .text_color(p.muted_fg),
                             ),
                     ),
             )
+    }
+}
+
+impl Render for RelayDeskApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::from_theme(cx.theme());
+        let is_fullscreen = window.is_fullscreen();
+        let show_tabs = !self.sessions.is_empty() && !is_fullscreen;
+
+        if let ActiveTab::Session(active_id) = self.active_tab {
+            if let Some(tab) = self.sessions.iter().find(|t| t.id == active_id) {
+                let viewer = tab.viewer.clone();
+                return div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .bg(p.bg)
+                    .children(show_tabs.then(|| self.render_tab_bar(p, cx)))
+                    .child(div().flex_1().size_full().overflow_hidden().child(viewer))
+                    .into_any_element();
+            }
+        }
+
+        let show_login = !self.is_signed_in() && !self.lan_only_mode;
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(p.bg)
+            .text_color(p.fg)
+            .children(show_tabs.then(|| self.render_tab_bar(p, cx)))
+            .child(self.render_top_header(p, cx))
+            .child(if show_login {
+                self.render_login_view(p, cx).into_any_element()
+            } else {
+                self.render_dashboard(p, cx).into_any_element()
+            })
             .child(
-                // Footer status bar
+                // Compact subtle status footer
                 div()
-                    .px_4()
-                    .py_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px_5()
+                    .py_1p5()
+                    .bg(p.bg)
                     .border_t_1()
-                    .border_color(border_color)
-                    .child(Label::new(self.status_message.clone()).text_xs()),
+                    .border_color(p.border)
+                    .child(
+                        Label::new(self.status_message.clone())
+                            .text_xs()
+                            .text_color(p.muted_fg),
+                    )
+                    .child(
+                        Label::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .text_xs()
+                            .text_color(p.muted_fg),
+                    ),
             )
+            .children(self.show_settings.then(|| self.render_settings_drawer(p, cx)))
             .into_any_element()
     }
 }
