@@ -13,6 +13,7 @@ pub fn send_shortcut(handle: &ViewerHandle, keys: &[UnifiedKeyCode]) {
 }
 
 /// Map Windows virtual-key codes that belong to OS-level system shortcuts to `UnifiedKeyCode`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub const fn vk_to_system_unified_key(vk: u32) -> Option<UnifiedKeyCode> {
     match vk {
         0x5B => Some(UnifiedKeyCode::MetaLeft),     // VK_LWIN
@@ -27,6 +28,7 @@ pub const fn vk_to_system_unified_key(vk: u32) -> Option<UnifiedKeyCode> {
 
 /// Decides whether an intercepted Windows low-level key event should be swallowed locally
 /// and forwarded to the active remote desktop session instead.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub const fn should_grab_windows_key(vk: u32, alt_down: bool, ctrl_down: bool) -> bool {
     match vk {
         // Windows keys (Start menu & Win+* combinations)

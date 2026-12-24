@@ -2,13 +2,15 @@
 
 基于 Rust 开发的轻量级远程桌面软件，专为**仅开放 443 端口的企业/内网环境**设计：
 
-- **原生 HTTPS / WSS 443 穿透**：被控端与控制端全部主动出站连接 `wss://remote.gewei.fun`（通过 VPS 上 Caddy 443 反代），无需额外部署 `wstunnel` 或配置端口转发；同时支持企业 HTTP `CONNECT` 代理。
+- **原生 HTTPS / WSS 穿透**：被控端与控制端全部主动出站连接 `wss://remote.gewei.fun`（支持 `443` 或自定义端口如 `https://remote.gewei.fun:8443`，通过 VPS 上 Caddy 反代），无需额外部署 `wstunnel` 或配置端口转发；同时支持企业 HTTP `CONNECT` 代理。
 - **局域网免中继直连**：同局域网自动探测直连 TCP（400ms 超时自动回落 WSS 中继），并支持纯局域网 UDP 发现及手动 `IP:Port` 直连。
 - **视频编解码（硬编硬解 + 自动回落）**：H.264 支持平台硬件加速（Windows Media Foundation NVENC/QSV/AMF/DXVA、Linux 运行时动态探测 VA-API），不可用时自动无缝回落至 `OpenH264` + SIMD `yuvutils-rs` 软编软解；可在界面切换 `Auto (HW -> SW)` / `Software (OpenH264)` / `Hardware Only`。
-- **双平台互控**：
-  - **Windows 10+**：DXGI Desktop Duplication 抓屏 + Win32 `SendInput` 注入；支持以 **Windows Service (`LocalSystem`)** 托管运行，实现**远程锁屏解锁、`Ctrl+Alt+Del` (`SendSAS`) 与 UAC 安全桌面穿透**。
-  - **Linux（Wayland）**：基于 `xdg-desktop-portal`（`RemoteDesktop` + `ScreenCast` 联合会话 + `restore_token` 持久化）+ PipeWire 画面采集，无需 root 权限。
-- **桌面 GUI**：`gpui` + `gpui-kit v1.1`。
+- **双平台互控与多屏 / 光标同步**：
+  - **Windows 10+**：DXGI Desktop Duplication 多显示器抓屏 + 硬件光标形状/坐标同步渲染 + 虚拟桌面坐标 `SendInput` 注入；支持以 **Windows Service (`LocalSystem`)** 托管运行，实现**远程锁屏解锁、`Ctrl+Alt+Del` (`SendSAS`) 与 UAC 安全桌面穿透**。
+  - **Linux（Wayland）**：基于 `xdg-desktop-portal`（`RemoteDesktop` + `ScreenCast` 多屏联合会话 + `restore_token` 持久化）+ PipeWire 画面采集，无需 root 权限。
+- **文件传输与富剪贴板**：内置折叠式远端文件浏览器（上传/下载/新建目录/删除，64KB 流控分块不阻塞键鼠），支持**文本、PNG 截图图片、以及跨机 `Ctrl+C` / `Ctrl+V` 文件剪贴板自动同步**。
+- **中文输入法（IME）、系统快捷键与多标签页**：接入 GPUI 原生 `EntityInputHandler` 支持本地中文输入法流畅上屏；提供系统组合键快捷栏（`Win` / `Alt+Tab` / `Win+D` / `Win+E` / `Win+R` / `Win+L` / `TaskMgr` / `PrtSc` / `Ctrl+Alt+Del`）及 Windows 可选 `WH_KEYBOARD_LL` 捕获模式；支持**多标签页同时控制多台机器**。
+- **桌面 GUI**：`gpui` + `gpui-kit v1.1`（Windows Release 无黑框启动，终端传参时自动附着父控制台输出）。
 
 ---
 

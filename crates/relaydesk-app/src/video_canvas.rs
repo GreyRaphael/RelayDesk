@@ -300,6 +300,7 @@ pub struct RemoteViewerView {
     rtt_ms: u64,
     kbps: u32,
     status_text: String,
+    on_title_changed: Rc<dyn Fn(String, &mut App)>,
     on_close: Rc<dyn Fn(&mut Window, &mut App)>,
     _pump_task: Task<()>,
 }
@@ -308,6 +309,7 @@ impl RemoteViewerView {
     pub fn new(
         handle: ViewerHandle,
         mut event_rx: mpsc::Receiver<ViewerEvent>,
+        on_title_changed: impl Fn(String, &mut App) + 'static,
         on_close: impl Fn(&mut Window, &mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -359,6 +361,9 @@ impl RemoteViewerView {
                                 view.decoder_backend = decoder_backend;
                                 view.frame_dims = (width, height);
                                 view.status_text = format!("Connected ({})", transport.label());
+                                let title = format!("{} ({})", view.hostname, transport.label());
+                                let cb = Rc::clone(&view.on_title_changed);
+                                cb(title, cx);
                                 tracing::info!(
                                     transport = transport.label(),
                                     hostname = %view.hostname,
@@ -492,6 +497,9 @@ impl RemoteViewerView {
                             ViewerEvent::Clipboard(_) => {}
                             ViewerEvent::Disconnected(reason) => {
                                 view.status_text = format!("Disconnected: {reason}");
+                                let title = format!("{} (Offline)", view.hostname);
+                                let cb = Rc::clone(&view.on_title_changed);
+                                cb(title, cx);
                             }
                         }
                     }
@@ -554,9 +562,24 @@ impl RemoteViewerView {
             rtt_ms: 0,
             kbps: 0,
             status_text: "Connecting...".to_string(),
+            on_title_changed: Rc::new(on_title_changed),
             on_close: Rc::new(on_close),
             _pump_task: pump_task,
         }
+    }
+
+    pub fn on_tab_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.canvas_focused = true;
+        self.focus_handle.focus(window, cx);
+        self.sync_key_grab();
+        cx.notify();
+    }
+
+    pub fn on_tab_deactivated(&mut self) {
+        self.canvas_focused = false;
+        self.ime_preedit.clear();
+        self.release_modifiers();
+        self.sync_key_grab();
     }
 
     pub fn release_modifiers(&mut self) {

@@ -55,6 +55,19 @@ fn reload_windows_service() -> anyhow::Result<()> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Home,
+    Session(u64),
+}
+
+struct SessionTab {
+    id: u64,
+    target_key: String,
+    title: String,
+    viewer: Entity<RemoteViewerView>,
+}
+
 pub struct RelayDeskApp {
     rt: Arc<tokio::runtime::Runtime>,
     config_path: PathBuf,
@@ -77,7 +90,9 @@ pub struct RelayDeskApp {
     relay_devices: Vec<DeviceInfo>,
     lan_peers: Vec<DiscoveredLanPeer>,
     status_message: String,
-    active_viewer: Option<Entity<RemoteViewerView>>,
+    next_session_id: u64,
+    sessions: Vec<SessionTab>,
+    active_tab: ActiveTab,
 }
 
 impl RelayDeskApp {
@@ -177,7 +192,9 @@ impl RelayDeskApp {
             relay_devices: Vec::new(),
             lan_peers: Vec::new(),
             status_message,
-            active_viewer: None,
+            next_session_id: 1,
+            sessions: Vec::new(),
+            active_tab: ActiveTab::Home,
         };
 
         if app.config.auth_token.is_some() {
@@ -434,16 +451,132 @@ impl RelayDeskApp {
         }
     }
 
+    fn open_session_tab(
+        &mut self,
+        target_key: String,
+        initial_title: String,
+        handle: relaydesk_core::viewer::ViewerHandle,
+        rx: tokio::sync::mpsc::Receiver<relaydesk_core::viewer::ViewerEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.deactivate_current_session(cx);
+        let tab_id = self.next_session_id;
+        self.next_session_id += 1;
+
+        let parent_title = cx.entity().downgrade();
+        let parent_close = cx.entity().downgrade();
+        let viewer = cx.new(|cx| {
+            RemoteViewerView::new(
+                handle,
+                rx,
+                move |new_title, cx| {
+                    let _ = parent_title.update(cx, |app, cx| {
+                        if let Some(tab) = app.sessions.iter_mut().find(|t| t.id == tab_id) {
+                            tab.title = new_title;
+                            cx.notify();
+                        }
+                    });
+                },
+                move |window, cx| {
+                    let _ = parent_close.update(cx, |app, cx| {
+                        // Viewer already ran cleanup before invoking `on_close`.
+                        app.close_session_tab(tab_id, false, window, cx);
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+
+        self.sessions.push(SessionTab {
+            id: tab_id,
+            target_key,
+            title: initial_title,
+            viewer,
+        });
+        self.active_tab = ActiveTab::Session(tab_id);
+        cx.notify();
+    }
+
+    fn deactivate_current_session(&mut self, cx: &mut Context<Self>) {
+        if let ActiveTab::Session(cur_id) = self.active_tab {
+            if let Some(tab) = self.sessions.iter().find(|t| t.id == cur_id) {
+                tab.viewer.update(cx, |v, _| v.on_tab_deactivated());
+            }
+        }
+    }
+
+    fn switch_tab(&mut self, next: ActiveTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab == next {
+            return;
+        }
+        self.deactivate_current_session(cx);
+        self.active_tab = next;
+        if let ActiveTab::Session(id) = next {
+            if let Some(tab) = self.sessions.iter().find(|t| t.id == id) {
+                tab.viewer
+                    .update(cx, |v, cx| v.on_tab_activated(window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_session_tab(
+        &mut self,
+        tab_id: u64,
+        run_cleanup: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.sessions.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let removed = self.sessions.remove(pos);
+        if run_cleanup {
+            removed.viewer.update(cx, |v, cx| v.cleanup(window, cx));
+        }
+        if self.active_tab == ActiveTab::Session(tab_id) {
+            if let Some(next_tab) = self
+                .sessions
+                .get(pos)
+                .or_else(|| pos.checked_sub(1).and_then(|i| self.sessions.get(i)))
+            {
+                let next_id = next_tab.id;
+                let viewer = next_tab.viewer.clone();
+                self.active_tab = ActiveTab::Session(next_id);
+                viewer.update(cx, |v, cx| v.on_tab_activated(window, cx));
+            } else {
+                self.active_tab = ActiveTab::Home;
+            }
+        }
+        self.status_message = format!("Closed session: {}", removed.title);
+        cx.notify();
+    }
+
     fn connect_relay_device(&mut self, device_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let target_key = format!("relay:{device_id}");
+        if let Some(existing) = self.sessions.iter().find(|t| t.target_key == target_key) {
+            let id = existing.id;
+            self.switch_tab(ActiveTab::Session(id), window, cx);
+            return;
+        }
+
         let Some(token) = self.config.auth_token.clone() else {
             self.status_message = "Sign in first.".to_string();
             cx.notify();
             return;
         };
+        let initial_title = self
+            .relay_devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| device_id.clone());
         let endpoint = self.current_endpoint();
         let codec_pref = self.config.codec_preference;
         let rt = Arc::clone(&self.rt);
-        self.status_message = format!("Connecting to {device_id}...");
+        self.status_message = format!("Connecting to {initial_title}...");
         cx.notify();
 
         cx.spawn_in(window, async move |weak, cx| {
@@ -457,24 +590,7 @@ impl RelayDeskApp {
 
             let _ = weak.update_in(cx, |this, window, cx| match res {
                 Ok(Ok((handle, rx))) => {
-                    let parent = cx.entity().downgrade();
-                    let viewer = cx.new(|cx| {
-                        RemoteViewerView::new(
-                            handle,
-                            rx,
-                            move |_, cx| {
-                                let _ = parent.update(cx, |app, cx| {
-                                    app.active_viewer = None;
-                                    app.status_message = "Session closed.".to_string();
-                                    cx.notify();
-                                });
-                            },
-                            window,
-                            cx,
-                        )
-                    });
-                    this.active_viewer = Some(viewer);
-                    cx.notify();
+                    this.open_session_tab(target_key, initial_title, handle, rx, window, cx);
                 }
                 Ok(Err(e)) => {
                     this.status_message = format!("Connect failed: {e}");
@@ -490,6 +606,14 @@ impl RelayDeskApp {
     }
 
     fn connect_direct(&mut self, ip: String, port: u16, pin: String, window: &mut Window, cx: &mut Context<Self>) {
+        let target_key = format!("lan:{ip}:{port}");
+        if let Some(existing) = self.sessions.iter().find(|t| t.target_key == target_key) {
+            let id = existing.id;
+            self.switch_tab(ActiveTab::Session(id), window, cx);
+            return;
+        }
+
+        let initial_title = format!("{ip}:{port}");
         let rt = Arc::clone(&self.rt);
         let codec_pref = self.config.codec_preference;
         self.status_message = format!("Connecting directly to {ip}:{port}...");
@@ -504,24 +628,7 @@ impl RelayDeskApp {
 
             let _ = weak.update_in(cx, |this, window, cx| match res {
                 Ok(Ok((handle, rx))) => {
-                    let parent = cx.entity().downgrade();
-                    let viewer = cx.new(|cx| {
-                        RemoteViewerView::new(
-                            handle,
-                            rx,
-                            move |_, cx| {
-                                let _ = parent.update(cx, |app, cx| {
-                                    app.active_viewer = None;
-                                    app.status_message = "Direct LAN session closed.".to_string();
-                                    cx.notify();
-                                });
-                            },
-                            window,
-                            cx,
-                        )
-                    });
-                    this.active_viewer = Some(viewer);
-                    cx.notify();
+                    this.open_session_tab(target_key, initial_title, handle, rx, window, cx);
                 }
                 Ok(Err(e)) => {
                     this.status_message = format!("Direct LAN connect failed: {e}");
@@ -535,15 +642,80 @@ impl RelayDeskApp {
         })
         .detach();
     }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let secondary_bg = cx.theme().secondary;
+        let border_col = cx.theme().border;
+        let home_active = self.active_tab == ActiveTab::Home;
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .py_1()
+            .bg(secondary_bg)
+            .border_b_1()
+            .border_color(border_col)
+            .child(
+                {
+                    let btn = Button::new("tab-home")
+                        .label(format!("Devices ({})", self.sessions.len()));
+                    if home_active { btn.primary() } else { btn }
+                }
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.switch_tab(ActiveTab::Home, window, cx);
+                })),
+            )
+            .children(self.sessions.iter().enumerate().map(|(idx, tab)| {
+                let id = tab.id;
+                let is_active = self.active_tab == ActiveTab::Session(id);
+                let title = tab.title.clone();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        {
+                            let btn = Button::new(("tab-session", idx)).label(title);
+                            if is_active { btn.primary() } else { btn }
+                        }
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_tab(ActiveTab::Session(id), window, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new(("tab-close", idx))
+                            .label("×")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_session_tab(id, true, window, cx);
+                            })),
+                    )
+            }))
+    }
 }
 
 impl Render for RelayDeskApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(viewer) = &self.active_viewer {
-            return div().size_full().child(viewer.clone()).into_any_element();
+        let show_tabs = !self.sessions.is_empty();
+        if let ActiveTab::Session(active_id) = self.active_tab {
+            if let Some(tab) = self.sessions.iter().find(|t| t.id == active_id) {
+                let viewer = tab.viewer.clone();
+                return div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .child(self.render_tab_bar(cx))
+                    .child(div().flex_1().size_full().overflow_hidden().child(viewer))
+                    .into_any_element();
+            }
         }
 
-        let theme = cx.theme();
+        let bg_color = cx.theme().background;
+        let fg_color = cx.theme().foreground;
+        let border_color = cx.theme().border;
         let host_status_text = if self.service_managed {
             format!(
                 "Host: Windows Service Active (Lock/UAC Ready) | LAN :{}",
@@ -569,8 +741,9 @@ impl Render for RelayDeskApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(bg_color)
+            .text_color(fg_color)
+            .children(show_tabs.then(|| self.render_tab_bar(cx)))
             .child(
                 // Top Header Bar
                 div()
@@ -581,7 +754,7 @@ impl Render for RelayDeskApp {
                     .px_4()
                     .py_3()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(border_color)
                     .child(
                         div()
                             .flex()
@@ -622,7 +795,7 @@ impl Render for RelayDeskApp {
                             .p_4()
                             .gap_2()
                             .border_r_1()
-                            .border_color(theme.border)
+                            .border_color(border_color)
                             .child(Label::new("Relay Server (HTTPS / WSS)").font_semibold())
                             .child(Label::new("Server Address (host or host:port)").text_xs())
                             .child(Input::new(&self.server_input))
@@ -696,7 +869,7 @@ impl Render for RelayDeskApp {
                                                 .p_3()
                                                 .rounded_md()
                                                 .border_1()
-                                                .border_color(theme.border)
+                                                .border_color(border_color)
                                                 .child(Label::new("No online devices yet.").text_sm())
                                                 .into_any_element(),
                                         ]
@@ -707,6 +880,11 @@ impl Render for RelayDeskApp {
                                             .map(|(idx, dev)| {
                                                 let dev_id = dev.device_id.clone();
                                                 let is_self = dev_id == self_device_id;
+                                                let target_key = format!("relay:{dev_id}");
+                                                let is_open = self
+                                                    .sessions
+                                                    .iter()
+                                                    .any(|t| t.target_key == target_key);
                                                 let subtitle = format!(
                                                     "{} | LAN: {:?}",
                                                     dev.os, dev.lan_addrs
@@ -719,7 +897,7 @@ impl Render for RelayDeskApp {
                                                     .p_3()
                                                     .rounded_md()
                                                     .border_1()
-                                                    .border_color(theme.border)
+                                                    .border_color(border_color)
                                                     .child(
                                                         div()
                                                             .flex()
@@ -731,7 +909,13 @@ impl Render for RelayDeskApp {
                                                         Button::new(("connect-relay", idx))
                                                             .primary()
                                                             .disabled(is_self)
-                                                            .label(if is_self { "This PC" } else { "Connect" })
+                                                            .label(if is_self {
+                                                                "This PC"
+                                                            } else if is_open {
+                                                                "Switch"
+                                                            } else {
+                                                                "Connect"
+                                                            })
                                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                                 this.connect_relay_device(dev_id.clone(), window, cx);
                                                             })),
@@ -801,7 +985,7 @@ impl Render for RelayDeskApp {
                                             .p_3()
                                             .rounded_md()
                                             .border_1()
-                                            .border_color(theme.border)
+                                            .border_color(border_color)
                                             .child(
                                                 div()
                                                     .flex()
@@ -828,7 +1012,7 @@ impl Render for RelayDeskApp {
                     .px_4()
                     .py_2()
                     .border_t_1()
-                    .border_color(theme.border)
+                    .border_color(border_color)
                     .child(Label::new(self.status_message.clone()).text_xs()),
             )
             .into_any_element()
