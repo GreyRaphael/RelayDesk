@@ -236,6 +236,13 @@ impl ViewerHandle {
         self.send_control(ControlMsg::RequestKeyframe);
     }
 
+    pub fn set_stream_paused(&self, paused: bool) {
+        self.send_control(ControlMsg::SetStreamPaused { paused });
+        if !paused {
+            self.send_control(ControlMsg::RequestKeyframe);
+        }
+    }
+
     pub fn select_display(&self, index: u32) {
         self.send_control(ControlMsg::SelectDisplay { index });
     }

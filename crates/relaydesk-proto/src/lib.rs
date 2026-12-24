@@ -11,6 +11,6 @@ pub use api::{
 pub use control::{ControlMsg, DisplayInfo, FileEntry, FileTransferPurpose, MouseButton};
 pub use frame::{
     FRAME_HEADER_LEN, FrameType, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, ProtoError, VideoFrame,
-    WireFrame,
+    WireFrame, is_encoded_video_keyframe,
 };
 pub use key::UnifiedKeyCode;

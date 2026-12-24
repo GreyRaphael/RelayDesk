@@ -165,13 +165,58 @@ async fn bridge_reliable(host_ws: WebSocket, viewer_ws: WebSocket) {
     }
 }
 
-/// Bounded drop-oldest forwarding for the video channel.
-/// Protects VPS RAM and keeps latency low when a viewer has slow downlink bandwidth.
+/// Bounded H.264 IDR-aware video relay queue.
+/// - When a fresh IDR keyframe arrives while the queue is backed up (or after drops), evicts all
+///   stale frames so the viewer jumps straight to the newest clean keyframe with minimal latency.
+/// - Once a P-frame is dropped due to overflow, suppresses subsequent broken P-frames until the
+///   next IDR arrives, avoiding macroblock corruption and wasted WAN bandwidth.
+struct VideoRelayQueue {
+    frames: VecDeque<Bytes>,
+    cap: usize,
+    dropping_until_idr: bool,
+}
+
+impl VideoRelayQueue {
+    fn new(cap: usize) -> Self {
+        Self {
+            frames: VecDeque::with_capacity(cap),
+            cap: cap.max(1),
+            dropping_until_idr: false,
+        }
+    }
+
+    fn push(&mut self, frame: Bytes) {
+        let is_idr = relaydesk_proto::is_encoded_video_keyframe(&frame);
+        if is_idr {
+            if self.dropping_until_idr || self.frames.len() >= 2 {
+                self.frames.clear();
+            }
+            self.dropping_until_idr = false;
+            self.frames.push_back(frame);
+            return;
+        }
+        if self.dropping_until_idr {
+            return;
+        }
+        if self.frames.len() >= self.cap {
+            self.dropping_until_idr = true;
+            return;
+        }
+        self.frames.push_back(frame);
+    }
+
+    fn pop(&mut self) -> Option<Bytes> {
+        self.frames.pop_front()
+    }
+}
+
+/// Bounded IDR-aware forwarding for the video channel.
+/// Protects VPS RAM, avoids H.264 P-frame corruption, and keeps latency low on slow links.
 async fn bridge_video_drop_stale(host_ws: WebSocket, viewer_ws: WebSocket) {
     let (mut h_tx, mut h_rx) = host_ws.split();
     let (mut v_tx, mut v_rx) = viewer_ws.split();
 
-    let queue = Arc::new(Mutex::new(VecDeque::<Bytes>::with_capacity(VIDEO_QUEUE_CAP)));
+    let queue = Arc::new(Mutex::new(VideoRelayQueue::new(VIDEO_QUEUE_CAP)));
     let notify = Arc::new(Notify::new());
     let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -184,10 +229,7 @@ async fn bridge_video_drop_stale(host_ws: WebSocket, viewer_ws: WebSocket) {
             match msg {
                 Message::Binary(data) => {
                     if let Ok(mut guard) = q_in.lock() {
-                        if guard.len() >= VIDEO_QUEUE_CAP {
-                            guard.pop_front();
-                        }
-                        guard.push_back(data);
+                        guard.push(data);
                     }
                     n_in.notify_one();
                 }
@@ -205,12 +247,7 @@ async fn bridge_video_drop_stale(host_ws: WebSocket, viewer_ws: WebSocket) {
 
     let viewer_writer = async move {
         loop {
-            let next_frame = {
-                q_out
-                    .lock()
-                    .ok()
-                    .and_then(|mut guard| guard.pop_front())
-            };
+            let next_frame = q_out.lock().ok().and_then(|mut guard| guard.pop());
             if let Some(frame) = next_frame {
                 if v_tx.send(Message::Binary(frame)).await.is_err() {
                     break;
@@ -242,5 +279,52 @@ async fn bridge_video_drop_stale(host_ws: WebSocket, viewer_ws: WebSocket) {
     tokio::select! {
         _ = async { tokio::join!(host_reader, viewer_writer) } => {},
         _ = viewer_reader => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relaydesk_proto::{VideoFrame, WireFrame};
+
+    fn make_frame(keyframe: bool, tag: u8) -> Bytes {
+        WireFrame::Video(VideoFrame {
+            width: 1280,
+            height: 720,
+            keyframe,
+            timestamp_ms: tag as u64,
+            data: Bytes::from(vec![tag]),
+        })
+        .encode_bytes()
+        .unwrap()
+    }
+
+    #[test]
+    fn idr_aware_video_queue_drops_broken_p_frames_and_recovers_on_idr() {
+        let mut q = VideoRelayQueue::new(3);
+        let idr1 = make_frame(true, 1);
+        let p2 = make_frame(false, 2);
+        let p3 = make_frame(false, 3);
+        let p4 = make_frame(false, 4);
+        let p5 = make_frame(false, 5);
+        let idr6 = make_frame(true, 6);
+        let p7 = make_frame(false, 7);
+
+        q.push(idr1.clone());
+        q.push(p2.clone());
+        q.push(p3.clone());
+        // Overflow: p4 triggers dropping_until_idr, and p5 is suppressed cleanly.
+        q.push(p4);
+        q.push(p5);
+        assert!(q.dropping_until_idr);
+        assert_eq!(q.frames.len(), 3);
+
+        // Fresh IDR flushes stale queue immediately and restores P-frame forwarding.
+        q.push(idr6.clone());
+        assert!(!q.dropping_until_idr);
+        q.push(p7.clone());
+        assert_eq!(q.pop(), Some(idr6));
+        assert_eq!(q.pop(), Some(p7));
+        assert_eq!(q.pop(), None);
     }
 }

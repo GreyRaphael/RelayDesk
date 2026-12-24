@@ -446,6 +446,7 @@ async fn run_host_session_with_shutdown(
     let target_bitrate = Arc::new(AtomicU32::new(enc_cfg.bitrate_bps));
     let target_fps = Arc::new(AtomicU8::new((enc_cfg.max_fps.round() as u8).clamp(5, 120)));
     let pending_display = Arc::new(AtomicI32::new(-1));
+    let stream_paused = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     // Bounded channels between blocking capture/encode thread and async senders.
@@ -456,6 +457,7 @@ async fn run_host_session_with_shutdown(
     let bitrate_cap = Arc::clone(&target_bitrate);
     let fps_cap = Arc::clone(&target_fps);
     let display_cap = Arc::clone(&pending_display);
+    let paused_cap = Arc::clone(&stream_paused);
     let stop_cap = Arc::clone(&stop_flag);
 
     let capture_thread = std::thread::spawn(move || {
@@ -481,6 +483,10 @@ async fn run_host_session_with_shutdown(
         let mut cached_frame: Option<crate::codec::BgraFrame> = None;
 
         while !stop_cap.load(Ordering::Relaxed) {
+            if paused_cap.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             let loop_start = Instant::now();
             let desired_bps = bitrate_cap.load(Ordering::Relaxed);
             if desired_bps != applied_bitrate {
@@ -661,6 +667,12 @@ async fn run_host_session_with_shutdown(
                     Ok(Some(WireFrame::Control(msg))) => match msg {
                         ControlMsg::RequestKeyframe => {
                             force_idr.store(true, Ordering::Release);
+                        }
+                        ControlMsg::SetStreamPaused { paused } => {
+                            stream_paused.store(paused, Ordering::Release);
+                            if !paused {
+                                force_idr.store(true, Ordering::Release);
+                            }
                         }
                         ControlMsg::SelectDisplay { index } => {
                             pending_display.store(index as i32, Ordering::Release);

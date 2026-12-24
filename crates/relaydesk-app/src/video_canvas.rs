@@ -651,6 +651,7 @@ impl RemoteViewerView {
     pub fn on_tab_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.canvas_focused = true;
         self.focus_handle.focus(window, cx);
+        self.handle.set_stream_paused(false);
         self.sync_key_grab();
         cx.notify();
     }
@@ -659,6 +660,7 @@ impl RemoteViewerView {
         self.canvas_focused = false;
         self.ime_preedit.clear();
         self.release_modifiers();
+        self.handle.set_stream_paused(true);
         self.sync_key_grab();
     }
 

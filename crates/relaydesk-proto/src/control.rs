@@ -154,4 +154,8 @@ pub enum ControlMsg {
     FileTransferCancel {
         id: u64,
     },
+    /// Pause/resume host video capture & streaming when a viewer tab is hidden or minimized to tray.
+    SetStreamPaused {
+        paused: bool,
+    },
 }

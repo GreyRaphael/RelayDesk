@@ -211,11 +211,15 @@ impl RelayDeskApp {
 
         let min_flag_close = Arc::clone(&minimize_to_tray_flag);
         let quit_flag_close = Arc::clone(&allow_quit_flag);
-        window.on_window_should_close(cx, move |window, _cx| {
+        let parent_for_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
             if quit_flag_close.load(Ordering::Acquire) {
                 return true;
             }
             if tray_active && min_flag_close.load(Ordering::Acquire) {
+                let _ = parent_for_close.update(cx, |this, cx| {
+                    this.deactivate_current_session(cx);
+                });
                 window.minimize_window();
                 return false;
             }
@@ -229,6 +233,12 @@ impl RelayDeskApp {
                     TrayAction::ShowWindow => {
                         window.activate_window();
                         cx.activate(true);
+                        if let ActiveTab::Session(id) = this.active_tab {
+                            if let Some(tab) = this.sessions.iter().find(|t| t.id == id) {
+                                tab.viewer
+                                    .update(cx, |v, cx| v.on_tab_activated(window, cx));
+                            }
+                        }
                     }
                     TrayAction::Quit => {
                         this.shutdown_all_and_quit(&quit_flag_task, window, cx);

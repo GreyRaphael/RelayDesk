@@ -7,7 +7,15 @@ pub const FRAME_HEADER_LEN: usize = 5;
 pub const VIDEO_SUBHEADER_LEN: usize = 17; // width(4) + height(4) + flags(1) + ts_ms(8)
 pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;
 
-const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
+pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
+
+/// Fast zero-copy check on an encoded binary wire frame (`[type:1][len:4][w:4][h:4][flags:1]...`)
+/// used by the relay server to perform H.264 IDR-aware queue eviction without decoding video.
+pub fn is_encoded_video_keyframe(raw: &[u8]) -> bool {
+    raw.len() >= FRAME_HEADER_LEN + VIDEO_SUBHEADER_LEN
+        && raw[0] == FrameType::Video as u8
+        && (raw[FRAME_HEADER_LEN + 8] & VIDEO_FLAG_KEYFRAME) != 0
+}
 
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -163,8 +171,19 @@ mod tests {
         });
         let encoded = frame.encode_bytes().unwrap();
         assert_eq!(encoded[0], FrameType::Video as u8);
+        assert!(is_encoded_video_keyframe(&encoded));
         let decoded = WireFrame::decode_bytes(encoded).unwrap();
         assert_eq!(decoded, frame);
+
+        let p_frame = WireFrame::Video(VideoFrame {
+            width: 1920,
+            height: 1080,
+            keyframe: false,
+            timestamp_ms: 42_156,
+            data: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x41]),
+        });
+        assert!(!is_encoded_video_keyframe(&p_frame.encode_bytes().unwrap()));
+        assert!(!is_encoded_video_keyframe(&[1, 0, 0]));
     }
 
     #[test]
@@ -277,6 +296,7 @@ mod tests {
                 error: None,
             },
             ControlMsg::FileTransferCancel { id: 7 },
+            ControlMsg::SetStreamPaused { paused: true },
         ];
 
         for msg in samples {
