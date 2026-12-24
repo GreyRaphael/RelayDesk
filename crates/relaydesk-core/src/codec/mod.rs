@@ -1,7 +1,11 @@
+#[cfg(target_os = "windows")]
+mod mf_codec;
 mod openh264_codec;
 #[cfg(target_os = "linux")]
 mod vaapi_codec;
 
+#[cfg(target_os = "windows")]
+pub use mf_codec::{MfH264Decoder, MfH264Encoder};
 pub use openh264_codec::{OpenH264Decoder, OpenH264Encoder};
 #[cfg(target_os = "linux")]
 pub use vaapi_codec::{VaapiH264Decoder, VaapiH264Encoder};
@@ -208,14 +212,20 @@ pub fn create_decoder(
 }
 
 fn try_create_hw_encoder(
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] cfg: EncoderConfig,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_variables))]
+    cfg: EncoderConfig,
 ) -> Result<(Box<dyn VideoEncoder>, CodecBackend), CodecError> {
     #[cfg(target_os = "linux")]
     {
         let enc = VaapiH264Encoder::new(cfg)?;
         return Ok((Box::new(enc), CodecBackend::Vaapi));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let enc = MfH264Encoder::new(cfg)?;
+        return Ok((Box::new(enc), CodecBackend::MediaFoundation));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     Err(CodecError::HardwareUnavailable(
         "no hardware H.264 encoder registered for this platform".into(),
     ))
@@ -227,7 +237,12 @@ fn try_create_hw_decoder() -> Result<(Box<dyn VideoDecoder>, CodecBackend), Code
         let dec = VaapiH264Decoder::new()?;
         return Ok((Box::new(dec), CodecBackend::Vaapi));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let dec = MfH264Decoder::new()?;
+        return Ok((Box::new(dec), CodecBackend::MediaFoundation));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     Err(CodecError::HardwareUnavailable(
         "no hardware H.264 decoder registered for this platform".into(),
     ))
