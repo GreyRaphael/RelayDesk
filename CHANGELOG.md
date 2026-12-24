@@ -1,5 +1,36 @@
 # 更新日志 (Changelog)
 
+## v0.3.1
+
+发布 **RelayDesk v0.3.1** —— 全面性能优化版本：聚焦降低高分屏（2K/4K）抓屏与编解码内存分配/拷贝开销、消除大剪贴板与高频鼠标导致的控制延迟、节省后台标签页/托盘资源，以及提升弱网中继丢帧后的画面恢复速度。
+
+### 性能优化
+
+- **零额外分配帧缓冲复用与跳过重复全帧对比**：
+  - Windows DXGI 与 Linux PipeWire 抓屏新增 BGRA 帧缓冲复用池，避免每帧 8–33 MB 堆内存反复分配与清零；在 `stride == row_bytes` 时使用单次连续块拷贝。
+  - 当 OS 抓屏器（如 Windows DXGI）已原生过滤静止帧时，编码器自动跳过重复的全帧 `memcmp` 与整帧缓存复制。
+- **原地 NV12 打包与 Media Foundation 零拷贝解码**：
+  - Windows Media Foundation 与 Linux VA-API 硬编管线改为原地打包写入单块连续 NV12 缓冲区（`bgra_to_nv12_packed`），消除 Y/UV 拼接拷贝；Media Foundation 解码端直接从锁定的 `IMFMediaBuffer` 指针转换为 BGRA，省去每帧 3–12 MB 中间拷贝。
+- **动态帧率生效与 OpenH264 ABR 抖动抑制**：
+  - 被控端在收到画质档位切换（`Smooth` / `Balanced` / `High`）时实时生效目标 `max_fps`，不再固定以 30 FPS 轮询采集。
+  - OpenH264 软编 ABR 码率调整新增 ≥15% 变化阈值与 4 秒冷却期，避免网络轻微波动反复重建编码器并触发 IDR 卡顿风暴。
+- **剪贴板异步线程化与高频鼠标移动合并节流**：
+  - 将系统剪贴板轮询与 PNG 图片编解码全部下沉至独立后台线程（`ClipboardWorker`），彻底避免大截图复制阻塞键鼠控制与 RTT 心跳。
+  - 控制端对高回报率鼠标（1000 Hz+）移动事件进行合并与 ~125 Hz（8 ms）节流，并在点击或滚轮操作前立即刷出精确坐标，显著降低弱网 `ctrl` 通道压力。
+- **后台标签页 / 最小化托盘自动暂停视频流**：
+  - 新增 `ControlMsg::SetStreamPaused` 协议：切换至非激活标签页或最小化窗口到系统托盘时，自动暂停远端视频采集、编码与流量传输；切回标签页或从托盘恢复窗口时立即恢复并补发 IDR 关键帧，多标签并发控屏显著降低 CPU/GPU 与 VPS 带宽占用。
+- **VPS 中继服务端 IDR 感知智能丢帧**：
+  - `relaydesk-server` 视频转发队列改为零拷贝解析帧头关键帧标记：新 IDR 到来时直接清空陈旧积压帧，发生队列溢出丢帧后自动丢弃残缺依赖 P 帧直至下一个 IDR 到达，消除弱网拥塞后的长时间花屏与马赛克恢复延迟。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-app-v0.3.1-windows-x86_64.zip` | Windows 10/11 客户端（无黑框 GUI、Media Foundation 硬编硬解、光标/多屏、文件传输、托盘、一键装卸 Windows Service） |
+| `relaydesk-app-v0.3.1-linux-x86_64.tar.gz` | Linux 客户端（Wayland + PipeWire、VA-API 硬编硬解/OpenH264 回落、D-Bus 系统托盘） |
+| `relaydesk-server-v0.3.1-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（零 glibc 依赖，新增 IDR 感知丢帧，附带 Caddyfile 与 systemd 模板） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.3.0
 
 发布 **RelayDesk v0.3.0** —— 全面补齐日常远程办公核心体验：**Windows 硬件光标同步**、**多显示器切换**、**文件传输与图片/文件剪贴板**、**原生中文输入法（IME）与系统组合键透传**、**多标签页并发控屏**、**全屏/1:1/自适应码率（ABR）**、**断线自动重连**、**跨平台系统托盘与 GUI 一键装卸 Windows 服务**、以及**历史/收藏设备列表**。
