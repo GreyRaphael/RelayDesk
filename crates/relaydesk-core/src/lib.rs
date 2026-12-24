@@ -1,1 +1,19 @@
+pub mod capture;
+pub mod clipboard;
 pub mod codec;
+pub mod config;
+pub mod host;
+pub mod input;
+pub mod transport;
+pub mod viewer;
+
+use std::sync::Once;
+
+/// Install rustls's `ring` crypto provider once per process.
+#[allow(deprecated)]
+pub fn init_tls_provider() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
