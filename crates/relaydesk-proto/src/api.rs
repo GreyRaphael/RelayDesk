@@ -1,0 +1,148 @@
+use serde::{Deserialize, Serialize};
+
+pub const LAN_DISCOVERY_PORT: u16 = 21120;
+pub const LAN_MAGIC: &[u8; 4] = b"RDSK";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginResponse {
+    pub token: String,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub name: String,
+    pub os: String,
+    pub lan_addrs: Vec<String>,
+    pub direct_port: Option<u16>,
+    pub online: bool,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceListResponse {
+    pub devices: Vec<DeviceInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSessionRequest {
+    pub target_device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSessionResponse {
+    pub session_id: String,
+    pub session_token: String,
+    pub target_lan_addrs: Vec<String>,
+    pub target_direct_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionChannel {
+    Video,
+    Ctrl,
+}
+
+/// Control messages sent by a host agent over `/ws/agent`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentToServer {
+    Register {
+        device_id: String,
+        name: String,
+        os: String,
+        lan_addrs: Vec<String>,
+        direct_port: Option<u16>,
+    },
+    Heartbeat,
+    SessionAccepted {
+        session_id: String,
+    },
+    SessionRejected {
+        session_id: String,
+        reason: String,
+    },
+}
+
+/// Control messages pushed by server to a host agent over `/ws/agent`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerToAgent {
+    Registered {
+        device_id: String,
+    },
+    SessionInvite {
+        session_id: String,
+        session_token: String,
+        viewer_name: String,
+    },
+    Pong,
+    Error {
+        message: String,
+    },
+}
+
+/// First message exchanged on a direct LAN TCP connection to authenticate and select channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectHandshake {
+    pub protocol_version: u8,
+    pub session_token: String,
+    pub channel: SessionChannel,
+}
+
+/// UDP broadcast discovery packet for zero-relay LAN mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LanBeacon {
+    Ping {
+        device_id: String,
+    },
+    Pong {
+        device_id: String,
+        name: String,
+        os: String,
+        direct_port: u16,
+    },
+}
+
+impl LanBeacon {
+    pub fn encode(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let mut out = Vec::with_capacity(128);
+        out.extend_from_slice(LAN_MAGIC);
+        serde_json::to_writer(&mut out, self)?;
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() <= LAN_MAGIC.len() || &bytes[..LAN_MAGIC.len()] != LAN_MAGIC {
+            return None;
+        }
+        serde_json::from_slice(&bytes[LAN_MAGIC.len()..]).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_lan_beacon() {
+        let pong = LanBeacon::Pong {
+            device_id: "dev-1".to_string(),
+            name: "win10-office".to_string(),
+            os: "windows".to_string(),
+            direct_port: 21121,
+        };
+        let bytes = pong.encode().unwrap();
+        assert_eq!(LanBeacon::decode(&bytes), Some(pong));
+        assert_eq!(LanBeacon::decode(b"BAD!{}"), None);
+    }
+}

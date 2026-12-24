@@ -1,0 +1,10 @@
+# Caddy reverse proxy example for RelayDesk
+# TLS (port 443) is terminated automatically by Caddy; both REST API and
+# WebSocket (/ws/agent, /ws/session/*) traffic are proxied transparently.
+remote.gewei.fun {
+    reverse_proxy 127.0.0.1:9000 {
+        # Ensure immediate delivery of control/signaling traffic
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+    }
+}

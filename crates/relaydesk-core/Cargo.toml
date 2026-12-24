@@ -1,0 +1,12 @@
+[package]
+name = "relaydesk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+openh264.workspace = true
+relaydesk-proto.workspace = true
+thiserror.workspace = true
+yuvutils-rs.workspace = true
