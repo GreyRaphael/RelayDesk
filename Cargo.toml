@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/relaydesk-proto",
     "crates/relaydesk-core",
+    "crates/relaydesk-server",
 ]
 
 [workspace.package]
@@ -13,10 +14,15 @@ license = "GPL-2.0-only"
 [workspace.dependencies]
 relaydesk-proto = { path = "crates/relaydesk-proto" }
 
+anyhow = "1"
 bytes = "1"
+futures-util = "0.3"
 openh264 = "0.9"
 postcard = { version = "1", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
 yuvutils-rs = { version = "0.8", features = ["fast_mode"] }

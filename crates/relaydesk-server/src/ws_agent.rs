@@ -1,0 +1,120 @@
+use crate::auth::AuthUser;
+use crate::state::{OnlineAgent, ServerState, now_millis};
+use axum::{
+    extract::{
+        State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    response::IntoResponse,
+};
+use futures_util::{SinkExt, StreamExt};
+use relaydesk_proto::{AgentToServer, DeviceInfo, ServerToAgent};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+pub async fn ws_agent_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<ServerState>>,
+    user: AuthUser,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_agent_socket(socket, state, user.username))
+}
+
+async fn handle_agent_socket(socket: WebSocket, state: Arc<ServerState>, username: String) {
+    let conn_id = state.next_conn_id();
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<ServerToAgent>(32);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = outbound_rx.recv().await {
+            let Ok(text) = serde_json::to_string(&msg) else {
+                continue;
+            };
+            if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut registered_device_id: Option<String> = None;
+
+    while let Some(Ok(frame)) = ws_rx.next().await {
+        match frame {
+            Message::Text(text) => {
+                let parsed: Result<AgentToServer, _> = serde_json::from_str(&text);
+                match parsed {
+                    Ok(AgentToServer::Register {
+                        device_id,
+                        name,
+                        os,
+                        lan_addrs,
+                        direct_port,
+                    }) => {
+                        let info = DeviceInfo {
+                            device_id: device_id.clone(),
+                            name: name.clone(),
+                            os,
+                            lan_addrs,
+                            direct_port,
+                            online: true,
+                            last_seen_ms: now_millis(),
+                        };
+                        {
+                            let mut agents = state.agents.write().await;
+                            agents.insert(
+                                (username.clone(), device_id.clone()),
+                                OnlineAgent {
+                                    conn_id,
+                                    info,
+                                    tx: outbound_tx.clone(),
+                                },
+                            );
+                        }
+                        registered_device_id = Some(device_id.clone());
+                        info!(%username, %device_id, %name, "agent registered");
+                        let _ = outbound_tx.send(ServerToAgent::Registered { device_id }).await;
+                    }
+                    Ok(AgentToServer::Heartbeat) => {
+                        if let Some(dev_id) = &registered_device_id {
+                            let mut agents = state.agents.write().await;
+                            if let Some(agent) = agents.get_mut(&(username.clone(), dev_id.clone())) {
+                                agent.info.last_seen_ms = now_millis();
+                            }
+                        }
+                        let _ = outbound_tx.send(ServerToAgent::Pong).await;
+                    }
+                    Ok(AgentToServer::SessionAccepted { session_id }) => {
+                        debug!(%username, %session_id, "agent accepted session");
+                    }
+                    Ok(AgentToServer::SessionRejected { session_id, reason }) => {
+                        warn!(%username, %session_id, %reason, "agent rejected session");
+                        state.sessions.write().await.remove(&session_id);
+                    }
+                    Err(e) => {
+                        let _ = outbound_tx
+                            .send(ServerToAgent::Error {
+                                message: format!("invalid message: {e}"),
+                            })
+                            .await;
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    writer_task.abort();
+
+    if let Some(device_id) = registered_device_id {
+        let mut agents = state.agents.write().await;
+        if agents
+            .get(&(username.clone(), device_id.clone()))
+            .is_some_and(|a| a.conn_id == conn_id)
+        {
+            agents.remove(&(username.clone(), device_id.clone()));
+            info!(%username, %device_id, "agent disconnected");
+        }
+    }
+}
