@@ -2,6 +2,8 @@
 pub mod wayland;
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(target_os = "windows")]
+pub mod windows_service;
 
 use crate::capture::ScreenCapturer;
 use crate::host::HostBackendFactory;

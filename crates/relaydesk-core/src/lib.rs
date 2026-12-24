@@ -5,6 +5,7 @@ pub mod config;
 pub mod host;
 pub mod input;
 pub mod platform;
+pub mod service_ipc;
 pub mod transport;
 pub mod viewer;
 
