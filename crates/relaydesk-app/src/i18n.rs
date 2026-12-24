@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use relaydesk_core::{
     codec::CodecPreference, config::UiLanguage, transport::TransportKind, viewer::QualityPreset,
 };
@@ -84,9 +82,6 @@ impl Tr {
     }
 
     // ---- This PC / Host Hero Card ----
-    pub const fn this_pc(self) -> &'static str {
-        self.pick("本机远控状态", "This Computer")
-    }
     pub const fn allow_remote_control(self) -> &'static str {
         self.pick("允许远程控制", "Allow Remote Control")
     }
@@ -300,9 +295,6 @@ impl Tr {
     }
     pub const fn viewer_expand_toolbar(self) -> &'static str {
         self.pick("展开工具栏", "Toolbar")
-    }
-    pub const fn viewer_stats_tip(self) -> &'static str {
-        self.pick("点击查看连接详情", "Click for connection details")
     }
     pub const fn conn_info_title(self) -> &'static str {
         self.pick("连接详情", "Connection Details")

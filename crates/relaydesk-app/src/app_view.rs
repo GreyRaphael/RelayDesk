@@ -441,6 +441,10 @@ impl RelayDeskApp {
         self.search_input.update(cx, |s, cx| {
             s.set_placeholder(tr.search_placeholder(), window, cx);
         });
+        let lang = self.config.language;
+        for tab in &self.sessions {
+            tab.viewer.update(cx, |v, cx| v.set_language(lang, window, cx));
+        }
         self.status_message = tr.pick("界面语言已切换为简体中文", "Language switched to English").to_string();
         cx.notify();
     }
@@ -901,10 +905,12 @@ impl RelayDeskApp {
 
         let parent_title = cx.entity().downgrade();
         let parent_close = cx.entity().downgrade();
+        let lang = self.config.language;
         let viewer = cx.new(|cx| {
             RemoteViewerView::new(
                 handle,
                 rx,
+                lang,
                 move |new_title, cx| {
                     let _ = parent_title.update(cx, |app, cx| {
                         if let Some(tab) = app.sessions.iter_mut().find(|t| t.id == tab_id) {
