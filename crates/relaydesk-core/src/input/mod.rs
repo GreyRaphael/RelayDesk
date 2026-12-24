@@ -9,6 +9,11 @@ pub trait InputInjector: Send {
     fn key_event(&mut self, code: UnifiedKeyCode, down: bool) -> Result<()>;
     fn text_input(&mut self, text: &str) -> Result<()>;
 
+    /// Trigger OS Secure Attention Sequence (`Ctrl+Alt+Del`) when supported (Windows Service).
+    fn send_ctrl_alt_del(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     fn apply_control(&mut self, msg: &ControlMsg) -> Result<()> {
         match msg {
             ControlMsg::MouseMove { x_norm, y_norm } => {
@@ -18,6 +23,7 @@ pub trait InputInjector: Send {
             ControlMsg::MouseWheel { dx, dy } => self.mouse_wheel(*dx, *dy),
             ControlMsg::KeyEvent { code, down } => self.key_event(*code, *down),
             ControlMsg::TextInput { text } => self.text_input(text),
+            ControlMsg::SendCtrlAltDel => self.send_ctrl_alt_del(),
             _ => Ok(()),
         }
     }

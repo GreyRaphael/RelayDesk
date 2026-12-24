@@ -169,6 +169,7 @@ pub struct RemoteViewerView {
     last_modifiers: Modifiers,
     hostname: String,
     os: String,
+    decoder_backend: &'static str,
     transport: Option<TransportKind>,
     fps: f32,
     rtt_ms: u64,
@@ -207,10 +208,12 @@ impl RemoteViewerView {
                                 os,
                                 width,
                                 height,
+                                decoder_backend,
                             } => {
                                 view.transport = Some(transport);
                                 view.hostname = hostname;
                                 view.os = os;
+                                view.decoder_backend = decoder_backend;
                                 view.frame_dims = (width, height);
                                 view.status_text = format!("Connected ({})", transport.label());
                                 tracing::info!(
@@ -219,6 +222,7 @@ impl RemoteViewerView {
                                     os = %view.os,
                                     width,
                                     height,
+                                    decoder = decoder_backend,
                                     "RemoteViewerView connected"
                                 );
                             }
@@ -268,6 +272,7 @@ impl RemoteViewerView {
             last_modifiers: Modifiers::default(),
             hostname: "Connecting...".to_string(),
             os: String::new(),
+            decoder_backend: "H.264",
             transport: None,
             fps: 0.0,
             rtt_ms: 0,
@@ -326,10 +331,11 @@ impl Render for RemoteViewerView {
             .map(|t| t.label())
             .unwrap_or("Connecting");
         let stats = format!(
-            "{} ({})  |  {}  |  {}x{}  |  {:.0} fps  |  {} ms  |  {} kbps",
+            "{} ({})  |  {}  |  {}  |  {}x{}  |  {:.0} fps  |  {} ms  |  {} kbps",
             self.hostname,
             self.os,
             transport_label,
+            self.decoder_backend,
             self.frame_dims.0,
             self.frame_dims.1,
             self.fps,

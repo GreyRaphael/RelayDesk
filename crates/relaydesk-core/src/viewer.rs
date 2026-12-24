@@ -1,5 +1,5 @@
 use crate::clipboard::ClipboardSync;
-use crate::codec::{BgraFrame, OpenH264Decoder, VideoDecoder};
+use crate::codec::{BgraFrame, CodecPreference, create_decoder};
 use crate::transport::{
     DualSessionTransport, TransportKind,
     api_client::RelayApiClient,
@@ -26,6 +26,7 @@ pub enum ViewerEvent {
         os: String,
         width: u32,
         height: u32,
+        decoder_backend: &'static str,
     },
     Frame(BgraFrame),
     Clipboard(String),
@@ -69,6 +70,16 @@ impl ViewerSession {
         auth_token: &str,
         target_device_id: &str,
     ) -> Result<(ViewerHandle, mpsc::Receiver<ViewerEvent>)> {
+        Self::connect_via_relay_with_codec(api, auth_token, target_device_id, CodecPreference::Auto)
+            .await
+    }
+
+    pub async fn connect_via_relay_with_codec(
+        api: &RelayApiClient,
+        auth_token: &str,
+        target_device_id: &str,
+        codec_pref: CodecPreference,
+    ) -> Result<(ViewerHandle, mpsc::Receiver<ViewerEvent>)> {
         let session = api.create_session(auth_token, target_device_id).await?;
 
         let transport = if let Some(port) = session.target_direct_port.filter(|_| !session.target_lan_addrs.is_empty()) {
@@ -105,7 +116,7 @@ impl ViewerSession {
             .await?
         };
 
-        Ok(Self::start_with_transport(transport))
+        Ok(Self::start_with_transport_and_codec(transport, codec_pref))
     }
 
     /// Connect directly to a LAN host `ip:port` with zero relay server involvement.
@@ -114,6 +125,15 @@ impl ViewerSession {
         port: u16,
         direct_token: &str,
     ) -> Result<(ViewerHandle, mpsc::Receiver<ViewerEvent>)> {
+        Self::connect_direct_lan_with_codec(ip, port, direct_token, CodecPreference::Auto).await
+    }
+
+    pub async fn connect_direct_lan_with_codec(
+        ip: &str,
+        port: u16,
+        direct_token: &str,
+        codec_pref: CodecPreference,
+    ) -> Result<(ViewerHandle, mpsc::Receiver<ViewerEvent>)> {
         let transport = connect_direct_lan(
             &[ip.to_string()],
             port,
@@ -121,11 +141,18 @@ impl ViewerSession {
             Duration::from_secs(3),
         )
         .await?;
-        Ok(Self::start_with_transport(transport))
+        Ok(Self::start_with_transport_and_codec(transport, codec_pref))
     }
 
     pub fn start_with_transport(
         transport: DualSessionTransport,
+    ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
+        Self::start_with_transport_and_codec(transport, CodecPreference::Auto)
+    }
+
+    pub fn start_with_transport_and_codec(
+        transport: DualSessionTransport,
+        codec_pref: CodecPreference,
     ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
         let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(8);
         let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(128);
@@ -162,9 +189,19 @@ impl ViewerSession {
             let ctrl_tx_dec = ctrl_out_tx.clone();
             let frames_dec = Arc::clone(&frames_decoded);
 
+            let (decoder_pair_result, decoder_label) = match create_decoder(codec_pref) {
+                Ok((dec, backend)) => {
+                    info!(decoder = backend.label(), "viewer H.264 decoder initialized");
+                    (Ok(dec), backend.label())
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to initialize requested decoder");
+                    (Err(e), "Unavailable")
+                }
+            };
+
             let decode_thread = std::thread::spawn(move || {
-                let Ok(mut decoder) = OpenH264Decoder::new() else {
-                    warn!("failed to initialize OpenH264 decoder");
+                let Ok(mut decoder) = decoder_pair_result else {
                     return;
                 };
                 while let Ok(nal) = raw_nal_rx.recv() {
@@ -245,6 +282,7 @@ impl ViewerSession {
                                         os,
                                         width,
                                         height,
+                                        decoder_backend: decoder_label,
                                     }).await;
                                 }
                                 ControlMsg::ClipboardText { text } => {

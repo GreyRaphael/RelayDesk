@@ -192,6 +192,7 @@ mod tests {
             ControlMsg::ClipboardText {
                 text: "hello 远程桌面".to_string(),
             },
+            ControlMsg::SendCtrlAltDel,
             ControlMsg::RequestKeyframe,
         ];
 

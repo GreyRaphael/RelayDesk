@@ -334,6 +334,7 @@ impl RelayDeskApp {
                 bitrate_bps: self.config.bitrate_bps,
                 max_fps: self.config.max_fps as f32,
                 skip_identical_frames: true,
+                preference: self.config.codec_preference,
             },
             enable_lan_discovery: true,
             advertise_lan: true,

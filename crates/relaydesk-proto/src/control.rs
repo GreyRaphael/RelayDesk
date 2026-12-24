@@ -44,6 +44,8 @@ pub enum ControlMsg {
     ClipboardText {
         text: String,
     },
+    /// Trigger Windows Secure Attention Sequence (Ctrl+Alt+Del) to unlock lock screen.
+    SendCtrlAltDel,
     RequestKeyframe,
     SetQuality {
         bitrate_bps: u32,

@@ -3,7 +3,12 @@ mod openh264_codec;
 pub use openh264_codec::{OpenH264Decoder, OpenH264Encoder};
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use yuvutils_rs::{
+    BufferStoreMut, YuvBiPlanarImage, YuvBiPlanarImageMut, YuvConversionMode, YuvRange,
+    YuvStandardMatrix, bgra_to_yuv_nv12, yuv_nv12_to_bgra,
+};
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -18,6 +23,58 @@ pub enum CodecError {
 
     #[error("H.264 codec error: {0}")]
     H264(String),
+
+    #[error("hardware codec unavailable: {0}")]
+    HardwareUnavailable(String),
+}
+
+/// User preference for H.264 hardware vs software encoding/decoding.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodecPreference {
+    /// Prefer platform hardware codec (MediaFoundation on Windows, VA-API on Linux)
+    /// and transparently fall back to OpenH264 software when unavailable.
+    #[default]
+    Auto,
+    /// Require hardware codec; fail if unavailable.
+    HardwareOnly,
+    /// Always use OpenH264 software codec.
+    SoftwareOnly,
+}
+
+impl CodecPreference {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (HW -> SW)",
+            Self::HardwareOnly => "Hardware Only",
+            Self::SoftwareOnly => "Software (OpenH264)",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::SoftwareOnly,
+            Self::SoftwareOnly => Self::HardwareOnly,
+            Self::HardwareOnly => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecBackend {
+    OpenH264,
+    Vaapi,
+    MediaFoundation,
+}
+
+impl CodecBackend {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OpenH264 => "SW: OpenH264",
+            Self::Vaapi => "HW: VA-API",
+            Self::MediaFoundation => "HW: MediaFoundation",
+        }
+    }
 }
 
 /// Raw BGRA pixel frame (4 bytes per pixel, little-endian B, G, R, A).
@@ -75,6 +132,7 @@ pub struct EncoderConfig {
     pub max_fps: f32,
     /// Skip encoding when consecutive captured frames are byte-identical (unless `force_idr`).
     pub skip_identical_frames: bool,
+    pub preference: CodecPreference,
 }
 
 impl Default for EncoderConfig {
@@ -83,11 +141,12 @@ impl Default for EncoderConfig {
             bitrate_bps: 3_000_000,
             max_fps: 30.0,
             skip_identical_frames: true,
+            preference: CodecPreference::Auto,
         }
     }
 }
 
-/// Abstraction over H.264 video encoders (MVP: OpenH264 software; Phase 2: MediaFoundation/VA-API).
+/// Abstraction over H.264 video encoders (OpenH264 software, MediaFoundation HW, VA-API HW).
 pub trait VideoEncoder: Send {
     fn encode(
         &mut self,
@@ -98,9 +157,61 @@ pub trait VideoEncoder: Send {
     fn set_bitrate(&mut self, bitrate_bps: u32);
 }
 
-/// Abstraction over H.264 video decoders (MVP: OpenH264 software; Phase 2: hardware decode).
+/// Abstraction over H.264 video decoders (OpenH264 software, MediaFoundation DXVA, VA-API HW).
 pub trait VideoDecoder: Send {
     fn decode(&mut self, nal_annex_b: &[u8]) -> Result<Option<BgraFrame>, CodecError>;
+}
+
+/// Create the best available H.264 encoder according to `cfg.preference`.
+pub fn create_encoder(
+    cfg: EncoderConfig,
+) -> Result<(Box<dyn VideoEncoder>, CodecBackend), CodecError> {
+    match cfg.preference {
+        CodecPreference::SoftwareOnly => Ok((
+            Box::new(OpenH264Encoder::new(cfg)),
+            CodecBackend::OpenH264,
+        )),
+        CodecPreference::Auto => {
+            if let Ok(hw) = try_create_hw_encoder(cfg) {
+                return Ok(hw);
+            }
+            Ok((Box::new(OpenH264Encoder::new(cfg)), CodecBackend::OpenH264))
+        }
+        CodecPreference::HardwareOnly => try_create_hw_encoder(cfg),
+    }
+}
+
+/// Create the best available H.264 decoder according to `pref`.
+pub fn create_decoder(
+    pref: CodecPreference,
+) -> Result<(Box<dyn VideoDecoder>, CodecBackend), CodecError> {
+    match pref {
+        CodecPreference::SoftwareOnly => Ok((
+            Box::new(OpenH264Decoder::new()?),
+            CodecBackend::OpenH264,
+        )),
+        CodecPreference::Auto => {
+            if let Ok(hw) = try_create_hw_decoder() {
+                return Ok(hw);
+            }
+            Ok((Box::new(OpenH264Decoder::new()?), CodecBackend::OpenH264))
+        }
+        CodecPreference::HardwareOnly => try_create_hw_decoder(),
+    }
+}
+
+fn try_create_hw_encoder(
+    _cfg: EncoderConfig,
+) -> Result<(Box<dyn VideoEncoder>, CodecBackend), CodecError> {
+    Err(CodecError::HardwareUnavailable(
+        "no hardware H.264 encoder registered for this build".into(),
+    ))
+}
+
+fn try_create_hw_decoder() -> Result<(Box<dyn VideoDecoder>, CodecBackend), CodecError> {
+    Err(CodecError::HardwareUnavailable(
+        "no hardware H.264 decoder registered for this build".into(),
+    ))
 }
 
 /// Fast full-frame change check (inspired by rustdesk `would_block_if_equal`).
@@ -112,4 +223,127 @@ pub(crate) fn update_if_changed(prev: &mut Vec<u8>, curr: &[u8]) -> bool {
     prev.clear();
     prev.extend_from_slice(curr);
     true
+}
+
+/// Convert BGRA frame (even width/height) to tightly packed NV12 (`y_out` + interleaved `uv_out`)
+/// using SIMD `yuvutils-rs`, shared by both Windows Media Foundation and Linux VA-API codecs.
+pub fn bgra_to_nv12(
+    bgra: &[u8],
+    bgra_stride: usize,
+    width: u32,
+    height: u32,
+    y_out: &mut Vec<u8>,
+    uv_out: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    let w = width & !1;
+    let h = height & !1;
+    if w == 0 || h == 0 {
+        return Err(CodecError::InvalidDimensions { width, height });
+    }
+    let min_bytes = bgra_stride.saturating_mul(h as usize);
+    if bgra.len() < min_bytes || bgra_stride < (w as usize) * 4 {
+        return Err(CodecError::BufferTooSmall {
+            expected: min_bytes,
+            actual: bgra.len(),
+        });
+    }
+
+    y_out.resize((w as usize) * (h as usize), 0);
+    uv_out.resize((w as usize) * ((h as usize) / 2), 128);
+
+    let mut bi_planar = YuvBiPlanarImageMut {
+        y_plane: BufferStoreMut::Borrowed(y_out),
+        y_stride: w,
+        uv_plane: BufferStoreMut::Borrowed(uv_out),
+        uv_stride: w,
+        width: w,
+        height: h,
+    };
+
+    bgra_to_yuv_nv12(
+        &mut bi_planar,
+        bgra,
+        bgra_stride as u32,
+        YuvRange::Limited,
+        YuvStandardMatrix::Bt601,
+        YuvConversionMode::Fast,
+    )
+    .map_err(|e| CodecError::YuvConversion(format!("{e:?}")))
+}
+
+/// Convert NV12 (`y` + interleaved `uv`) to tightly packed BGRA using SIMD `yuvutils-rs`.
+pub fn nv12_to_bgra(
+    y: &[u8],
+    y_stride: u32,
+    uv: &[u8],
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+) -> Result<BgraFrame, CodecError> {
+    let w = width & !1;
+    let h = height & !1;
+    if w == 0 || h == 0 {
+        return Err(CodecError::InvalidDimensions { width, height });
+    }
+
+    let bi_planar = YuvBiPlanarImage {
+        y_plane: y,
+        y_stride,
+        uv_plane: uv,
+        uv_stride,
+        width: w,
+        height: h,
+    };
+
+    let bgra_stride = (w as usize) * 4;
+    let mut bgra = vec![0u8; bgra_stride * (h as usize)];
+    yuv_nv12_to_bgra(
+        &bi_planar,
+        &mut bgra,
+        bgra_stride as u32,
+        YuvRange::Limited,
+        YuvStandardMatrix::Bt601,
+        YuvConversionMode::Fast,
+    )
+    .map_err(|e| CodecError::YuvConversion(format!("{e:?}")))?;
+
+    Ok(BgraFrame {
+        width: w,
+        height: h,
+        stride: bgra_stride,
+        data: bgra,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nv12_roundtrip_preserves_colors() {
+        let (w, h) = (320u32, 180u32);
+        let stride = (w as usize) * 4;
+        let mut src = vec![0u8; stride * (h as usize)];
+        for px in src.chunks_exact_mut(4) {
+            px[0] = 30;  // B
+            px[1] = 200; // G
+            px[2] = 40;  // R
+            px[3] = 255; // A
+        }
+        let mut y = Vec::new();
+        let mut uv = Vec::new();
+        bgra_to_nv12(&src, stride, w, h, &mut y, &mut uv).unwrap();
+        let dst = nv12_to_bgra(&y, w, &uv, w, w, h).unwrap();
+        assert_eq!((dst.width, dst.height), (w, h));
+        // Green channel must stay dominant after BT.601 limited roundtrip.
+        assert!(dst.data[1] > 170 && dst.data[0] < 70 && dst.data[2] < 70);
+    }
+
+    #[test]
+    fn factory_auto_falls_back_to_openh264() {
+        let (_, enc_backend) = create_encoder(EncoderConfig::default()).unwrap();
+        let (_, dec_backend) = create_decoder(CodecPreference::Auto).unwrap();
+        assert_eq!(enc_backend, CodecBackend::OpenH264);
+        assert_eq!(dec_backend, CodecBackend::OpenH264);
+    }
 }

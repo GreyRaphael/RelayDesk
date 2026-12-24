@@ -1,6 +1,6 @@
 use crate::capture::ScreenCapturer;
 use crate::clipboard::ClipboardSync;
-use crate::codec::{EncoderConfig, OpenH264Encoder, VideoEncoder};
+use crate::codec::{EncoderConfig, create_encoder};
 use crate::input::InputInjector;
 use crate::transport::{
     DualSessionTransport,
@@ -425,7 +425,18 @@ pub async fn run_host_session(
     let stop_cap = Arc::clone(&stop_flag);
 
     let capture_thread = std::thread::spawn(move || {
-        let mut encoder = OpenH264Encoder::new(enc_cfg);
+        let (mut encoder, backend_kind) = match create_encoder(enc_cfg) {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!(error = %e, "failed to initialize requested H.264 encoder; falling back to OpenH264");
+                (
+                    Box::new(crate::codec::OpenH264Encoder::new(enc_cfg))
+                        as Box<dyn crate::codec::VideoEncoder>,
+                    crate::codec::CodecBackend::OpenH264,
+                )
+            }
+        };
+        info!(encoder = backend_kind.label(), "host H.264 encoder started");
         let mut applied_bitrate = enc_cfg.bitrate_bps;
         let mut cached_frame: Option<crate::codec::BgraFrame> = None;
         let frame_interval =

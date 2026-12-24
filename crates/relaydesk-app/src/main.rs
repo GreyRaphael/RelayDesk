@@ -143,6 +143,7 @@ fn run_host_only(
             bitrate_bps: config.bitrate_bps,
             max_fps: config.max_fps as f32,
             skip_identical_frames: true,
+            preference: config.codec_preference,
         },
         enable_lan_discovery: true,
         advertise_lan: true,

@@ -1,3 +1,4 @@
+use crate::codec::CodecPreference;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,9 @@ pub struct AppConfig {
     pub wayland_restore_token: Option<String>,
     pub bitrate_bps: u32,
     pub max_fps: u8,
+    /// Hardware/software H.264 codec preference (defaults to `Auto`).
+    #[serde(default)]
+    pub codec_preference: CodecPreference,
 }
 
 impl Default for AppConfig {
@@ -45,11 +49,28 @@ impl Default for AppConfig {
             wayland_restore_token: None,
             bitrate_bps: 3_000_000,
             max_fps: 30,
+            codec_preference: CodecPreference::Auto,
         }
     }
 }
 
 impl AppConfig {
+    /// Machine-wide shared config path used by Windows Service (Session 0) so both the
+    /// SYSTEM service and the desktop GUI read/write the same credentials and settings.
+    pub fn shared_service_path() -> PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            let base = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            base.join("relaydesk").join("config.json")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            PathBuf::from("/etc/relaydesk/config.json")
+        }
+    }
+
     pub fn default_path() -> PathBuf {
         let base = std::env::var_os("APPDATA")
             .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
