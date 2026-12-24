@@ -1,6 +1,8 @@
 use gpui_kit::{
+    base::StyledExt,
     component::{
         button::{Button, ButtonVariants},
+        input::{Input, InputState},
         label::Label,
         ActiveTheme,
     },
@@ -9,10 +11,13 @@ use gpui_kit::{
 use image::{Frame as ImgFrame, RgbaImage};
 use relaydesk_core::{
     codec::BgraFrame,
+    file_transfer::default_downloads_dir,
     transport::TransportKind,
     viewer::{ViewerEvent, ViewerHandle},
 };
-use relaydesk_proto::{ControlMsg, MouseButton as ProtoMouseButton, UnifiedKeyCode};
+use relaydesk_proto::{
+    ControlMsg, DisplayInfo, FileEntry, MouseButton as ProtoMouseButton, UnifiedKeyCode,
+};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -60,9 +65,22 @@ pub fn point_to_norm(pos: Point<Pixels>, fitted: Bounds<Pixels>) -> Option<(f32,
     Some((x, y))
 }
 
-/// Custom GPUI Element painting a decoded BGRA `RenderImage` directly with aspect-ratio fitting.
+#[derive(Clone)]
+struct CursorOverlay {
+    image: Arc<RenderImage>,
+    width: u32,
+    height: u32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    x_norm: f32,
+    y_norm: f32,
+}
+
+/// Custom GPUI Element painting a decoded BGRA `RenderImage` with aspect-ratio fitting
+/// and an optional crisp hardware cursor overlay painted directly at native resolution.
 struct VideoSurfaceElement {
     image: Option<Arc<RenderImage>>,
+    cursor: Option<CursorOverlay>,
     frame_dims: (u32, u32),
     fitted_bounds_out: Rc<Cell<Bounds<Pixels>>>,
 }
@@ -127,6 +145,32 @@ impl Element for VideoSurfaceElement {
                 false,
             );
         }
+        if let Some(cur) = &self.cursor {
+            let fw: f32 = fitted.size.width.into();
+            let fh: f32 = fitted.size.height.into();
+            let ox: f32 = fitted.origin.x.into();
+            let oy: f32 = fitted.origin.y.into();
+            let src_w = self.frame_dims.0.max(1) as f32;
+            let src_h = self.frame_dims.1.max(1) as f32;
+            let sx = fw / src_w;
+            let sy = fh / src_h;
+            let cx_px = ox + cur.x_norm * fw - (cur.hotspot_x as f32) * sx;
+            let cy_px = oy + cur.y_norm * fh - (cur.hotspot_y as f32) * sy;
+            let cw = ((cur.width as f32) * sx).max(8.0);
+            let ch = ((cur.height as f32) * sy).max(8.0);
+            let cursor_bounds = Bounds {
+                origin: point(px(cx_px), px(cy_px)),
+                size: size(px(cw), px(ch)),
+            };
+            let _ = window.paint_image(
+                bounds,
+                cursor_bounds,
+                Corners::default(),
+                Arc::clone(&cur.image),
+                0,
+                false,
+            );
+        }
     }
 }
 
@@ -147,6 +191,11 @@ fn bgra_to_render_image(frame: BgraFrame) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new([ImgFrame::new(img)])))
 }
 
+fn cursor_bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let img = RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new([ImgFrame::new(img)])))
+}
+
 fn map_mouse_button(btn: MouseButton) -> Option<ProtoMouseButton> {
     match btn {
         MouseButton::Left => Some(ProtoMouseButton::Left),
@@ -155,6 +204,44 @@ fn map_mouse_button(btn: MouseButton) -> Option<ProtoMouseButton> {
         MouseButton::Navigate(NavigationDirection::Back) => Some(ProtoMouseButton::Back),
         MouseButton::Navigate(NavigationDirection::Forward) => Some(ProtoMouseButton::Forward),
     }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn join_remote_path(dir: &str, name: &str) -> String {
+    let sep = if dir.contains('\\') { '\\' } else { '/' };
+    let trimmed = dir.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        name.to_string()
+    } else {
+        format!("{trimmed}{sep}{name}")
+    }
+}
+
+#[derive(Clone)]
+struct TransferRow {
+    id: u64,
+    name: String,
+    done_bytes: u64,
+    total_bytes: u64,
+    is_upload: bool,
+    finished: bool,
+    ok: bool,
+    detail: String,
 }
 
 /// Isolated GPUI view for an active remote desktop session.
@@ -167,6 +254,28 @@ pub struct RemoteViewerView {
     frame_dims: (u32, u32),
     fitted_bounds: Rc<Cell<Bounds<Pixels>>>,
     last_modifiers: Modifiers,
+
+    // Remote hardware cursor state
+    cursor_image: Option<Arc<RenderImage>>,
+    cursor_size: (u32, u32),
+    cursor_hotspot: (i32, i32),
+    cursor_pos: (f32, f32),
+    cursor_visible: bool,
+
+    // Multi-monitor state
+    displays: Vec<DisplayInfo>,
+    active_display: u32,
+
+    // File transfer drawer state
+    show_files_panel: bool,
+    remote_dir: String,
+    remote_parent: Option<String>,
+    remote_entries: Vec<FileEntry>,
+    files_error: Option<String>,
+    new_folder_input: Entity<InputState>,
+    transfers: Vec<TransferRow>,
+
+    // Session info
     hostname: String,
     os: String,
     decoder_backend: &'static str,
@@ -189,6 +298,10 @@ impl RemoteViewerView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+
+        let new_folder_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("New folder name")
+        });
 
         let pump_task = cx.spawn_in(window, async move |weak, cx| {
             while let Some(first) = event_rx.recv().await {
@@ -229,20 +342,124 @@ impl RemoteViewerView {
                             ViewerEvent::Frame(bgra) => {
                                 latest_bgra = Some(bgra);
                             }
+                            ViewerEvent::Displays {
+                                displays,
+                                active_index,
+                            } => {
+                                view.displays = displays;
+                                view.active_display = active_index;
+                            }
+                            ViewerEvent::CursorShape {
+                                width,
+                                height,
+                                hotspot_x,
+                                hotspot_y,
+                                bgra,
+                            } => {
+                                if let Some(img) = cursor_bgra_to_render_image(width, height, bgra)
+                                {
+                                    if let Some(old) = view.cursor_image.replace(img) {
+                                        cx.drop_image(old, Some(window));
+                                    }
+                                    view.cursor_size = (width, height);
+                                    view.cursor_hotspot = (hotspot_x, hotspot_y);
+                                }
+                            }
+                            ViewerEvent::CursorPos {
+                                x_norm,
+                                y_norm,
+                                visible,
+                            } => {
+                                view.cursor_pos = (x_norm, y_norm);
+                                view.cursor_visible = visible;
+                            }
+                            ViewerEvent::FileList {
+                                path,
+                                parent,
+                                entries,
+                                error,
+                            } => {
+                                view.remote_dir = path;
+                                view.remote_parent = parent;
+                                view.remote_entries = entries;
+                                view.files_error = error;
+                            }
+                            ViewerEvent::TransferProgress {
+                                id,
+                                name,
+                                done_bytes,
+                                total_bytes,
+                                is_upload,
+                            } => {
+                                if let Some(row) = view.transfers.iter_mut().find(|r| r.id == id) {
+                                    row.done_bytes = done_bytes;
+                                    row.total_bytes = total_bytes;
+                                } else {
+                                    view.transfers.insert(
+                                        0,
+                                        TransferRow {
+                                            id,
+                                            name,
+                                            done_bytes,
+                                            total_bytes,
+                                            is_upload,
+                                            finished: false,
+                                            ok: true,
+                                            detail: String::new(),
+                                        },
+                                    );
+                                    view.transfers.truncate(8);
+                                }
+                            }
+                            ViewerEvent::TransferFinished {
+                                id,
+                                name,
+                                ok,
+                                detail,
+                                is_upload,
+                            } => {
+                                if let Some(row) = view.transfers.iter_mut().find(|r| r.id == id) {
+                                    row.finished = true;
+                                    row.ok = ok;
+                                    if ok {
+                                        row.done_bytes = row.total_bytes;
+                                    }
+                                    row.detail = detail.clone();
+                                } else {
+                                    view.transfers.insert(
+                                        0,
+                                        TransferRow {
+                                            id,
+                                            name: name.clone(),
+                                            done_bytes: 0,
+                                            total_bytes: 0,
+                                            is_upload,
+                                            finished: true,
+                                            ok,
+                                            detail: detail.clone(),
+                                        },
+                                    );
+                                    view.transfers.truncate(8);
+                                }
+                                view.status_text = if ok {
+                                    format!("{name}: {detail}")
+                                } else {
+                                    format!("Transfer failed ({name}): {detail}")
+                                };
+                                if ok && is_upload && view.show_files_panel {
+                                    view.handle.list_files(view.remote_dir.clone());
+                                }
+                            }
+                            ViewerEvent::Notice(msg) => {
+                                view.status_text = msg;
+                            }
                             ViewerEvent::Stats { fps, rtt_ms, kbps } => {
                                 view.fps = fps;
                                 view.rtt_ms = rtt_ms;
                                 view.kbps = kbps;
                                 tracing::debug!(fps, rtt_ms, kbps, "RemoteViewerView stats");
                             }
-                            ViewerEvent::Clipboard(_)
-                            | ViewerEvent::Displays { .. }
-                            | ViewerEvent::CursorShape { .. }
-                            | ViewerEvent::CursorPos { .. }
-                            | ViewerEvent::FileList { .. }
-                            | ViewerEvent::TransferProgress { .. }
-                            | ViewerEvent::TransferFinished { .. }
-                            | ViewerEvent::Notice(_) => {}
+                            ViewerEvent::Clipboard(_) => {}
                             ViewerEvent::Disconnected(reason) => {
                                 view.status_text = format!("Disconnected: {reason}");
                             }
@@ -277,6 +494,20 @@ impl RemoteViewerView {
             frame_dims: (1920, 1080),
             fitted_bounds: Rc::new(Cell::new(Bounds::default())),
             last_modifiers: Modifiers::default(),
+            cursor_image: None,
+            cursor_size: (0, 0),
+            cursor_hotspot: (0, 0),
+            cursor_pos: (0.0, 0.0),
+            cursor_visible: false,
+            displays: Vec::new(),
+            active_display: 0,
+            show_files_panel: false,
+            remote_dir: String::new(),
+            remote_parent: None,
+            remote_entries: Vec::new(),
+            files_error: None,
+            new_folder_input,
+            transfers: Vec::new(),
             hostname: "Connecting...".to_string(),
             os: String::new(),
             decoder_backend: "H.264",
@@ -288,6 +519,10 @@ impl RemoteViewerView {
             on_close: Rc::new(on_close),
             _pump_task: pump_task,
         }
+    }
+
+    pub fn release_modifiers(&mut self) {
+        self.sync_modifiers(Modifiers::default());
     }
 
     fn sync_modifiers(&mut self, next: Modifiers) {
@@ -306,8 +541,55 @@ impl RemoteViewerView {
         self.last_modifiers = next;
     }
 
+    fn toggle_files_panel(&mut self, cx: &mut Context<Self>) {
+        self.show_files_panel = !self.show_files_panel;
+        if self.show_files_panel {
+            self.handle.list_files(self.remote_dir.clone());
+        }
+        cx.notify();
+    }
+
+    fn pick_and_upload_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Upload files to remote machine".into()),
+        });
+        let handle = self.handle.clone();
+        let dest_dir = self.remote_dir.clone();
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let count = paths.len();
+                for path in paths {
+                    handle.upload_file(path, dest_dir.clone());
+                }
+                if count > 0 {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.status_text = format!("Uploading {count} file(s)...");
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn create_remote_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_folder_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let target = join_remote_path(&self.remote_dir, &name);
+        self.handle.mkdir(target);
+        self.new_folder_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
     pub fn cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_modifiers(Modifiers::default());
+        self.release_modifiers();
         self.handle.disconnect();
         if let Some(old) = self.current_frame.take() {
             cx.drop_image(old, Some(window));
@@ -315,6 +597,219 @@ impl RemoteViewerView {
         if let Some(old) = self.stale_frame.take() {
             cx.drop_image(old, Some(window));
         }
+        if let Some(old) = self.cursor_image.take() {
+            cx.drop_image(old, Some(window));
+        }
+    }
+
+    fn render_files_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let handle_up = self.handle.clone();
+        let handle_ref = self.handle.clone();
+        let parent_opt = self.remote_parent.clone();
+        let cur_dir = self.remote_dir.clone();
+        let cur_dir_label = if self.remote_dir.is_empty() {
+            "Loading...".to_string()
+        } else {
+            self.remote_dir.clone()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(360.0))
+            .h_full()
+            .bg(theme.background)
+            .border_l_1()
+            .border_color(theme.border)
+            .p_3()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(Label::new("Remote Files").font_semibold())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .child(
+                                Button::new("btn-files-up")
+                                    .label("Up")
+                                    .on_click(move |_, _, _| {
+                                        if let Some(parent) = &parent_opt {
+                                            handle_up.list_files(parent.clone());
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-files-refresh")
+                                    .label("Refresh")
+                                    .on_click(move |_, _, _| {
+                                        handle_ref.list_files(cur_dir.clone());
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-files-upload")
+                                    .primary()
+                                    .label("Upload")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_and_upload_files(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(Label::new(cur_dir_label).text_xs())
+            .children(self.files_error.clone().map(|err| {
+                Label::new(format!("Error: {err}")).text_xs()
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.new_folder_input)))
+                    .child(
+                        Button::new("btn-mkdir")
+                            .label("+ Dir")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.create_remote_folder(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("remote-files-scroll")
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .overflow_y_scroll()
+                    .children(self.remote_entries.iter().enumerate().map(|(idx, entry)| {
+                        let path_open = entry.path.clone();
+                        let path_dl = entry.path.clone();
+                        let path_del = entry.path.clone();
+                        let h_open = self.handle.clone();
+                        let h_dl = self.handle.clone();
+                        let h_del = self.handle.clone();
+                        let label = if entry.is_dir {
+                            format!("[DIR] {}", entry.name)
+                        } else {
+                            format!("{}  ({})", entry.name, format_bytes(entry.size))
+                        };
+
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(theme.border)
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .child(Label::new(label).text_xs()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1()
+                                    .children(if entry.is_dir {
+                                        vec![
+                                            Button::new(("dir-open", idx))
+                                                .label("Open")
+                                                .on_click(move |_, _, _| {
+                                                    h_open.list_files(path_open.clone());
+                                                })
+                                                .into_any_element(),
+                                        ]
+                                    } else {
+                                        vec![
+                                            Button::new(("file-dl", idx))
+                                                .primary()
+                                                .label("DL")
+                                                .on_click(move |_, _, _| {
+                                                    h_dl.download_file(
+                                                        path_dl.clone(),
+                                                        default_downloads_dir(),
+                                                    );
+                                                })
+                                                .into_any_element(),
+                                        ]
+                                    })
+                                    .child(
+                                        Button::new(("file-del", idx))
+                                            .danger()
+                                            .label("Del")
+                                            .on_click(move |_, _, _| {
+                                                h_del.delete_remote(path_del.clone());
+                                            }),
+                                    ),
+                            )
+                    })),
+            )
+            .children((!self.transfers.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(Label::new("Transfers").text_xs().font_semibold())
+                    .children(self.transfers.iter().enumerate().map(|(idx, tr)| {
+                        let arrow = if tr.is_upload { "↑" } else { "↓" };
+                        let pct = if tr.total_bytes > 0 {
+                            ((tr.done_bytes as f64 / tr.total_bytes as f64) * 100.0).round() as u32
+                        } else if tr.finished && tr.ok {
+                            100
+                        } else {
+                            0
+                        };
+                        let summary = if tr.finished {
+                            if tr.ok {
+                                format!("{arrow} {} (Done)", tr.name)
+                            } else {
+                                format!("{arrow} {} (Err: {})", tr.name, tr.detail)
+                            }
+                        } else {
+                            format!(
+                                "{arrow} {}  {}% ({}/{})",
+                                tr.name,
+                                pct,
+                                format_bytes(tr.done_bytes),
+                                format_bytes(tr.total_bytes)
+                            )
+                        };
+                        let cancel_id = tr.id;
+                        let h_cancel = self.handle.clone();
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(div().flex_1().child(Label::new(summary).text_xs()))
+                            .children((!tr.finished).then(|| {
+                                Button::new(("tr-cancel", idx))
+                                    .danger()
+                                    .label("×")
+                                    .on_click(move |_, _, _| {
+                                        h_cancel.cancel_transfer(cancel_id);
+                                    })
+                            }))
+                    }))
+            }))
     }
 }
 
@@ -351,6 +846,38 @@ impl Render for RemoteViewerView {
             self.kbps
         );
 
+        let cursor_overlay = self.cursor_visible.then(|| {
+            self.cursor_image.as_ref().map(|img| CursorOverlay {
+                image: Arc::clone(img),
+                width: self.cursor_size.0,
+                height: self.cursor_size.1,
+                hotspot_x: self.cursor_hotspot.0,
+                hotspot_y: self.cursor_hotspot.1,
+                x_norm: self.cursor_pos.0,
+                y_norm: self.cursor_pos.1,
+            })
+        }).flatten();
+
+        let display_buttons: Vec<AnyElement> = if self.displays.len() > 1 {
+            self.displays
+                .iter()
+                .map(|d| {
+                    let idx = d.index;
+                    let is_active = idx == self.active_display;
+                    let h = self.handle.clone();
+                    let label = format!("M{}", idx + 1);
+                    let btn = Button::new(("disp-btn", idx as usize)).label(label);
+                    let btn = if is_active { btn.primary() } else { btn };
+                    btn.on_click(move |_, _, _| {
+                        h.select_display(idx);
+                    })
+                    .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         div()
             .flex()
             .flex_col()
@@ -365,10 +892,19 @@ impl Render for RemoteViewerView {
                     .justify_between()
                     .px_3()
                     .py_2()
+                    .gap_2()
                     .bg(theme.secondary)
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(Label::new(stats).text_sm())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(Label::new(stats).text_sm())
+                            .children(display_buttons),
+                    )
                     .child(
                         div()
                             .flex()
@@ -376,6 +912,19 @@ impl Render for RemoteViewerView {
                             .items_center()
                             .gap_2()
                             .child(Label::new(self.status_text.clone()).text_xs())
+                            .child(
+                                {
+                                    let btn = Button::new("btn-files").label("Files");
+                                    if self.show_files_panel {
+                                        btn.primary()
+                                    } else {
+                                        btn
+                                    }
+                                }
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_files_panel(cx);
+                                })),
+                            )
                             .child(
                                 Button::new("btn-cad")
                                     .label("Ctrl+Alt+Del")
@@ -385,7 +934,7 @@ impl Render for RemoteViewerView {
                             )
                             .child(
                                 Button::new("btn-idr")
-                                    .label("Refresh Keyframe")
+                                    .label("Keyframe")
                                     .on_click(move |_, _, _| {
                                         handle_idr.request_keyframe();
                                     }),
@@ -402,127 +951,149 @@ impl Render for RemoteViewerView {
                     ),
             )
             .child(
-                // Interactive remote desktop canvas
+                // Main body: Interactive remote desktop canvas + optional Files drawer
                 div()
-                    .id("remote-video-canvas")
+                    .flex()
+                    .flex_row()
                     .flex_1()
                     .size_full()
-                    .track_focus(&self.focus_handle)
-                    .on_mouse_move(move |ev: &MouseMoveEvent, _, _| {
-                        if let Some((x_norm, y_norm)) = point_to_norm(ev.position, fitted_move.get())
-                        {
-                            handle_move.send_control(ControlMsg::MouseMove { x_norm, y_norm });
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Left, {
-                        let h = handle_down.clone();
-                        let fb = Rc::clone(&fitted_down);
-                        let fc = focus_click.clone();
-                        move |ev: &MouseDownEvent, window, cx| {
-                            fc.focus(window, cx);
-                            if let Some((x_norm, y_norm)) = point_to_norm(ev.position, fb.get()) {
-                                h.send_control(ControlMsg::MouseMove { x_norm, y_norm });
-                            }
-                            h.send_control(ControlMsg::MouseButton {
-                                button: ProtoMouseButton::Left,
-                                down: true,
-                            });
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Right, {
-                        let h = handle_down.clone();
-                        let fb = Rc::clone(&fitted_down);
-                        let fc = focus_click.clone();
-                        move |ev: &MouseDownEvent, window, cx| {
-                            fc.focus(window, cx);
-                            if let Some((x_norm, y_norm)) = point_to_norm(ev.position, fb.get()) {
-                                h.send_control(ControlMsg::MouseMove { x_norm, y_norm });
-                            }
-                            h.send_control(ControlMsg::MouseButton {
-                                button: ProtoMouseButton::Right,
-                                down: true,
-                            });
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Middle, {
-                        let h = handle_down;
-                        let fc = focus_click;
-                        move |_: &MouseDownEvent, window, cx| {
-                            fc.focus(window, cx);
-                            h.send_control(ControlMsg::MouseButton {
-                                button: ProtoMouseButton::Middle,
-                                down: true,
-                            });
-                        }
-                    })
-                    .on_mouse_up(MouseButton::Left, {
-                        let h = handle_up.clone();
-                        move |_: &MouseUpEvent, _, _| {
-                            h.send_control(ControlMsg::MouseButton {
-                                button: ProtoMouseButton::Left,
-                                down: false,
-                            });
-                        }
-                    })
-                    .on_mouse_up(MouseButton::Right, {
-                        let h = handle_up.clone();
-                        move |_: &MouseUpEvent, _, _| {
-                            h.send_control(ControlMsg::MouseButton {
-                                button: ProtoMouseButton::Right,
-                                down: false,
-                            });
-                        }
-                    })
-                    .on_mouse_up(MouseButton::Middle, move |ev: &MouseUpEvent, _, _| {
-                        if let Some(button) = map_mouse_button(ev.button) {
-                            handle_up.send_control(ControlMsg::MouseButton {
-                                button,
-                                down: false,
-                            });
-                        }
-                    })
-                    .on_scroll(move |ev: &ScrollEvent, _, _| {
-                        let (dx, dy) = match ev.delta {
-                            ScrollDelta::Lines(p) => (p.x, p.y),
-                            ScrollDelta::Pixels(p) => {
-                                let x: f32 = p.x.into();
-                                let y: f32 = p.y.into();
-                                (x / 40.0, y / 40.0)
-                            }
-                        };
-                        handle_wheel.send_control(ControlMsg::MouseWheel { dx, dy });
-                    })
-                    .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, _| {
-                        this.sync_modifiers(ev.modifiers);
-                    }))
-                    .on_key_down(move |ev: &KeyDownEvent, _, _| {
-                        if let Some(code) = UnifiedKeyCode::from_gpui_key(&ev.keystroke.key) {
-                            handle_kdown.send_control(ControlMsg::KeyEvent { code, down: true });
-                        } else if let Some(ch) = &ev.keystroke.key_char {
-                            if !ch.is_empty() {
-                                handle_kdown.send_control(ControlMsg::TextInput {
-                                    text: ch.clone(),
-                                });
-                            }
-                        }
-                    })
-                    .on_key_up(move |ev: &KeyUpEvent, _, _| {
-                        if let Some(code) = UnifiedKeyCode::from_gpui_key(&ev.keystroke.key) {
-                            handle_kup.send_control(ControlMsg::KeyEvent { code, down: false });
-                        }
-                    })
-                    .child(VideoSurfaceElement {
-                        image: self.current_frame.clone(),
-                        frame_dims: self.frame_dims,
-                        fitted_bounds_out: Rc::clone(&self.fitted_bounds),
-                    }),
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("remote-video-canvas")
+                            .flex_1()
+                            .size_full()
+                            .track_focus(&self.focus_handle)
+                            .on_mouse_move(move |ev: &MouseMoveEvent, _, _| {
+                                if let Some((x_norm, y_norm)) =
+                                    point_to_norm(ev.position, fitted_move.get())
+                                {
+                                    handle_move
+                                        .send_control(ControlMsg::MouseMove { x_norm, y_norm });
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Left, {
+                                let h = handle_down.clone();
+                                let fb = Rc::clone(&fitted_down);
+                                let fc = focus_click.clone();
+                                move |ev: &MouseDownEvent, window, cx| {
+                                    fc.focus(window, cx);
+                                    if let Some((x_norm, y_norm)) =
+                                        point_to_norm(ev.position, fb.get())
+                                    {
+                                        h.send_control(ControlMsg::MouseMove { x_norm, y_norm });
+                                    }
+                                    h.send_control(ControlMsg::MouseButton {
+                                        button: ProtoMouseButton::Left,
+                                        down: true,
+                                    });
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Right, {
+                                let h = handle_down.clone();
+                                let fb = Rc::clone(&fitted_down);
+                                let fc = focus_click.clone();
+                                move |ev: &MouseDownEvent, window, cx| {
+                                    fc.focus(window, cx);
+                                    if let Some((x_norm, y_norm)) =
+                                        point_to_norm(ev.position, fb.get())
+                                    {
+                                        h.send_control(ControlMsg::MouseMove { x_norm, y_norm });
+                                    }
+                                    h.send_control(ControlMsg::MouseButton {
+                                        button: ProtoMouseButton::Right,
+                                        down: true,
+                                    });
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Middle, {
+                                let h = handle_down;
+                                let fc = focus_click;
+                                move |_: &MouseDownEvent, window, cx| {
+                                    fc.focus(window, cx);
+                                    h.send_control(ControlMsg::MouseButton {
+                                        button: ProtoMouseButton::Middle,
+                                        down: true,
+                                    });
+                                }
+                            })
+                            .on_mouse_up(MouseButton::Left, {
+                                let h = handle_up.clone();
+                                move |_: &MouseUpEvent, _, _| {
+                                    h.send_control(ControlMsg::MouseButton {
+                                        button: ProtoMouseButton::Left,
+                                        down: false,
+                                    });
+                                }
+                            })
+                            .on_mouse_up(MouseButton::Right, {
+                                let h = handle_up.clone();
+                                move |_: &MouseUpEvent, _, _| {
+                                    h.send_control(ControlMsg::MouseButton {
+                                        button: ProtoMouseButton::Right,
+                                        down: false,
+                                    });
+                                }
+                            })
+                            .on_mouse_up(MouseButton::Middle, move |ev: &MouseUpEvent, _, _| {
+                                if let Some(button) = map_mouse_button(ev.button) {
+                                    handle_up.send_control(ControlMsg::MouseButton {
+                                        button,
+                                        down: false,
+                                    });
+                                }
+                            })
+                            .on_scroll(move |ev: &ScrollEvent, _, _| {
+                                let (dx, dy) = match ev.delta {
+                                    ScrollDelta::Lines(p) => (p.x, p.y),
+                                    ScrollDelta::Pixels(p) => {
+                                        let x: f32 = p.x.into();
+                                        let y: f32 = p.y.into();
+                                        (x / 40.0, y / 40.0)
+                                    }
+                                };
+                                handle_wheel.send_control(ControlMsg::MouseWheel { dx, dy });
+                            })
+                            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, _| {
+                                this.sync_modifiers(ev.modifiers);
+                            }))
+                            .on_key_down(move |ev: &KeyDownEvent, _, _| {
+                                if let Some(code) = UnifiedKeyCode::from_gpui_key(&ev.keystroke.key) {
+                                    handle_kdown.send_control(ControlMsg::KeyEvent {
+                                        code,
+                                        down: true,
+                                    });
+                                } else if let Some(ch) = &ev.keystroke.key_char {
+                                    if !ch.is_empty() {
+                                        handle_kdown.send_control(ControlMsg::TextInput {
+                                            text: ch.clone(),
+                                        });
+                                    }
+                                }
+                            })
+                            .on_key_up(move |ev: &KeyUpEvent, _, _| {
+                                if let Some(code) = UnifiedKeyCode::from_gpui_key(&ev.keystroke.key) {
+                                    handle_kup.send_control(ControlMsg::KeyEvent {
+                                        code,
+                                        down: false,
+                                    });
+                                }
+                            })
+                            .child(VideoSurfaceElement {
+                                image: self.current_frame.clone(),
+                                cursor: cursor_overlay,
+                                frame_dims: self.frame_dims,
+                                fitted_bounds_out: Rc::clone(&self.fitted_bounds),
+                            }),
+                    )
+                    .children(self.show_files_panel.then(|| self.render_files_drawer(cx))),
             )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_aspect_bounds, point_to_norm};
+    use super::{fit_aspect_bounds, format_bytes, join_remote_path, point_to_norm};
     use gpui_kit::{Bounds, point, px, size};
 
     #[test]
@@ -546,5 +1117,10 @@ mod tests {
         let (nx, ny) = point_to_norm(point(px(1000.0), px(540.0)), fitted).unwrap();
         assert!((nx - 0.5).abs() < 0.01);
         assert!((ny - 0.5).abs() < 0.01);
+
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(join_remote_path(r"C:\Users\gewei", "docs"), r"C:\Users\gewei\docs");
+        assert_eq!(join_remote_path("/home/gewei/", "docs"), "/home/gewei/docs");
     }
 }
