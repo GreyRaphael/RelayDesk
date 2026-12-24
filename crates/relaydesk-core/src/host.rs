@@ -427,6 +427,7 @@ pub async fn run_host_session(
     let capture_thread = std::thread::spawn(move || {
         let mut encoder = OpenH264Encoder::new(enc_cfg);
         let mut applied_bitrate = enc_cfg.bitrate_bps;
+        let mut cached_frame: Option<crate::codec::BgraFrame> = None;
         let frame_interval =
             Duration::from_secs_f32(1.0 / enc_cfg.max_fps.max(1.0));
 
@@ -438,28 +439,42 @@ pub async fn run_host_session(
                 applied_bitrate = desired_bps;
             }
 
-            match capturer.capture_frame() {
+            let frame_to_encode = match capturer.capture_frame() {
                 Ok(Some(bgra)) => {
-                    let idr = force_idr_cap.swap(false, Ordering::AcqRel);
-                    match encoder.encode(&bgra, idr) {
-                        Ok(Some(pkt)) => {
-                            let ts = now_ms();
-                            let wf = WireFrame::Video(pkt.into_video_frame(ts));
-                            if video_tx.try_send(wf).is_err() {
-                                // Network backpressure: drop frame and request an IDR once queue clears.
-                                force_idr_cap.store(true, Ordering::Release);
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            warn!(error = %e, "video encode error");
-                        }
+                    cached_frame = Some(bgra);
+                    cached_frame.as_ref()
+                }
+                Ok(None) => {
+                    // When the desktop is idle (e.g. DXGI wait timeout), still satisfy explicit
+                    // keyframe requests from the cached last frame.
+                    if force_idr_cap.load(Ordering::Acquire) {
+                        cached_frame.as_ref()
+                    } else {
+                        None
                     }
                 }
-                Ok(None) => {}
                 Err(e) => {
                     warn!(error = %e, "screen capture error");
                     std::thread::sleep(Duration::from_millis(100));
+                    None
+                }
+            };
+
+            if let Some(bgra) = frame_to_encode {
+                let idr = force_idr_cap.swap(false, Ordering::AcqRel);
+                match encoder.encode(bgra, idr) {
+                    Ok(Some(pkt)) => {
+                        let ts = now_ms();
+                        let wf = WireFrame::Video(pkt.into_video_frame(ts));
+                        if video_tx.try_send(wf).is_err() {
+                            // Network backpressure: drop frame and request an IDR once queue clears.
+                            force_idr_cap.store(true, Ordering::Release);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(error = %e, "video encode error");
+                    }
                 }
             }
 

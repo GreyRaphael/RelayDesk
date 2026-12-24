@@ -166,6 +166,7 @@ pub struct RemoteViewerView {
     stale_frame: Option<Arc<RenderImage>>,
     frame_dims: (u32, u32),
     fitted_bounds: Rc<Cell<Bounds<Pixels>>>,
+    last_modifiers: Modifiers,
     hostname: String,
     os: String,
     transport: Option<TransportKind>,
@@ -264,6 +265,7 @@ impl RemoteViewerView {
             stale_frame: None,
             frame_dims: (1920, 1080),
             fitted_bounds: Rc::new(Cell::new(Bounds::default())),
+            last_modifiers: Modifiers::default(),
             hostname: "Connecting...".to_string(),
             os: String::new(),
             transport: None,
@@ -276,7 +278,24 @@ impl RemoteViewerView {
         }
     }
 
+    fn sync_modifiers(&mut self, next: Modifiers) {
+        let pairs = [
+            (self.last_modifiers.control, next.control, UnifiedKeyCode::ControlLeft),
+            (self.last_modifiers.shift, next.shift, UnifiedKeyCode::ShiftLeft),
+            (self.last_modifiers.alt, next.alt, UnifiedKeyCode::AltLeft),
+            (self.last_modifiers.platform, next.platform, UnifiedKeyCode::MetaLeft),
+        ];
+        for (prev, curr, code) in pairs {
+            if prev != curr {
+                self.handle
+                    .send_control(ControlMsg::KeyEvent { code, down: curr });
+            }
+        }
+        self.last_modifiers = next;
+    }
+
     pub fn cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_modifiers(Modifiers::default());
         self.handle.disconnect();
         if let Some(old) = self.current_frame.take() {
             cx.drop_image(old, Some(window));
@@ -452,6 +471,9 @@ impl Render for RemoteViewerView {
                         };
                         handle_wheel.send_control(ControlMsg::MouseWheel { dx, dy });
                     })
+                    .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, _| {
+                        this.sync_modifiers(ev.modifiers);
+                    }))
                     .on_key_down(move |ev: &KeyDownEvent, _, _| {
                         if let Some(code) = UnifiedKeyCode::from_gpui_key(&ev.keystroke.key) {
                             handle_kdown.send_control(ControlMsg::KeyEvent { code, down: true });
