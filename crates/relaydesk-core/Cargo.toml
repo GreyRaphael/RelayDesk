@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Enable live PipeWire video frame capture on Linux Wayland (requires libpipewire-0.3-dev / pipewire-devel headers).
+wayland-pipewire = ["dep:pipewire"]
+
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
@@ -27,8 +32,22 @@ yuvutils-rs.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"] }
+pipewire = { version = "0.10", optional = true }
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(target_os = "windows")'.dependencies]
+arboard = { version = "3", default-features = false }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows")))'.dependencies]
 arboard = { version = "3", default-features = false }
 
 [dev-dependencies]

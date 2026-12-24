@@ -4,6 +4,7 @@ pub mod codec;
 pub mod config;
 pub mod host;
 pub mod input;
+pub mod platform;
 pub mod transport;
 pub mod viewer;
 

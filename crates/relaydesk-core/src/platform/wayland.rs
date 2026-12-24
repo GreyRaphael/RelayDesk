@@ -1,0 +1,488 @@
+#![cfg(target_os = "linux")]
+
+use crate::capture::ScreenCapturer;
+use crate::codec::BgraFrame;
+use crate::input::InputInjector;
+use crate::platform::mouse_button_to_linux_evdev;
+use anyhow::{Context, Result, anyhow};
+use ashpd::desktop::{
+    PersistMode, Session,
+    remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions},
+    screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
+};
+use relaydesk_proto::{MouseButton, UnifiedKeyCode};
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
+use tracing::info;
+
+/// Shared handle keeping the combined Wayland `RemoteDesktop` + `ScreenCast` portal session alive
+/// for both video capture and input injection.
+struct PortalSessionGuard {
+    remote_desktop: RemoteDesktop,
+    session: Session<RemoteDesktop>,
+    stream_node_id: u32,
+    width: f64,
+    height: f64,
+}
+
+/// Opens a combined Wayland XDG Desktop Portal session (`RemoteDesktop` + `ScreenCast`),
+/// returning `(capturer, injector, optional_new_restore_token)`.
+pub fn open_wayland_host_session(
+    rt: tokio::runtime::Handle,
+    saved_restore_token: Option<String>,
+) -> Result<(WaylandCapturer, WaylandPortalInjector, Option<String>)> {
+    let (guard, pw_fd, new_token) = rt.block_on(async {
+        let remote_desktop = RemoteDesktop::new()
+            .await
+            .context("org.freedesktop.portal.RemoteDesktop unavailable (requires Wayland desktop portal)")?;
+        let screencast = Screencast::new()
+            .await
+            .context("org.freedesktop.portal.ScreenCast unavailable")?;
+
+        let session = remote_desktop
+            .create_session(Default::default())
+            .await
+            .context("RemoteDesktop::create_session failed")?;
+
+        let mut dev_opts = SelectDevicesOptions::default()
+            .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+            .set_persist_mode(PersistMode::ExplicitlyRevoked);
+        if let Some(tok) = saved_restore_token.as_deref().filter(|s| !s.is_empty()) {
+            dev_opts = dev_opts.set_restore_token(tok);
+        }
+        remote_desktop
+            .select_devices(&session, dev_opts)
+            .await
+            .context("RemoteDesktop::select_devices failed")?;
+
+        let src_opts = SelectSourcesOptions::default()
+            .set_sources(SourceType::MONITOR)
+            .set_cursor_mode(CursorMode::EMBEDDED)
+            .set_multiple(false)
+            .set_persist_mode(PersistMode::ExplicitlyRevoked);
+        screencast
+            .select_sources(&session, src_opts)
+            .await
+            .context("Screencast::select_sources failed")?;
+
+        let started = remote_desktop
+            .start(&session, None, Default::default())
+            .await
+            .context("RemoteDesktop::start failed")?
+            .response()
+            .context("Wayland portal permission denied or canceled")?;
+
+        let new_token = started.restore_token().map(str::to_owned);
+        let stream = started
+            .streams()
+            .first()
+            .ok_or_else(|| anyhow!("Wayland portal returned no screencast streams"))?;
+
+        let stream_node_id = stream.pipe_wire_node_id();
+        let (width, height) = stream
+            .size()
+            .map(|(w, h)| (w.max(1) as f64, h.max(1) as f64))
+            .unwrap_or((1920.0, 1080.0));
+
+        let pw_fd = screencast
+            .open_pipe_wire_remote(&session, Default::default())
+            .await
+            .context("Screencast::open_pipe_wire_remote failed")?;
+
+        info!(
+            node_id = stream_node_id,
+            width = width as u32,
+            height = height as u32,
+            has_restore_token = new_token.is_some(),
+            "Wayland RemoteDesktop + ScreenCast portal session established"
+        );
+
+        let guard = Arc::new(PortalSessionGuard {
+            remote_desktop,
+            session,
+            stream_node_id,
+            width,
+            height,
+        });
+
+        Ok::<_, anyhow::Error>((guard, pw_fd, new_token))
+    })?;
+
+    let capturer = WaylandCapturer::start(Arc::clone(&guard), pw_fd)?;
+    let injector = WaylandPortalInjector { rt, guard };
+    Ok((capturer, injector, new_token))
+}
+
+/// Wayland input injector using the portal session's native D-Bus methods (no root/uinput needed).
+pub struct WaylandPortalInjector {
+    rt: tokio::runtime::Handle,
+    guard: Arc<PortalSessionGuard>,
+}
+
+impl InputInjector for WaylandPortalInjector {
+    fn mouse_move(&mut self, x_norm: f32, y_norm: f32) -> Result<()> {
+        let x = (x_norm.clamp(0.0, 1.0) as f64) * self.guard.width;
+        let y = (y_norm.clamp(0.0, 1.0) as f64) * self.guard.height;
+        self.rt.block_on(
+            self.guard.remote_desktop.notify_pointer_motion_absolute(
+                &self.guard.session,
+                self.guard.stream_node_id,
+                x,
+                y,
+                Default::default(),
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn mouse_button(&mut self, button: MouseButton, down: bool) -> Result<()> {
+        let code = mouse_button_to_linux_evdev(button);
+        let state = if down {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        self.rt.block_on(
+            self.guard.remote_desktop.notify_pointer_button(
+                &self.guard.session,
+                code,
+                state,
+                Default::default(),
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn mouse_wheel(&mut self, dx: f32, dy: f32) -> Result<()> {
+        if dy.abs() > f32::EPSILON {
+            // Wayland discrete axis: positive steps = scroll down, opposite of our +dy=up convention.
+            let steps = (-dy.round()) as i32;
+            if steps != 0 {
+                self.rt.block_on(
+                    self.guard.remote_desktop.notify_pointer_axis_discrete(
+                        &self.guard.session,
+                        Axis::Vertical,
+                        steps,
+                        Default::default(),
+                    ),
+                )?;
+            }
+        }
+        if dx.abs() > f32::EPSILON {
+            let steps = dx.round() as i32;
+            if steps != 0 {
+                self.rt.block_on(
+                    self.guard.remote_desktop.notify_pointer_axis_discrete(
+                        &self.guard.session,
+                        Axis::Horizontal,
+                        steps,
+                        Default::default(),
+                    ),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn key_event(&mut self, code: UnifiedKeyCode, down: bool) -> Result<()> {
+        let evdev = code.to_linux_evdev();
+        let state = if down {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        self.rt.block_on(
+            self.guard.remote_desktop.notify_keyboard_keycode(
+                &self.guard.session,
+                evdev,
+                state,
+                Default::default(),
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn text_input(&mut self, _text: &str) -> Result<()> {
+        // Wayland portal relies on evdev keycodes; UTF-8 text fallback is handled via clipboard.
+        Ok(())
+    }
+}
+
+#[cfg(feature = "wayland-pipewire")]
+mod pw_capture {
+    use super::*;
+    use pipewire as pw;
+    use pw::spa::{
+        param::video::{VideoFormat, VideoInfoRaw},
+        pod::Pod,
+        utils::Direction,
+    };
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+    use tracing::warn;
+
+    struct Mailbox {
+        latest: Mutex<Option<BgraFrame>>,
+        notify: Condvar,
+    }
+
+    pub struct WaylandCapturer {
+        _guard: Arc<PortalSessionGuard>,
+        dims: (u32, u32),
+        mailbox: Arc<Mailbox>,
+        quit_tx: Option<pw::channel::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WaylandCapturer {
+        pub(super) fn start(guard: Arc<PortalSessionGuard>, pw_fd: OwnedFd) -> Result<Self> {
+            let dims = (guard.width as u32, guard.height as u32);
+            let node_id = guard.stream_node_id;
+            let mailbox = Arc::new(Mailbox {
+                latest: Mutex::new(None),
+                notify: Condvar::new(),
+            });
+            let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+            let mb = Arc::clone(&mailbox);
+
+            let thread = std::thread::Builder::new()
+                .name("relaydesk-pipewire".into())
+                .spawn(move || {
+                    if let Err(e) = run_pipewire_loop(pw_fd, node_id, mb, quit_rx) {
+                        warn!(error = %e, "PipeWire capture loop exited");
+                    }
+                })
+                .context("failed to spawn PipeWire capture thread")?;
+
+            Ok(Self {
+                _guard: guard,
+                dims,
+                mailbox,
+                quit_tx: Some(quit_tx),
+                thread: Some(thread),
+            })
+        }
+    }
+
+    impl Drop for WaylandCapturer {
+        fn drop(&mut self) {
+            if let Some(tx) = self.quit_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    impl ScreenCapturer for WaylandCapturer {
+        fn dimensions(&self) -> (u32, u32) {
+            self.dims
+        }
+
+        fn capture_frame(&mut self) -> Result<Option<BgraFrame>> {
+            let guard = self
+                .mailbox
+                .latest
+                .lock()
+                .map_err(|_| anyhow!("PipeWire mailbox lock poisoned"))?;
+            let (mut guard, _) = self
+                .mailbox
+                .notify
+                .wait_timeout_while(guard, Duration::from_millis(33), |slot| slot.is_none())
+                .map_err(|_| anyhow!("PipeWire mailbox condvar poisoned"))?;
+            if let Some(frame) = guard.take() {
+                self.dims = (frame.width, frame.height);
+                return Ok(Some(frame));
+            }
+            Ok(None)
+        }
+    }
+
+    fn run_pipewire_loop(
+        pw_fd: OwnedFd,
+        node_id: u32,
+        mailbox: Arc<Mailbox>,
+        quit_rx: pw::channel::Receiver<()>,
+    ) -> Result<()> {
+        pw::init();
+        let mainloop = pw::main_loop::MainLoop::new(None)?;
+        let context = pw::context::Context::new(&mainloop)?;
+        let core = context.connect_fd(pw_fd, None)?;
+
+        let loop_weak = mainloop.downgrade();
+        let _quit_attach = quit_rx.attach(mainloop.loop_(), move |_| {
+            if let Some(ml) = loop_weak.upgrade() {
+                ml.quit();
+            }
+        });
+
+        let stream = pw::stream::Stream::new(
+            &core,
+            "relaydesk-capture",
+            pw::properties::properties! {
+                *pw::keys::MEDIA_TYPE => "Video",
+                *pw::keys::MEDIA_CATEGORY => "Capture",
+                *pw::keys::MEDIA_ROLE => "Screen",
+            },
+        )?;
+
+        let format_state = Arc::new(Mutex::new(VideoInfoRaw::new()));
+        let fmt_param = Arc::clone(&format_state);
+        let fmt_proc = Arc::clone(&format_state);
+
+        let _listener = stream
+            .add_local_listener_with_user_data(())
+            .param_changed(move |_, _, id, param| {
+                let Some(param) = param else { return };
+                if id != pw::spa::param::ParamType::Format.as_raw() {
+                    return;
+                }
+                if let Ok(mut info) = fmt_param.lock() {
+                    let _ = info.parse(param);
+                }
+            })
+            .process(move |stream, _| {
+                let Some(mut buffer) = stream.dequeue_buffer() else {
+                    return;
+                };
+                let datas = buffer.datas_mut();
+                let Some(data) = datas.first_mut() else {
+                    return;
+                };
+                let chunk_size = data.chunk().size() as usize;
+                let chunk_stride = data.chunk().stride() as usize;
+                let Some(raw) = data.data() else {
+                    return;
+                };
+                if chunk_size == 0 || raw.len() < chunk_size {
+                    return;
+                }
+                let Ok(info) = fmt_proc.lock() else {
+                    return;
+                };
+                let size = info.size();
+                let (w, h) = (size.width, size.height);
+                if w == 0 || h == 0 {
+                    return;
+                }
+                let row_bytes = (w as usize) * 4;
+                let stride = if chunk_stride >= row_bytes {
+                    chunk_stride
+                } else {
+                    row_bytes
+                };
+                if raw.len() < stride * (h as usize) {
+                    return;
+                }
+
+                let is_rgba = matches!(info.format(), VideoFormat::RGBA | VideoFormat::RGBx);
+                let mut bgra = vec![0u8; row_bytes * (h as usize)];
+                for y in 0..(h as usize) {
+                    let src = &raw[y * stride..y * stride + row_bytes];
+                    let dst = &mut bgra[y * row_bytes..(y + 1) * row_bytes];
+                    if is_rgba {
+                        for px in 0..(w as usize) {
+                            let i = px * 4;
+                            dst[i] = src[i + 2];
+                            dst[i + 1] = src[i + 1];
+                            dst[i + 2] = src[i];
+                            dst[i + 3] = 255;
+                        }
+                    } else {
+                        dst.copy_from_slice(src);
+                    }
+                }
+
+                if let Ok(mut slot) = mailbox.latest.lock() {
+                    *slot = Some(BgraFrame {
+                        width: w,
+                        height: h,
+                        stride: row_bytes,
+                        data: bgra,
+                    });
+                    mailbox.notify.notify_one();
+                }
+            })
+            .register()?;
+
+        let obj = pw::spa::pod::object!(
+            pw::spa::utils::SpaTypes::ObjectParamFormat,
+            pw::spa::param::ParamType::EnumFormat,
+            pw::spa::pod::property!(
+                pw::spa::param::format::FormatProperties::MediaType,
+                Id,
+                pw::spa::param::format::MediaType::Video
+            ),
+            pw::spa::pod::property!(
+                pw::spa::param::format::FormatProperties::MediaSubtype,
+                Id,
+                pw::spa::param::format::MediaSubtype::Raw
+            ),
+            pw::spa::pod::property!(
+                pw::spa::param::format::FormatProperties::VideoFormat,
+                Choice,
+                Enum,
+                Id,
+                VideoFormat::BGRx,
+                VideoFormat::BGRA,
+                VideoFormat::RGBx,
+                VideoFormat::RGBA
+            ),
+        );
+        let values = pw::spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &pw::spa::pod::Value::Object(obj),
+        )
+        .map_err(|e| anyhow!("PipeWire pod serialize failed: {e:?}"))?
+        .0
+        .into_inner();
+        let mut params = [Pod::from_bytes(&values).ok_or_else(|| anyhow!("invalid PipeWire pod"))?];
+
+        stream.connect(
+            Direction::Input,
+            Some(node_id),
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )?;
+
+        mainloop.run();
+        Ok(())
+    }
+}
+
+#[cfg(not(feature = "wayland-pipewire"))]
+mod pw_capture {
+    use super::*;
+
+    pub struct WaylandCapturer {
+        _guard: Arc<PortalSessionGuard>,
+        _pw_fd: OwnedFd,
+        dims: (u32, u32),
+    }
+
+    impl WaylandCapturer {
+        pub(super) fn start(guard: Arc<PortalSessionGuard>, pw_fd: OwnedFd) -> Result<Self> {
+            let dims = (guard.width as u32, guard.height as u32);
+            Ok(Self {
+                _guard: guard,
+                _pw_fd: pw_fd,
+                dims,
+            })
+        }
+    }
+
+    impl ScreenCapturer for WaylandCapturer {
+        fn dimensions(&self) -> (u32, u32) {
+            self.dims
+        }
+
+        fn capture_frame(&mut self) -> Result<Option<BgraFrame>> {
+            anyhow::bail!(
+                "PipeWire capture support was not compiled in; rebuild on Linux with `--features wayland-pipewire` (requires pipewire-devel / libpipewire-0.3-dev)"
+            )
+        }
+    }
+}
+
+pub use pw_capture::WaylandCapturer;
