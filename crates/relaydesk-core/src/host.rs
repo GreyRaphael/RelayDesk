@@ -86,12 +86,14 @@ impl HostEngine {
             let mut sd = shutdown_rx.clone();
             let dev_id = cfg.device_id.clone();
             let dev_name = cfg.device_name.clone();
+            let pin_configured = cfg.direct_token.as_deref().is_some_and(|t| !t.is_empty());
             tokio::spawn(async move {
                 let handle = spawn_lan_discovery_responder(
                     dev_id,
                     dev_name,
                     std::env::consts::OS.to_string(),
                     actual_port,
+                    pin_configured,
                 )
                 .await;
                 let _ = sd.changed().await;
@@ -417,7 +419,14 @@ async fn run_host_session_with_shutdown(
     hostname: &str,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let (mut capturer, mut injector) = backend.create_session_io()?;
+    // Run platform backend initialization on a blocking thread so neither Linux Wayland
+    // portal approval dialogs (`block_on` inside ashpd) nor Windows DXGI/GDI setup ever
+    // block or panic inside a Tokio async worker thread.
+    let backend_init = Arc::clone(&backend);
+    let (mut capturer, mut injector) =
+        tokio::task::spawn_blocking(move || backend_init.create_session_io())
+            .await
+            .map_err(|e| anyhow::anyhow!("host backend init task failed: {e}"))??;
     let (init_w, init_h) = capturer.dimensions();
     let init_displays = capturer.displays();
     let init_active_display = capturer.active_display_index();
@@ -467,7 +476,7 @@ async fn run_host_session_with_shutdown(
         if capturer.reports_idle_frames() {
             effective_enc_cfg.skip_identical_frames = false;
         }
-        let (mut encoder, backend_kind) = match create_encoder(effective_enc_cfg) {
+        let (mut encoder, mut backend_kind) = match create_encoder(effective_enc_cfg) {
             Ok(pair) => pair,
             Err(e) => {
                 warn!(error = %e, "failed to initialize requested H.264 encoder; falling back to OpenH264");
@@ -481,6 +490,9 @@ async fn run_host_session_with_shutdown(
         info!(encoder = backend_kind.label(), "host H.264 encoder started");
         let mut applied_bitrate = effective_enc_cfg.bitrate_bps;
         let mut cached_frame: Option<crate::codec::BgraFrame> = None;
+        let mut emitted_any_packet = false;
+        let mut consecutive_encode_errors: u32 = 0;
+        let mut prime_frames_left: u8 = 0;
 
         while !stop_cap.load(Ordering::Relaxed) {
             if paused_cap.load(Ordering::Acquire) {
@@ -521,8 +533,8 @@ async fn run_host_session_with_shutdown(
                 }
                 Ok(None) => {
                     // When the desktop is idle (e.g. DXGI wait timeout), still satisfy explicit
-                    // keyframe requests from the cached last frame.
-                    if force_idr_cap.load(Ordering::Acquire) {
+                    // keyframe requests or async hardware MFT priming from the cached last frame.
+                    if force_idr_cap.load(Ordering::Acquire) || prime_frames_left > 0 {
                         cached_frame.as_ref()
                     } else {
                         None
@@ -559,8 +571,37 @@ async fn run_host_session_with_shutdown(
 
             if let Some(bgra) = frame_to_encode {
                 let idr = force_idr_cap.swap(false, Ordering::AcqRel);
-                match encoder.encode(bgra, idr) {
+                let mut encode_res = encoder.encode(bgra, idr);
+
+                // Runtime fallback: if a hardware encoder fails in `Auto` mode (e.g. driver
+                // rejects input media type or CPU buffers), transparently switch to OpenH264.
+                if let Err(ref e) = encode_res {
+                    consecutive_encode_errors = consecutive_encode_errors.saturating_add(1);
+                    let should_fallback = effective_enc_cfg.preference
+                        == crate::codec::CodecPreference::Auto
+                        && backend_kind != crate::codec::CodecBackend::OpenH264
+                        && (!emitted_any_packet || consecutive_encode_errors >= 3);
+                    if should_fallback {
+                        warn!(
+                            encoder = backend_kind.label(),
+                            error = %e,
+                            "hardware H.264 encoder failed at runtime; falling back to OpenH264"
+                        );
+                        let mut sw_cfg = effective_enc_cfg;
+                        sw_cfg.bitrate_bps = applied_bitrate;
+                        encoder = Box::new(crate::codec::OpenH264Encoder::new(sw_cfg));
+                        backend_kind = crate::codec::CodecBackend::OpenH264;
+                        consecutive_encode_errors = 0;
+                        prime_frames_left = 0;
+                        encode_res = encoder.encode(bgra, true);
+                    }
+                }
+
+                match encode_res {
                     Ok(Some(pkt)) => {
+                        emitted_any_packet = true;
+                        consecutive_encode_errors = 0;
+                        prime_frames_left = 0;
                         let ts = now_ms();
                         let wf = WireFrame::Video(pkt.into_video_frame(ts));
                         if video_tx.try_send(wf).is_err() {
@@ -568,7 +609,16 @@ async fn run_host_session_with_shutdown(
                             force_idr_cap.store(true, Ordering::Release);
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        consecutive_encode_errors = 0;
+                        if idr {
+                            // Async HW encoders may buffer the first keyframe until 1–3 more frames
+                            // are fed; prime using the cached frame even on a static desktop.
+                            prime_frames_left = 4;
+                        } else if prime_frames_left > 0 {
+                            prime_frames_left -= 1;
+                        }
+                    }
                     Err(e) => {
                         warn!(error = %e, "video encode error");
                     }

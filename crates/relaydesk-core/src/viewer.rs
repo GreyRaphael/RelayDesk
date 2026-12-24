@@ -1,10 +1,10 @@
 use crate::clipboard::{ClipboardChange, ClipboardWorker};
-use crate::codec::{BgraFrame, CodecPreference, create_decoder};
+use crate::codec::{BgraFrame, CodecBackend, CodecPreference, OpenH264Decoder, create_decoder};
 use crate::file_transfer::{FileTransferEngine, TransferEvent};
 use crate::transport::{
     DualSessionTransport, TransportKind,
     api_client::RelayApiClient,
-    lan::connect_direct_lan,
+    lan::{DirectConnectError, connect_direct_lan},
     ws_client::{ServerEndpoint, connect_relay_session},
 };
 use anyhow::Result;
@@ -178,6 +178,7 @@ pub enum ViewerEvent {
         is_upload: bool,
     },
     Notice(String),
+    DecoderChanged(&'static str),
     Stats {
         fps: f32,
         rtt_ms: u64,
@@ -346,10 +347,10 @@ impl ViewerSession {
                 }
 
                 let connect_res = connect_target(&target).await;
-                let disconnect_reason = match connect_res {
+                let (disconnect_reason, fatal_rejection) = match connect_res {
                     Ok(transport) => {
                         attempt = 0;
-                        run_viewer_transport(
+                        let r = run_viewer_transport(
                             transport,
                             codec_pref,
                             &event_tx,
@@ -360,12 +361,22 @@ impl ViewerSession {
                             &closed,
                             &mut quality_preset,
                         )
-                        .await
+                        .await;
+                        (r, false)
                     }
-                    Err(e) => format!("connect failed: {e}"),
+                    Err(e) => {
+                        if let Some(rejected) = e.downcast_ref::<DirectConnectError>() {
+                            (rejected.to_string(), true)
+                        } else {
+                            (format!("connect failed: {e}"), false)
+                        }
+                    }
                 };
 
-                if closed.load(Ordering::Acquire) || !auto_reconnect.load(Ordering::Acquire) {
+                if fatal_rejection
+                    || closed.load(Ordering::Acquire)
+                    || !auto_reconnect.load(Ordering::Acquire)
+                {
                     let _ = event_tx
                         .send(ViewerEvent::Disconnected(disconnect_reason))
                         .await;
@@ -622,11 +633,11 @@ async fn run_viewer_transport(
     let frames_dec = Arc::clone(&frames_decoded);
 
     let decode_thread = std::thread::spawn(move || {
-        let mut decoder = match create_decoder(codec_pref) {
+        let (mut decoder, mut backend) = match create_decoder(codec_pref) {
             Ok((dec, backend)) => {
                 info!(decoder = backend.label(), "viewer H.264 decoder initialized");
                 let _ = label_tx.send(backend.label());
-                dec
+                (dec, backend)
             }
             Err(e) => {
                 warn!(error = %e, "failed to initialize requested decoder");
@@ -634,18 +645,137 @@ async fn run_viewer_transport(
                 return;
             }
         };
-        while let Ok(nal) = raw_nal_rx.recv() {
+        let mut consecutive_errors: u32 = 0;
+        let mut silent_packets_without_frame: u32 = 0;
+        let mut decoded_any = false;
+        let mut last_nal: Option<bytes::Bytes> = None;
+
+        let switch_to_openh264 = |reason: &str,
+                                  decoder: &mut Box<dyn crate::codec::VideoDecoder>,
+                                  backend: &mut CodecBackend,
+                                  decoded_any: &mut bool,
+                                  consecutive_errors: &mut u32,
+                                  silent_packets: &mut u32,
+                                  replay_nal: Option<&bytes::Bytes>| {
+            warn!(
+                decoder = backend.label(),
+                reason,
+                "hardware H.264 decoder failed to produce frames; falling back to OpenH264"
+            );
+            if let Ok(sw) = OpenH264Decoder::new() {
+                *decoder = Box::new(sw);
+                *backend = CodecBackend::OpenH264;
+                *consecutive_errors = 0;
+                *silent_packets = 0;
+                let _ = event_tx_dec.try_send(ViewerEvent::DecoderChanged(backend.label()));
+                if let Some(nal) = replay_nal {
+                    if let Ok(Some(bgra)) = decoder.decode(nal) {
+                        *decoded_any = true;
+                        frames_dec.fetch_add(1, Ordering::Relaxed);
+                        let _ = event_tx_dec.try_send(ViewerEvent::Frame(bgra));
+                    }
+                }
+                let _ = cmd_tx_dec.try_send(ViewerCommand::SendControl(
+                    ControlMsg::RequestKeyframe,
+                ));
+            }
+        };
+
+        loop {
+            let wait_for_stalled_hw = !decoded_any
+                && silent_packets_without_frame > 0
+                && codec_pref == CodecPreference::Auto
+                && backend != CodecBackend::OpenH264;
+            let nal = if wait_for_stalled_hw {
+                match raw_nal_rx.recv_timeout(Duration::from_millis(600)) {
+                    Ok(nal) => nal,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // Hardware decoder (e.g. VA-API DPB reorder buffering or DXVA) swallowed
+                        // the initial IDR on a static desktop without emitting any frame.
+                        switch_to_openh264(
+                            "stalled initial keyframe (0 frames after 600ms)",
+                            &mut decoder,
+                            &mut backend,
+                            &mut decoded_any,
+                            &mut consecutive_errors,
+                            &mut silent_packets_without_frame,
+                            last_nal.as_ref(),
+                        );
+                        if decoded_any {
+                            last_nal = None;
+                        }
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match raw_nal_rx.recv() {
+                    Ok(nal) => nal,
+                    Err(_) => break,
+                }
+            };
+
+            if !decoded_any {
+                last_nal = Some(nal.clone());
+            }
+
             match decoder.decode(&nal) {
                 Ok(Some(bgra)) => {
+                    decoded_any = true;
+                    last_nal = None;
+                    consecutive_errors = 0;
+                    silent_packets_without_frame = 0;
                     frames_dec.fetch_add(1, Ordering::Relaxed);
                     let _ = event_tx_dec.try_send(ViewerEvent::Frame(bgra));
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if !decoded_any {
+                        silent_packets_without_frame =
+                            silent_packets_without_frame.saturating_add(1);
+                        if codec_pref == CodecPreference::Auto
+                            && backend != CodecBackend::OpenH264
+                            && silent_packets_without_frame >= 3
+                        {
+                            switch_to_openh264(
+                                "3 consecutive packets produced no output frame",
+                                &mut decoder,
+                                &mut backend,
+                                &mut decoded_any,
+                                &mut consecutive_errors,
+                                &mut silent_packets_without_frame,
+                                last_nal.as_ref(),
+                            );
+                            if decoded_any {
+                                last_nal = None;
+                            }
+                        }
+                    }
+                }
                 Err(e) => {
-                    warn!(error = %e, "H.264 decode error; requesting keyframe");
-                    let _ = cmd_tx_dec.try_send(ViewerCommand::SendControl(
-                        ControlMsg::RequestKeyframe,
-                    ));
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    let should_fallback = codec_pref == CodecPreference::Auto
+                        && backend != CodecBackend::OpenH264
+                        && ((!decoded_any && consecutive_errors >= 3) || consecutive_errors >= 6);
+                    if should_fallback {
+                        let reason = format!("decode error: {e}");
+                        switch_to_openh264(
+                            &reason,
+                            &mut decoder,
+                            &mut backend,
+                            &mut decoded_any,
+                            &mut consecutive_errors,
+                            &mut silent_packets_without_frame,
+                            Some(&nal),
+                        );
+                        if decoded_any {
+                            last_nal = None;
+                        }
+                    } else {
+                        warn!(error = %e, "H.264 decode error; requesting keyframe");
+                        let _ = cmd_tx_dec.try_send(ViewerCommand::SendControl(
+                            ControlMsg::RequestKeyframe,
+                        ));
+                    }
                 }
             }
         }

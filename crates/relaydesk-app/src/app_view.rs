@@ -157,6 +157,8 @@ pub struct RelayDeskApp {
     manual_pin_input: Entity<InputState>,
     search_input: Entity<InputState>,
     _password_enter_sub: Subscription,
+    _manual_ip_enter_sub: Subscription,
+    _manual_pin_enter_sub: Subscription,
 
     // UI state
     lan_only_mode: bool,
@@ -167,6 +169,7 @@ pub struct RelayDeskApp {
     scanning_lan: bool,
     refreshing_devices: bool,
     login_error: Option<String>,
+    lan_connect_hint: Option<(bool, String)>,
     copied_lan_hint: bool,
 
     // Runtime state
@@ -262,6 +265,24 @@ impl RelayDeskApp {
                     this.login(cx);
                 }
             });
+        let manual_ip_enter_sub = cx.subscribe_in(
+            &manual_ip_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.connect_manual_direct(window, cx);
+                }
+            },
+        );
+        let manual_pin_enter_sub = cx.subscribe_in(
+            &manual_pin_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.connect_manual_direct(window, cx);
+                }
+            },
+        );
 
         let service_managed = is_windows_service_running();
         let status_message = if service_managed {
@@ -344,6 +365,8 @@ impl RelayDeskApp {
             manual_pin_input,
             search_input,
             _password_enter_sub: password_enter_sub,
+            _manual_ip_enter_sub: manual_ip_enter_sub,
+            _manual_pin_enter_sub: manual_pin_enter_sub,
             lan_only_mode,
             show_settings: false,
             show_direct_bar: false,
@@ -352,6 +375,7 @@ impl RelayDeskApp {
             scanning_lan: false,
             refreshing_devices: false,
             login_error: None,
+            lan_connect_hint: None,
             copied_lan_hint: false,
             relay_devices: Vec::new(),
             lan_peers: Vec::new(),
@@ -872,7 +896,24 @@ impl RelayDeskApp {
         };
         match self.host_runtime.start(cfg) {
             Ok(()) => {
-                self.status_message = if tr.is_zh() {
+                let has_pin = self
+                    .config
+                    .direct_token
+                    .as_deref()
+                    .is_some_and(|t| !t.is_empty());
+                self.status_message = if !self.is_signed_in() && !has_pin {
+                    if tr.is_zh() {
+                        format!(
+                            "已开启远程控制（端口 {}）— 请在「设置」中配置局域网 PIN 码才可被直连",
+                            self.config.direct_port
+                        )
+                    } else {
+                        format!(
+                            "Host active on port {} — set a LAN PIN in Settings to allow direct connect",
+                            self.config.direct_port
+                        )
+                    }
+                } else if tr.is_zh() {
                     format!("已开启远程控制（局域网端口 {}）", self.config.direct_port)
                 } else {
                     format!("Host active on LAN port {}", self.config.direct_port)
@@ -887,6 +928,130 @@ impl RelayDeskApp {
                 };
             }
         }
+    }
+
+    fn connect_manual_direct(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tr = self.tr();
+        let raw = self.manual_ip_input.read(cx).value().trim().to_string();
+        let pin = self.manual_pin_input.read(cx).value().trim().to_string();
+        let (ip, port) = match raw.rsplit_once(':') {
+            Some((h, port_s)) => (h.to_string(), port_s.parse::<u16>().unwrap_or(21121)),
+            None => (raw, 21121),
+        };
+        if ip.is_empty() {
+            self.lan_connect_hint = Some((
+                true,
+                tr.pick("请输入对方局域网 IP:端口", "Please enter target IP:Port")
+                    .to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        if pin.is_empty() {
+            self.lan_connect_hint = Some((
+                true,
+                tr.pick(
+                    "请输入对方在「设置」中配置的局域网直连 PIN 码",
+                    "Please enter the host's LAN Direct PIN (configured in host Settings)",
+                )
+                .to_string(),
+            ));
+            self.manual_pin_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+            cx.notify();
+            return;
+        }
+        self.lan_connect_hint = None;
+        self.connect_direct(ip, port, pin, window, cx);
+    }
+
+    fn connect_discovered_lan_peer(
+        &mut self,
+        peer: DiscoveredLanPeer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tr = self.tr();
+        let target_key = format!("lan:{}:{}", peer.ip, peer.direct_port);
+        if let Some(existing) = self.sessions.iter().find(|t| t.target_key == target_key) {
+            let id = existing.id;
+            self.switch_tab(ActiveTab::Session(id), window, cx);
+            return;
+        }
+
+        if peer.pin_configured == Some(false) {
+            let msg = if tr.is_zh() {
+                format!(
+                    "「{}」尚未设置局域网直连 PIN 码，请先在对方电脑的「设置」中配置 PIN 码，保存后重新扫描。",
+                    peer.name
+                )
+            } else {
+                format!(
+                    "\"{}\" has no LAN PIN set yet. Configure a LAN PIN in Settings on that host and scan again.",
+                    peer.name
+                )
+            };
+            self.lan_connect_hint = Some((true, msg.clone()));
+            self.status_message = msg;
+            cx.notify();
+            return;
+        }
+
+        let endpoint_str = format!("{}:{}", peer.ip, peer.direct_port);
+        let manual_ip = self.manual_ip_input.read(cx).value().trim().to_string();
+        let manual_pin = self.manual_pin_input.read(cx).value().trim().to_string();
+        let saved_pin = self
+            .config
+            .saved_devices
+            .iter()
+            .find(|d| d.key == target_key)
+            .and_then(|d| match &d.kind {
+                SavedDeviceKind::DirectLan { pin, .. } if !pin.trim().is_empty() => {
+                    Some(pin.clone())
+                }
+                _ => None,
+            });
+
+        let resolved_pin = if !manual_pin.is_empty() && manual_ip == endpoint_str {
+            Some(manual_pin)
+        } else {
+            saved_pin
+        };
+
+        if let Some(pin) = resolved_pin {
+            self.lan_connect_hint = None;
+            self.connect_direct(peer.ip, peer.direct_port, pin, window, cx);
+            return;
+        }
+
+        // Open and pre-fill the direct connect bar, then focus the PIN input for 1-step entry.
+        self.show_direct_bar = true;
+        self.manual_ip_input.update(cx, |state, cx| {
+            state.set_value(endpoint_str, window, cx);
+        });
+        self.manual_pin_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.manual_pin_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        let prompt = if tr.is_zh() {
+            format!(
+                "请输入「{}」的局域网 PIN 码，按回车或点击「立即连接」（连接成功后将自动记住）",
+                peer.name
+            )
+        } else {
+            format!(
+                "Enter the LAN PIN for \"{}\", then press Enter or click Connect (remembered after connecting)",
+                peer.name
+            )
+        };
+        self.lan_connect_hint = Some((false, prompt.clone()));
+        self.status_message = prompt;
+        cx.notify();
     }
 
     fn open_session_tab(
@@ -919,9 +1084,9 @@ impl RelayDeskApp {
                         }
                     });
                 },
-                move |window, cx| {
+                move |handshake_fail, window, cx| {
                     let _ = parent_close.update(cx, |app, cx| {
-                        app.close_session_tab(tab_id, false, window, cx);
+                        app.close_session_tab(tab_id, false, handshake_fail, window, cx);
                     });
                 },
                 window,
@@ -966,6 +1131,7 @@ impl RelayDeskApp {
         &mut self,
         tab_id: u64,
         run_cleanup: bool,
+        handshake_failure: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -990,12 +1156,45 @@ impl RelayDeskApp {
                 self.active_tab = ActiveTab::Home;
             }
         }
-        let tr = self.tr();
-        self.status_message = if tr.is_zh() {
-            format!("已断开：{}", removed.title)
+        if let Some(reason) = handshake_failure {
+            if let Some(endpoint) = removed.target_key.strip_prefix("lan:") {
+                // Clear any rejected PIN from saved history so the next click prompts cleanly.
+                let mut changed = false;
+                for dev in &mut self.config.saved_devices {
+                    if dev.key == removed.target_key {
+                        if let SavedDeviceKind::DirectLan { pin, .. } = &mut dev.kind {
+                            if !pin.is_empty() {
+                                pin.clear();
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    let _ = self.config.save(&self.config_path);
+                }
+                self.show_direct_bar = true;
+                self.manual_ip_input.update(cx, |state, cx| {
+                    state.set_value(endpoint.to_string(), window, cx);
+                });
+                self.manual_pin_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                self.manual_pin_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+                self.lan_connect_hint = Some((true, reason.clone()));
+            }
+            self.status_message = reason;
         } else {
-            format!("Closed session: {}", removed.title)
-        };
+            let tr = self.tr();
+            self.status_message = if tr.is_zh() {
+                format!("已断开：{}", removed.title)
+            } else {
+                format!("Closed session: {}", removed.title)
+            };
+        }
         cx.notify();
     }
 
@@ -1025,12 +1224,41 @@ impl RelayDeskApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let display_name = dev.display_name().to_string();
         match dev.kind {
             SavedDeviceKind::Relay { device_id } => {
                 self.connect_relay_device(device_id, window, cx);
             }
             SavedDeviceKind::DirectLan { ip, port, pin } => {
-                self.connect_direct(ip, port, pin, window, cx);
+                if pin.trim().is_empty() {
+                    let tr = self.tr();
+                    let endpoint_str = format!("{ip}:{port}");
+                    self.show_direct_bar = true;
+                    self.manual_ip_input.update(cx, |state, cx| {
+                        state.set_value(endpoint_str, window, cx);
+                    });
+                    self.manual_pin_input.update(cx, |state, cx| {
+                        state.set_value("", window, cx);
+                    });
+                    self.manual_pin_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .focus(window, cx);
+                    let prompt = if tr.is_zh() {
+                        format!(
+                            "请输入「{display_name}」的局域网 PIN 码后按回车或点击「立即连接」"
+                        )
+                    } else {
+                        format!(
+                            "Enter the LAN PIN for \"{display_name}\", then press Enter or click Connect"
+                        )
+                    };
+                    self.lan_connect_hint = Some((false, prompt.clone()));
+                    self.status_message = prompt;
+                    cx.notify();
+                } else {
+                    self.connect_direct(ip, port, pin, window, cx);
+                }
             }
         }
     }
@@ -1232,7 +1460,7 @@ impl RelayDeskApp {
                             .compact()
                             .icon(IconName::X)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.close_session_tab(id, true, window, cx);
+                                this.close_session_tab(id, true, None, window, cx);
                             })),
                     )
             }))
@@ -1714,20 +1942,41 @@ impl RelayDeskApp {
                                                 this.copy_lan_address(cx);
                                             })),
                                     )
-                                    .children(has_pin.then(|| {
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(p.bg)
-                                            .border_1()
-                                            .border_color(p.border)
-                                            .child(
-                                                Label::new(tr.pick("已设 PIN", "PIN Set"))
-                                                    .text_xs()
-                                                    .text_color(p.muted_fg),
-                                            )
-                                    }))
+                                    .children(if has_pin {
+                                        vec![
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(p.bg)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .child(
+                                                    Label::new(tr.pick("已设 PIN", "PIN Set"))
+                                                        .text_xs()
+                                                        .text_color(p.muted_fg),
+                                                )
+                                                .into_any_element(),
+                                        ]
+                                    } else if is_running {
+                                        vec![
+                                            Button::new("btn-set-lan-pin")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Lock)
+                                                .label(tr.pick(
+                                                    "未设局域网 PIN · 点此设置",
+                                                    "No LAN PIN · Set Now",
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_settings = true;
+                                                    cx.notify();
+                                                }))
+                                                .into_any_element(),
+                                        ]
+                                    } else {
+                                        Vec::new()
+                                    })
                                     .children(
                                         (supports_windows_service_controls() && !self.service_managed)
                                             .then(|| {
@@ -1896,28 +2145,7 @@ impl RelayDeskApp {
                                             .icon(IconName::Plug)
                                             .label(tr.connect_now())
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                let raw = this
-                                                    .manual_ip_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .trim()
-                                                    .to_string();
-                                                let pin = this
-                                                    .manual_pin_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .trim()
-                                                    .to_string();
-                                                let (ip, port) = match raw.rsplit_once(':') {
-                                                    Some((h, port_s)) => (
-                                                        h.to_string(),
-                                                        port_s.parse::<u16>().unwrap_or(21121),
-                                                    ),
-                                                    None => (raw, 21121),
-                                                };
-                                                if !ip.is_empty() {
-                                                    this.connect_direct(ip, port, pin, window, cx);
-                                                }
+                                                this.connect_manual_direct(window, cx);
                                             })),
                                     )
                                     .child(
@@ -1928,6 +2156,54 @@ impl RelayDeskApp {
                                             .icon(IconName::X)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_direct_bar = false;
+                                                this.lan_connect_hint = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                            }))
+                            .children(self.lan_connect_hint.clone().map(|(is_warn, msg)| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .bg(p.secondary)
+                                    .border_1()
+                                    .border_color(if is_warn { p.warning } else { p.primary })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .flex_1()
+                                            .child(
+                                                Icon::new(if is_warn {
+                                                    IconName::CircleAlert
+                                                } else {
+                                                    IconName::Lock
+                                                })
+                                                .small()
+                                                .text_color(if is_warn {
+                                                    p.warning
+                                                } else {
+                                                    p.primary
+                                                }),
+                                            )
+                                            .child(Label::new(msg).text_xs()),
+                                    )
+                                    .child(
+                                        Button::new("btn-dismiss-lan-hint")
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .icon(IconName::X)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.lan_connect_hint = None;
                                                 cx.notify();
                                             })),
                                     )
@@ -2367,6 +2643,38 @@ impl RelayDeskApp {
                                         let port = peer.direct_port;
                                         let os_str = tr.format_os(&peer.os);
                                         let info = format!("{os_str} · {ip}:{port}");
+                                        let peer_conn = peer.clone();
+                                        let target_key = format!("lan:{ip}:{port}");
+                                        let has_saved_pin = self
+                                            .config
+                                            .saved_devices
+                                            .iter()
+                                            .any(|d| {
+                                                d.key == target_key
+                                                    && matches!(
+                                                        &d.kind,
+                                                        SavedDeviceKind::DirectLan { pin, .. }
+                                                            if !pin.trim().is_empty()
+                                                    )
+                                            });
+                                        let pin_badge: Option<(&str, Hsla)> =
+                                            match peer.pin_configured {
+                                                Some(false) => {
+                                                    Some((tr.pick("未设 PIN", "No PIN"), p.warning))
+                                                }
+                                                Some(true) if has_saved_pin => Some((
+                                                    tr.pick("已保存 PIN", "PIN Saved"),
+                                                    p.success,
+                                                )),
+                                                Some(true) => {
+                                                    Some((tr.pick("需 PIN", "PIN"), p.muted_fg))
+                                                }
+                                                None if has_saved_pin => Some((
+                                                    tr.pick("已保存 PIN", "PIN Saved"),
+                                                    p.success,
+                                                )),
+                                                None => None,
+                                            };
                                         let icon_name = os_icon(&peer.os);
                                         div()
                                             .flex()
@@ -2403,9 +2711,36 @@ impl RelayDeskApp {
                                                             .flex_col()
                                                             .gap_0p5()
                                                             .child(
-                                                                Label::new(peer.name.clone())
-                                                                    .text_sm()
-                                                                    .font_semibold(),
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        Label::new(
+                                                                            peer.name.clone(),
+                                                                        )
+                                                                        .text_sm()
+                                                                        .font_semibold(),
+                                                                    )
+                                                                    .children(pin_badge.map(
+                                                                        |(badge_txt, color)| {
+                                                                            div()
+                                                                                .px_1p5()
+                                                                                .py_0p5()
+                                                                                .rounded_sm()
+                                                                                .bg(p.secondary)
+                                                                                .child(
+                                                                                    Label::new(
+                                                                                        badge_txt,
+                                                                                    )
+                                                                                    .text_xs()
+                                                                                    .text_color(
+                                                                                        color,
+                                                                                    ),
+                                                                                )
+                                                                        },
+                                                                    )),
                                                             )
                                                             .child(
                                                                 Label::new(info)
@@ -2421,16 +2756,8 @@ impl RelayDeskApp {
                                                     .label(tr.connect())
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
-                                                            let pin = this
-                                                                .manual_pin_input
-                                                                .read(cx)
-                                                                .value()
-                                                                .trim()
-                                                                .to_string();
-                                                            this.connect_direct(
-                                                                ip.clone(),
-                                                                port,
-                                                                pin,
+                                                            this.connect_discovered_lan_peer(
+                                                                peer_conn.clone(),
                                                                 window,
                                                                 cx,
                                                             );

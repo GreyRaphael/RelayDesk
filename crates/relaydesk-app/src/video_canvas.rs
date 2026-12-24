@@ -321,6 +321,9 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 fn join_remote_path(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        return format!("/{name}");
+    }
     let sep = if dir.contains('\\') { '\\' } else { '/' };
     let trimmed = dir.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
@@ -393,6 +396,7 @@ pub struct RemoteViewerView {
     scale_mode: ScaleMode,
     quality_preset: QualityPreset,
     reconnecting: Option<(u32, u64, String)>,
+    disconnected_reason: Option<String>,
 
     // Session info
     hostname: String,
@@ -404,7 +408,7 @@ pub struct RemoteViewerView {
     kbps: u32,
     notice_banner: Option<String>,
     on_title_changed: Rc<dyn Fn(String, &mut App)>,
-    on_close: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_close: Rc<dyn Fn(Option<String>, &mut Window, &mut App)>,
     _pump_task: Task<()>,
 }
 
@@ -414,7 +418,7 @@ impl RemoteViewerView {
         mut event_rx: mpsc::Receiver<ViewerEvent>,
         language: UiLanguage,
         on_title_changed: impl Fn(String, &mut App) + 'static,
-        on_close: impl Fn(&mut Window, &mut App) + 'static,
+        on_close: impl Fn(Option<String>, &mut Window, &mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -473,6 +477,7 @@ impl RemoteViewerView {
                                 view.decoder_backend = decoder_backend;
                                 view.frame_dims = (width, height);
                                 view.reconnecting = None;
+                                view.disconnected_reason = None;
                                 view.notice_banner = None;
                                 let title = format!(
                                     "{} · {}",
@@ -608,6 +613,9 @@ impl RemoteViewerView {
                             ViewerEvent::Notice(msg) => {
                                 view.notice_banner = Some(msg);
                             }
+                            ViewerEvent::DecoderChanged(label) => {
+                                view.decoder_backend = label;
+                            }
                             ViewerEvent::Stats { fps, rtt_ms, kbps } => {
                                 view.fps = fps;
                                 view.rtt_ms = rtt_ms;
@@ -620,6 +628,7 @@ impl RemoteViewerView {
                                 delay_secs,
                                 reason,
                             } => {
+                                view.disconnected_reason = None;
                                 view.reconnecting = Some((attempt, delay_secs, reason));
                                 let title = if tr.is_zh() {
                                     format!("{} · 重连中", view.hostname)
@@ -631,11 +640,8 @@ impl RemoteViewerView {
                             }
                             ViewerEvent::Disconnected(reason) => {
                                 view.reconnecting = None;
-                                view.notice_banner = Some(if tr.is_zh() {
-                                    format!("连接已断开：{reason}")
-                                } else {
-                                    format!("Disconnected: {reason}")
-                                });
+                                view.disconnected_reason = Some(reason.clone());
+                                view.notice_banner = None;
                                 let title = if tr.is_zh() {
                                     format!("{} · 已断开", view.hostname)
                                 } else {
@@ -706,6 +712,7 @@ impl RemoteViewerView {
             scale_mode: ScaleMode::Fit,
             quality_preset: QualityPreset::AutoAbr,
             reconnecting: None,
+            disconnected_reason: None,
             hostname: tr.connecting().to_string(),
             os: String::new(),
             decoder_backend: "H.264",
@@ -1606,6 +1613,7 @@ impl Render for RemoteViewerView {
         let handle_idr = self.handle.clone();
         let handle_reconn = self.handle.clone();
         let on_close_banner = Rc::clone(&self.on_close);
+        let on_close_disconn = Rc::clone(&self.on_close);
         let on_close_toolbar = Rc::clone(&self.on_close);
         let on_close_pill = Rc::clone(&self.on_close);
         let fitted_move = Rc::clone(&self.fitted_bounds);
@@ -1848,8 +1856,13 @@ impl Render for RemoteViewerView {
                                     .icon(IconName::Unplug)
                                     .tooltip(tr.viewer_disconnect_tip())
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        let fail = this
+                                            .transport
+                                            .is_none()
+                                            .then(|| this.disconnected_reason.clone())
+                                            .flatten();
                                         this.cleanup(window, cx);
-                                        (on_close_toolbar)(window, cx);
+                                        (on_close_toolbar)(fail, window, cx);
                                     })),
                             ),
                     )
@@ -2083,7 +2096,7 @@ impl Render for RemoteViewerView {
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.cleanup(window, cx);
-                                                        (on_close_pill)(window, cx);
+                                                        (on_close_pill)(None, window, cx);
                                                     },
                                                 )),
                                         ),
@@ -2177,9 +2190,81 @@ impl Render for RemoteViewerView {
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.cleanup(window, cx);
-                                                        (on_cancel)(window, cx);
+                                                        (on_cancel)(None, window, cx);
                                                     },
                                                 )),
+                                        )
+                                }),
+                        )
+                        // Prominent disconnected overlay (e.g. PIN rejected or host disconnected)
+                        .children(
+                            (self.reconnecting.is_none())
+                                .then(|| self.disconnected_reason.clone())
+                                .flatten()
+                                .map(|reason| {
+                                    let on_back = Rc::clone(&on_close_disconn);
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(rgba(0x00000088))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .gap_3()
+                                                .max_w(px(460.0))
+                                                .px_6()
+                                                .py_5()
+                                                .rounded_xl()
+                                                .bg(p.bg)
+                                                .border_1()
+                                                .border_color(p.danger)
+                                                .shadow_lg()
+                                                .child(
+                                                    Icon::new(IconName::CircleAlert)
+                                                        .large()
+                                                        .text_color(p.danger),
+                                                )
+                                                .child(
+                                                    Label::new(tr.pick(
+                                                        "无法建立或维持连接",
+                                                        "Connection Ended",
+                                                    ))
+                                                    .text_base()
+                                                    .font_semibold(),
+                                                )
+                                                .child(
+                                                    Label::new(reason)
+                                                        .text_xs()
+                                                        .text_color(p.muted_fg),
+                                                )
+                                                .child(
+                                                    Button::new("btn-disconn-back")
+                                                        .primary()
+                                                        .small()
+                                                        .label(tr.pick(
+                                                            "返回设备列表",
+                                                            "Back to Devices",
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                let fail = this
+                                                                    .transport
+                                                                    .is_none()
+                                                                    .then(|| {
+                                                                        this.disconnected_reason
+                                                                            .clone()
+                                                                    })
+                                                                    .flatten();
+                                                                this.cleanup(window, cx);
+                                                                (on_back)(fail, window, cx);
+                                                            },
+                                                        )),
+                                                ),
                                         )
                                 }),
                         )
@@ -2245,6 +2330,7 @@ mod tests {
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(join_remote_path(r"C:\Users\gewei", "docs"), r"C:\Users\gewei\docs");
         assert_eq!(join_remote_path("/home/gewei/", "docs"), "/home/gewei/docs");
+        assert_eq!(join_remote_path("/", "docs"), "/docs");
 
         let orig = original_scale_bounds(container, 1920, 1080);
         let ow: f32 = orig.size.width.into();

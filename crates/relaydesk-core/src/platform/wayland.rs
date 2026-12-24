@@ -16,7 +16,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use tracing::info;
+use tokio::sync::mpsc;
+use tracing::{debug, info};
 
 #[derive(Debug, Clone)]
 struct WaylandStreamInfo {
@@ -49,7 +50,7 @@ pub fn open_wayland_host_session(
     rt: tokio::runtime::Handle,
     saved_restore_token: Option<String>,
 ) -> Result<(WaylandCapturer, WaylandPortalInjector, Option<String>)> {
-    let (guard, pw_fd, new_token) = rt.block_on(async {
+    let open_fut = async {
         let remote_desktop = RemoteDesktop::new()
             .await
             .context("org.freedesktop.portal.RemoteDesktop unavailable (requires Wayland desktop portal)")?;
@@ -145,118 +146,222 @@ pub fn open_wayland_host_session(
         });
 
         Ok::<_, anyhow::Error>((guard, pw_fd, new_token))
-    })?;
+    };
+
+    // Guard against nested `block_on` if a caller ever invokes this from an async worker thread.
+    let (guard, pw_fd, new_token) = if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(|| rt.block_on(open_fut))?
+    } else {
+        rt.block_on(open_fut)?
+    };
 
     let capturer = WaylandCapturer::start(Arc::clone(&guard), pw_fd)?;
-    let injector = WaylandPortalInjector { rt, guard };
+    let injector = WaylandPortalInjector::spawn(rt, guard);
     Ok((capturer, injector, new_token))
 }
 
-/// Wayland input injector using the portal session's native D-Bus methods (no root/uinput needed).
+enum WaylandInputCmd {
+    MouseMove { x_norm: f32, y_norm: f32 },
+    MouseButton { button: MouseButton, down: bool },
+    MouseWheel { dx: f32, dy: f32 },
+    KeyEvent { code: UnifiedKeyCode, down: bool },
+    TextInput(String),
+}
+
+/// Wayland input injector dispatching portal D-Bus calls on a dedicated ordered async task
+/// so calling `InputInjector` from inside `host.rs`'s Tokio control loop never panics with
+/// nested `block_on` and never stalls ping/clipboard/file-transfer traffic.
 pub struct WaylandPortalInjector {
-    rt: tokio::runtime::Handle,
-    guard: Arc<PortalSessionGuard>,
+    tx: mpsc::Sender<WaylandInputCmd>,
+}
+
+impl WaylandPortalInjector {
+    fn spawn(rt: tokio::runtime::Handle, guard: Arc<PortalSessionGuard>) -> Self {
+        let (tx, mut rx) = mpsc::channel::<WaylandInputCmd>(256);
+        rt.spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    WaylandInputCmd::MouseMove { x_norm, y_norm } => {
+                        let active = guard.active_stream();
+                        let x = (x_norm.clamp(0.0, 1.0) as f64) * (active.display.width as f64);
+                        let y = (y_norm.clamp(0.0, 1.0) as f64) * (active.display.height as f64);
+                        if let Err(e) = guard
+                            .remote_desktop
+                            .notify_pointer_motion_absolute(
+                                &guard.session,
+                                active.node_id,
+                                x,
+                                y,
+                                Default::default(),
+                            )
+                            .await
+                        {
+                            debug!(error = %e, "Wayland pointer motion error");
+                        }
+                    }
+                    WaylandInputCmd::MouseButton { button, down } => {
+                        let code = mouse_button_to_linux_evdev(button);
+                        let state = if down {
+                            KeyState::Pressed
+                        } else {
+                            KeyState::Released
+                        };
+                        if let Err(e) = guard
+                            .remote_desktop
+                            .notify_pointer_button(
+                                &guard.session,
+                                code,
+                                state,
+                                Default::default(),
+                            )
+                            .await
+                        {
+                            debug!(error = %e, "Wayland pointer button error");
+                        }
+                    }
+                    WaylandInputCmd::MouseWheel { dx, dy } => {
+                        if dy.abs() > f32::EPSILON {
+                            // Wayland discrete axis: positive steps = scroll down, opposite of +dy=up.
+                            let steps = (-dy.round()) as i32;
+                            if steps != 0 {
+                                let _ = guard
+                                    .remote_desktop
+                                    .notify_pointer_axis_discrete(
+                                        &guard.session,
+                                        Axis::Vertical,
+                                        steps,
+                                        Default::default(),
+                                    )
+                                    .await;
+                            }
+                        }
+                        if dx.abs() > f32::EPSILON {
+                            let steps = dx.round() as i32;
+                            if steps != 0 {
+                                let _ = guard
+                                    .remote_desktop
+                                    .notify_pointer_axis_discrete(
+                                        &guard.session,
+                                        Axis::Horizontal,
+                                        steps,
+                                        Default::default(),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    WaylandInputCmd::KeyEvent { code, down } => {
+                        let evdev = code.to_linux_evdev();
+                        let state = if down {
+                            KeyState::Pressed
+                        } else {
+                            KeyState::Released
+                        };
+                        if let Err(e) = guard
+                            .remote_desktop
+                            .notify_keyboard_keycode(
+                                &guard.session,
+                                evdev,
+                                state,
+                                Default::default(),
+                            )
+                            .await
+                        {
+                            debug!(error = %e, "Wayland key event error");
+                        }
+                    }
+                    WaylandInputCmd::TextInput(text) => {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        // Wayland RemoteDesktop portal only exposes evdev keycodes (no Unicode API).
+                        // Inject committed IME/Unicode text cleanly via clipboard + Ctrl+V.
+                        let ok = tokio::task::spawn_blocking(move || {
+                            arboard::Clipboard::new()
+                                .and_then(|mut cb| cb.set_text(text))
+                                .is_ok()
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if ok {
+                            tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                            let ctrl = UnifiedKeyCode::ControlLeft.to_linux_evdev();
+                            let v = UnifiedKeyCode::KeyV.to_linux_evdev();
+                            let _ = guard
+                                .remote_desktop
+                                .notify_keyboard_keycode(
+                                    &guard.session,
+                                    ctrl,
+                                    KeyState::Pressed,
+                                    Default::default(),
+                                )
+                                .await;
+                            let _ = guard
+                                .remote_desktop
+                                .notify_keyboard_keycode(
+                                    &guard.session,
+                                    v,
+                                    KeyState::Pressed,
+                                    Default::default(),
+                                )
+                                .await;
+                            let _ = guard
+                                .remote_desktop
+                                .notify_keyboard_keycode(
+                                    &guard.session,
+                                    v,
+                                    KeyState::Released,
+                                    Default::default(),
+                                )
+                                .await;
+                            let _ = guard
+                                .remote_desktop
+                                .notify_keyboard_keycode(
+                                    &guard.session,
+                                    ctrl,
+                                    KeyState::Released,
+                                    Default::default(),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        });
+        Self { tx }
+    }
 }
 
 impl InputInjector for WaylandPortalInjector {
     fn mouse_move(&mut self, x_norm: f32, y_norm: f32) -> Result<()> {
-        let active = self.guard.active_stream();
-        let x = (x_norm.clamp(0.0, 1.0) as f64) * (active.display.width as f64);
-        let y = (y_norm.clamp(0.0, 1.0) as f64) * (active.display.height as f64);
-        self.rt.block_on(
-            self.guard.remote_desktop.notify_pointer_motion_absolute(
-                &self.guard.session,
-                active.node_id,
-                x,
-                y,
-                Default::default(),
-            ),
-        )?;
+        let _ = self
+            .tx
+            .try_send(WaylandInputCmd::MouseMove { x_norm, y_norm });
         Ok(())
     }
 
     fn mouse_button(&mut self, button: MouseButton, down: bool) -> Result<()> {
-        let code = mouse_button_to_linux_evdev(button);
-        let state = if down {
-            KeyState::Pressed
-        } else {
-            KeyState::Released
-        };
-        self.rt.block_on(
-            self.guard.remote_desktop.notify_pointer_button(
-                &self.guard.session,
-                code,
-                state,
-                Default::default(),
-            ),
-        )?;
+        let _ = self
+            .tx
+            .try_send(WaylandInputCmd::MouseButton { button, down });
         Ok(())
     }
 
     fn mouse_wheel(&mut self, dx: f32, dy: f32) -> Result<()> {
-        if dy.abs() > f32::EPSILON {
-            // Wayland discrete axis: positive steps = scroll down, opposite of our +dy=up convention.
-            let steps = (-dy.round()) as i32;
-            if steps != 0 {
-                self.rt.block_on(
-                    self.guard.remote_desktop.notify_pointer_axis_discrete(
-                        &self.guard.session,
-                        Axis::Vertical,
-                        steps,
-                        Default::default(),
-                    ),
-                )?;
-            }
-        }
-        if dx.abs() > f32::EPSILON {
-            let steps = dx.round() as i32;
-            if steps != 0 {
-                self.rt.block_on(
-                    self.guard.remote_desktop.notify_pointer_axis_discrete(
-                        &self.guard.session,
-                        Axis::Horizontal,
-                        steps,
-                        Default::default(),
-                    ),
-                )?;
-            }
-        }
+        let _ = self.tx.try_send(WaylandInputCmd::MouseWheel { dx, dy });
         Ok(())
     }
 
     fn key_event(&mut self, code: UnifiedKeyCode, down: bool) -> Result<()> {
-        let evdev = code.to_linux_evdev();
-        let state = if down {
-            KeyState::Pressed
-        } else {
-            KeyState::Released
-        };
-        self.rt.block_on(
-            self.guard.remote_desktop.notify_keyboard_keycode(
-                &self.guard.session,
-                evdev,
-                state,
-                Default::default(),
-            ),
-        )?;
+        let _ = self.tx.try_send(WaylandInputCmd::KeyEvent { code, down });
         Ok(())
     }
 
     fn text_input(&mut self, text: &str) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        // Wayland RemoteDesktop portal only exposes evdev keycodes (no Unicode string API).
-        // Inject committed IME/Unicode text cleanly by setting the Wayland clipboard and
-        // triggering Ctrl+V.
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            if cb.set_text(text.to_owned()).is_ok() {
-                std::thread::sleep(std::time::Duration::from_millis(12));
-                let _ = self.key_event(UnifiedKeyCode::ControlLeft, true);
-                let _ = self.key_event(UnifiedKeyCode::KeyV, true);
-                let _ = self.key_event(UnifiedKeyCode::KeyV, false);
-                let _ = self.key_event(UnifiedKeyCode::ControlLeft, false);
-            }
+        if !text.is_empty() {
+            let _ = self
+                .tx
+                .try_send(WaylandInputCmd::TextInput(text.to_string()));
         }
         Ok(())
     }
@@ -453,14 +558,17 @@ mod pw_capture {
                 let Some(data) = datas.first_mut() else {
                     return;
                 };
+                let chunk_offset = data.chunk().offset() as usize;
                 let chunk_size = data.chunk().size() as usize;
                 let chunk_stride = data.chunk().stride() as usize;
-                let Some(raw) = data.data() else {
+                let Some(full_raw) = data.data() else {
+                    warn!("PipeWire frame has no CPU-mapped memory slice (DMA-BUF only?)");
                     return;
                 };
-                if chunk_size == 0 || raw.len() < chunk_size {
+                if chunk_size == 0 || chunk_offset.saturating_add(chunk_size) > full_raw.len() {
                     return;
                 }
+                let raw = &full_raw[chunk_offset..chunk_offset + chunk_size];
                 let Ok(info) = fmt_proc.lock() else {
                     return;
                 };
@@ -606,12 +714,6 @@ mod pw_capture {
 
         fn active_display_index(&self) -> u32 {
             self.guard.active_index.load(Ordering::Relaxed) as u32
-        }
-
-        fn recycle_frame(&mut self, frame: BgraFrame) {
-            if let Ok(mut slot) = self.mailbox.recycled.lock() {
-                *slot = Some(frame.data);
-            }
         }
 
         fn capture_frame(&mut self) -> Result<Option<BgraFrame>> {

@@ -1,7 +1,8 @@
 use crate::transport::{DualSessionTransport, FrameChannel, TransportKind};
 use anyhow::{Context, Result, bail};
 use relaydesk_proto::{
-    DirectHandshake, LAN_DISCOVERY_PORT, LanBeacon, PROTOCOL_VERSION, SessionChannel,
+    DirectHandshake, DirectHandshakeReply, DirectRejectReason, LAN_DISCOVERY_PORT, LanBeacon,
+    PROTOCOL_VERSION, SessionChannel,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -11,6 +12,24 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{debug, warn};
+
+/// Structured error returned when a host explicitly rejects a direct LAN connection during handshake.
+#[derive(Debug, thiserror::Error)]
+pub enum DirectConnectError {
+    #[error("{message}")]
+    Rejected {
+        reason: DirectRejectReason,
+        message: String,
+    },
+}
+
+impl DirectConnectError {
+    pub fn reason(&self) -> DirectRejectReason {
+        match self {
+            Self::Rejected { reason, .. } => *reason,
+        }
+    }
+}
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HANDSHAKE_LEN: usize = 2048;
@@ -252,8 +271,58 @@ async fn handle_incoming_direct(
     let _ = stream.set_nodelay(true);
     let hs = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_handshake(&mut stream)).await??;
     if hs.protocol_version != PROTOCOL_VERSION {
+        let msg = format!(
+            "协议版本不兼容（客户端 v{}，被控端 v{}）",
+            hs.protocol_version, PROTOCOL_VERSION
+        );
+        let _ = write_handshake_reply(
+            &mut stream,
+            &DirectHandshakeReply::Rejected {
+                reason: DirectRejectReason::UnsupportedProtocol,
+                message: msg.clone(),
+            },
+        )
+        .await;
         bail!("unsupported protocol version {}", hs.protocol_version);
     }
+
+    // Validate authorization under lock, then drop lock before sending the handshake reply.
+    let reject_opt = {
+        let guard = registry.lock().await;
+        let is_invite = guard.pending_invites.contains_key(&hs.session_token);
+        let static_tok = guard
+            .static_token
+            .as_deref()
+            .filter(|tok| !tok.is_empty());
+        let is_static = static_tok.is_some_and(|tok| tok == hs.session_token);
+        if is_invite || is_static {
+            None
+        } else if static_tok.is_none() {
+            Some((
+                DirectRejectReason::PinNotConfigured,
+                "被控端未设置局域网直连 PIN 码，请先在被控端「设置」中配置 PIN 码".to_string(),
+            ))
+        } else {
+            Some((
+                DirectRejectReason::InvalidPin,
+                "局域网直连 PIN 码错误，请检查对方设备设置的 PIN 码".to_string(),
+            ))
+        }
+    };
+
+    if let Some((reason, message)) = reject_opt {
+        let _ = write_handshake_reply(
+            &mut stream,
+            &DirectHandshakeReply::Rejected {
+                reason,
+                message: message.clone(),
+            },
+        )
+        .await;
+        bail!("unauthorized LAN direct session token ({reason:?})");
+    }
+
+    write_handshake_reply(&mut stream, &DirectHandshakeReply::Ok).await?;
 
     let mut guard = registry.lock().await;
     // Sweep stale half-open pairs older than 15s.
@@ -261,15 +330,6 @@ async fn handle_incoming_direct(
     guard
         .partials
         .retain(|_, p| now.duration_since(p.created_at) < Duration::from_secs(15));
-
-    let is_invite = guard.pending_invites.contains_key(&hs.session_token);
-    let is_static = guard
-        .static_token
-        .as_deref()
-        .is_some_and(|tok| !tok.is_empty() && tok == hs.session_token);
-    if !is_invite && !is_static {
-        bail!("unauthorized LAN direct session token");
-    }
 
     let key = (hs.session_token.clone(), peer.ip());
     let entry = guard.partials.entry(key.clone()).or_insert_with(|| PartialDirect {
@@ -361,24 +421,30 @@ async fn connect_direct_pair(target: &str, session_token: &str) -> Result<DualSe
     let _ = v.set_nodelay(true);
     let _ = c.set_nodelay(true);
 
-    write_handshake(
-        &mut v,
-        &DirectHandshake {
-            protocol_version: PROTOCOL_VERSION,
-            session_token: session_token.to_string(),
-            channel: SessionChannel::Video,
-        },
-    )
-    .await?;
-    write_handshake(
-        &mut c,
-        &DirectHandshake {
-            protocol_version: PROTOCOL_VERSION,
-            session_token: session_token.to_string(),
-            channel: SessionChannel::Ctrl,
-        },
-    )
-    .await?;
+    let v_hs = DirectHandshake {
+        protocol_version: PROTOCOL_VERSION,
+        session_token: session_token.to_string(),
+        channel: SessionChannel::Video,
+    };
+    let c_hs = DirectHandshake {
+        protocol_version: PROTOCOL_VERSION,
+        session_token: session_token.to_string(),
+        channel: SessionChannel::Ctrl,
+    };
+    tokio::try_join!(
+        write_handshake(&mut v, &v_hs),
+        write_handshake(&mut c, &c_hs),
+    )?;
+
+    let (v_reply, c_reply) = tokio::try_join!(
+        read_handshake_reply(&mut v),
+        read_handshake_reply(&mut c),
+    )?;
+    for reply in [c_reply, v_reply] {
+        if let DirectHandshakeReply::Rejected { reason, message } = reply {
+            return Err(DirectConnectError::Rejected { reason, message }.into());
+        }
+    }
 
     Ok(DualSessionTransport {
         kind: TransportKind::LanDirect,
@@ -389,6 +455,18 @@ async fn connect_direct_pair(target: &str, session_token: &str) -> Result<DualSe
 
 async fn write_handshake(stream: &mut TcpStream, hs: &DirectHandshake) -> Result<()> {
     let payload = serde_json::to_vec(hs)?;
+    let len = payload.len() as u16;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn write_handshake_reply(
+    stream: &mut TcpStream,
+    reply: &DirectHandshakeReply,
+) -> Result<()> {
+    let payload = serde_json::to_vec(reply)?;
     let len = payload.len() as u16;
     stream.write_all(&len.to_be_bytes()).await?;
     stream.write_all(&payload).await?;
@@ -409,6 +487,35 @@ async fn read_handshake(stream: &mut TcpStream) -> Result<DirectHandshake> {
     Ok(hs)
 }
 
+async fn read_handshake_reply(stream: &mut TcpStream) -> Result<DirectHandshakeReply> {
+    let mut len_buf = [0u8; 2];
+    match stream.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            // Transient close (e.g. host rebooting mid-handshake) OR legacy host without
+            // structured `DirectHandshakeReply` rejecting a PIN. Keep this non-fatal so
+            // auto-reconnect can still recover across host restarts while giving a clear hint.
+            bail!("连接被对方关闭（对方可能正在重启，或未设置/填错局域网直连 PIN 码）");
+        }
+        Err(e) => return Err(e).context("reading LAN handshake reply failed"),
+    }
+    let len = u16::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_HANDSHAKE_LEN {
+        bail!("invalid handshake reply length {len}");
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).await?;
+    let reply: DirectHandshakeReply = serde_json::from_slice(&buf)?;
+    Ok(reply)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredLanPeer {
     pub device_id: String,
@@ -416,6 +523,8 @@ pub struct DiscoveredLanPeer {
     pub os: String,
     pub ip: String,
     pub direct_port: u16,
+    /// `Some(true)` if the peer has a LAN PIN set, `Some(false)` if not set, `None` if unknown.
+    pub pin_configured: Option<bool>,
 }
 
 /// Spawn a background UDP responder on `LAN_DISCOVERY_PORT` so peers on the same LAN
@@ -425,10 +534,18 @@ pub async fn spawn_lan_discovery_responder(
     name: String,
     os: String,
     direct_port: u16,
+    pin_configured: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    spawn_lan_discovery_responder_on(LAN_DISCOVERY_PORT, device_id, name, os, direct_port)
-        .await
-        .map(|(handle, _)| handle)
+    spawn_lan_discovery_responder_on(
+        LAN_DISCOVERY_PORT,
+        device_id,
+        name,
+        os,
+        direct_port,
+        pin_configured,
+    )
+    .await
+    .map(|(handle, _)| handle)
 }
 
 async fn spawn_lan_discovery_responder_on(
@@ -437,6 +554,7 @@ async fn spawn_lan_discovery_responder_on(
     name: String,
     os: String,
     direct_port: u16,
+    pin_configured: bool,
 ) -> Option<(tokio::task::JoinHandle<()>, u16)> {
     let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, listen_port)).await {
         Ok(s) => s,
@@ -474,6 +592,7 @@ async fn spawn_lan_discovery_responder_on(
                     name: name.clone(),
                     os: os.clone(),
                     direct_port,
+                    pin_configured: Some(pin_configured),
                 };
                 if let Ok(encoded) = pong.encode() {
                     let _ = socket.send_to(&encoded, from).await;
@@ -604,6 +723,7 @@ async fn scan_lan_peers_on(
             name,
             os,
             direct_port,
+            pin_configured,
         }) = LanBeacon::decode(&pkt)
         {
             if device_id == self_device_id {
@@ -617,6 +737,7 @@ async fn scan_lan_peers_on(
                     os,
                     ip: from.ip().to_string(),
                     direct_port,
+                    pin_configured,
                 },
             );
         }
@@ -707,6 +828,7 @@ mod tests {
             "Office-Win10-B".into(),
             "windows".into(),
             21121,
+            true,
         )
         .await
         .expect("bind ephemeral discovery responder");
@@ -720,5 +842,45 @@ mod tests {
         assert_eq!(peers[0].device_id, "peer-win10-b");
         assert_eq!(peers[0].name, "Office-Win10-B");
         assert_eq!(peers[0].direct_port, 21121);
+        assert_eq!(peers[0].pin_configured, Some(true));
+    }
+
+    #[tokio::test]
+    async fn direct_handshake_reports_pin_not_configured_and_invalid_pin() {
+        // 1. Host with no PIN configured -> PinNotConfigured
+        let (listener_no_pin, _rx1) = DirectTcpListener::bind(0, None).await.unwrap();
+        let err1 = connect_direct_lan(
+            &["127.0.0.1".to_string()],
+            listener_no_pin.port(),
+            "",
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .expect("must reject when no PIN is configured");
+        let typed1 = err1
+            .downcast_ref::<DirectConnectError>()
+            .expect("should return structured DirectConnectError");
+        assert_eq!(typed1.reason(), DirectRejectReason::PinNotConfigured);
+        listener_no_pin.shutdown();
+
+        // 2. Host with PIN set -> wrong PIN returns InvalidPin
+        let (listener_pin, _rx2) = DirectTcpListener::bind(0, Some("123456".into()))
+            .await
+            .unwrap();
+        let err2 = connect_direct_lan(
+            &["127.0.0.1".to_string()],
+            listener_pin.port(),
+            "wrong",
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .expect("must reject wrong PIN");
+        let typed2 = err2
+            .downcast_ref::<DirectConnectError>()
+            .expect("should return structured DirectConnectError");
+        assert_eq!(typed2.reason(), DirectRejectReason::InvalidPin);
+        listener_pin.shutdown();
     }
 }

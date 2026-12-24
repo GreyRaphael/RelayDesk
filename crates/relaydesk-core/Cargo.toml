@@ -37,6 +37,7 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
 kodecs-vaapi = "0.7"
 pipewire = { version = "0.10", optional = true }
+x11rb = { version = "0.13", default-features = false, features = ["randr", "xtest", "xfixes"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }
@@ -54,6 +55,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",

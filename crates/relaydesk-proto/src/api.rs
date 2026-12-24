@@ -98,6 +98,29 @@ pub struct DirectHandshake {
     pub channel: SessionChannel,
 }
 
+/// Machine-readable reason why a host rejected a direct LAN TCP connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectRejectReason {
+    /// Host has not configured a LAN direct PIN (uninvited direct access is disabled).
+    PinNotConfigured,
+    /// Provided PIN / token does not match the host's configured LAN PIN.
+    InvalidPin,
+    /// Client and host protocol versions do not match.
+    UnsupportedProtocol,
+}
+
+/// Host reply sent immediately after validating `DirectHandshake` on each direct TCP channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DirectHandshakeReply {
+    Ok,
+    Rejected {
+        reason: DirectRejectReason,
+        message: String,
+    },
+}
+
 /// UDP broadcast discovery packet for zero-relay LAN mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -110,6 +133,9 @@ pub enum LanBeacon {
         name: String,
         os: String,
         direct_port: u16,
+        /// Whether this host has configured a static LAN direct PIN (`None` from older versions).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin_configured: Option<bool>,
     },
 }
 
@@ -140,9 +166,33 @@ mod tests {
             name: "win10-office".to_string(),
             os: "windows".to_string(),
             direct_port: 21121,
+            pin_configured: Some(true),
         };
         let bytes = pong.encode().unwrap();
         assert_eq!(LanBeacon::decode(&bytes), Some(pong));
         assert_eq!(LanBeacon::decode(b"BAD!{}"), None);
+
+        // Older peers omitting `pin_configured` still decode cleanly.
+        let legacy = br#"RDSK{"type":"pong","device_id":"d2","name":"old","os":"windows","direct_port":21121}"#;
+        assert_eq!(
+            LanBeacon::decode(legacy),
+            Some(LanBeacon::Pong {
+                device_id: "d2".to_string(),
+                name: "old".to_string(),
+                os: "windows".to_string(),
+                direct_port: 21121,
+                pin_configured: None,
+            })
+        );
+
+        let reply = DirectHandshakeReply::Rejected {
+            reason: DirectRejectReason::InvalidPin,
+            message: "invalid pin".to_string(),
+        };
+        let encoded = serde_json::to_vec(&reply).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<DirectHandshakeReply>(&encoded).unwrap(),
+            reply
+        );
     }
 }

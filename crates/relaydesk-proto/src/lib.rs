@@ -5,8 +5,8 @@ pub mod key;
 
 pub use api::{
     AgentToServer, CreateSessionRequest, CreateSessionResponse, DeviceInfo, DeviceListResponse,
-    DirectHandshake, LAN_DISCOVERY_PORT, LAN_MAGIC, LanBeacon, LoginRequest, LoginResponse,
-    ServerToAgent, SessionChannel,
+    DirectHandshake, DirectHandshakeReply, DirectRejectReason, LAN_DISCOVERY_PORT, LAN_MAGIC,
+    LanBeacon, LoginRequest, LoginResponse, ServerToAgent, SessionChannel,
 };
 pub use control::{ControlMsg, DisplayInfo, FileEntry, FileTransferPurpose, MouseButton};
 pub use frame::{

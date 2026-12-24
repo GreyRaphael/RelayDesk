@@ -149,7 +149,7 @@ impl Tr {
         self.pick("输入对方 IP:端口（如 192.168.1.50:21121）", "Target IP:Port (e.g. 192.168.1.50:21121)")
     }
     pub const fn direct_pin_placeholder(self) -> &'static str {
-        self.pick("访问 PIN（可选）", "PIN (optional)")
+        self.pick("输入对方 PIN 码", "Host PIN")
     }
     pub const fn connect_now(self) -> &'static str {
         self.pick("立即连接", "Connect")

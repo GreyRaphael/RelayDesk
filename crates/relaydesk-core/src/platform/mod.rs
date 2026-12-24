@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod wayland;
+#[cfg(target_os = "linux")]
+pub mod x11;
 #[cfg(target_os = "windows")]
 pub mod windows;
 #[cfg(target_os = "windows")]
@@ -245,6 +247,51 @@ impl HostBackendFactory for PlatformHostBackendFactory {
         }
         #[cfg(target_os = "linux")]
         {
+            let is_wayland = std::env::var_os("WAYLAND_DISPLAY")
+                .is_some_and(|v| !v.is_empty())
+                || std::env::var("XDG_SESSION_TYPE")
+                    .ok()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("wayland"));
+            let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+
+            // Prefer Wayland Portal + PipeWire on Wayland sessions when compiled with PipeWire;
+            // fall back automatically to pure-Rust X11/XTest on Xorg, Xvfb headless servers,
+            // or Wayland environments without a RemoteDesktop portal.
+            if cfg!(feature = "wayland-pipewire") && is_wayland {
+                let saved = self
+                    .wayland_restore_token
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                match wayland::open_wayland_host_session(self.rt.clone(), saved) {
+                    Ok((capturer, injector, new_token)) => {
+                        if let Some(tok) = new_token {
+                            if let Ok(mut g) = self.wayland_restore_token.lock() {
+                                *g = Some(tok.clone());
+                            }
+                            if let Some(cb) = &self.on_restore_token {
+                                cb(tok);
+                            }
+                        }
+                        return Ok((Box::new(capturer), Box::new(injector)));
+                    }
+                    Err(wl_err) if has_x11 => {
+                        tracing::warn!(
+                            error = %wl_err,
+                            "Wayland RemoteDesktop portal unavailable; falling back to X11 capture"
+                        );
+                        let (capturer, injector) = x11::open_x11_host_session()?;
+                        return Ok((Box::new(capturer), Box::new(injector)));
+                    }
+                    Err(wl_err) => return Err(wl_err),
+                }
+            }
+
+            if has_x11 {
+                let (capturer, injector) = x11::open_x11_host_session()?;
+                return Ok((Box::new(capturer), Box::new(injector)));
+            }
+
             let saved = self
                 .wayland_restore_token
                 .lock()
