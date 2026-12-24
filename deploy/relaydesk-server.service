@@ -1,0 +1,19 @@
+[Unit]
+Description=RelayDesk VPS Auth & WSS Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=relaydesk
+Environment=RUST_LOG=relaydesk_server=info
+ExecStart=/usr/local/bin/relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 127.0.0.1:9000
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

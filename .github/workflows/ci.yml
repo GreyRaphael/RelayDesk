@@ -10,7 +10,7 @@ env:
 
 jobs:
   linux:
-    name: Linux (x86_64)
+    name: Linux (x86_64 + musl server)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,16 +25,25 @@ jobs:
             libfreetype6-dev \
             libclang-dev \
             pkg-config \
+            musl-tools \
             nasm
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests (with wayland-pipewire)
+      - name: Run full workspace tests (with wayland-pipewire)
         run: cargo test --workspace --features wayland-pipewire
 
+      - name: Verify static musl server build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build -p relaydesk-server --target x86_64-unknown-linux-musl
+
   windows:
-    name: Windows (x86_64-msvc)
+    name: Windows Client (x86_64-msvc)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,5 +51,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests
-        run: cargo test --workspace
+      - name: Run client-side tests
+        run: |
+          cargo test -p relaydesk-proto
+          cargo test -p relaydesk-core --lib
+          cargo test -p relaydesk-app

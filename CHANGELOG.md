@@ -21,9 +21,8 @@
 | 文件 | 说明 |
 | :--- | :--- |
 | `relaydesk-app-v0.1.0-windows-x86_64.zip` | Windows 10/11 客户端（控制端 + 被控端，含 `--host-only`） |
-| `relaydesk-server-v0.1.0-windows-x86_64.zip` | Windows 服务端二进制与 Caddy 配置示例 |
 | `relaydesk-app-v0.1.0-linux-x86_64.tar.gz` | Linux 客户端（Wayland + PipeWire 支持，控制端 + 被控端） |
-| `relaydesk-server-v0.1.0-linux-x86_64.tar.gz` | Linux VPS 服务端二进制与 Caddy 配置示例 |
+| `relaydesk-server-v0.1.0-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
 | `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
 
 ### 快速开始与注意事项

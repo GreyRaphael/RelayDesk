@@ -54,6 +54,7 @@ jobs:
             libfreetype6-dev \
             libclang-dev \
             pkg-config \
+            musl-tools \
             nasm
 
       - name: Install NASM on Windows (optional OpenH264 SIMD acceleration)
@@ -67,48 +68,47 @@ jobs:
           }
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'Linux' && 'x86_64-unknown-linux-musl' || '' }}
+
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build Linux binaries (client + server)
+      - name: Build Linux client (Wayland + PipeWire) & static musl server
         if: runner.os == 'Linux'
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
           cargo build --release -p relaydesk-app --features wayland-pipewire
-          cargo build --release -p relaydesk-server
+          cargo build --release -p relaydesk-server --target x86_64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release/relaydesk-server
 
       - name: Package Linux archives
         if: runner.os == 'Linux'
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          mkdir -p dist stage-app stage-server
+          mkdir -p dist stage-app stage-server/deploy
           cp target/release/relaydesk-app README.md stage-app/
           tar -czf "dist/relaydesk-app-${TAG}-linux-x86_64.tar.gz" -C stage-app .
 
-          cp target/release/relaydesk-server README.md stage-server/
-          mkdir -p stage-server/deploy
-          cp deploy/Caddyfile stage-server/deploy/
-          tar -czf "dist/relaydesk-server-${TAG}-linux-x86_64.tar.gz" -C stage-server .
+          cp target/x86_64-unknown-linux-musl/release/relaydesk-server README.md stage-server/
+          cp deploy/Caddyfile deploy/relaydesk-server.service stage-server/deploy/
+          tar -czf "dist/relaydesk-server-${TAG}-linux-x86_64-musl.tar.gz" -C stage-server .
 
-      - name: Build Windows binaries (client + server)
+      - name: Build Windows client
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          cargo build --release -p relaydesk-app
-          cargo build --release -p relaydesk-server
+        run: cargo build --release -p relaydesk-app
 
-      - name: Package Windows archives
+      - name: Package Windows client archive
         if: runner.os == 'Windows'
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist, stage-app, stage-server, stage-server\deploy | Out-Null
+          New-Item -ItemType Directory -Force -Path dist, stage-app | Out-Null
           Copy-Item target\release\relaydesk-app.exe, README.md -Destination stage-app\
           Compress-Archive -Path stage-app\* -DestinationPath "dist\relaydesk-app-${env:TAG}-windows-x86_64.zip"
-
-          Copy-Item target\release\relaydesk-server.exe, README.md -Destination stage-server\
-          Copy-Item deploy\Caddyfile -Destination stage-server\deploy\
-          Compress-Archive -Path stage-server\* -DestinationPath "dist\relaydesk-server-${env:TAG}-windows-x86_64.zip"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -163,7 +163,7 @@ jobs:
           if match:
               body = match.group(0).strip() + "\n"
           else:
-              body = f"## {tag}\n\nRelayDesk {tag} 发行版（包含 Windows / Linux 客户端与服务端）。\n"
+              body = f"## {tag}\n\nRelayDesk {tag} 发行版（Windows / Linux 客户端与 Linux 静态服务端）。\n"
           pathlib.Path("release_notes.md").write_text(body, encoding="utf-8")
           print(body)
           PY

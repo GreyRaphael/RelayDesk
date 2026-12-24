@@ -22,21 +22,24 @@
 
 ---
 
-## 1. 部署 VPS 服务端
+## 1. 部署 VPS 服务端（Linux）
 
-### 编译服务端
+### 编译服务端（推荐 musl 全静态构建，兼容任意 Linux VPS）
 ```bash
-cargo build --release -p relaydesk-server
+rustup target add x86_64-unknown-linux-musl
+CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release -p relaydesk-server --target x86_64-unknown-linux-musl
 ```
 
 ### 创建账号并启动
 ```bash
 # 创建登录账号（数据存在 SQLite 中）
-./target/release/relaydesk-server --db /var/lib/relaydesk/relaydesk.db user add gewei '你的密码'
+./relaydesk-server --db /var/lib/relaydesk/relaydesk.db user add gewei '你的密码'
 
-# 启动服务端（默认监听 127.0.0.1:9000）
-./target/release/relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 127.0.0.1:9000
+# 直接启动（或使用 deploy/relaydesk-server.service 托管给 systemd）
+./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 127.0.0.1:9000
 ```
+
+> 服务端内置 `SIGTERM` / `SIGINT` 优雅退出，可直接拷贝 [deploy/relaydesk-server.service](deploy/relaydesk-server.service) 到 `/etc/systemd/system/` 并执行 `systemctl enable --now relaydesk-server`。
 
 ### 配置 Caddy
 参考 [deploy/Caddyfile](deploy/Caddyfile)：
