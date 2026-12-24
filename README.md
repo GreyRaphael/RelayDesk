@@ -10,6 +10,7 @@
   - **Linux（Wayland）**：基于 `xdg-desktop-portal`（`RemoteDesktop` + `ScreenCast` 多屏联合会话 + `restore_token` 持久化）+ PipeWire 画面采集，无需 root 权限。
 - **文件传输与富剪贴板**：内置折叠式远端文件浏览器（上传/下载/新建目录/删除，64KB 流控分块不阻塞键鼠），支持**文本、PNG 截图图片、以及跨机 `Ctrl+C` / `Ctrl+V` 文件剪贴板自动同步**。
 - **中文输入法（IME）、系统快捷键与多标签页**：接入 GPUI 原生 `EntityInputHandler` 支持本地中文输入法流畅上屏；提供系统组合键快捷栏（`Win` / `Alt+Tab` / `Win+D` / `Win+E` / `Win+R` / `Win+L` / `TaskMgr` / `PrtSc` / `Ctrl+Alt+Del`）及 Windows 可选 `WH_KEYBOARD_LL` 捕获模式；支持**多标签页同时控制多台机器**。
+- **画质/缩放、断线重连、托盘与历史设备**：支持**全屏 / 适应窗口 (`Fit`) / `1:1` 原始分辨率**、**自动码率 ABR / 流畅 / 均衡 / 高清**画质切换、**远端重启/断网指数退避自动重连**、**Windows/Linux 系统托盘驻留**、**Windows GUI 一键 UAC 安装/卸载后台服务**，以及**历史连接与星标收藏设备列表（支持实时搜索）**。
 - **桌面 GUI**：`gpui` + `gpui-kit v1.1`（Windows Release 无黑框启动，终端传参时自动附着父控制台输出）。
 
 ---

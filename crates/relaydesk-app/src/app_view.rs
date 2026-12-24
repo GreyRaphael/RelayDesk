@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use relaydesk_core::{
     codec::EncoderConfig,
-    config::AppConfig,
+    config::{AppConfig, SavedDevice, SavedDeviceKind},
     host::{HostConfig, HostRuntime, HostStatus, InProcessHostRuntime},
     platform::PlatformHostBackendFactory,
     transport::{
@@ -21,7 +21,7 @@ use relaydesk_core::{
         lan::{DiscoveredLanPeer, scan_lan_peers},
         ws_client::ServerEndpoint,
     },
-    viewer::ViewerSession,
+    viewer::{ConnectTarget, ViewerSession},
 };
 use relaydesk_proto::DeviceInfo;
 use std::path::PathBuf;
@@ -105,6 +105,7 @@ pub struct RelayDeskApp {
     direct_pin_input: Entity<InputState>,
     manual_ip_input: Entity<InputState>,
     manual_pin_input: Entity<InputState>,
+    search_input: Entity<InputState>,
 
     // Runtime state
     relay_devices: Vec<DeviceInfo>,
@@ -187,6 +188,9 @@ impl RelayDeskApp {
         let manual_pin_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Target LAN PIN")
         });
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search devices, IP, or ID...")
+        });
 
         let service_managed = is_windows_service_running();
         let status_message = if service_managed {
@@ -251,6 +255,7 @@ impl RelayDeskApp {
             direct_pin_input,
             manual_ip_input,
             manual_pin_input,
+            search_input,
             relay_devices: Vec::new(),
             lan_peers: Vec::new(),
             status_message,
@@ -685,6 +690,40 @@ impl RelayDeskApp {
         cx.notify();
     }
 
+    fn toggle_saved_favorite(&mut self, key: &str, cx: &mut Context<Self>) {
+        let fav = self.config.toggle_favorite(key);
+        let _ = self.config.save(&self.config_path);
+        self.status_message = if fav {
+            "Pinned device to favorites.".to_string()
+        } else {
+            "Removed device from favorites.".to_string()
+        };
+        cx.notify();
+    }
+
+    fn remove_saved_device(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.config.remove_saved_device(key);
+        let _ = self.config.save(&self.config_path);
+        self.status_message = "Removed device from history.".to_string();
+        cx.notify();
+    }
+
+    fn connect_saved_device(
+        &mut self,
+        dev: SavedDevice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match dev.kind {
+            SavedDeviceKind::Relay { device_id } => {
+                self.connect_relay_device(device_id, window, cx);
+            }
+            SavedDeviceKind::DirectLan { ip, port, pin } => {
+                self.connect_direct(ip, port, pin, window, cx);
+            }
+        }
+    }
+
     fn connect_relay_device(&mut self, device_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let target_key = format!("relay:{device_id}");
         if let Some(existing) = self.sessions.iter().find(|t| t.target_key == target_key) {
@@ -698,42 +737,43 @@ impl RelayDeskApp {
             cx.notify();
             return;
         };
-        let initial_title = self
+        let (initial_title, initial_os) = self
             .relay_devices
             .iter()
             .find(|d| d.device_id == device_id)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| device_id.clone());
+            .map(|d| (d.name.clone(), d.os.clone()))
+            .or_else(|| {
+                self.config
+                    .saved_devices
+                    .iter()
+                    .find(|d| d.key == target_key)
+                    .map(|d| (d.display_name().to_string(), d.os.clone()))
+            })
+            .unwrap_or_else(|| (device_id.clone(), String::new()));
+
+        self.config.record_connection(
+            target_key.clone(),
+            initial_title.clone(),
+            initial_os,
+            SavedDeviceKind::Relay {
+                device_id: device_id.clone(),
+            },
+        );
+        let _ = self.config.save(&self.config_path);
+
         let endpoint = self.current_endpoint();
         let codec_pref = self.config.codec_preference;
-        let rt = Arc::clone(&self.rt);
+        let target = ConnectTarget::Relay {
+            endpoint,
+            auth_token: token,
+            target_device_id: device_id,
+        };
+        let (handle, rx) = {
+            let _guard = self.rt.enter();
+            ViewerSession::connect_managed(target, codec_pref)
+        };
         self.status_message = format!("Connecting to {initial_title}...");
-        cx.notify();
-
-        cx.spawn_in(window, async move |weak, cx| {
-            let res = rt
-                .spawn(async move {
-                    let api = RelayApiClient::new(endpoint)?;
-                    ViewerSession::connect_via_relay_with_codec(&api, &token, &device_id, codec_pref)
-                        .await
-                })
-                .await;
-
-            let _ = weak.update_in(cx, |this, window, cx| match res {
-                Ok(Ok((handle, rx))) => {
-                    this.open_session_tab(target_key, initial_title, handle, rx, window, cx);
-                }
-                Ok(Err(e)) => {
-                    this.status_message = format!("Connect failed: {e}");
-                    cx.notify();
-                }
-                Err(e) => {
-                    this.status_message = format!("Connect task failed: {e}");
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.open_session_tab(target_key, initial_title, handle, rx, window, cx);
     }
 
     fn connect_direct(&mut self, ip: String, port: u16, pin: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -744,34 +784,44 @@ impl RelayDeskApp {
             return;
         }
 
-        let initial_title = format!("{ip}:{port}");
-        let rt = Arc::clone(&self.rt);
+        let (initial_title, initial_os) = self
+            .lan_peers
+            .iter()
+            .find(|p| p.ip == ip && p.direct_port == port)
+            .map(|p| (p.name.clone(), p.os.clone()))
+            .or_else(|| {
+                self.config
+                    .saved_devices
+                    .iter()
+                    .find(|d| d.key == target_key)
+                    .map(|d| (d.display_name().to_string(), d.os.clone()))
+            })
+            .unwrap_or_else(|| (format!("{ip}:{port}"), String::new()));
+
+        self.config.record_connection(
+            target_key.clone(),
+            initial_title.clone(),
+            initial_os,
+            SavedDeviceKind::DirectLan {
+                ip: ip.clone(),
+                port,
+                pin: pin.clone(),
+            },
+        );
+        let _ = self.config.save(&self.config_path);
+
         let codec_pref = self.config.codec_preference;
+        let target = ConnectTarget::DirectLan {
+            ip: ip.clone(),
+            port,
+            direct_token: pin,
+        };
+        let (handle, rx) = {
+            let _guard = self.rt.enter();
+            ViewerSession::connect_managed(target, codec_pref)
+        };
         self.status_message = format!("Connecting directly to {ip}:{port}...");
-        cx.notify();
-
-        cx.spawn_in(window, async move |weak, cx| {
-            let res = rt
-                .spawn(async move {
-                    ViewerSession::connect_direct_lan_with_codec(&ip, port, &pin, codec_pref).await
-                })
-                .await;
-
-            let _ = weak.update_in(cx, |this, window, cx| match res {
-                Ok(Ok((handle, rx))) => {
-                    this.open_session_tab(target_key, initial_title, handle, rx, window, cx);
-                }
-                Ok(Err(e)) => {
-                    this.status_message = format!("Direct LAN connect failed: {e}");
-                    cx.notify();
-                }
-                Err(e) => {
-                    this.status_message = format!("Direct LAN task failed: {e}");
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.open_session_tab(target_key, initial_title, handle, rx, window, cx);
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -867,6 +917,26 @@ impl Render for RelayDeskApp {
         };
 
         let self_device_id = self.config.device_id.clone();
+        let search_query = self.search_input.read(cx).value().trim().to_string();
+        let search_lower = search_query.to_ascii_lowercase();
+        let filtered_saved: Vec<SavedDevice> = self
+            .config
+            .saved_devices
+            .iter()
+            .filter(|d| d.matches_query(&search_query))
+            .cloned()
+            .collect();
+        let filtered_relay: Vec<DeviceInfo> = self
+            .relay_devices
+            .iter()
+            .filter(|d| {
+                search_lower.is_empty()
+                    || d.name.to_ascii_lowercase().contains(&search_lower)
+                    || d.device_id.to_ascii_lowercase().contains(&search_lower)
+                    || d.os.to_ascii_lowercase().contains(&search_lower)
+            })
+            .cloned()
+            .collect();
 
         div()
             .flex()
@@ -1021,13 +1091,106 @@ impl Render for RelayDeskApp {
                             ),
                     )
                     .child(
-                        // Right Column: Devices & Direct LAN
+                        // Right Column: Search, Recent & Favorites, Online Relay Devices, Direct LAN
                         div()
+                            .id("devices-pane-scroll")
                             .flex()
                             .flex_col()
                             .flex_1()
+                            .h_full()
+                            .overflow_y_scroll()
                             .p_4()
                             .gap_4()
+                            .child(Input::new(&self.search_input))
+                            .children((!filtered_saved.is_empty()).then(|| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(Label::new("Recent & Favorites").font_semibold())
+                                    .children(filtered_saved.into_iter().enumerate().map(|(idx, dev)| {
+                                        let key_fav = dev.key.clone();
+                                        let key_del = dev.key.clone();
+                                        let is_open = self
+                                            .sessions
+                                            .iter()
+                                            .any(|t| t.target_key == dev.key);
+                                        let title = dev.display_name().to_string();
+                                        let subtitle = match &dev.kind {
+                                            SavedDeviceKind::Relay { device_id } => {
+                                                let online = self
+                                                    .relay_devices
+                                                    .iter()
+                                                    .any(|r| r.device_id == *device_id);
+                                                format!(
+                                                    "Relay | {} | {}",
+                                                    if dev.os.is_empty() { "-" } else { &dev.os },
+                                                    if online { "Online" } else { "Offline / Saved" }
+                                                )
+                                            }
+                                            SavedDeviceKind::DirectLan { ip, port, .. } => {
+                                                format!("LAN | {ip}:{port}")
+                                            }
+                                        };
+                                        let is_fav = dev.favorite;
+                                        let dev_conn = dev.clone();
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .p_3()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(border_color)
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        {
+                                                            let btn = Button::new(("saved-fav", idx))
+                                                                .label(if is_fav { "★" } else { "☆" });
+                                                            if is_fav { btn.primary() } else { btn }
+                                                        }
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.toggle_saved_favorite(&key_fav, cx);
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(Label::new(title).font_semibold())
+                                                            .child(Label::new(subtitle).text_xs()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new(("saved-conn", idx))
+                                                            .primary()
+                                                            .label(if is_open { "Switch" } else { "Connect" })
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.connect_saved_device(dev_conn.clone(), window, cx);
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new(("saved-del", idx))
+                                                            .label("×")
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.remove_saved_device(&key_del, cx);
+                                                            })),
+                                                    ),
+                                            )
+                                    }))
+                            }))
                             .child(
                                 // Online Relay Devices
                                 div()
@@ -1049,18 +1212,18 @@ impl Render for RelayDeskApp {
                                                     })),
                                             ),
                                     )
-                                    .children(if self.relay_devices.is_empty() {
+                                    .children(if filtered_relay.is_empty() {
                                         vec![
                                             div()
                                                 .p_3()
                                                 .rounded_md()
                                                 .border_1()
                                                 .border_color(border_color)
-                                                .child(Label::new("No online devices yet.").text_sm())
+                                                .child(Label::new("No matching online devices.").text_sm())
                                                 .into_any_element(),
                                         ]
                                     } else {
-                                        self.relay_devices
+                                        filtered_relay
                                             .iter()
                                             .enumerate()
                                             .map(|(idx, dev)| {

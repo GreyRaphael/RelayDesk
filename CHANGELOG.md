@@ -13,6 +13,10 @@
   - 查看器实现 GPUI `EntityInputHandler`，原生支持 Windows 微软拼音/搜狗与 Linux Wayland fcitx5/ibus 候选框跟随与中文上屏（不产生重复 ASCII 字符），并在 Linux Wayland 被控端支持中文文本注入。
   - 新增 **Keys** 系统快捷键工具栏（`Win`、`Alt+Tab`、`Win+D`、`Win+E`、`Win+R`、`Win+L`、`TaskMgr`、`PrtSc`、`Ctrl+Alt+Del`）及 Windows 可选 `WH_KEYBOARD_LL` 系统键捕获模式（失焦或切标签自动释放修饰键与挂钩）。
 - **多标签页同时控制多台机器**：主界面升级为常驻顶部 Tab 栏，可在 `Devices` 设备列表与多个并发远程会话间无缝切换、独立关闭与防重复连接。
+- **视图控制与自适应码率（ABR）**：远程查看器工具栏新增 **Full / Exit Full** 全屏切换、**Fit / 1:1** 缩放切换（支持 1:1 原始像素滚动查看 2K/4K 桌面），以及 **Auto ABR / Smooth (1.5M) / Balanced (4M) / High (8M)** 画质挡位与基于 RTT/丢帧的自动码率调节。
+- **断线自动重连（支持远端重启恢复）**：`ViewerSession::connect_managed` 在网络闪断或远端主机重启时自动指数退避重连（`2s -> 4s -> 8s -> 15s`），并在查看器内提供「立即重连 / 取消」浮层；同时修复被控端停止共享时立即释放直连端口并断开活跃会话。
+- **系统托盘与 Windows GUI 一键装卸服务**：Windows 使用原生 `Shell_NotifyIconW`、Linux 使用纯 Rust D-Bus `ksni`（零 GTK 依赖）实现系统托盘与关闭窗口最小化到托盘；Windows 设置栏新增一键 UAC 提权安装/卸载 `RelayDeskService` 按钮与状态刷新。
+- **历史连接与收藏设备列表**：自动持久化最近连接的 Relay 设备与局域网直连（含 IP/端口/PIN），支持星标收藏置顶、顶部搜索框实时过滤、一键连接与移除。
 
 ## v0.2.0
 
