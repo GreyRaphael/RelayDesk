@@ -1,0 +1,84 @@
+# RelayDesk
+
+基于 Rust 开发的轻量级远程桌面软件，专为**仅开放 443 端口的企业/内网环境**设计：
+
+- **原生 HTTPS / WSS 443 穿透**：被控端与控制端全部主动出站连接 `wss://remote.gewei.fun`（通过 VPS 上 Caddy 443 反代），无需额外部署 `wstunnel` 或配置端口转发；同时支持企业 HTTP `CONNECT` 代理。
+- **局域网免中继直连**：同局域网自动探测直连 TCP（400ms 超时自动回落 WSS 中继），并支持纯局域网 UDP 发现及手动 `IP:Port` 直连。
+- **视频编解码**：H.264（MVP 使用 `OpenH264` + SIMD `yuvutils-rs` 软编软解，预留 `VideoEncoder`/`VideoDecoder` trait 后期接入硬编硬解）。
+- **双平台互控**：
+  - **Windows 10+**：DXGI Desktop Duplication 抓屏 + Win32 `SendInput` 注入（MVP 管理员运行；架构上已通过 `HostRuntime` 与 `--host-only` 预留后期 Windows Service / 锁屏 / UAC 扩展口子）。
+  - **Linux（Wayland）**：基于 `xdg-desktop-portal`（`RemoteDesktop` + `ScreenCast` 联合会话 + `restore_token` 持久化）+ PipeWire 画面采集，无需 root 权限。
+- **桌面 GUI**：`gpui` + `gpui-kit v1.1`。
+
+---
+
+## 目录结构
+
+- `crates/relaydesk-proto` — 紧凑二进制帧协议、统一键码表、REST/WS 信令 DTO
+- `crates/relaydesk-server` — VPS 中继服务端（SQLite 账号管理、Argon2/JWT 认证、双通道 `video`/`ctrl` WSS 转发与有界丢帧）
+- `crates/relaydesk-core` — 客户端核心（无 UI 依赖：WSS/LAN 传输、OpenH264 编解码、Win10/Wayland 平台后端、剪贴板、`HostEngine`/`ViewerSession`）
+- `crates/relaydesk-app` — `gpui-kit v1.1` 桌面客户端（兼支持 `--host-only` 无头模式）
+- `deploy/Caddyfile` — Caddy 443 自动 HTTPS 反代配置示例
+
+---
+
+## 1. 部署 VPS 服务端
+
+### 编译服务端
+```bash
+cargo build --release -p relaydesk-server
+```
+
+### 创建账号并启动
+```bash
+# 创建登录账号（数据存在 SQLite 中）
+./target/release/relaydesk-server --db /var/lib/relaydesk/relaydesk.db user add gewei '你的密码'
+
+# 启动服务端（默认监听 127.0.0.1:9000）
+./target/release/relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 127.0.0.1:9000
+```
+
+### 配置 Caddy
+参考 [deploy/Caddyfile](deploy/Caddyfile)：
+```caddyfile
+remote.gewei.fun {
+    reverse_proxy 127.0.0.1:9000 {
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+    }
+}
+```
+
+---
+
+## 2. 编译与运行客户端
+
+### Windows 10（MSVC 环境）
+```powershell
+cargo build --release -p relaydesk-app
+.\target\release\relaydesk-app.exe
+```
+> 被控端需要操控管理员窗口时，请右键“以管理员身份运行”。
+
+### Linux（Wayland 桌面）
+编译 GUI 与 PipeWire 实时抓屏需要安装对应开发库：
+- Fedora / CentOS Stream: `sudo dnf install libxkbcommon-devel pipewire-devel fontconfig-devel freetype-devel`
+- Ubuntu / Debian: `sudo apt install libxkbcommon-dev libpipewire-0.3-dev libfontconfig1-dev libfreetype6-dev`
+
+```bash
+cargo build --release -p relaydesk-app --features wayland-pipewire
+./target/release/relaydesk-app
+```
+
+### 无头被控模式（`--host-only`）
+```bash
+./target/release/relaydesk-app --host-only
+```
+
+---
+
+## 3. 运行测试
+
+```bash
+cargo test --workspace
+```

@@ -4,6 +4,7 @@ members = [
     "crates/relaydesk-proto",
     "crates/relaydesk-core",
     "crates/relaydesk-server",
+    "crates/relaydesk-app",
 ]
 
 [workspace.package]
@@ -13,6 +14,7 @@ license = "GPL-2.0-only"
 
 [workspace.dependencies]
 relaydesk-proto = { path = "crates/relaydesk-proto" }
+relaydesk-core = { path = "crates/relaydesk-core" }
 
 anyhow = "1"
 bytes = "1"

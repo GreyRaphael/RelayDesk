@@ -32,7 +32,8 @@ yuvutils-rs.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"] }
+# Use `async-io` instead of `tokio` to match gpui_platform's ashpd feature unification.
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
 pipewire = { version = "0.10", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]

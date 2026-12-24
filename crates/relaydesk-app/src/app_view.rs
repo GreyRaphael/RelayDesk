@@ -1,0 +1,700 @@
+use crate::video_canvas::RemoteViewerView;
+use gpui_kit::{
+    base::{Disableable, StyledExt},
+    component::{
+        button::{Button, ButtonVariants},
+        input::{Input, InputState},
+        label::Label,
+        switch::Switch,
+        ActiveTheme,
+    },
+    *,
+};
+use relaydesk_core::{
+    codec::EncoderConfig,
+    config::AppConfig,
+    host::{HostConfig, HostRuntime, HostStatus, InProcessHostRuntime},
+    platform::PlatformHostBackendFactory,
+    transport::{
+        api_client::RelayApiClient,
+        lan::{DiscoveredLanPeer, scan_lan_peers},
+        ws_client::ServerEndpoint,
+    },
+    viewer::ViewerSession,
+};
+use relaydesk_proto::DeviceInfo;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub struct RelayDeskApp {
+    rt: Arc<tokio::runtime::Runtime>,
+    config_path: PathBuf,
+    config: AppConfig,
+    host_runtime: InProcessHostRuntime,
+    host_enabled: bool,
+
+    // Form inputs
+    server_input: Entity<InputState>,
+    username_input: Entity<InputState>,
+    password_input: Entity<InputState>,
+    proxy_input: Entity<InputState>,
+    device_name_input: Entity<InputState>,
+    direct_pin_input: Entity<InputState>,
+    manual_ip_input: Entity<InputState>,
+    manual_pin_input: Entity<InputState>,
+
+    // Runtime state
+    relay_devices: Vec<DeviceInfo>,
+    lan_peers: Vec<DiscoveredLanPeer>,
+    status_message: String,
+    active_viewer: Option<Entity<RemoteViewerView>>,
+}
+
+impl RelayDeskApp {
+    pub fn new(
+        rt: Arc<tokio::runtime::Runtime>,
+        config_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let config = AppConfig::load_or_default(&config_path);
+        let save_path = config_path.clone();
+        let cfg_for_cb = config.clone();
+        let backend = Arc::new(PlatformHostBackendFactory::new(
+            rt.handle().clone(),
+            config.wayland_restore_token.clone(),
+            Some(Arc::new(move |new_tok| {
+                let mut updated = AppConfig::load_or_default(&save_path);
+                if updated.device_id.is_empty() {
+                    updated = cfg_for_cb.clone();
+                }
+                updated.wayland_restore_token = Some(new_tok);
+                let _ = updated.save(&save_path);
+            })),
+        ));
+        let host_runtime = InProcessHostRuntime::new(rt.handle().clone(), backend);
+
+        let server_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("remote.gewei.fun")
+                .default_value(config.server_host.clone())
+        });
+        let username_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Username")
+                .default_value(config.username.clone())
+        });
+        let password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Password")
+                .masked(true)
+        });
+        let proxy_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional HTTP proxy, e.g. http://127.0.0.1:1080")
+                .default_value(config.http_proxy.clone().unwrap_or_default())
+        });
+        let device_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("This computer name")
+                .default_value(config.device_name.clone())
+        });
+        let direct_pin_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("LAN direct PIN (optional)")
+                .default_value(config.direct_token.clone().unwrap_or_default())
+        });
+        let manual_ip_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("192.168.1.50:21121")
+        });
+        let manual_pin_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Target LAN PIN")
+        });
+
+        let status_message = if config.auth_token.is_some() {
+            format!("Loaded saved session for {}", config.server_host)
+        } else {
+            "Configure your relay domain and sign in, or scan LAN devices.".to_string()
+        };
+
+        let mut app = Self {
+            rt,
+            config_path,
+            config,
+            host_runtime,
+            host_enabled: false,
+            server_input,
+            username_input,
+            password_input,
+            proxy_input,
+            device_name_input,
+            direct_pin_input,
+            manual_ip_input,
+            manual_pin_input,
+            relay_devices: Vec::new(),
+            lan_peers: Vec::new(),
+            status_message,
+            active_viewer: None,
+        };
+
+        if app.config.auth_token.is_some() {
+            app.refresh_relay_devices(cx);
+        }
+        app
+    }
+
+    fn sync_inputs_to_config(&mut self, cx: &App) {
+        let host = self.server_input.read(cx).value().trim().to_string();
+        if !host.is_empty() {
+            // Allow typing `http://127.0.0.1:9000` for local dev or bare `remote.gewei.fun` for TLS 443.
+            if let Some(stripped) = host.strip_prefix("http://") {
+                self.config.server_host = stripped.to_string();
+                self.config.use_tls = false;
+            } else if let Some(stripped) = host.strip_prefix("https://") {
+                self.config.server_host = stripped.to_string();
+                self.config.use_tls = true;
+            } else {
+                self.config.server_host = host;
+                self.config.use_tls = true;
+            }
+        }
+        self.config.username = self.username_input.read(cx).value().trim().to_string();
+        let proxy = self.proxy_input.read(cx).value().trim().to_string();
+        self.config.http_proxy = (!proxy.is_empty()).then_some(proxy);
+
+        let dev_name = self.device_name_input.read(cx).value().trim().to_string();
+        if !dev_name.is_empty() {
+            self.config.device_name = dev_name;
+        }
+        let pin = self.direct_pin_input.read(cx).value().trim().to_string();
+        self.config.direct_token = (!pin.is_empty()).then_some(pin);
+        let _ = self.config.save(&self.config_path);
+    }
+
+    fn current_endpoint(&self) -> ServerEndpoint {
+        ServerEndpoint {
+            host: self.config.server_host.clone(),
+            use_tls: self.config.use_tls,
+            http_proxy: self.config.http_proxy.clone(),
+        }
+    }
+
+    fn login(&mut self, cx: &mut Context<Self>) {
+        self.sync_inputs_to_config(cx);
+        let username = self.config.username.clone();
+        let password = self.password_input.read(cx).value().to_string();
+        let endpoint = self.current_endpoint();
+        let rt = Arc::clone(&self.rt);
+        self.status_message = format!("Signing in to {}...", endpoint.host);
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = rt
+                .spawn(async move {
+                    let api = RelayApiClient::new(endpoint)?;
+                    api.login(&username, &password).await
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(resp)) => {
+                        this.config.auth_token = Some(resp.token);
+                        this.config.username = resp.username;
+                        let _ = this.config.save(&this.config_path);
+                        this.status_message = format!("Signed in as {}", this.config.username);
+                        this.refresh_relay_devices(cx);
+                        if this.host_enabled {
+                            this.restart_host();
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        this.status_message = format!("Login failed: {e}");
+                    }
+                    Err(e) => {
+                        this.status_message = format!("Login task failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_relay_devices(&mut self, cx: &mut Context<Self>) {
+        let Some(token) = self.config.auth_token.clone() else {
+            self.status_message = "Sign in first to list relay devices.".to_string();
+            cx.notify();
+            return;
+        };
+        let endpoint = self.current_endpoint();
+        let rt = Arc::clone(&self.rt);
+
+        cx.spawn(async move |weak, cx| {
+            let res = rt
+                .spawn(async move {
+                    let api = RelayApiClient::new(endpoint)?;
+                    api.list_devices(&token).await
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(devs)) => {
+                        this.status_message = format!("{} online relay device(s)", devs.len());
+                        this.relay_devices = devs;
+                    }
+                    Ok(Err(e)) => {
+                        this.status_message = format!("Refresh failed: {e}");
+                    }
+                    Err(e) => {
+                        this.status_message = format!("Refresh task failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn scan_lan(&mut self, cx: &mut Context<Self>) {
+        let self_id = self.config.device_id.clone();
+        let rt = Arc::clone(&self.rt);
+        self.status_message = "Scanning local network...".to_string();
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = rt
+                .spawn(async move { scan_lan_peers(&self_id, Duration::from_millis(900)).await })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(peers)) => {
+                        this.status_message = format!("Found {} LAN peer(s)", peers.len());
+                        this.lan_peers = peers;
+                    }
+                    Ok(Err(e)) => {
+                        this.status_message = format!("LAN scan failed: {e}");
+                    }
+                    Err(e) => {
+                        this.status_message = format!("LAN scan task failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_host(&mut self, enable: bool, cx: &mut Context<Self>) {
+        self.sync_inputs_to_config(cx);
+        self.host_enabled = enable;
+        if enable {
+            self.restart_host();
+        } else {
+            self.host_runtime.stop();
+            self.status_message = "Host sharing stopped.".to_string();
+        }
+        cx.notify();
+    }
+
+    fn restart_host(&mut self) {
+        let server = (!self.config.server_host.is_empty()).then(|| self.current_endpoint());
+        let cfg = HostConfig {
+            device_id: self.config.device_id.clone(),
+            device_name: self.config.device_name.clone(),
+            server,
+            auth_token: self.config.auth_token.clone(),
+            direct_port: self.config.direct_port,
+            direct_token: self.config.direct_token.clone(),
+            encoder_cfg: EncoderConfig {
+                bitrate_bps: self.config.bitrate_bps,
+                max_fps: self.config.max_fps as f32,
+                skip_identical_frames: true,
+            },
+            enable_lan_discovery: true,
+            advertise_lan: true,
+        };
+        match self.host_runtime.start(cfg) {
+            Ok(()) => {
+                self.status_message = format!(
+                    "Host active on LAN port {} (and relay if signed in)",
+                    self.config.direct_port
+                );
+            }
+            Err(e) => {
+                self.host_enabled = false;
+                self.status_message = format!("Failed to start host: {e}");
+            }
+        }
+    }
+
+    fn connect_relay_device(&mut self, device_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(token) = self.config.auth_token.clone() else {
+            self.status_message = "Sign in first.".to_string();
+            cx.notify();
+            return;
+        };
+        let endpoint = self.current_endpoint();
+        let rt = Arc::clone(&self.rt);
+        self.status_message = format!("Connecting to {device_id}...");
+        cx.notify();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = rt
+                .spawn(async move {
+                    let api = RelayApiClient::new(endpoint)?;
+                    ViewerSession::connect_via_relay(&api, &token, &device_id).await
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |this, window, cx| match res {
+                Ok(Ok((handle, rx))) => {
+                    let parent = cx.entity().downgrade();
+                    let viewer = cx.new(|cx| {
+                        RemoteViewerView::new(
+                            handle,
+                            rx,
+                            move |_, cx| {
+                                let _ = parent.update(cx, |app, cx| {
+                                    app.active_viewer = None;
+                                    app.status_message = "Session closed.".to_string();
+                                    cx.notify();
+                                });
+                            },
+                            window,
+                            cx,
+                        )
+                    });
+                    this.active_viewer = Some(viewer);
+                    cx.notify();
+                }
+                Ok(Err(e)) => {
+                    this.status_message = format!("Connect failed: {e}");
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.status_message = format!("Connect task failed: {e}");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn connect_direct(&mut self, ip: String, port: u16, pin: String, window: &mut Window, cx: &mut Context<Self>) {
+        let rt = Arc::clone(&self.rt);
+        self.status_message = format!("Connecting directly to {ip}:{port}...");
+        cx.notify();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = rt
+                .spawn(async move { ViewerSession::connect_direct_lan(&ip, port, &pin).await })
+                .await;
+
+            let _ = weak.update_in(cx, |this, window, cx| match res {
+                Ok(Ok((handle, rx))) => {
+                    let parent = cx.entity().downgrade();
+                    let viewer = cx.new(|cx| {
+                        RemoteViewerView::new(
+                            handle,
+                            rx,
+                            move |_, cx| {
+                                let _ = parent.update(cx, |app, cx| {
+                                    app.active_viewer = None;
+                                    app.status_message = "Direct LAN session closed.".to_string();
+                                    cx.notify();
+                                });
+                            },
+                            window,
+                            cx,
+                        )
+                    });
+                    this.active_viewer = Some(viewer);
+                    cx.notify();
+                }
+                Ok(Err(e)) => {
+                    this.status_message = format!("Direct LAN connect failed: {e}");
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.status_message = format!("Direct LAN task failed: {e}");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for RelayDeskApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(viewer) = &self.active_viewer {
+            return div().size_full().child(viewer.clone()).into_any_element();
+        }
+
+        let theme = cx.theme();
+        let host_status_text = match self.host_runtime.status() {
+            HostStatus::Stopped => "Host Stopped".to_string(),
+            HostStatus::Running {
+                direct_port,
+                relay_connected,
+                active_sessions,
+            } => format!(
+                "Host Active | LAN :{direct_port} | Relay: {} | Sessions: {active_sessions}",
+                if relay_connected { "Online" } else { "Offline" }
+            ),
+        };
+
+        let self_device_id = self.config.device_id.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(
+                // Top Header Bar
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(Label::new("RelayDesk").text_lg().font_semibold())
+                            .child(Label::new(host_status_text).text_xs()),
+                    )
+                    .child(
+                        Switch::new("host-toggle")
+                            .checked(self.host_enabled)
+                            .label("Allow Remote Control")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.toggle_host(*checked, cx);
+                            })),
+                    ),
+            )
+            .child(
+                // Main Two-Column Body
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(
+                        // Left Column: Relay Server & Host Settings
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w(px(340.0))
+                            .p_4()
+                            .gap_3()
+                            .border_r_1()
+                            .border_color(theme.border)
+                            .child(Label::new("Relay Server (HTTPS / WSS 443)").font_semibold())
+                            .child(Label::new("Domain").text_xs())
+                            .child(Input::new(&self.server_input))
+                            .child(Label::new("Username").text_xs())
+                            .child(Input::new(&self.username_input))
+                            .child(Label::new("Password").text_xs())
+                            .child(Input::new(&self.password_input).mask_toggle())
+                            .child(Label::new("HTTP Proxy (Optional)").text_xs())
+                            .child(Input::new(&self.proxy_input))
+                            .child(Label::new("This Device Name").text_xs())
+                            .child(Input::new(&self.device_name_input))
+                            .child(Label::new("LAN Direct PIN").text_xs())
+                            .child(Input::new(&self.direct_pin_input))
+                            .child(
+                                Button::new("btn-login")
+                                    .primary()
+                                    .label("Sign In & Save")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.login(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        // Right Column: Devices & Direct LAN
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .p_4()
+                            .gap_4()
+                            .child(
+                                // Online Relay Devices
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(Label::new("My Devices (Auto LAN / WSS Relay)").font_semibold())
+                                            .child(
+                                                Button::new("btn-refresh-relay")
+                                                    .label("Refresh")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_relay_devices(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .children(if self.relay_devices.is_empty() {
+                                        vec![
+                                            div()
+                                                .p_3()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .child(Label::new("No online devices yet.").text_sm())
+                                                .into_any_element(),
+                                        ]
+                                    } else {
+                                        self.relay_devices
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(idx, dev)| {
+                                                let dev_id = dev.device_id.clone();
+                                                let is_self = dev_id == self_device_id;
+                                                let subtitle = format!(
+                                                    "{} | LAN: {:?}",
+                                                    dev.os, dev.lan_addrs
+                                                );
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .p_3()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(Label::new(dev.name.clone()).font_semibold())
+                                                            .child(Label::new(subtitle).text_xs()),
+                                                    )
+                                                    .child(
+                                                        Button::new(("connect-relay", idx))
+                                                            .primary()
+                                                            .disabled(is_self)
+                                                            .label(if is_self { "This PC" } else { "Connect" })
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.connect_relay_device(dev_id.clone(), window, cx);
+                                                            })),
+                                                    )
+                                                    .into_any_element()
+                                            })
+                                            .collect()
+                                    }),
+                            )
+                            .child(
+                                // LAN Discovery & Direct IP (Zero-Relay)
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(Label::new("LAN Direct (No Relay Server Needed)").font_semibold())
+                                            .child(
+                                                Button::new("btn-scan-lan")
+                                                    .label("Scan LAN")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.scan_lan(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().flex_1().child(Input::new(&self.manual_ip_input)))
+                                            .child(div().w(px(160.0)).child(Input::new(&self.manual_pin_input)))
+                                            .child(
+                                                Button::new("btn-connect-manual")
+                                                    .label("Direct Connect")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        let raw = this.manual_ip_input.read(cx).value().trim().to_string();
+                                                        let pin = this.manual_pin_input.read(cx).value().trim().to_string();
+                                                        let (ip, port) = match raw.rsplit_once(':') {
+                                                            Some((h, p)) => (
+                                                                h.to_string(),
+                                                                p.parse::<u16>().unwrap_or(21121),
+                                                            ),
+                                                            None => (raw, 21121),
+                                                        };
+                                                        if !ip.is_empty() {
+                                                            this.connect_direct(ip, port, pin, window, cx);
+                                                        }
+                                                    })),
+                                            ),
+                                    )
+                                    .children(self.lan_peers.iter().enumerate().map(|(idx, peer)| {
+                                        let ip = peer.ip.clone();
+                                        let port = peer.direct_port;
+                                        let info = format!("{} | {}:{}", peer.os, peer.ip, peer.direct_port);
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .p_3()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(Label::new(peer.name.clone()).font_semibold())
+                                                    .child(Label::new(info).text_xs()),
+                                            )
+                                            .child(
+                                                Button::new(("connect-lan", idx))
+                                                    .label("Connect LAN")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        let pin = this.manual_pin_input.read(cx).value().trim().to_string();
+                                                        this.connect_direct(ip.clone(), port, pin, window, cx);
+                                                    })),
+                                            )
+                                            .into_any_element()
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                // Footer status bar
+                div()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(Label::new(self.status_message.clone()).text_xs()),
+            )
+            .into_any_element()
+    }
+}

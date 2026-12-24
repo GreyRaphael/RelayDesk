@@ -1,0 +1,21 @@
+[package]
+name = "relaydesk-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Enable live PipeWire screen capture on Linux Wayland hosts (requires pipewire-devel).
+wayland-pipewire = ["relaydesk-core/wayland-pipewire"]
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+gpui-kit = { version = "1.1", default-features = false, features = ["gpui-pre", "component", "assets"] }
+image = { version = "0.25", default-features = false }
+relaydesk-core.workspace = true
+relaydesk-proto.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
