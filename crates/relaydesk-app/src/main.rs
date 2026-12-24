@@ -5,6 +5,7 @@
 
 mod app_view;
 mod key_grab;
+mod tray;
 mod video_canvas;
 
 use anyhow::Result;

@@ -1,3 +1,4 @@
+use crate::tray::{SystemTray, TrayAction};
 use crate::video_canvas::RemoteViewerView;
 use gpui_kit::{
     base::{Disableable, StyledExt},
@@ -24,7 +25,10 @@ use relaydesk_core::{
 };
 use relaydesk_proto::DeviceInfo;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -52,6 +56,22 @@ fn reload_windows_service() -> anyhow::Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
         Ok(())
+    }
+}
+
+const fn supports_windows_service_controls() -> bool {
+    cfg!(target_os = "windows")
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+fn launch_windows_service_uac(flag: &str) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        relaydesk_core::platform::windows_service::launch_elevated_service_command(flag)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        anyhow::bail!("Windows Service is only supported on Windows")
     }
 }
 
@@ -93,6 +113,12 @@ pub struct RelayDeskApp {
     next_session_id: u64,
     sessions: Vec<SessionTab>,
     active_tab: ActiveTab,
+
+    // System tray & close interception
+    _tray: Option<SystemTray>,
+    tray_active: bool,
+    minimize_to_tray_flag: Arc<AtomicBool>,
+    _tray_task: Task<()>,
 }
 
 impl RelayDeskApp {
@@ -174,6 +200,42 @@ impl RelayDeskApp {
             "Configure your relay domain and sign in, or scan LAN devices.".to_string()
         };
 
+        let (tray, mut tray_rx) = SystemTray::spawn();
+        let tray_active = tray.is_some();
+        let minimize_to_tray_flag = Arc::new(AtomicBool::new(config.minimize_to_tray));
+        let allow_quit_flag = Arc::new(AtomicBool::new(false));
+
+        let min_flag_close = Arc::clone(&minimize_to_tray_flag);
+        let quit_flag_close = Arc::clone(&allow_quit_flag);
+        window.on_window_should_close(cx, move |window, _cx| {
+            if quit_flag_close.load(Ordering::Acquire) {
+                return true;
+            }
+            if tray_active && min_flag_close.load(Ordering::Acquire) {
+                window.minimize_window();
+                return false;
+            }
+            true
+        });
+
+        let quit_flag_task = Arc::clone(&allow_quit_flag);
+        let tray_task = cx.spawn_in(window, async move |weak, cx| {
+            while let Some(action) = tray_rx.recv().await {
+                let res = weak.update_in(cx, |this, window, cx| match action {
+                    TrayAction::ShowWindow => {
+                        window.activate_window();
+                        cx.activate(true);
+                    }
+                    TrayAction::Quit => {
+                        this.shutdown_all_and_quit(&quit_flag_task, window, cx);
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        });
+
         let mut app = Self {
             rt,
             config_path,
@@ -195,6 +257,10 @@ impl RelayDeskApp {
             next_session_id: 1,
             sessions: Vec::new(),
             active_tab: ActiveTab::Home,
+            _tray: tray,
+            tray_active,
+            minimize_to_tray_flag,
+            _tray_task: tray_task,
         };
 
         if app.config.auth_token.is_some() {
@@ -210,6 +276,71 @@ impl RelayDeskApp {
             None => {}
         }
         app
+    }
+
+    fn shutdown_all_and_quit(
+        &mut self,
+        allow_quit: &AtomicBool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs: Vec<SessionTab> = std::mem::take(&mut self.sessions);
+        for tab in tabs {
+            tab.viewer.update(cx, |v, cx| v.cleanup(window, cx));
+        }
+        self.host_runtime.stop();
+        allow_quit.store(true, Ordering::Release);
+        cx.quit();
+    }
+
+    fn toggle_minimize_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.config.minimize_to_tray = !self.config.minimize_to_tray;
+        self.minimize_to_tray_flag
+            .store(self.config.minimize_to_tray, Ordering::Release);
+        let _ = self.config.save(&self.config_path);
+        self.status_message = if self.config.minimize_to_tray {
+            "Closing window will minimize to system tray.".to_string()
+        } else {
+            "Closing window will exit RelayDesk.".to_string()
+        };
+        cx.notify();
+    }
+
+    fn trigger_windows_service_action(&mut self, install: bool, cx: &mut Context<Self>) {
+        self.sync_inputs_to_config(cx);
+        let flag = if install {
+            "--install-service"
+        } else {
+            "--uninstall-service"
+        };
+        match launch_windows_service_uac(flag) {
+            Ok(()) => {
+                self.status_message = if install {
+                    "Launched UAC installer for RelayDeskService — click Refresh Status once done."
+                        .to_string()
+                } else {
+                    "Launched UAC uninstaller for RelayDeskService — click Refresh Status once done."
+                        .to_string()
+                };
+            }
+            Err(e) => {
+                self.status_message = format!("Service action failed: {e}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn refresh_service_status(&mut self, cx: &mut Context<Self>) {
+        self.service_managed = is_windows_service_running();
+        if self.service_managed {
+            self.host_runtime.stop();
+            self.host_enabled = false;
+            self.config_path = AppConfig::shared_service_path();
+            self.status_message = "RelayDeskService is active (Lock/UAC ready).".to_string();
+        } else {
+            self.status_message = "RelayDeskService is not running.".to_string();
+        }
+        cx.notify();
     }
 
     fn sync_inputs_to_config(&mut self, cx: &App) {
@@ -825,6 +956,61 @@ impl Render for RelayDeskApp {
                                             })),
                                     ),
                             )
+                            .children(self.tray_active.then(|| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(Label::new("Close to System Tray").text_xs())
+                                    .child(
+                                        Button::new("btn-tray-toggle")
+                                            .label(if self.config.minimize_to_tray {
+                                                "ON"
+                                            } else {
+                                                "OFF"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_minimize_to_tray(cx);
+                                            })),
+                                    )
+                            }))
+                            .children(supports_windows_service_controls().then(|| {
+                                let installed = self.service_managed;
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(Label::new("Windows Service").text_xs())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("btn-win-svc")
+                                                    .label(if installed {
+                                                        "Uninstall (UAC)"
+                                                    } else {
+                                                        "Install (UAC)"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.trigger_windows_service_action(
+                                                            !installed, cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("btn-win-svc-check")
+                                                    .label("Check")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_service_status(cx);
+                                                    })),
+                                            ),
+                                    )
+                            }))
                             .child(
                                 Button::new("btn-login")
                                     .primary()

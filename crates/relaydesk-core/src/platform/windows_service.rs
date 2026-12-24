@@ -40,6 +40,8 @@ use windows::Win32::System::Threading::{
     PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
     TerminateProcess, WaitForSingleObject,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 use windows_service::service::{
     ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
@@ -97,6 +99,33 @@ pub fn install_service(exe_path: &Path) -> Result<()> {
     );
     if service.query_status()?.current_state != ServiceState::Running {
         service.start::<&str>(&[])?;
+    }
+    Ok(())
+}
+
+/// Launch `<current_exe> <flag>` with Windows UAC elevation (`runas`) from a non-elevated GUI.
+/// Used by the GUI 1-click "Install Service" / "Uninstall Service" buttons.
+pub fn launch_elevated_service_command(flag: &str) -> Result<()> {
+    let exe = std::env::current_exe().context("cannot determine current_exe")?;
+    let exe_w: Vec<u16> = exe
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let param_w: Vec<u16> = flag.encode_utf16().chain(std::iter::once(0)).collect();
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(param_w.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        bail!("UAC elevation was canceled or ShellExecuteW failed (code {})", res.0 as isize);
     }
     Ok(())
 }
