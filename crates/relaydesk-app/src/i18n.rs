@@ -1,0 +1,486 @@
+#![allow(dead_code)]
+
+use relaydesk_core::{
+    codec::CodecPreference, config::UiLanguage, transport::TransportKind, viewer::QualityPreset,
+};
+
+/// Lightweight bilingual UI copy helper (Simplified Chinese default + English).
+#[derive(Debug, Clone, Copy)]
+pub struct Tr(pub UiLanguage);
+
+impl Tr {
+    #[inline]
+    pub const fn is_zh(self) -> bool {
+        matches!(self.0, UiLanguage::Zh)
+    }
+
+    #[inline]
+    pub const fn pick(self, zh: &'static str, en: &'static str) -> &'static str {
+        if self.is_zh() { zh } else { en }
+    }
+
+    // ---- Top bar & navigation ----
+    pub const fn tab_devices(self) -> &'static str {
+        self.pick("设备列表", "Devices")
+    }
+    pub const fn settings(self) -> &'static str {
+        self.pick("设置", "Settings")
+    }
+    pub const fn sign_in(self) -> &'static str {
+        self.pick("登录服务器", "Sign In")
+    }
+    pub const fn sign_out(self) -> &'static str {
+        self.pick("退出登录", "Sign Out")
+    }
+    pub const fn switch_theme_tip(self) -> &'static str {
+        self.pick("切换浅色 / 深色主题", "Toggle Light / Dark Theme")
+    }
+    pub const fn switch_lang_tip(self) -> &'static str {
+        self.pick("切换界面语言 (中文 / English)", "Switch Language (中文 / English)")
+    }
+
+    // ---- Onboarding / Login Card ----
+    pub const fn welcome_subtitle(self) -> &'static str {
+        self.pick(
+            "连接你的中继服务器，跨内网远程控制 Windows 与 Linux 设备",
+            "Connect to your relay server to control Windows & Linux devices anywhere",
+        )
+    }
+    pub const fn server_address(self) -> &'static str {
+        self.pick("服务器地址", "Server Address")
+    }
+    pub const fn server_placeholder(self) -> &'static str {
+        self.pick(
+            "例如 remote.gewei.fun 或 https://域名:8443",
+            "e.g. remote.gewei.fun or https://host:8443",
+        )
+    }
+    pub const fn username(self) -> &'static str {
+        self.pick("用户名", "Username")
+    }
+    pub const fn password(self) -> &'static str {
+        self.pick("密码", "Password")
+    }
+    pub const fn http_proxy(self) -> &'static str {
+        self.pick("HTTP 代理（可选）", "HTTP Proxy (Optional)")
+    }
+    pub const fn http_proxy_placeholder(self) -> &'static str {
+        self.pick("如 http://127.0.0.1:1080", "e.g. http://127.0.0.1:1080")
+    }
+    pub const fn advanced_network(self) -> &'static str {
+        self.pick("高级网络选项（代理）", "Advanced Network (Proxy)")
+    }
+    pub const fn sign_in_action(self) -> &'static str {
+        self.pick("登录并连接", "Sign In")
+    }
+    pub const fn signing_in(self) -> &'static str {
+        self.pick("正在登录...", "Signing in...")
+    }
+    pub const fn use_lan_only(self) -> &'static str {
+        self.pick("暂不登录，仅使用局域网直连", "Skip sign-in, use LAN Direct only")
+    }
+    pub const fn back_to_sign_in(self) -> &'static str {
+        self.pick("登录中继账号", "Sign In to Relay")
+    }
+
+    // ---- This PC / Host Hero Card ----
+    pub const fn this_pc(self) -> &'static str {
+        self.pick("本机远控状态", "This Computer")
+    }
+    pub const fn allow_remote_control(self) -> &'static str {
+        self.pick("允许远程控制", "Allow Remote Control")
+    }
+    pub const fn service_active_badge(self) -> &'static str {
+        self.pick("系统服务运行中 · 支持锁屏与 UAC", "Windows Service Active · Lock/UAC Ready")
+    }
+    pub const fn host_running_online(self) -> &'static str {
+        self.pick("可被远程控制 · 中继已在线", "Ready · Relay Online")
+    }
+    pub const fn host_running_lan_only(self) -> &'static str {
+        self.pick("可被局域网控制 · 未连中继", "Ready · LAN Only")
+    }
+    pub const fn host_stopped(self) -> &'static str {
+        self.pick("未开启远程控制", "Remote Control Off")
+    }
+    pub const fn lan_address_label(self) -> &'static str {
+        self.pick("局域网地址", "LAN Address")
+    }
+    pub const fn copy(self) -> &'static str {
+        self.pick("复制", "Copy")
+    }
+    pub const fn copied(self) -> &'static str {
+        self.pick("已复制", "Copied")
+    }
+    pub fn active_sessions_count(self, n: usize) -> String {
+        if self.is_zh() {
+            format!("当前 {n} 个接入")
+        } else {
+            format!("{n} active")
+        }
+    }
+
+    // ---- Device Dashboard ----
+    pub const fn search_placeholder(self) -> &'static str {
+        self.pick("搜索设备名称、系统或局域网 IP...", "Search device name, OS, or LAN IP...")
+    }
+    pub const fn refresh(self) -> &'static str {
+        self.pick("刷新", "Refresh")
+    }
+    pub const fn scan_lan(self) -> &'static str {
+        self.pick("扫描局域网", "Scan LAN")
+    }
+    pub const fn direct_connect_btn(self) -> &'static str {
+        self.pick("局域网直连", "Direct IP")
+    }
+    pub const fn connect(self) -> &'static str {
+        self.pick("连接", "Connect")
+    }
+    pub const fn switch_to_tab(self) -> &'static str {
+        self.pick("切换窗口", "Switch")
+    }
+    pub const fn this_pc_badge(self) -> &'static str {
+        self.pick("本机", "This PC")
+    }
+    pub const fn section_recent_favorites(self) -> &'static str {
+        self.pick("收藏与最近使用", "Favorites & Recent")
+    }
+    pub const fn section_my_devices(self) -> &'static str {
+        self.pick("我的在线设备", "My Online Devices")
+    }
+    pub const fn section_lan_devices(self) -> &'static str {
+        self.pick("局域网发现的设备", "Discovered on Local Network")
+    }
+    pub const fn direct_ip_placeholder(self) -> &'static str {
+        self.pick("输入对方 IP:端口（如 192.168.1.50:21121）", "Target IP:Port (e.g. 192.168.1.50:21121)")
+    }
+    pub const fn direct_pin_placeholder(self) -> &'static str {
+        self.pick("访问 PIN（可选）", "PIN (optional)")
+    }
+    pub const fn connect_now(self) -> &'static str {
+        self.pick("立即连接", "Connect")
+    }
+    pub const fn badge_online(self) -> &'static str {
+        self.pick("在线", "Online")
+    }
+    pub const fn badge_offline(self) -> &'static str {
+        self.pick("离线", "Offline")
+    }
+    pub const fn badge_lan(self) -> &'static str {
+        self.pick("局域网", "LAN")
+    }
+    pub const fn badge_relay(self) -> &'static str {
+        self.pick("中继", "Relay")
+    }
+    pub const fn empty_devices_title(self) -> &'static str {
+        self.pick("暂无在线设备", "No Online Devices Yet")
+    }
+    pub const fn empty_devices_hint(self) -> &'static str {
+        self.pick(
+            "在另一台电脑打开 RelayDesk 并登录同一账号，开启「允许远程控制」后点击刷新即可连接。",
+            "Sign in with the same account on another computer, turn on Allow Remote Control, and click Refresh.",
+        )
+    }
+    pub const fn empty_lan_hint(self) -> &'static str {
+        self.pick(
+            "局域网模式：点击「扫描局域网」自动发现同网段设备，或点击「局域网直连」输入 IP 连接。",
+            "LAN Mode: Click Scan LAN to discover peers on your network, or click Direct IP to connect manually.",
+        )
+    }
+    pub const fn no_search_matches(self) -> &'static str {
+        self.pick("没有匹配搜索条件的设备", "No devices match your search")
+    }
+    pub const fn favorite_tip(self, fav: bool) -> &'static str {
+        if fav {
+            self.pick("取消收藏", "Unpin favorite")
+        } else {
+            self.pick("置顶收藏", "Pin to favorites")
+        }
+    }
+    pub const fn remove_history_tip(self) -> &'static str {
+        self.pick("从历史记录移除", "Remove from history")
+    }
+
+    // ---- Settings Drawer ----
+    pub const fn settings_title(self) -> &'static str {
+        self.pick("应用设置", "Settings")
+    }
+    pub const fn group_device(self) -> &'static str {
+        self.pick("本机与访问安全", "This Device & Access")
+    }
+    pub const fn device_name_label(self) -> &'static str {
+        self.pick("本机显示名称", "Device Name")
+    }
+    pub const fn device_name_placeholder(self) -> &'static str {
+        self.pick("如：办公室 Win10", "e.g. Office Win10")
+    }
+    pub const fn lan_pin_label(self) -> &'static str {
+        self.pick("局域网直连 PIN 码（可选）", "LAN Direct PIN (Optional)")
+    }
+    pub const fn lan_pin_placeholder(self) -> &'static str {
+        self.pick("留空则仅允许已登录账号访问", "Optional PIN for zero-relay LAN access")
+    }
+    pub const fn save_settings(self) -> &'static str {
+        self.pick("保存设置", "Save Settings")
+    }
+    pub const fn group_server(self) -> &'static str {
+        self.pick("中继服务器与账号", "Relay Server & Account")
+    }
+    pub fn signed_in_as(self, user: &str, host: &str) -> String {
+        if self.is_zh() {
+            format!("已登录：{user}（{host}）")
+        } else {
+            format!("Signed in as {user} ({host})")
+        }
+    }
+    pub const fn not_signed_in(self) -> &'static str {
+        self.pick("当前未登录中继服务器", "Not signed in to a relay server")
+    }
+    pub const fn group_video_system(self) -> &'static str {
+        self.pick("画质与系统行为", "Video & System")
+    }
+    pub const fn codec_label(self) -> &'static str {
+        self.pick("H.264 编解码策略", "H.264 Video Codec")
+    }
+    pub const fn close_to_tray(self) -> &'static str {
+        self.pick("关闭窗口时最小化到系统托盘", "Minimize to tray on close")
+    }
+    pub const fn appearance_dark(self) -> &'static str {
+        self.pick("深色外观", "Dark Appearance")
+    }
+    pub const fn group_windows_service(self) -> &'static str {
+        self.pick("Windows 后台服务（锁屏 / UAC）", "Windows Background Service")
+    }
+    pub const fn windows_service_desc(self) -> &'static str {
+        self.pick(
+            "安装系统服务后，支持开机自启、远程锁屏解锁与管理员 UAC 弹窗操作。",
+            "Run as a system service to unlock Windows lock screen and control UAC prompts.",
+        )
+    }
+    pub const fn install_service(self) -> &'static str {
+        self.pick("安装服务 (管理员)", "Install Service (UAC)")
+    }
+    pub const fn uninstall_service(self) -> &'static str {
+        self.pick("卸载服务 (管理员)", "Uninstall Service (UAC)")
+    }
+    pub const fn check_status(self) -> &'static str {
+        self.pick("刷新状态", "Check")
+    }
+
+    // ---- Remote Viewer Toolbar & Overlays ----
+    pub const fn connecting(self) -> &'static str {
+        self.pick("正在连接...", "Connecting...")
+    }
+    pub const fn viewer_fit(self) -> &'static str {
+        self.pick("适应", "Fit")
+    }
+    pub const fn viewer_original(self) -> &'static str {
+        self.pick("1:1", "1:1")
+    }
+    pub const fn viewer_keys(self) -> &'static str {
+        self.pick("快捷键", "Keys")
+    }
+    pub const fn viewer_files(self) -> &'static str {
+        self.pick("文件", "Files")
+    }
+    pub const fn viewer_fullscreen_tip(self, is_full: bool) -> &'static str {
+        if is_full {
+            self.pick("退出全屏", "Exit Fullscreen")
+        } else {
+            self.pick("全屏显示", "Fullscreen")
+        }
+    }
+    pub const fn viewer_keyframe_tip(self) -> &'static str {
+        self.pick("刷新画面（强制关键帧）", "Refresh Frame (Keyframe)")
+    }
+    pub const fn viewer_disconnect_tip(self) -> &'static str {
+        self.pick("断开连接", "Disconnect")
+    }
+    pub const fn viewer_collapse_tip(self) -> &'static str {
+        self.pick("收起工具栏", "Collapse Toolbar")
+    }
+    pub const fn viewer_expand_toolbar(self) -> &'static str {
+        self.pick("展开工具栏", "Toolbar")
+    }
+    pub const fn viewer_stats_tip(self) -> &'static str {
+        self.pick("点击查看连接详情", "Click for connection details")
+    }
+    pub const fn conn_info_title(self) -> &'static str {
+        self.pick("连接详情", "Connection Details")
+    }
+    pub const fn conn_transport(self) -> &'static str {
+        self.pick("传输通道", "Transport")
+    }
+    pub const fn conn_decoder(self) -> &'static str {
+        self.pick("解码后端", "Decoder")
+    }
+    pub const fn conn_resolution(self) -> &'static str {
+        self.pick("画面分辨率", "Resolution")
+    }
+    pub const fn conn_fps_rtt(self) -> &'static str {
+        self.pick("帧率 / 延迟", "FPS / Latency")
+    }
+    pub const fn conn_bitrate(self) -> &'static str {
+        self.pick("实时码率", "Bitrate")
+    }
+    pub fn monitor_label(self, idx: u32) -> String {
+        if self.is_zh() {
+            format!("屏{}", idx + 1)
+        } else {
+            format!("M{}", idx + 1)
+        }
+    }
+
+    // ---- Shortcuts bar ----
+    pub const fn send_shortcut(self) -> &'static str {
+        self.pick("发送组合键：", "Shortcuts:")
+    }
+    pub const fn shortcut_taskmgr(self) -> &'static str {
+        self.pick("任务管理器", "TaskMgr")
+    }
+    pub const fn shortcut_prtsc(self) -> &'static str {
+        self.pick("截屏", "PrtSc")
+    }
+    pub const fn grab_system_keys(self) -> &'static str {
+        self.pick("捕获 Win / Alt+Tab", "Capture Win / Alt+Tab")
+    }
+
+    // ---- File Transfer Drawer ----
+    pub const fn remote_files_title(self) -> &'static str {
+        self.pick("远端文件", "Remote Files")
+    }
+    pub const fn parent_dir_tip(self) -> &'static str {
+        self.pick("返回上一级", "Parent Folder")
+    }
+    pub const fn upload_files(self) -> &'static str {
+        self.pick("上传", "Upload")
+    }
+    pub const fn new_folder_placeholder(self) -> &'static str {
+        self.pick("新建文件夹名称...", "New folder name...")
+    }
+    pub const fn new_folder_tip(self) -> &'static str {
+        self.pick("新建文件夹", "Create Folder")
+    }
+    pub const fn download_tip(self) -> &'static str {
+        self.pick("下载到本地下载目录", "Download to local Downloads")
+    }
+    pub const fn delete_tip(self) -> &'static str {
+        self.pick("删除", "Delete")
+    }
+    pub const fn confirm_delete(self) -> &'static str {
+        self.pick("确认删除", "Confirm")
+    }
+    pub const fn cancel(self) -> &'static str {
+        self.pick("取消", "Cancel")
+    }
+    pub const fn loading(self) -> &'static str {
+        self.pick("正在加载...", "Loading...")
+    }
+    pub const fn empty_folder(self) -> &'static str {
+        self.pick("此文件夹为空", "This folder is empty")
+    }
+    pub const fn transfers_title(self) -> &'static str {
+        self.pick("传输任务", "Transfers")
+    }
+    pub const fn transfer_done(self) -> &'static str {
+        self.pick("已完成", "Done")
+    }
+    pub const fn transfer_failed(self) -> &'static str {
+        self.pick("失败", "Failed")
+    }
+
+    // ---- Reconnecting & IME ----
+    pub fn reconnecting_banner(self, attempt: u32, delay_secs: u64, reason: &str) -> String {
+        if self.is_zh() {
+            format!("连接已断开（{reason}）— {delay_secs} 秒后进行第 {attempt} 次自动重连...")
+        } else {
+            format!("Connection lost ({reason}) — retry #{attempt} in {delay_secs}s...")
+        }
+    }
+    pub const fn reconnect_now(self) -> &'static str {
+        self.pick("立即重连", "Reconnect Now")
+    }
+    pub const fn ime_prefix(self) -> &'static str {
+        self.pick("输入法", "IME")
+    }
+
+    // ---- Domain formatters ----
+    pub fn codec_label_value(self, pref: CodecPreference) -> &'static str {
+        match pref {
+            CodecPreference::Auto => self.pick("自动（优先硬解）", "Auto (HW -> SW)"),
+            CodecPreference::SoftwareOnly => self.pick("仅软件 (OpenH264)", "Software (OpenH264)"),
+            CodecPreference::HardwareOnly => self.pick("仅硬件加速", "Hardware Only"),
+        }
+    }
+
+    pub fn quality_short(self, preset: QualityPreset) -> &'static str {
+        match preset {
+            QualityPreset::AutoAbr => self.pick("自动画质", "Auto"),
+            QualityPreset::Smooth => self.pick("流畅", "Smooth"),
+            QualityPreset::Balanced => self.pick("均衡", "Balanced"),
+            QualityPreset::High => self.pick("高清", "High"),
+        }
+    }
+
+    pub fn transport_label(self, kind: Option<TransportKind>) -> &'static str {
+        match kind {
+            Some(TransportKind::LanDirect) => self.pick("局域网直连", "LAN Direct"),
+            Some(TransportKind::RelayWss) => self.pick("WSS 中继", "WSS Relay"),
+            None => self.connecting(),
+        }
+    }
+
+    pub fn format_os(self, os: &str) -> String {
+        match os.trim().to_ascii_lowercase().as_str() {
+            "windows" | "win32" | "win" => "Windows".to_string(),
+            "linux" => "Linux".to_string(),
+            "macos" | "darwin" => "macOS".to_string(),
+            "" => self.pick("未知系统", "Unknown OS").to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    pub fn format_device_lan_summary(self, os: &str, lan_addrs: &[String]) -> String {
+        let os_str = self.format_os(os);
+        if let Some(first) = lan_addrs.first() {
+            if lan_addrs.len() > 1 {
+                if self.is_zh() {
+                    format!("{os_str} · 局域网 {first} 等 {} 个地址", lan_addrs.len())
+                } else {
+                    format!("{os_str} · LAN {first} (+{})", lan_addrs.len() - 1)
+                }
+            } else if self.is_zh() {
+                format!("{os_str} · 局域网 {first}")
+            } else {
+                format!("{os_str} · LAN {first}")
+            }
+        } else if self.is_zh() {
+            format!("{os_str} · 通过中继在线")
+        } else {
+            format!("{os_str} · Online via Relay")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_os_and_lan_addresses_without_debug_brackets() {
+        let zh = Tr(UiLanguage::Zh);
+        let en = Tr(UiLanguage::En);
+
+        let single = zh.format_device_lan_summary("windows", &["192.168.1.10:21121".into()]);
+        assert_eq!(single, "Windows · 局域网 192.168.1.10:21121");
+        assert!(!single.contains('['));
+
+        let multi = en.format_device_lan_summary(
+            "linux",
+            &["192.168.1.20:21121".into(), "10.0.0.5:21121".into()],
+        );
+        assert_eq!(multi, "Linux · LAN 192.168.1.20:21121 (+1)");
+
+        let relay_only = zh.format_device_lan_summary("", &[]);
+        assert_eq!(relay_only, "未知系统 · 通过中继在线");
+    }
+}

@@ -1,9 +1,17 @@
+use relaydesk_core::config::UiLanguage;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
     Quit,
+}
+
+fn tray_menu_labels(lang: UiLanguage) -> (&'static str, &'static str) {
+    match lang {
+        UiLanguage::Zh => ("显示 RelayDesk", "退出 RelayDesk"),
+        UiLanguage::En => ("Show RelayDesk", "Quit RelayDesk"),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -15,6 +23,7 @@ mod imp {
 
     struct RelayDeskTray {
         tx: mpsc::UnboundedSender<TrayAction>,
+        lang: UiLanguage,
     }
 
     fn build_tray_icon() -> Icon {
@@ -70,9 +79,10 @@ mod imp {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
+            let (show_lbl, quit_lbl) = tray_menu_labels(self.lang);
             vec![
                 StandardItem {
-                    label: "Show RelayDesk".to_string(),
+                    label: show_lbl.to_string(),
                     activate: Box::new(|tray: &mut Self| {
                         let _ = tray.tx.send(TrayAction::ShowWindow);
                     }),
@@ -81,7 +91,7 @@ mod imp {
                 .into(),
                 MenuItem::Separator,
                 StandardItem {
-                    label: "Quit".to_string(),
+                    label: quit_lbl.to_string(),
                     activate: Box::new(|tray: &mut Self| {
                         let _ = tray.tx.send(TrayAction::Quit);
                     }),
@@ -97,9 +107,9 @@ mod imp {
     }
 
     impl SystemTray {
-        pub fn spawn() -> (Option<Self>, mpsc::UnboundedReceiver<TrayAction>) {
+        pub fn spawn(lang: UiLanguage) -> (Option<Self>, mpsc::UnboundedReceiver<TrayAction>) {
             let (tx, rx) = mpsc::unbounded_channel();
-            match (RelayDeskTray { tx }).spawn() {
+            match (RelayDeskTray { tx, lang }).spawn() {
                 Ok(handle) => (Some(Self { handle: Some(handle) }), rx),
                 Err(e) => {
                     warn!(error = %e, "Linux StatusNotifierItem tray unavailable (continuing without tray)");
@@ -144,9 +154,22 @@ mod imp {
     const CMD_QUIT: usize = 2;
 
     static TRAY_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<TrayAction>>>> = OnceLock::new();
+    static TRAY_LANG: OnceLock<Mutex<UiLanguage>> = OnceLock::new();
 
     fn tray_tx() -> &'static Mutex<Option<mpsc::UnboundedSender<TrayAction>>> {
         TRAY_TX.get_or_init(|| Mutex::new(None))
+    }
+
+    fn tray_lang() -> UiLanguage {
+        TRAY_LANG
+            .get_or_init(|| Mutex::new(UiLanguage::Zh))
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(UiLanguage::Zh)
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     fn emit(action: TrayAction) {
@@ -171,8 +194,21 @@ mod imp {
                 } else if ev == WM_RBUTTONUP {
                     unsafe {
                         if let Ok(menu) = CreatePopupMenu() {
-                            let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, w!("Show RelayDesk"));
-                            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit"));
+                            let (show_lbl, quit_lbl) = tray_menu_labels(tray_lang());
+                            let show_w = to_wide_null(show_lbl);
+                            let quit_w = to_wide_null(quit_lbl);
+                            let _ = AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                CMD_SHOW,
+                                PCWSTR(show_w.as_ptr()),
+                            );
+                            let _ = AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                CMD_QUIT,
+                                PCWSTR(quit_w.as_ptr()),
+                            );
                             let mut pt = POINT::default();
                             let _ = GetCursorPos(&mut pt);
                             let _ = SetForegroundWindow(hwnd);
@@ -218,10 +254,13 @@ mod imp {
     }
 
     impl SystemTray {
-        pub fn spawn() -> (Option<Self>, mpsc::UnboundedReceiver<TrayAction>) {
+        pub fn spawn(lang: UiLanguage) -> (Option<Self>, mpsc::UnboundedReceiver<TrayAction>) {
             let (tx, rx) = mpsc::unbounded_channel();
             if let Ok(mut g) = tray_tx().lock() {
                 *g = Some(tx);
+            }
+            if let Ok(mut l) = TRAY_LANG.get_or_init(|| Mutex::new(lang)).lock() {
+                *l = lang;
             }
 
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Option<isize>>(1);
@@ -341,7 +380,7 @@ mod imp {
     pub struct SystemTray;
 
     impl SystemTray {
-        pub fn spawn() -> (Option<Self>, mpsc::UnboundedReceiver<TrayAction>) {
+        pub fn spawn(_lang: UiLanguage) -> (Option<Self>, mpsc::UnboundedReceiver<TrayAction>) {
             let (_tx, rx) = mpsc::unbounded_channel();
             (None, rx)
         }

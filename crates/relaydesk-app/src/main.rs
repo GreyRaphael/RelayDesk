@@ -4,6 +4,7 @@
 )]
 
 mod app_view;
+mod i18n;
 mod key_grab;
 mod tray;
 mod video_canvas;
@@ -170,16 +171,32 @@ fn main() -> Result<()> {
             .map(|device_id| AutoConnect::Relay { device_id })
     };
 
+    let initial_cfg = AppConfig::load_or_default(&config_path);
+    let initial_dark = initial_cfg.dark_mode;
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(
+                if initial_dark {
+                    gpui_kit::component::ThemeMode::Dark
+                } else {
+                    gpui_kit::component::ThemeMode::Light
+                },
+                None,
+                cx,
+            );
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1120.0), px(720.0)),
+                    size(px(1080.0), px(700.0)),
                     cx,
                 ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("RelayDesk".into()),
+                    ..Default::default()
+                }),
                 ..WindowOptions::default()
             };
             let rt_clone = Arc::clone(&rt);

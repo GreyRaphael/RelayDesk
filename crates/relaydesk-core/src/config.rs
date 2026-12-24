@@ -10,6 +10,30 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiLanguage {
+    #[default]
+    Zh,
+    En,
+}
+
+impl UiLanguage {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Zh => Self::En,
+            Self::En => Self::Zh,
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Zh => "中文",
+            Self::En => "EN",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SavedDeviceKind {
@@ -102,6 +126,12 @@ pub struct AppConfig {
     /// Recent and favorite remote connections persisted locally.
     #[serde(default)]
     pub saved_devices: Vec<SavedDevice>,
+    /// UI dark mode preference (false = Light, true = Dark).
+    #[serde(default)]
+    pub dark_mode: bool,
+    /// UI display language (`zh` or `en`).
+    #[serde(default)]
+    pub language: UiLanguage,
 }
 
 impl Default for AppConfig {
@@ -125,6 +155,8 @@ impl Default for AppConfig {
             codec_preference: CodecPreference::Auto,
             minimize_to_tray: true,
             saved_devices: Vec::new(),
+            dark_mode: false,
+            language: UiLanguage::Zh,
         }
     }
 }
@@ -274,10 +306,22 @@ mod tests {
         assert!(!cfg.saved_devices[1].matches_query("nonexistent"));
 
         // JSON roundtrip preserves defaults and saved devices.
+        cfg.dark_mode = true;
+        cfg.language = UiLanguage::En;
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.saved_devices, cfg.saved_devices);
         assert!(parsed.minimize_to_tray);
+        assert!(parsed.dark_mode);
+        assert_eq!(parsed.language, UiLanguage::En);
+
+        // Older config JSON without `dark_mode`/`language` deserializes with sane defaults.
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"server_host":"remote.gewei.fun","use_tls":true,"username":"","auth_token":null,"http_proxy":null,"device_id":"id1","device_name":"PC","direct_port":21121,"direct_token":null,"wayland_restore_token":null,"bitrate_bps":3000000,"max_fps":30}"#,
+        )
+        .unwrap();
+        assert!(!legacy.dark_mode);
+        assert_eq!(legacy.language, UiLanguage::Zh);
 
         cfg.remove_saved_device("lan:192.168.1.50:21121");
         assert_eq!(cfg.saved_devices.len(), 1);

@@ -204,7 +204,7 @@ impl RelayDeskApp {
             "Configure your relay domain and sign in, or scan LAN devices.".to_string()
         };
 
-        let (tray, mut tray_rx) = SystemTray::spawn();
+        let (tray, mut tray_rx) = SystemTray::spawn(config.language);
         let tray_active = tray.is_some();
         let minimize_to_tray_flag = Arc::new(AtomicBool::new(config.minimize_to_tray));
         let allow_quit_flag = Arc::new(AtomicBool::new(false));
