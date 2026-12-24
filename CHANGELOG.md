@@ -1,5 +1,37 @@
 # 更新日志 (Changelog)
 
+## v0.4.2
+
+发布 **RelayDesk v0.4.2** —— 修复**无物理显示器（Headless）Windows 10 被控黑屏**、**局域网直连 PIN 握手报错与交互体验**、**Media Foundation / VA-API 硬件编解码运行时回退**，以及 **Linux 被控端（Wayland Tokio 嵌套阻塞修复 + 纯 Rust X11 / Xvfb 支持）** 的跨系统稳定性问题。
+
+### 修复与优化
+
+- **无物理显示器（Headless）Windows 10 原生支持与 DXGI 首帧黑屏过滤**：
+  - 被控会话启动时自动调用 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)` 与非阻塞显示唤醒消息，防止熄屏休眠导致画面中断。
+  - 新增 **Win32 GDI `BitBlt` 自动兜底**：当无显示器或休眠导致 DXGI `DuplicateOutput` 不可用，或 `AcquireNextFrame` 启动后 `250ms` 内无真实桌面帧时，自动切换至 GDI 抓屏（含实时光标合成与静止帧字节去重），并在 DXGI 恢复推帧后无缝切回零拷贝 DXGI。
+  - 过滤 DXGI `LastPresentTime == 0 && AccumulatedFrames == 0` 的未写入首帧，避免静止桌面缓存全黑画面。
+- **局域网直连握手应答与更友好的 PIN 交互**：
+  - 新增 `DirectHandshakeReply` / `DirectRejectReason` 握手响应，明确区分「被控端未设置 PIN」「PIN 码错误」「协议版本不兼容」，彻底消除原先被拒时的 `tcp read header failed` / `control send failed` 误导报错，并在鉴权失败后停止无意义的自动重连。
+  - 局域网发现广播（`LanBeacon::Pong`）新增向后兼容的 `pin_configured` 状态，扫描列表直接显示 `未设 PIN` / `需 PIN` / `已保存 PIN` 徽章；点击「连接」时自动展开并预填 `IP:端口`、聚焦 PIN 输入框（回车即连，连接成功后自动记住），鉴权失败返回设备列表时自动清理错误 PIN 方便重输。
+  - 本机开启「允许远程控制」但尚未配置 PIN 时，顶部状态卡片直接提供「未设局域网 PIN · 点此设置」快捷按钮。
+- **Windows Media Foundation 与全平台硬件编解码运行时自动回退**：
+  - 修复 Windows Media Foundation 异步硬件编码器（Intel QSV / NVENC / AMD AMF）因丢弃连续 `METransformNeedInput` 事件导致的管线死锁，并为 `IMFDXGIDeviceManager` 共享设备开启 D3D11 多线程保护。
+  - 修复 Windows Media Foundation DXVA 硬件解码器直接 CPU `Lock` GPU 纹理失败或返回空长度问题，优先通过 `IMFDXGIBuffer` 拷贝至 `Staging` 纹理或 `IMF2DBuffer::Lock2D` 读取，并遵循 `MF_MT_MINIMUM_DISPLAY_APERTURE` 裁剪显示尺寸。
+  - 在 `Auto` 模式下为全平台（Windows MF / Linux VA-API）新增**运行时编码/解码失败与静默吞帧（如 VA-API DPB 重排缓冲导致静止桌面首帧黑屏）自动回退 OpenH264**，并立即重放缓存 IDR 帧出图，同时同步更新「连接详情」中的解码后端显示。
+- **Linux 跨系统被控修复与纯 Rust X11 / Xvfb 后端**：
+  - 修复 Linux Wayland 被控端在 Tokio 异步上下文中调用 `rt.block_on` 导致的建连与键鼠注入 Panic，改用 `spawn_blocking` 初始化与有序异步 D-Bus 注入队列；修复 PipeWire 帧读取忽略 `chunk.offset()` 及默认 feature 下的编译问题。
+  - 新增纯 Rust（基于 `x11rb`，零额外 C 依赖）的 **X11 被控端后端**（支持 RandR 多屏、XFixes 光标、XTest 键鼠与中文剪贴板粘贴），在 Xorg 桌面及无头 `Xvfb` 服务器上自动启用，并在 Wayland Portal 不可用时无缝回退。
+  - 修复文件管理面板在 Linux 根目录 `/` 下新建文件夹的路径拼接问题。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-app-v0.4.2-windows-x86_64.zip` | Windows 10/11 客户端（支持无显示器 GDI 自动兜底、MF 硬编硬解修复与自动回退、直连 PIN 引导、Windows 服务） |
+| `relaydesk-app-v0.4.2-linux-x86_64.tar.gz` | Linux 客户端（Wayland + PipeWire 与纯 Rust X11/Xvfb 双后端、VA-API 硬解静默回退、直连 PIN 引导） |
+| `relaydesk-server-v0.4.2-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（零 glibc 依赖，IDR 感知丢帧，附带 Caddyfile 与 systemd 模板） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.4.1
 
 发布 **RelayDesk v0.4.1** —— 修复多网卡（尤其是安装 WSL / Hyper-V / Docker / 虚拟机后的 Windows 10/11）环境下的**局域网自动发现失败**与**本机局域网地址排序**问题，并优化局域网直连探测速度。
