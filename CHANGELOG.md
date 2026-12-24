@@ -1,18 +1,42 @@
 # 更新日志 (Changelog)
 
-## Unreleased (Phase 2)
+## v0.2.0
+
+发布 **RelayDesk v0.2.0** —— 正式支持 **Windows 远程锁屏解锁与 UAC 穿透**、**跨平台 H.264 硬件编解码（自动回落软解）**、**Linux 全静态 `musl` 服务端** 及多项桌面体验优化。
 
 ### 新增特性
 
-- **Windows 远程锁屏解锁与 UAC 穿透**：
-  - 新增 Session 0 Windows Service（`RelayDeskService`，支持 `--install-service` / `--uninstall-service` / `--service`），自动跟随活跃控制台会话拉起 `LocalSystem` 权限被控进程。
-  - DXGI 抓屏与 `SendInput` 注入自动检测并切换至当前活动输入桌面（`Default` / `Winlogon`），完整支持锁屏界面与 UAC 提权弹窗。
-  - 协议新增 `ControlMsg::SendCtrlAltDel`，控制端工具栏新增 **`Ctrl+Alt+Del`** 按钮，通过 Named Pipe IPC 调用服务侧 `sas.dll` 的 `SendSAS(FALSE)` 唤醒登录框。
-  - 客户端 GUI 自动检测运行中的 Windows Service，共享 `C:\ProgramData\relaydesk\config.json` 配置并支持热重载，避免与系统服务发生端口冲突。
+- **Windows 远程锁屏解锁与 UAC 穿透（Windows Service）**：
+  - 新增 Session 0 Windows Service（`RelayDeskService`，支持 `--install-service` / `--uninstall-service` / `--service`），以 `LocalSystem` 权限开机自启，自动跟随活跃控制台会话拉起受控工作进程。
+  - DXGI 抓屏与 `SendInput` 键鼠注入自动检测并切换至当前活动输入桌面（`Default` / `Winlogon`），完整支持锁屏界面与 UAC 提权安全桌面。
+  - 协议新增 `ControlMsg::SendCtrlAltDel`，控制端工具栏新增 **`Ctrl+Alt+Del`** 按钮，通过 Named Pipe IPC 调用服务侧 `sas.dll` 的 `SendSAS(FALSE)` 唤醒系统登录框。
+  - 客户端 GUI 自动检测运行中的 Windows Service，共享 `C:\ProgramData\relaydesk\config.json` 配置并在登录/切换编解码器后自动热重载服务，避免与后台服务冲突占用局域网直连端口。
 - **跨平台 H.264 硬编硬解与自动回落**：
-  - **Windows**：基于 Media Foundation（`MFTEnumEx` 硬件编码器 + `CMSH264DecoderMFT` DXVA 硬件解码器 + `IMFDXGIDeviceManager` + `CODECAPI_AVLowLatencyMode`）实现硬件 H.264 编解码，支持 NVENC / Intel QSV / AMD AMF。
-  - **Linux**：基于 `kodecs-vaapi` 运行时动态加载 `libva.so.2` 实现 VA-API 硬件 H.264 编解码，零编译期 C 头文件依赖。
-  - 新增 `CodecPreference`（`Auto (HW -> SW)` / `Software (OpenH264)` / `Hardware Only`）与 SIMD `BGRA <-> NV12` 转换；硬编硬解不可用时自动无缝回落至 `OpenH264`，并在远程查看器状态栏实时显示当前解码后端。
+  - **Windows**：基于 Media Foundation（`MFTEnumEx` 硬件编码器 + `CMSH264DecoderMFT` DXVA 硬件解码器 + `IMFDXGIDeviceManager` + `CODECAPI_AVLowLatencyMode`）实现硬件 H.264 编解码，原生支持 NVENC / Intel QSV / AMD AMF。
+  - **Linux**：基于 `kodecs-vaapi` 运行时动态加载 `libva.so.2` 实现 VA-API 硬件 H.264 编解码，零编译期 `libva-dev` 头文件依赖。
+  - 设置栏新增 **Video Codec (H.264)** 切换选项（`Auto (HW -> SW)` / `Software (OpenH264)` / `Hardware Only`）及 SIMD `BGRA <-> NV12` 转换；无硬件编解码器时自动无缝回落至 `OpenH264`，并在远程查看器顶部状态栏实时显示当前解码后端。
+- **Linux VPS 全静态服务端与优雅退出**：
+  - `relaydesk-server` 切换为 `x86_64-unknown-linux-musl` 全静态构建，零 glibc 版本依赖，兼容任意主流 Linux VPS。
+  - 内置 `SIGTERM` / `SIGINT` 优雅退出，附带开箱即用的 `deploy/relaydesk-server.service` systemd 模板。
+
+### 改进与修复
+
+- **支持自定义 HTTPS/WSS 端口**：支持在服务器地址直接填写 `https://remote.gewei.fun:8443`、`wss://remote.gewei.fun:8443`、`remote.gewei.fun:8443` 等任意自定义端口（不再仅提示 `443`），并兼容大小写协议头、末尾 `/` 与 IPv6 字面量。
+- **消除 Windows Release 控制台黑框**：Windows Release 版本启用 `windows_subsystem = "windows"`，双击 `.exe` 无任何黑框闪烁；在 PowerShell / CMD 中带参数运行（如 `--install-service` / `--help` / `--host-only`）时自动通过 `AttachConsole` 附着父终端显示输出。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-app-v0.2.0-windows-x86_64.zip` | Windows 10/11 客户端（无黑框 GUI、Media Foundation 硬编硬解、Windows Service 锁屏/UAC 支持） |
+| `relaydesk-app-v0.2.0-linux-x86_64.tar.gz` | Linux 客户端（Wayland + PipeWire、运行时动态 VA-API 硬编硬解 / OpenH264 自动回落） |
+| `relaydesk-server-v0.2.0-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
+### 快速使用提示
+
+- **Windows 启用锁屏解锁与 UAC 穿透**：先打开 `relaydesk-app.exe` 登录并保存账号，再以**管理员身份**运行 `.\relaydesk-app.exe --install-service` 即可注册并启动后台服务（卸载使用 `--uninstall-service`）。
+- **自定义端口连接**：在客户端服务器地址直接填入如 `https://remote.gewei.fun:8443` 或 `remote.gewei.fun:8443` 即可。
 
 ## v0.1.0
 
