@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
 mod app_view;
 mod video_canvas;
 
@@ -73,7 +78,34 @@ fn default_effective_config_path() -> PathBuf {
     AppConfig::default_path()
 }
 
+/// In Windows release builds (`windows_subsystem = "windows"`), launching from Explorer
+/// never opens a console window. When invoked from an existing terminal with CLI flags
+/// (e.g. `--help`, `--install-service`, `--host-only`), attach to the parent console so
+/// CLI output remains visible without ever creating a new black console window.
+#[cfg(all(not(debug_assertions), target_os = "windows"))]
+fn attach_parent_console_if_cli() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.is_empty()
+        || args
+            .iter()
+            .any(|a| a == "--service" || a == "--service-worker")
+    {
+        return;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(all(not(debug_assertions), target_os = "windows"))]
+    attach_parent_console_if_cli();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

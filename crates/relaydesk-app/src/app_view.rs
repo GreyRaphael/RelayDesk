@@ -112,7 +112,7 @@ impl RelayDeskApp {
         };
         let server_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("remote.gewei.fun")
+                .placeholder("remote.gewei.fun or https://remote.gewei.fun:8443")
                 .default_value(server_display)
         });
         let username_input = cx.new(|cx| {
@@ -196,19 +196,10 @@ impl RelayDeskApp {
     }
 
     fn sync_inputs_to_config(&mut self, cx: &App) {
-        let host = self.server_input.read(cx).value().trim().to_string();
-        if !host.is_empty() {
-            // Allow typing `http://127.0.0.1:9000` for local dev or bare `remote.gewei.fun` for TLS 443.
-            if let Some(stripped) = host.strip_prefix("http://") {
-                self.config.server_host = stripped.to_string();
-                self.config.use_tls = false;
-            } else if let Some(stripped) = host.strip_prefix("https://") {
-                self.config.server_host = stripped.to_string();
-                self.config.use_tls = true;
-            } else {
-                self.config.server_host = host;
-                self.config.use_tls = true;
-            }
+        let host = self.server_input.read(cx).value().to_string();
+        if let Some((normalized_host, use_tls)) = ServerEndpoint::parse_user_input(&host) {
+            self.config.server_host = normalized_host;
+            self.config.use_tls = use_tls;
         }
         self.config.username = self.username_input.read(cx).value().trim().to_string();
         let proxy = self.proxy_input.read(cx).value().trim().to_string();
@@ -632,8 +623,8 @@ impl Render for RelayDeskApp {
                             .gap_2()
                             .border_r_1()
                             .border_color(theme.border)
-                            .child(Label::new("Relay Server (HTTPS / WSS 443)").font_semibold())
-                            .child(Label::new("Domain").text_xs())
+                            .child(Label::new("Relay Server (HTTPS / WSS)").font_semibold())
+                            .child(Label::new("Server Address (host or host:port)").text_xs())
                             .child(Input::new(&self.server_input))
                             .child(Label::new("Username").text_xs())
                             .child(Input::new(&self.username_input))

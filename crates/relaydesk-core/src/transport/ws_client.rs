@@ -26,6 +26,33 @@ pub struct ServerEndpoint {
 }
 
 impl ServerEndpoint {
+    /// Parse user-entered server address (e.g. `remote.gewei.fun`, `remote.gewei.fun:8443`,
+    /// `https://remote.gewei.fun:8443`, `wss://remote.gewei.fun:8443`, or `http://127.0.0.1:9000`)
+    /// into `(normalized_host, use_tls)`.
+    pub fn parse_user_input(raw: &str) -> Option<(String, bool)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let (rest, use_tls) = if lower.starts_with("https://") {
+            (&trimmed["https://".len()..], true)
+        } else if lower.starts_with("wss://") {
+            (&trimmed["wss://".len()..], true)
+        } else if lower.starts_with("http://") {
+            (&trimmed["http://".len()..], false)
+        } else if lower.starts_with("ws://") {
+            (&trimmed["ws://".len()..], false)
+        } else {
+            (trimmed, true)
+        };
+        let normalized = rest.trim().trim_end_matches('/').to_string();
+        if normalized.is_empty() {
+            return None;
+        }
+        Some((normalized, use_tls))
+    }
+
     pub fn http_url(&self, path: &str) -> String {
         let scheme = if self.use_tls { "https" } else { "http" };
         format!("{scheme}://{}{path}", self.host.trim_end_matches('/'))
@@ -101,11 +128,12 @@ pub async fn connect_ws(
     let port = parsed
         .port_or_known_default()
         .unwrap_or(if is_tls { 443 } else { 80 });
+    let connect_host = host.trim_start_matches('[').trim_end_matches(']');
 
     let tcp = if let Some(proxy_str) = http_proxy.filter(|s| !s.trim().is_empty()) {
         connect_via_http_proxy(proxy_str, host, port).await?
     } else {
-        TcpStream::connect((host, port))
+        TcpStream::connect((connect_host, port))
             .await
             .with_context(|| format!("tcp connect to {host}:{port} failed"))?
     };
@@ -122,7 +150,7 @@ pub async fn connect_ws(
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(tls_cfg));
-        let server_name = ServerName::try_from(host.to_owned())
+        let server_name = ServerName::try_from(connect_host.to_owned())
             .map_err(|_| anyhow!("invalid TLS server name: {host}"))?;
         let tls = connector
             .connect(server_name, tcp)
@@ -226,5 +254,48 @@ fn channel_str(ch: SessionChannel) -> &'static str {
     match ch {
         SessionChannel::Video => "video",
         SessionChannel::Ctrl => "ctrl",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_custom_port_and_schemes() {
+        let (host, tls) = ServerEndpoint::parse_user_input("https://remote.gewei.fun:8443/").unwrap();
+        assert_eq!(host, "remote.gewei.fun:8443");
+        assert!(tls);
+        let ep = ServerEndpoint {
+            host,
+            use_tls: tls,
+            http_proxy: None,
+        };
+        assert_eq!(ep.http_url("/api/login"), "https://remote.gewei.fun:8443/api/login");
+        assert_eq!(ep.ws_url("/ws/agent"), "wss://remote.gewei.fun:8443/ws/agent");
+        let parsed = Url::parse(&ep.ws_url("/ws/agent")).unwrap();
+        assert_eq!(parsed.host_str(), Some("remote.gewei.fun"));
+        assert_eq!(parsed.port_or_known_default(), Some(8443));
+
+        assert_eq!(
+            ServerEndpoint::parse_user_input("wss://remote.gewei.fun:8443"),
+            Some(("remote.gewei.fun:8443".to_string(), true))
+        );
+        assert_eq!(
+            ServerEndpoint::parse_user_input("remote.gewei.fun:8443"),
+            Some(("remote.gewei.fun:8443".to_string(), true))
+        );
+        assert_eq!(
+            ServerEndpoint::parse_user_input("remote.gewei.fun"),
+            Some(("remote.gewei.fun".to_string(), true))
+        );
+        assert_eq!(
+            ServerEndpoint::parse_user_input("HTTP://127.0.0.1:9000/"),
+            Some(("127.0.0.1:9000".to_string(), false))
+        );
+        assert_eq!(
+            ServerEndpoint::parse_user_input("ws://127.0.0.1:9000"),
+            Some(("127.0.0.1:9000".to_string(), false))
+        );
     }
 }
