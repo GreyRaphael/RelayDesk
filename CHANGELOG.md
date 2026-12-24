@@ -1,22 +1,45 @@
 # 更新日志 (Changelog)
 
-## Unreleased (Phase 3)
+## v0.3.0
 
-### 新增特性
+发布 **RelayDesk v0.3.0** —— 全面补齐日常远程办公核心体验：**Windows 硬件光标同步**、**多显示器切换**、**文件传输与图片/文件剪贴板**、**原生中文输入法（IME）与系统组合键透传**、**多标签页并发控屏**、**全屏/1:1/自适应码率（ABR）**、**断线自动重连**、**跨平台系统托盘与 GUI 一键装卸 Windows 服务**、以及**历史/收藏设备列表**。
 
-- **Windows 远端硬件光标形状与坐标同步**：DXGI 抓屏通过 `GetFramePointerShape` 捕获 Monochrome（含高对比度 I-beam 描边）/ Color / MaskedColor 光标及实时位置并下发，控制端在 GPUI `VideoSurfaceElement` 上以原分辨率清晰叠加渲染（无 H.264 糊边，纯鼠标移动不触发多余帧编码）。
-- **多显示器支持与热切换**：Windows DXGI 枚举全部附加显示器并结合 `MOUSEEVENTF_VIRTUALDESK` 实现多屏（含负坐标副屏）精准鼠标映射；Linux Wayland Portal 启用多流选择与 PipeWire 动态切换；多屏主机自动在查看器顶部工具栏显示 `M1` / `M2` 切换按钮。
-- **文件传输与图片/文件剪贴板同步**：
-  - 新增 64KB 停等流控分块文件传输引擎（复用现有 `ctrl` 通道且兼容旧版 VPS 服务端），查看器新增折叠式 **Files** 远端文件浏览器（支持浏览目录/盘符、上传多文件、一键下载、新建文件夹、删除与进度取消）。
-  - `ClipboardSync` 升级支持**文本 + PNG 压缩截图图片 + 跨机 `Ctrl+C` / `Ctrl+V` 文件剪贴板自动暂存同步**（25 MB 以内文件复制后自动暂存并写入远端系统文件剪贴板）。
+### 核心新特性
+
+- **Windows 远端硬件光标形状与坐标同步**：
+  - DXGI 抓屏通过 `GetFramePointerShape` 实时捕获 Monochrome（含高对比度 I-beam 描边）/ Color / MaskedColor 光标及位置并下发，控制端在 GPUI 画布上以原分辨率清晰叠加渲染（无 H.264 糊边，纯鼠标移动不触发多余帧编码）。
+- **多显示器支持与热切换**：
+  - Windows DXGI 枚举全部附加显示器，结合 `MOUSEEVENTF_VIRTUALDESK` 实现多屏（含负坐标副屏）精准鼠标坐标映射；Linux Wayland Portal 启用多流选择与 PipeWire 动态切换；多屏主机自动在查看器顶部工具栏显示 `M1` / `M2` 切换按钮。
+- **文件传输与富剪贴板（文本 / 图片 / 文件）**：
+  - 新增 64KB 停等流控分块文件传输引擎（复用现有 `ctrl` 通道且兼容旧版 VPS 服务端），查看器新增折叠式 **Files** 远端文件浏览器（支持目录/盘符浏览、多文件上传、一键下载、新建文件夹、删除、进度显示与随时取消）。
+  - 剪贴板升级支持**纯文本 + PNG 压缩截图图片 + 跨机 `Ctrl+C` / `Ctrl+V` 文件自动暂存同步**（25 MB 以内复制文件自动暂存并写入远端系统文件剪贴板）。
 - **原生中文输入法（IME）与系统组合键透传**：
-  - 查看器实现 GPUI `EntityInputHandler`，原生支持 Windows 微软拼音/搜狗与 Linux Wayland fcitx5/ibus 候选框跟随与中文上屏（不产生重复 ASCII 字符），并在 Linux Wayland 被控端支持中文文本注入。
-  - 新增 **Keys** 系统快捷键工具栏（`Win`、`Alt+Tab`、`Win+D`、`Win+E`、`Win+R`、`Win+L`、`TaskMgr`、`PrtSc`、`Ctrl+Alt+Del`）及 Windows 可选 `WH_KEYBOARD_LL` 系统键捕获模式（失焦或切标签自动释放修饰键与挂钩）。
-- **多标签页同时控制多台机器**：主界面升级为常驻顶部 Tab 栏，可在 `Devices` 设备列表与多个并发远程会话间无缝切换、独立关闭与防重复连接。
-- **视图控制与自适应码率（ABR）**：远程查看器工具栏新增 **Full / Exit Full** 全屏切换、**Fit / 1:1** 缩放切换（支持 1:1 原始像素滚动查看 2K/4K 桌面），以及 **Auto ABR / Smooth (1.5M) / Balanced (4M) / High (8M)** 画质挡位与基于 RTT/丢帧的自动码率调节。
-- **断线自动重连（支持远端重启恢复）**：`ViewerSession::connect_managed` 在网络闪断或远端主机重启时自动指数退避重连（`2s -> 4s -> 8s -> 15s`），并在查看器内提供「立即重连 / 取消」浮层；同时修复被控端停止共享时立即释放直连端口并断开活跃会话。
-- **系统托盘与 Windows GUI 一键装卸服务**：Windows 使用原生 `Shell_NotifyIconW`、Linux 使用纯 Rust D-Bus `ksni`（零 GTK 依赖）实现系统托盘与关闭窗口最小化到托盘；Windows 设置栏新增一键 UAC 提权安装/卸载 `RelayDeskService` 按钮与状态刷新。
-- **历史连接与收藏设备列表**：自动持久化最近连接的 Relay 设备与局域网直连（含 IP/端口/PIN），支持星标收藏置顶、顶部搜索框实时过滤、一键连接与移除。
+  - 查看器接入 GPUI `EntityInputHandler`，原生支持 Windows 微软拼音/搜狗与 Linux Wayland fcitx5/ibus 候选框跟随与中文上屏（不产生重复 ASCII 字符），并在 Linux Wayland 被控端支持中文文本注入。
+  - 新增 **Keys** 系统快捷键工具栏（`Win`、`Alt+Tab`、`Win+D`、`Win+E`、`Win+R`、`Win+L`、`TaskMgr`、`PrtSc`、`Ctrl+Alt+Del`），Windows 侧额外支持可选 `WH_KEYBOARD_LL` 系统键捕获模式（失焦/切标签自动释放）。
+- **多标签页同时控制多台机器**：
+  - 主界面升级为常驻顶部 Tab 栏，可在 `Devices` 设备列表与多台远端主机并发会话间无缝切换、独立关闭并防重复连接。
+- **视图控制（全屏 / Fit / 1:1）与自适应码率（ABR）**：
+  - 工具栏新增 **Full / Exit Full** 全屏切换、**Fit / 1:1** 缩放切换（支持 1:1 原始像素滚动查看 2K/4K 桌面），以及 **Auto ABR / Smooth (1.5M) / Balanced (4M) / High (8M)** 画质挡位与基于 RTT/丢帧的自动码率调节。
+- **断线自动重连（支持远端重启恢复）**：
+  - 所有远程会话均支持指数退避自动重连（`2s -> 4s -> 8s -> 15s`），配合 Windows Service 可在远端电脑重启后自动回连至锁屏界面，并在查看器内提供「立即重连 / 取消」浮层；同时修复被控端停止共享时立即释放直连端口与断开活跃会话。
+- **系统托盘与 Windows GUI 一键装卸服务**：
+  - Windows 使用原生 `Shell_NotifyIconW`、Linux 使用纯 Rust D-Bus `ksni`（零 GTK 依赖）实现系统托盘与关闭窗口最小化到托盘；Windows 设置栏新增一键 UAC 提权安装/卸载 `RelayDeskService` 按钮与状态检测。
+- **历史连接与收藏设备列表**：
+  - 自动持久化最近连接的 Relay 设备与局域网直连（含 IP/端口/PIN），支持星标 `★` 收藏置顶、顶部搜索框实时过滤、一键重连与移除。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-app-v0.3.0-windows-x86_64.zip` | Windows 10/11 客户端（无黑框 GUI、Media Foundation 硬编硬解、光标/多屏、文件传输、托盘、一键装卸 Windows Service） |
+| `relaydesk-app-v0.3.0-linux-x86_64.tar.gz` | Linux 客户端（Wayland + PipeWire、VA-API 硬编硬解/OpenH264 回落、D-Bus 系统托盘） |
+| `relaydesk-server-v0.3.0-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（零 glibc 依赖，附带 Caddyfile 与 systemd 模板，兼容旧版服务端无缝升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
+### 快速使用提示
+
+- **Windows 一键安装后台服务**：打开 `relaydesk-app.exe` 登录并保存账号后，直接在左侧设置栏点击 **`Install (UAC)`** 即可自动提权安装并启动 `RelayDeskService`（支持远程锁屏解锁与 UAC 穿透）。
+- **自定义端口与多台同时控制**：服务器地址支持 `https://remote.gewei.fun:8443` 等任意端口；连接第一台机器后点击顶部 **`Devices`** 标签可继续连接第 2、3 台机器并行操作。
 
 ## v0.2.0
 
