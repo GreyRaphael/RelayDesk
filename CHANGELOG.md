@@ -1,5 +1,41 @@
 # 更新日志 (Changelog)
 
+## v0.6.0
+
+发布 **RelayDesk v0.6.0** —— 全面迁移至纯 Rust 原生跨平台 GUI 架构 **Native Shell (`nsh 0.11`)**，彻底移除 `gpui-kit` 依赖，并首次推出 **Android ARMv8 (`arm64-v8a`) 纯控制端 APK**。
+
+### 重大变更与新功能
+
+- **全面迁移至纯 Rust `nsh` 原生 GUI（彻底移除 `gpui-kit`）**：
+  - 统一重构桌面端与移动端 UI 至 `crates/relaydesk-ui`，基于操作系统原生组件渲染（Windows 原生 Win32 / Direct2D / DirectWrite、Linux 原生 GTK 4 / Pango、Android 原生 View / StaticLayout），无 QuickJS / WebView 运行时开销。
+  - 远端视频画布改用 `nsh-gpu` (`wgpu`) 零回读纹理上传并在 WGSL 着色器中直接合成软件光标，跨 D3D12 / Vulkan / GLES 一致且按需唤醒渲染。
+  - 远端原生终端（PTY）切换为 `nsh_base::terminal()`，完整支持 ANSI 配色、选区复制、原生中文 IME，且分屏与全屏模式切换不卸载、不丢终端输出缓冲。
+  - 远端文件重命名与删除确认接入原生系统 `AlertDialog` 弹窗，深浅色主题同步系统标题栏与 Android 状态栏外观，图标全部改为内联 SVG（彻底消除缺失图标问题）。
+- **新增 Android ARMv8（`arm64-v8a`）纯控制端 APK**：
+  - Android 严格限定为**仅控制端**，通过 `relaydesk-core` `host` Cargo 特性在编译期完全剥离全部被控端抓屏、输入注入、PTY Host、Windows 服务/虚拟显示器与 `image` 等无关代码，不渲染任何被控端开关与配置。
+  - 针对触屏操控深度适配：支持**直触 / 触控板**双模式切换、长按右键、双指捏合缩放平移与双指滚轮滚动、可折叠虚拟快捷键栏（`Ctrl` / `Alt` / `Shift` / `Win` / 方向键 / `Alt+Tab` / `CAD`）、文件上传下载、远端原生终端与 TCP 隧道。
+- **双端输入法策略与全按键鼠标拖拽**：
+  - **PC 端使用远端输入法**：桌面端画布透传底层物理扫描码（即使本机 Windows/Linux 开启本地中文输入法产生 `VK_PROCESSKEY` 也不再吞键），直接由远端系统输入法处理；点击画布自动聚焦。
+  - **移动端使用控制端输入法**：Android 端提供专属 `IME` 输入条（自动聚焦、`Send` 发送键、连续输入不收起键盘、附带 `⌫`/`↵` 与剪贴板发送，关闭时自动收起软键盘），直接通过 `TextInput` 将手机端输入法上屏文本发送至远端。
+  - **桌面端全按键长按拖拽**：完整支持鼠标左键、右键、中键及侧键（Back/Forward）的按下/持续拖拽/松开与原地点击，消除右键重复释放与重复点击问题。
+
+### 性能与工程精简优化
+
+- **细粒度响应式渲染**：拆分外层粗粒度重绘，`gpu_view()` 视频画布与 `terminal()` 在会话期内仅挂载一次，不再因每秒 FPS/RTT 刷新、Toast 提示或抽屉/浮层开关重建；搜索/登录/隧道/新建目录输入框保持静态挂载不丢焦点。
+- **桌面端微交互打磨**：为按钮、图标、标签页、列表行与浮层补充手型光标、悬停高亮、输入框聚焦高亮、中英文悬浮提示（Tooltip）与卡片/浮层阴影层级。
+- **依赖大幅瘦身**：将 REST 客户端与测试从 `reqwest` 切换为复用 `nsh` 自带的 `ureq 3`（移除整条 `reqwest` / `tower-http` / `h2` 依赖栈），收紧 `tokio` 为按需特性，显著降低编译耗时与产物大小。
+- **GitHub Actions 三端发布流水线**：新增 `build-android` 任务通过 `native-shell/setup-nsh` 自动构建并发布 `arm64-v8a` APK；Linux 构建切换为 GTK 4 + PipeWire，Windows 继续内置 `usbmmidd_v2` 虚拟显示器驱动。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-app-v0.6.0-windows-x86_64.zip` | Windows 10/11 客户端（NSH Win32/Direct2D + `wgpu`、便携 `config.json`、含 `usbmmidd_v2` 虚拟显示器驱动与 Windows 服务） |
+| `relaydesk-app-v0.6.0-linux-x86_64.tar.gz` | Linux 客户端（NSH GTK 4.14+ + `wgpu`、Wayland PipeWire / X11、便携 `config.json`、远程终端与 TCP 隧道） |
+| `relaydesk-app-v0.6.0-android-arm64-v8a.apk` | Android 8.0+ ARMv8（`arm64-v8a`）纯控制端安装包（NSH 原生界面 + `wgpu`、触控/触控板手势、手机端 IME、终端与文件传输） |
+| `relaydesk-server-v0.6.0-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（零 glibc 依赖，IDR 感知丢帧，附带 Caddyfile 与 systemd 模板） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.5.1
 
 发布 **RelayDesk v0.5.1** —— 重点修复 **Windows 10 → Windows 10 远程原生终端（PTY）不可用** 与 **工具栏发送系统快捷键无响应** 问题，并将默认配置路径升级为 **Portable 便携模式（可执行文件同目录 `config.json`）**。
