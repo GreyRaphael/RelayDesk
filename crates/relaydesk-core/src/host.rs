@@ -755,7 +755,7 @@ async fn run_host_session_with_shutdown(
     let (clipboard, mut clip_rx) = ClipboardWorker::spawn();
     let mut clip_open = true;
     let mut cap_ctrl_open = true;
-    let (aux_ctrl_tx, mut aux_ctrl_rx) = mpsc::channel::<ControlMsg>(128);
+    let (aux_ctrl_tx, mut aux_ctrl_rx) = mpsc::channel::<ControlMsg>(256);
     let mut aux_ctrl_open = true;
     let mut file_engine = FileTransferEngine::new();
     let mut term_mgr = HostTerminalManager::new(aux_ctrl_tx.clone());
@@ -942,6 +942,7 @@ async fn run_host_session_with_shutdown(
     }
 
     stop_flag.store(true, Ordering::Release);
+    term_mgr.close_all();
     ctrl_tx.close().await;
     video_send_task.abort();
     let _ = tokio::task::spawn_blocking(move || {

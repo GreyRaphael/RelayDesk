@@ -414,7 +414,7 @@ impl ViewerSession {
         target: ConnectTarget,
         codec_pref: CodecPreference,
     ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
-        let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(16);
+        let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(64);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ViewerCommand>(256);
         let latest_mouse = Arc::new(Mutex::new(None));
         let mouse_wake = Arc::new(Notify::new());
@@ -574,7 +574,7 @@ impl ViewerSession {
         transport: DualSessionTransport,
         codec_pref: CodecPreference,
     ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
-        let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(16);
+        let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(64);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ViewerCommand>(256);
         let latest_mouse = Arc::new(Mutex::new(None));
         let mouse_wake = Arc::new(Notify::new());

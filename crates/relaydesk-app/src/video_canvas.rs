@@ -1,6 +1,9 @@
 use crate::i18n::Tr;
 use crate::key_grab::{SystemKeyGrabber, send_shortcut, supports_os_key_grab};
-use crate::terminal_view::{RemoteTerminalState, render_terminal_header};
+use crate::terminal_view::{
+    RemoteTerminalState, TERM_CHAR_WIDTH_PX, TERM_LINE_HEIGHT_PX, calc_grid_size,
+    render_terminal_header,
+};
 use gpui_kit::{
     assets::IconName,
     base::StyledExt,
@@ -331,6 +334,102 @@ impl Element for VideoSurfaceElement {
     }
 }
 
+/// Transparent GPUI overlay element inside the terminal screen that:
+/// 1. Registers `RemoteViewerView` as the active platform IME input handler while the terminal has focus.
+/// 2. Measures the actual viewport bounds and monospace advance width, dynamically resizing the PTY
+///    so the bottom prompt row is never clipped on any window size or DPI scale.
+struct TerminalSurfaceElement {
+    focus_handle: FocusHandle,
+    entity: Entity<RemoteViewerView>,
+    mono_font: SharedString,
+    current_grid: (u16, u16),
+    char_width_out: Rc<Cell<f32>>,
+}
+
+impl Element for TerminalSurfaceElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.position = Position::Absolute;
+        style.inset.top = px(0.0).into();
+        style.inset.left = px(0.0).into();
+        style.inset.right = px(0.0).into();
+        style.inset.bottom = px(0.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let w: f32 = bounds.size.width.into();
+        let h: f32 = bounds.size.height.into();
+        if w > 32.0 && h > TERM_LINE_HEIGHT_PX {
+            let font_size = window.rem_size() * 0.75;
+            let font_id = window
+                .text_system()
+                .resolve_font(&font(self.mono_font.clone()));
+            let char_w = window
+                .text_system()
+                .advance(font_id, font_size, 'M')
+                .map(|sz| f32::from(sz.width))
+                .unwrap_or(TERM_CHAR_WIDTH_PX)
+                .max(4.5);
+            self.char_width_out.set(char_w);
+            let next_grid = calc_grid_size(w, h, char_w, TERM_LINE_HEIGHT_PX);
+            if next_grid != self.current_grid {
+                let entity = self.entity.clone();
+                let (cols, rows) = next_grid;
+                window.defer(cx, move |_window, cx| {
+                    entity.update(cx, |view, cx| {
+                        if view.terminal.open && view.terminal.resize_to(cols, rows, &view.handle) {
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.handle_input(
+            &self.focus_handle,
+            ElementInputHandler::new(bounds, self.entity.clone()),
+            cx,
+        );
+    }
+}
+
 fn bgra_to_render_image(frame: BgraFrame) -> Option<Arc<RenderImage>> {
     // GPUI's `RenderImage` natively expects BGRA bytes wrapped inside `image::RgbaImage`.
     let raw = if frame.stride == (frame.width as usize) * 4 {
@@ -464,6 +563,8 @@ pub struct RemoteViewerView {
 
     // Native remote terminal & TCP tunnel state
     terminal: RemoteTerminalState,
+    terminal_char_width: Rc<Cell<f32>>,
+    _term_blur_sub: Subscription,
     show_tunnels_panel: bool,
     tunnels: Vec<TunnelRuleInfo>,
     tunnel_local_port_input: Entity<InputState>,
@@ -557,6 +658,12 @@ impl RemoteViewerView {
             },
         );
         let terminal = RemoteTerminalState::new(cx.focus_handle());
+        let term_blur_sub = cx.on_blur(&terminal.focus_handle, window, |this, _window, cx| {
+            if !this.ime_preedit.is_empty() {
+                this.ime_preedit.clear();
+                cx.notify();
+            }
+        });
 
         let pump_task = cx.spawn_in(window, async move |weak, cx| {
             while let Some(first) = event_rx.recv().await {
@@ -592,6 +699,9 @@ impl RemoteViewerView {
                                 view.reconnecting = None;
                                 view.disconnected_reason = None;
                                 view.notice_banner = None;
+                                if view.terminal.open && view.terminal.closed_notice.is_none() {
+                                    view.terminal.open_or_reconnect(&view.handle);
+                                }
                                 let title = format!(
                                     "{} · {}",
                                     view.hostname,
@@ -806,7 +916,9 @@ impl RemoteViewerView {
                                 }
                             }
                             ViewerEvent::TerminalOutput { id, data } => {
-                                view.terminal.on_output(id, &data);
+                                for reply in view.terminal.on_output(id, &data) {
+                                    view.handle.terminal_input(id, reply);
+                                }
                             }
                             ViewerEvent::TerminalClosed {
                                 id,
@@ -929,6 +1041,8 @@ impl RemoteViewerView {
             _rename_enter_sub: rename_enter_sub,
             transfers: Vec::new(),
             terminal,
+            terminal_char_width: Rc::new(Cell::new(TERM_CHAR_WIDTH_PX)),
+            _term_blur_sub: term_blur_sub,
             show_tunnels_panel: false,
             tunnels: Vec::new(),
             tunnel_local_port_input,
@@ -968,9 +1082,15 @@ impl RemoteViewerView {
     }
 
     pub fn on_tab_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.canvas_focused = true;
-        self.focus_handle.focus(window, cx);
-        self.handle.set_stream_paused(false);
+        if self.terminal.open && self.terminal.full_mode {
+            self.canvas_focused = false;
+            self.terminal.focus_handle.focus(window, cx);
+            self.handle.set_stream_paused(true);
+        } else {
+            self.canvas_focused = true;
+            self.focus_handle.focus(window, cx);
+            self.handle.set_stream_paused(false);
+        }
         self.sync_key_grab();
         cx.notify();
     }
@@ -1093,10 +1213,11 @@ impl RemoteViewerView {
         cx.notify();
     }
 
-    fn toggle_terminal_full(&mut self, cx: &mut Context<Self>) {
+    fn toggle_terminal_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_full = !self.terminal.full_mode;
         self.terminal.set_full_mode(next_full, &self.handle);
         self.handle.set_stream_paused(next_full);
+        self.terminal.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -1584,12 +1705,17 @@ impl RemoteViewerView {
     fn render_terminal_panel(
         &self,
         p: ViewerPalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let tr = Tr(self.language);
         let mono_font = cx.theme().mono_font_family.clone();
-        let rows = self.terminal.render_screen_rows(mono_font);
+        let rows = self.terminal.render_screen_rows(mono_font.clone());
         let term_focus = self.terminal.focus_handle.clone();
         let term_focus_click = term_focus.clone();
+        let term_focus_rclick = term_focus.clone();
+        let term_focused = term_focus.is_focused(window);
+        let self_entity = cx.entity();
 
         let container = div()
             .id("remote-terminal-panel")
@@ -1598,7 +1724,7 @@ impl RemoteViewerView {
             .w_full()
             .bg(rgb(0x0f1218))
             .border_t_1()
-            .border_color(p.border)
+            .border_color(if term_focused { p.primary } else { p.border })
             .track_focus(&term_focus);
 
         let container = if self.terminal.full_mode {
@@ -1611,10 +1737,13 @@ impl RemoteViewerView {
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 term_focus_click.focus(window, cx);
             })
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                term_focus_rclick.focus(window, cx);
+            })
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 let dy = match ev.delta {
                     ScrollDelta::Lines(pt) => pt.y.round() as i32,
-                    ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
+                    ScrollDelta::Pixels(pt) => (f32::from(pt.y) / TERM_LINE_HEIGHT_PX).round() as i32,
                 };
                 if dy != 0 {
                     this.terminal.scroll_lines(dy);
@@ -1622,44 +1751,57 @@ impl RemoteViewerView {
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if !this.ime_preedit.is_empty() {
+                    return;
+                }
                 let mods = ev.keystroke.modifiers;
                 let key = ev.keystroke.key.as_str();
-                // Ctrl+Shift+V paste / Ctrl+Shift+C copy inside terminal
-                if mods.control && mods.shift && key.eq_ignore_ascii_case("v") {
+                // Ctrl+Shift+V or Shift+Insert paste / Ctrl+Shift+C copy inside terminal
+                if (mods.control && mods.shift && key.eq_ignore_ascii_case("v"))
+                    || (mods.shift && !mods.control && !mods.alt && key == "insert")
+                {
                     if let Some(item) = cx.read_from_clipboard() {
                         if let Some(txt) = item.text() {
-                            this.handle
-                                .terminal_input(this.terminal.id, txt.into_bytes());
+                            let bytes = this.terminal.encode_paste_bytes(&txt);
+                            this.handle.terminal_input(this.terminal.id, bytes);
                         }
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 if mods.control && mods.shift && key.eq_ignore_ascii_case("c") {
                     let txt = this.terminal.visible_plain_text();
                     cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    cx.stop_propagation();
                     return;
                 }
                 if let Some(bytes) = this.terminal.key_event_to_bytes(ev) {
                     this.handle.terminal_input(this.terminal.id, bytes);
+                    cx.stop_propagation();
                 }
             }))
             .child(render_terminal_header(
                 self.language,
                 self.terminal.full_mode,
+                self.terminal.cols,
+                self.terminal.rows,
+                self.terminal.title(),
                 self.terminal.closed_notice.as_deref(),
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     if let Some(item) = cx.read_from_clipboard() {
                         if let Some(txt) = item.text() {
-                            this.handle
-                                .terminal_input(this.terminal.id, txt.into_bytes());
+                            let bytes = this.terminal.encode_paste_bytes(&txt);
+                            this.handle.terminal_input(this.terminal.id, bytes);
                         }
                     }
+                    this.terminal.focus_handle.focus(window, cx);
                 }),
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     let txt = this.terminal.visible_plain_text();
                     cx.write_to_clipboard(ClipboardItem::new_string(txt));
                     let tr = Tr(this.language);
                     this.notice_banner = Some(tr.copied().to_string());
+                    this.terminal.focus_handle.focus(window, cx);
                     cx.notify();
                 }),
                 cx.listener(|this, _, window, cx| {
@@ -1667,8 +1809,8 @@ impl RemoteViewerView {
                     this.terminal.focus_handle.focus(window, cx);
                     cx.notify();
                 }),
-                cx.listener(|this, _, _, cx| {
-                    this.toggle_terminal_full(cx);
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_terminal_full(window, cx);
                 }),
                 cx.listener(|this, _, window, cx| {
                     this.toggle_terminal(window, cx);
@@ -1678,13 +1820,93 @@ impl RemoteViewerView {
             .child(
                 div()
                     .id("remote-terminal-screen")
+                    .relative()
                     .flex_1()
                     .flex()
                     .flex_col()
                     .px_2p5()
                     .py_1p5()
                     .overflow_hidden()
-                    .children(rows),
+                    .child(TerminalSurfaceElement {
+                        focus_handle: term_focus,
+                        entity: self_entity,
+                        mono_font,
+                        current_grid: (self.terminal.cols, self.terminal.rows),
+                        char_width_out: Rc::clone(&self.terminal_char_width),
+                    })
+                    .children(rows)
+                    .children(
+                        (!self.terminal.has_received_output && self.terminal.closed_notice.is_none())
+                            .then(|| {
+                                div()
+                                    .absolute()
+                                    .top_2()
+                                    .left_3()
+                                    .child(
+                                        Label::new(tr.pick(
+                                            "正在启动远端终端...",
+                                            "Starting remote shell...",
+                                        ))
+                                        .text_xs()
+                                        .text_color(rgb(0x9ca3af)),
+                                    )
+                            }),
+                    )
+                    .children(self.terminal.closed_notice.clone().map(|err| {
+                        div()
+                            .absolute()
+                            .bottom_2()
+                            .left_3()
+                            .right_3()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(rgb(0x1f1720))
+                            .border_1()
+                            .border_color(p.warning)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                Label::new(format!(
+                                    "{}: {err}",
+                                    tr.pick("终端已结束", "Terminal exited")
+                                ))
+                                .text_xs()
+                                .text_color(rgb(0xfde68a)),
+                            )
+                            .child(
+                                Button::new("btn-term-banner-restart")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label(tr.pick("重开", "Restart"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.terminal.open_or_reconnect(&this.handle);
+                                        this.terminal.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                    }))
+                    .children((term_focused && !self.ime_preedit.is_empty()).then(|| {
+                        div()
+                            .absolute()
+                            .bottom_2()
+                            .left_3()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.primary)
+                            .shadow_md()
+                            .child(
+                                Label::new(format!("{}: {}", tr.ime_prefix(), self.ime_preedit))
+                                    .text_xs(),
+                            )
+                    })),
             )
     }
 
@@ -2557,15 +2779,20 @@ impl EntityInputHandler for RemoteViewerView {
         &mut self,
         _range: Option<Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let was_composing = !self.ime_preedit.is_empty();
         self.ime_preedit.clear();
         if !text.is_empty() && (was_composing || !text.is_ascii() || text.chars().count() > 1) {
-            self.handle.send_control(ControlMsg::TextInput {
-                text: text.to_string(),
-            });
+            if self.terminal.open && self.terminal.focus_handle.is_focused(window) {
+                self.handle
+                    .terminal_input(self.terminal.id, text.as_bytes().to_vec());
+            } else {
+                self.handle.send_control(ControlMsg::TextInput {
+                    text: text.to_string(),
+                });
+            }
         }
         cx.notify();
     }
@@ -2586,16 +2813,27 @@ impl EntityInputHandler for RemoteViewerView {
         &mut self,
         _range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let pos = self.last_mouse_window_pos.get();
-        let px_x: f32 = pos.x.into();
-        let px_y: f32 = pos.y.into();
         let ox: f32 = element_bounds.origin.x.into();
         let oy: f32 = element_bounds.origin.y.into();
         let w: f32 = element_bounds.size.width.into();
         let h: f32 = element_bounds.size.height.into();
+        if self.terminal.open && self.terminal.focus_handle.is_focused(window) {
+            let (cur_row, cur_col) = self.terminal.cursor_position();
+            let cw = self.terminal_char_width.get().max(4.5);
+            let x = (ox + (cur_col as f32) * cw).clamp(ox + 4.0, (ox + w - 16.0).max(ox + 4.0));
+            let y = (oy + (cur_row as f32) * TERM_LINE_HEIGHT_PX)
+                .clamp(oy + 4.0, (oy + h - TERM_LINE_HEIGHT_PX).max(oy + 4.0));
+            return Some(Bounds {
+                origin: point(px(x), px(y)),
+                size: size(px(cw), px(TERM_LINE_HEIGHT_PX)),
+            });
+        }
+        let pos = self.last_mouse_window_pos.get();
+        let px_x: f32 = pos.x.into();
+        let px_y: f32 = pos.y.into();
         let x = px_x.clamp(ox + 12.0, (ox + w - 24.0).max(ox + 12.0));
         let y = px_y.clamp(oy + 12.0, (oy + h - 32.0).max(oy + 12.0));
         Some(Bounds {
@@ -3355,7 +3593,7 @@ impl Render for RemoteViewerView {
                     .children(
                         self.terminal
                             .open
-                            .then(|| self.render_terminal_panel(p, cx)),
+                            .then(|| self.render_terminal_panel(p, window, cx)),
                     )
                     // Connection details popover (available in both Desktop & Terminal modes)
                     .children(

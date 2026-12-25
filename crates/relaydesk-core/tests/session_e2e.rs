@@ -755,7 +755,8 @@ async fn e2e_native_terminal_and_tcp_tunnel_over_session() {
     .unwrap();
 
     // Wait for Connected, then open native PTY terminal AND add a TCP tunnel rule.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let timeout_secs = if cfg!(target_os = "windows") { 20 } else { 8 };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         let ev = tokio::time::timeout_at(deadline, events.recv())
             .await
@@ -766,23 +767,27 @@ async fn e2e_native_terminal_and_tcp_tunnel_over_session() {
         }
     }
 
+    let nl = if cfg!(target_os = "windows") { "\r\n" } else { "\n" };
     handle.open_terminal(1, 80, 24);
-    handle.terminal_input(1, b"echo E2E_TERM_WORKS\nexit\n".to_vec());
+    handle.terminal_resize(1, 100, 28);
+    handle.terminal_input(1, format!("echo E2E_TERM_WORKS_中文{nl}exit 7{nl}").into_bytes());
     handle.add_tunnel(0, "127.0.0.1".into(), echo_port);
 
     let mut term_buf = Vec::new();
-    let mut term_done = false;
+    let mut term_exit_code: Option<Option<i32>> = None;
     let mut local_tunnel_port: Option<u16> = None;
     let mut tunnel_verified = false;
 
-    while !(term_done && tunnel_verified) {
+    while !(term_exit_code.is_some() && tunnel_verified) {
         let ev = tokio::time::timeout_at(deadline, events.recv())
             .await
             .expect("timed out waiting for terminal & tunnel E2E")
             .expect("event channel closed");
         match ev {
             ViewerEvent::TerminalOutput { id: 1, data } => term_buf.extend_from_slice(&data),
-            ViewerEvent::TerminalClosed { id: 1, .. } => term_done = true,
+            ViewerEvent::TerminalClosed {
+                id: 1, exit_code, ..
+            } => term_exit_code = Some(exit_code),
             ViewerEvent::TunnelsUpdated(rules) if local_tunnel_port.is_none() && !rules.is_empty() => {
                 let lp = rules[0].local_port;
                 local_tunnel_port = Some(lp);
@@ -802,8 +807,34 @@ async fn e2e_native_terminal_and_tcp_tunnel_over_session() {
 
     let term_out = String::from_utf8_lossy(&term_buf);
     assert!(
-        term_out.contains("E2E_TERM_WORKS"),
+        term_out.contains("E2E_TERM_WORKS_中文"),
         "expected terminal marker in output, got: {term_out:?}"
+    );
+    assert_eq!(term_exit_code, Some(Some(7)));
+
+    // Reopen a second terminal session on the same connection after the first exited.
+    handle.open_terminal(2, 90, 20);
+    handle.terminal_input(2, format!("echo E2E_TERM_REOPEN_OK{nl}exit 0{nl}").into_bytes());
+    let mut term2_buf = Vec::new();
+    let mut term2_done = false;
+    while !term2_done {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for reopened terminal E2E")
+            .expect("event channel closed");
+        match ev {
+            ViewerEvent::TerminalOutput { id: 2, data } => term2_buf.extend_from_slice(&data),
+            ViewerEvent::TerminalClosed {
+                id: 2,
+                exit_code: Some(0),
+                ..
+            } => term2_done = true,
+            _ => {}
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&term2_buf).contains("E2E_TERM_REOPEN_OK"),
+        "expected reopen marker in second terminal output"
     );
 
     handle.disconnect();
