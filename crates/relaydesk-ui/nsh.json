@@ -7,7 +7,7 @@
   "appearance": "system",
   "rust": ".",
   "root": "RelayDeskApp",
-  "features": ["shader", "term", "svg"],
+  "features": ["shader", "term"],
   "android": {
     "minSdk": 26,
     "targetSdk": 36,

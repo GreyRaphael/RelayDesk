@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.6.0)"
         required: true
         type: string
 
@@ -43,16 +43,15 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Install Linux build dependencies
+      - name: Install Linux build dependencies (GTK 4 + PipeWire + musl)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev \
+            libgtk-4-dev \
             libpipewire-0.3-dev \
-            libfontconfig1-dev \
-            libfreetype6-dev \
             libclang-dev \
+            clang \
             pkg-config \
             musl-tools \
             nasm
@@ -73,7 +72,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build Linux client (Wayland + PipeWire) & static musl server
+      - name: Build Linux client (NSH GTK 4 + Wayland PipeWire) & static musl server
         if: runner.os == 'Linux'
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -95,7 +94,7 @@ jobs:
           cp deploy/Caddyfile deploy/relaydesk-server.service stage-server/deploy/
           tar -czf "dist/relaydesk-server-${TAG}-linux-x86_64-musl.tar.gz" -C stage-server .
 
-      - name: Build Windows client
+      - name: Build Windows client (NSH Win32/Direct2D + wgpu)
         if: runner.os == 'Windows'
         shell: pwsh
         run: cargo build --release -p relaydesk-app
@@ -130,9 +129,126 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-android:
+    name: Build (android-arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release tag & Android version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          APP_VER="${TAG#v}"
+          if [[ "$APP_VER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            BUILD_NUM=$(( ${BASH_REMATCH[1]} * 10000 + ${BASH_REMATCH[2]} * 100 + ${BASH_REMATCH[3]} ))
+          else
+            BUILD_NUM="${GITHUB_RUN_NUMBER:-1}"
+          fi
+          if [ "$BUILD_NUM" -lt 1 ]; then
+            BUILD_NUM=1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "app_ver=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "Tag=${TAG}, AppVersion=${APP_VER}, BuildNumber=${BUILD_NUM}"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK & NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=""
+          for cand in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/tools/bin/sdkmanager" \
+            "$(command -v sdkmanager || true)"; do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then
+              SDKMANAGER="$cand"
+              break
+            fi
+          done
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platforms;android-36" \
+            "build-tools;35.0.1" \
+            "platform-tools" \
+            "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64-v8a
+
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
+          components: android
+
+      - name: Build Android ARMv8 (arm64-v8a) viewer APK
+        working-directory: crates/relaydesk-ui
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          APP_VER: ${{ steps.meta.outputs.app_ver }}
+          BUILD_NUM: ${{ steps.meta.outputs.build_num }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p ../../dist-android ../../dist
+          SIGN_ARGS=()
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${NSH_KEYSTORE_PASSWORD:-}" ]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/relaydesk-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            SIGN_ARGS+=(--keystore "$KEYSTORE_FILE" --key-alias "$ANDROID_KEY_ALIAS")
+          fi
+          nsh package \
+            --target android \
+            --abi arm64-v8a \
+            --app-version "$APP_VER" \
+            --build "$BUILD_NUM" \
+            --out ../../dist-android \
+            "${SIGN_ARGS[@]}"
+          APK_SRC="$(find ../../dist-android -maxdepth 2 -name '*.apk' | head -n 1)"
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            echo "Expected APK output in dist-android/ was not produced" >&2
+            ls -la ../../dist-android
+            exit 1
+          fi
+          cp "$APK_SRC" "../../dist/relaydesk-app-${TAG}-android-arm64-v8a.apk"
+          ls -lh "../../dist/relaydesk-app-${TAG}-android-arm64-v8a.apk"
+
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-arm64-v8a
+          path: dist/*.apk
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -176,7 +292,7 @@ jobs:
           if match:
               body = match.group(0).strip() + "\n"
           else:
-              body = f"## {tag}\n\nRelayDesk {tag} 发行版（Windows / Linux 客户端与 Linux 静态服务端）。\n"
+              body = f"## {tag}\n\nRelayDesk {tag} 发行版（Windows / Linux / Android ARMv8 客户端与 Linux 静态服务端）。\n"
           pathlib.Path("release_notes.md").write_text(body, encoding="utf-8")
           print(body)
           PY
