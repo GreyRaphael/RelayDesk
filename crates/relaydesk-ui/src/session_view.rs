@@ -1419,7 +1419,6 @@ fn resolution_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> imp
                 pal.primary_fg,
                 None,
                 move || {
-                    t_match.res_switching.set(true);
                     t_match.handle.set_resolution(m.width, m.height);
                     t_match.show_res_menu.set(false);
                 },
@@ -1432,7 +1431,6 @@ fn resolution_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> imp
                 pal.fg,
                 Some(pal.border),
                 move || {
-                    t_restore.res_switching.set(true);
                     t_restore.handle.set_resolution(w, h);
                     t_restore.show_res_menu.set(false);
                 },
@@ -1451,7 +1449,6 @@ fn resolution_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> imp
                         if is_cur { pal.primary } else { pal.fg },
                         Some(pal.border),
                         move || {
-                            t_m.res_switching.set(true);
                             t_m.handle.set_resolution(w, h);
                             t_m.show_res_menu.set(false);
                         },

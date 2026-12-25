@@ -85,7 +85,6 @@ pub struct SessionTab {
     pub is_headless: Signal<bool>,
     pub initial_res: Signal<Option<(u32, u32)>>,
     pub auto_res_tried: Signal<bool>,
-    pub res_switching: Signal<bool>,
 
     // Toolbar & panel visibility
     pub scale_mode: Signal<ScaleMode>,
@@ -282,7 +281,6 @@ pub struct AppState {
     pub service_running: Signal<bool>,
     pub vdd_installed: Signal<bool>,
     pub vdd_count: Signal<usize>,
-    pub admin_status_msg: Signal<Option<String>>,
 }
 
 impl AppState {
@@ -344,7 +342,6 @@ impl AppState {
             service_running: signal(bridge.is_windows_service_running()),
             vdd_installed: signal(bridge.is_windows_vdd_installed()),
             vdd_count: signal(bridge.active_windows_vdd_count()),
-            admin_status_msg: signal(None),
             config_data: Rc::new(RefCell::new(cfg)),
             config_rev: signal(0),
             dark_mode,
@@ -571,13 +568,8 @@ impl AppState {
 
     pub fn refresh_devices(&self) {
         let cfg = self.get_config_untracked();
-        let Some(token) = cfg.auth_token.clone() else {
+        let (Some(token), Some(endpoint)) = (cfg.auth_token.clone(), cfg.server_endpoint()) else {
             return;
-        };
-        let endpoint = ServerEndpoint {
-            host: cfg.server_host.clone(),
-            use_tls: cfg.use_tls,
-            http_proxy: cfg.http_proxy.clone(),
         };
         self.devices_loading.set(true);
         let st = self.clone();
@@ -663,14 +655,9 @@ impl AppState {
             return;
         }
         let cfg = self.get_config_untracked();
-        let Some(token) = cfg.auth_token.clone() else {
+        let (Some(token), Some(endpoint)) = (cfg.auth_token.clone(), cfg.server_endpoint()) else {
             self.show_toast("请先登录中继服务器");
             return;
-        };
-        let endpoint = ServerEndpoint {
-            host: cfg.server_host.clone(),
-            use_tls: cfg.use_tls,
-            http_proxy: cfg.http_proxy.clone(),
         };
 
         self.update_config(|c| {
@@ -766,7 +753,6 @@ impl AppState {
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let (handle, mut event_rx) = ViewerSession::connect_managed(target, codec_pref);
         let video_hub = Arc::new(VideoFrameHub::new());
-        let is_mob = crate::theme::is_mobile();
 
         let tab = SessionTab {
             id,
@@ -791,7 +777,6 @@ impl AppState {
             is_headless: signal(false),
             initial_res: signal(None),
             auto_res_tried: signal(false),
-            res_switching: signal(false),
             scale_mode: signal(ScaleMode::Fit),
             quality_preset: signal(QualityPreset::AutoAbr),
             show_conn_info: signal(false),
@@ -803,11 +788,7 @@ impl AppState {
             toolbar_collapsed: signal(false),
             fullscreen: signal(false),
             key_grab_enabled: signal(false),
-            touch_mode: signal(if is_mob {
-                TouchControlMode::Direct
-            } else {
-                TouchControlMode::Direct
-            }),
+            touch_mode: signal(TouchControlMode::Direct),
             zoom: signal(1.0),
             pan_x: signal(0.0),
             pan_y: signal(0.0),
@@ -923,7 +904,6 @@ impl AppState {
                                 tab_ev.auto_res_tried.set(true);
                                 if let Some(best) = choose_best_resolution(&modes, target_w, target_h) {
                                     if best.width > rw || best.height > rh {
-                                        tab_ev.res_switching.set(true);
                                         tab_ev.handle.set_resolution(best.width, best.height);
                                     }
                                 }
@@ -936,7 +916,6 @@ impl AppState {
                         height,
                         error,
                     } => {
-                        tab_ev.res_switching.set(false);
                         if ok {
                             tab_ev.remote_size.set((width, height));
                             tab_ev

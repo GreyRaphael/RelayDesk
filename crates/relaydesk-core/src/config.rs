@@ -175,6 +175,38 @@ impl Default for AppConfig {
 static APP_DATA_DIR_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
 impl AppConfig {
+    /// Build a [`ServerEndpoint`](crate::transport::ws_client::ServerEndpoint) when `server_host` is configured.
+    pub fn server_endpoint(&self) -> Option<crate::transport::ws_client::ServerEndpoint> {
+        (!self.server_host.trim().is_empty()).then(|| crate::transport::ws_client::ServerEndpoint {
+            host: self.server_host.clone(),
+            use_tls: self.use_tls,
+            http_proxy: self.http_proxy.clone(),
+        })
+    }
+
+    /// Convert persisted desktop config into a runtime [`HostConfig`](crate::host::HostConfig).
+    #[cfg(feature = "host")]
+    pub fn to_host_config(&self) -> crate::host::HostConfig {
+        crate::host::HostConfig {
+            device_id: self.device_id.clone(),
+            device_name: self.device_name.clone(),
+            server: self.server_endpoint(),
+            auth_token: self.auth_token.clone(),
+            direct_port: self.direct_port,
+            direct_token: self.direct_token.clone(),
+            encoder_cfg: crate::codec::EncoderConfig {
+                bitrate_bps: self.bitrate_bps,
+                max_fps: self.max_fps as f32,
+                skip_identical_frames: true,
+                preference: self.codec_preference,
+            },
+            enable_lan_discovery: true,
+            advertise_lan: true,
+            privacy_blackout: self.privacy_blackout,
+            virtual_display: self.virtual_display,
+        }
+    }
+
     /// Register an explicit writable app data directory (e.g. from Android/mobile app storage)
     /// used by [`Self::os_config_path`] and mobile downloads fallback.
     pub fn set_app_data_dir_override(dir: PathBuf) {

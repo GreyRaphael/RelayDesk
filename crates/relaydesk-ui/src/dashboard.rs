@@ -391,12 +391,7 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
     let saved_filtered: Vec<_> = cfg
         .saved_devices
         .iter()
-        .filter(|d| {
-            query.is_empty()
-                || d.name.to_ascii_lowercase().contains(&query)
-                || d.key.to_ascii_lowercase().contains(&query)
-                || d.os.to_ascii_lowercase().contains(&query)
-        })
+        .filter(|d| d.matches_query(&query))
         .cloned()
         .collect();
 

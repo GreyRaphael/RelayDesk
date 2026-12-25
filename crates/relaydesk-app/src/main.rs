@@ -9,13 +9,13 @@ use anyhow::Result;
 use clap::Parser;
 use key_grab::SystemKeyGrabber;
 use relaydesk_core::{
+    HostStatus,
     capture::ScreenCapturer,
-    codec::{BgraFrame, EncoderConfig},
+    codec::BgraFrame,
     config::AppConfig,
-    host::{HostBackendFactory, HostConfig, HostEngine, HostRuntime, HostStatus, InProcessHostRuntime},
+    host::{HostBackendFactory, HostEngine, HostRuntime, InProcessHostRuntime},
     input::InputInjector,
     platform::PlatformHostBackendFactory,
-    transport::ws_client::ServerEndpoint,
     viewer::ViewerHandle,
 };
 use relaydesk_proto::{MouseButton as ProtoMouseButton, UnifiedKeyCode};
@@ -195,34 +195,11 @@ impl PlatformBridge for DesktopPlatformBridge {
     }
 
     fn start_host(&self, cfg: &AppConfig) -> Result<()> {
-        let server = (!cfg.server_host.is_empty()).then(|| ServerEndpoint {
-            host: cfg.server_host.clone(),
-            use_tls: cfg.use_tls,
-            http_proxy: cfg.http_proxy.clone(),
-        });
-        let host_cfg = HostConfig {
-            device_id: cfg.device_id.clone(),
-            device_name: cfg.device_name.clone(),
-            server,
-            auth_token: cfg.auth_token.clone(),
-            direct_port: cfg.direct_port,
-            direct_token: cfg.direct_token.clone(),
-            encoder_cfg: EncoderConfig {
-                bitrate_bps: cfg.bitrate_bps,
-                max_fps: cfg.max_fps as f32,
-                skip_identical_frames: true,
-                preference: cfg.codec_preference,
-            },
-            enable_lan_discovery: true,
-            advertise_lan: true,
-            privacy_blackout: cfg.privacy_blackout,
-            virtual_display: cfg.virtual_display,
-        };
         let mut guard = self
             .host_runtime
             .lock()
             .map_err(|_| anyhow::anyhow!("host runtime mutex poisoned"))?;
-        guard.start(host_cfg)
+        guard.start(cfg.to_host_config())
     }
 
     fn stop_host(&self) {
@@ -456,78 +433,49 @@ fn main() -> Result<()> {
     run_desktop_gui(initial_dark)
 }
 
+#[cfg(target_os = "windows")]
+use nsh_platform_windows as desktop_platform;
+#[cfg(all(target_os = "linux", feature = "linux-gui"))]
+use nsh_platform_linux as desktop_platform;
+#[cfg(target_os = "macos")]
+use nsh_platform_macos as desktop_platform;
+
 fn run_desktop_gui(initial_dark: bool) -> Result<()> {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-gui")
+    ))]
     {
-        use nsh_platform_windows::{AppOptions, AppSource, Appearance, Limits, Root, run_app};
-        let _ = run_app(
-            AppSource::Rust(Root::of::<relaydesk_ui::RelayDeskApp>()),
-            AppOptions {
+        let _ = desktop_platform::run_app(
+            desktop_platform::AppSource::Rust(desktop_platform::Root::of::<
+                relaydesk_ui::RelayDeskApp,
+            >()),
+            desktop_platform::AppOptions {
                 title: "RelayDesk".to_owned(),
                 app_id: "io.relaydesk.app".to_owned(),
                 size: (1160, 740),
                 appearance: if initial_dark {
-                    Appearance::Dark
+                    desktop_platform::Appearance::Dark
                 } else {
-                    Appearance::Light
+                    desktop_platform::Appearance::Light
                 },
-                limits: Limits::standalone(),
+                limits: desktop_platform::Limits::standalone(),
                 ..Default::default()
             },
         );
         Ok(())
     }
-    #[cfg(all(target_os = "linux", feature = "linux-gui"))]
-    {
-        use nsh_platform_linux::{AppOptions, AppSource, Appearance, Limits, Root, run_app};
-        let _ = run_app(
-            AppSource::Rust(Root::of::<relaydesk_ui::RelayDeskApp>()),
-            AppOptions {
-                title: "RelayDesk".to_owned(),
-                app_id: "io.relaydesk.app".to_owned(),
-                size: (1160, 740),
-                appearance: if initial_dark {
-                    Appearance::Dark
-                } else {
-                    Appearance::Light
-                },
-                limits: Limits::standalone(),
-                ..Default::default()
-            },
-        );
-        Ok(())
-    }
-    #[cfg(all(target_os = "linux", not(feature = "linux-gui")))]
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-gui")
+    )))]
     {
         let _ = initial_dark;
         anyhow::bail!(
-            "relaydesk-app was built without the `linux-gui` feature (GTK 4). Run with `--host-only` or rebuild with `--features linux-gui`."
+            "relaydesk-app was built without a desktop GUI backend. On Linux, run with `--host-only` or rebuild with `--features linux-gui`."
         )
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use nsh_platform_macos::{AppOptions, AppSource, Appearance, Limits, Root, run_app};
-        let _ = run_app(
-            AppSource::Rust(Root::of::<relaydesk_ui::RelayDeskApp>()),
-            AppOptions {
-                title: "RelayDesk".to_owned(),
-                app_id: "io.relaydesk.app".to_owned(),
-                size: (1160, 740),
-                appearance: if initial_dark {
-                    Appearance::Dark
-                } else {
-                    Appearance::Light
-                },
-                limits: Limits::standalone(),
-                ..Default::default()
-            },
-        );
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        let _ = initial_dark;
-        anyhow::bail!("desktop GUI runner is only for Windows, Linux, and macOS")
     }
 }
 
@@ -553,30 +501,7 @@ fn run_host_only(
         ))
     };
 
-    let server = (!config.server_host.is_empty()).then(|| ServerEndpoint {
-        host: config.server_host.clone(),
-        use_tls: config.use_tls,
-        http_proxy: config.http_proxy.clone(),
-    });
-
-    let host_cfg = HostConfig {
-        device_id: config.device_id.clone(),
-        device_name: config.device_name.clone(),
-        server,
-        auth_token: config.auth_token.clone(),
-        direct_port: config.direct_port,
-        direct_token: config.direct_token.clone(),
-        encoder_cfg: EncoderConfig {
-            bitrate_bps: config.bitrate_bps,
-            max_fps: config.max_fps as f32,
-            skip_identical_frames: true,
-            preference: config.codec_preference,
-        },
-        enable_lan_discovery: true,
-        advertise_lan: true,
-        privacy_blackout: config.privacy_blackout,
-        virtual_display: config.virtual_display,
-    };
+    let host_cfg = config.to_host_config();
 
     rt.block_on(async move {
         let engine = HostEngine::start(host_cfg, backend).await?;

@@ -1,16 +1,5 @@
 use relaydesk_core::viewer::ViewerHandle;
-use relaydesk_proto::{ControlMsg, UnifiedKeyCode};
-
-/// Send an atomic shortcut key combination (e.g. `[MetaLeft, KeyD]` or `[AltLeft, Tab]`)
-/// so the host injects it atomically and applies OS-native handling for restricted shortcuts
-/// (such as Windows `Win+L`, `Alt+Tab`, `Ctrl+Shift+Esc`, `Win+D/E/R`).
-pub fn send_shortcut(handle: &ViewerHandle, keys: &[UnifiedKeyCode]) {
-    if !keys.is_empty() {
-        handle.send_control(ControlMsg::SendKeyCombo {
-            keys: keys.to_vec(),
-        });
-    }
-}
+use relaydesk_proto::UnifiedKeyCode;
 
 /// Map Windows virtual-key codes that belong to OS-level system shortcuts to `UnifiedKeyCode`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -113,6 +102,7 @@ pub const fn supports_os_key_grab() -> bool {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
+    use relaydesk_proto::ControlMsg;
     use std::sync::{Mutex, OnceLock};
 
     const WH_KEYBOARD_LL: i32 = 13;
@@ -382,8 +372,8 @@ mod tests {
             );
 
             // Empty slice is a no-op; non-empty emits a single atomic SendKeyCombo frame.
-            send_shortcut(&handle, &[]);
-            send_shortcut(&handle, &[UnifiedKeyCode::MetaLeft, UnifiedKeyCode::KeyD]);
+            handle.send_key_combo(vec![]);
+            handle.send_key_combo(vec![UnifiedKeyCode::MetaLeft, UnifiedKeyCode::KeyD]);
 
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
             let mut got_combo = None;
@@ -393,8 +383,9 @@ mod tests {
                     .expect("timed out waiting for SendKeyCombo")
                     .unwrap()
                     .unwrap();
-                if let relaydesk_proto::WireFrame::Control(ControlMsg::SendKeyCombo { keys }) =
-                    frame
+                if let relaydesk_proto::WireFrame::Control(
+                    relaydesk_proto::ControlMsg::SendKeyCombo { keys },
+                ) = frame
                 {
                     got_combo = Some(keys);
                 }
