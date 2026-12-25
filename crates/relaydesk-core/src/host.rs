@@ -3,18 +3,21 @@ use crate::clipboard::{ClipboardChange, ClipboardWorker};
 use crate::codec::{EncoderConfig, create_encoder};
 use crate::file_transfer::{FileTransferEngine, TransferEvent};
 use crate::input::InputInjector;
+use crate::platform::privacy::PrivacyBlackoutGuard;
+use crate::terminal::HostTerminalManager;
 use crate::transport::{
     DualSessionTransport,
     lan::{DirectTcpListener, local_lan_ipv4s, spawn_lan_discovery_responder},
     ws_client::{ServerEndpoint, connect_relay_session, connect_ws},
 };
+use crate::tunnel::HostTunnelManager;
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use relaydesk_proto::{
     AgentToServer, ControlMsg, FileTransferPurpose, PROTOCOL_VERSION, ServerToAgent, WireFrame,
 };
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,6 +40,57 @@ pub struct HostConfig {
     pub enable_lan_discovery: bool,
     /// Report local LAN IPs to the relay server so same-LAN viewers auto-upgrade to direct TCP.
     pub advertise_lan: bool,
+    /// Black out local physical monitor(s) while at least one viewer session is active.
+    pub privacy_blackout: bool,
+    /// Automatically plug in a Windows virtual display when no physical monitor is detected.
+    pub virtual_display: bool,
+}
+
+/// Reference-counted RAII coordinator ensuring privacy blackout activates when the first
+/// viewer connects and immediately restores the physical screen when the last viewer leaves.
+struct PrivacyCoordinator {
+    enabled: bool,
+    state: Mutex<(usize, Option<PrivacyBlackoutGuard>)>,
+}
+
+impl PrivacyCoordinator {
+    fn new(enabled: bool) -> Arc<Self> {
+        Arc::new(Self {
+            enabled,
+            state: Mutex::new((0, None)),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> SessionPrivacyGuard {
+        if self.enabled {
+            if let Ok(mut g) = self.state.lock() {
+                g.0 += 1;
+                if g.0 == 1 && g.1.is_none() {
+                    g.1 = Some(PrivacyBlackoutGuard::activate());
+                }
+            }
+        }
+        SessionPrivacyGuard {
+            coord: Arc::clone(self),
+        }
+    }
+}
+
+struct SessionPrivacyGuard {
+    coord: Arc<PrivacyCoordinator>,
+}
+
+impl Drop for SessionPrivacyGuard {
+    fn drop(&mut self) {
+        if self.coord.enabled {
+            if let Ok(mut g) = self.coord.state.lock() {
+                g.0 = g.0.saturating_sub(1);
+                if g.0 == 0 {
+                    g.1 = None;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,12 +128,16 @@ pub struct HostEngine {
 
 impl HostEngine {
     pub async fn start(cfg: HostConfig, backend: Arc<dyn HostBackendFactory>) -> Result<Self> {
+        #[cfg(target_os = "windows")]
+        crate::platform::windows_vdd::set_auto_virtual_display(cfg.virtual_display);
+
         let (direct_listener, mut standalone_direct_rx) =
             DirectTcpListener::bind(cfg.direct_port, cfg.direct_token.clone()).await?;
         let actual_port = direct_listener.port();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let relay_connected = Arc::new(AtomicBool::new(false));
         let active_sessions = Arc::new(AtomicUsize::new(0));
+        let privacy_coord = PrivacyCoordinator::new(cfg.privacy_blackout);
 
         // Optional UDP LAN discovery responder
         if cfg.enable_lan_discovery {
@@ -108,6 +166,7 @@ impl HostEngine {
             let mut sd = shutdown_rx.clone();
             let backend_lan = Arc::clone(&backend);
             let sessions_cnt = Arc::clone(&active_sessions);
+            let privacy_lan = Arc::clone(&privacy_coord);
             let cfg_enc = cfg.encoder_cfg;
             let host_name = cfg.device_name.clone();
             tokio::spawn(async move {
@@ -118,10 +177,12 @@ impl HostEngine {
                             let Some(transport) = maybe_transport else { break };
                             let b = Arc::clone(&backend_lan);
                             let sc = Arc::clone(&sessions_cnt);
+                            let pc = Arc::clone(&privacy_lan);
                             let hn = host_name.clone();
                             let sess_sd = sd.clone();
                             tokio::spawn(async move {
                                 sc.fetch_add(1, Ordering::Relaxed);
+                                let _privacy_guard = pc.acquire();
                                 if let Err(e) = run_host_session_with_shutdown(transport, b, cfg_enc, &hn, sess_sd).await {
                                     warn!(error = %e, "LAN direct host session ended with error");
                                 }
@@ -138,10 +199,11 @@ impl HostEngine {
             let sd = shutdown_rx.clone();
             let rc = Arc::clone(&relay_connected);
             let sc = Arc::clone(&active_sessions);
+            let pc = Arc::clone(&privacy_coord);
             let listener = direct_listener.clone();
             let b = Arc::clone(&backend);
             tokio::spawn(async move {
-                run_agent_loop(cfg, endpoint, auth_token, actual_port, listener, b, rc, sc, sd)
+                run_agent_loop(cfg, endpoint, auth_token, actual_port, listener, b, rc, sc, pc, sd)
                     .await;
             });
         }
@@ -233,6 +295,7 @@ async fn run_agent_loop(
     backend: Arc<dyn HostBackendFactory>,
     relay_connected: Arc<AtomicBool>,
     active_sessions: Arc<AtomicUsize>,
+    privacy_coord: Arc<PrivacyCoordinator>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_secs(1);
@@ -309,11 +372,13 @@ async fn run_agent_loop(
                                             let dl = direct_listener.clone();
                                             let b = Arc::clone(&backend);
                                             let sc = Arc::clone(&active_sessions);
+                                            let pc = Arc::clone(&privacy_coord);
                                             let enc_cfg = cfg.encoder_cfg;
                                             let hn = cfg.device_name.clone();
                                             let sess_sd = shutdown.clone();
                                             tokio::spawn(async move {
                                                 sc.fetch_add(1, Ordering::Relaxed);
+                                                let _privacy_guard = pc.acquire();
                                                 if let Err(e) = accept_invited_session(
                                                     ep, dl, session_id, session_token, b, enc_cfg, &hn, sess_sd
                                                 ).await {
@@ -412,6 +477,15 @@ pub async fn run_host_session(
     run_host_session_with_shutdown(transport, backend, enc_cfg, hostname, rx).await
 }
 
+fn build_display_list(capturer: &dyn ScreenCapturer) -> ControlMsg {
+    ControlMsg::DisplayList {
+        displays: capturer.displays(),
+        active_index: capturer.active_display_index(),
+        modes: capturer.available_resolutions(),
+        is_headless: capturer.is_headless(),
+    }
+}
+
 async fn run_host_session_with_shutdown(
     mut transport: DualSessionTransport,
     backend: Arc<dyn HostBackendFactory>,
@@ -428,8 +502,8 @@ async fn run_host_session_with_shutdown(
             .await
             .map_err(|e| anyhow::anyhow!("host backend init task failed: {e}"))??;
     let (init_w, init_h) = capturer.dimensions();
-    let init_displays = capturer.displays();
-    let init_active_display = capturer.active_display_index();
+    let init_headless = capturer.is_headless();
+    let init_display_list = build_display_list(capturer.as_ref());
 
     transport
         .ctrl
@@ -445,16 +519,14 @@ async fn run_host_session_with_shutdown(
     transport
         .ctrl
         .tx
-        .send(&WireFrame::Control(ControlMsg::DisplayList {
-            displays: init_displays,
-            active_index: init_active_display,
-        }))
+        .send(&WireFrame::Control(init_display_list))
         .await?;
 
     let force_idr = Arc::new(AtomicBool::new(true));
     let target_bitrate = Arc::new(AtomicU32::new(enc_cfg.bitrate_bps));
     let target_fps = Arc::new(AtomicU8::new((enc_cfg.max_fps.round() as u8).clamp(5, 120)));
     let pending_display = Arc::new(AtomicI32::new(-1));
+    let pending_resolution: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
     let stream_paused = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -466,6 +538,7 @@ async fn run_host_session_with_shutdown(
     let bitrate_cap = Arc::clone(&target_bitrate);
     let fps_cap = Arc::clone(&target_fps);
     let display_cap = Arc::clone(&pending_display);
+    let res_req_cap = Arc::clone(&pending_resolution);
     let paused_cap = Arc::clone(&stream_paused);
     let stop_cap = Arc::clone(&stop_flag);
 
@@ -493,6 +566,7 @@ async fn run_host_session_with_shutdown(
         let mut emitted_any_packet = false;
         let mut consecutive_encode_errors: u32 = 0;
         let mut prime_frames_left: u8 = 0;
+        let mut last_headless = init_headless;
 
         while !stop_cap.load(Ordering::Relaxed) {
             if paused_cap.load(Ordering::Acquire) {
@@ -517,10 +591,39 @@ async fn run_host_session_with_shutdown(
                         capturer.recycle_frame(old);
                     }
                     force_idr_cap.store(true, Ordering::Release);
-                    let _ = cap_ctrl_tx.try_send(ControlMsg::DisplayList {
-                        displays: capturer.displays(),
-                        active_index: capturer.active_display_index(),
-                    });
+                    last_headless = capturer.is_headless();
+                    let _ = cap_ctrl_tx.try_send(build_display_list(capturer.as_ref()));
+                }
+            }
+
+            let req_res = res_req_cap.lock().ok().and_then(|mut slot| slot.take());
+            if let Some((rw, rh)) = req_res {
+                match capturer.set_resolution(rw, rh) {
+                    Ok(()) => {
+                        if let Some(old) = cached_frame.take() {
+                            capturer.recycle_frame(old);
+                        }
+                        force_idr_cap.store(true, Ordering::Release);
+                        let (cw, ch) = capturer.dimensions();
+                        last_headless = capturer.is_headless();
+                        let _ = cap_ctrl_tx.try_send(build_display_list(capturer.as_ref()));
+                        let _ = cap_ctrl_tx.try_send(ControlMsg::ResolutionChanged {
+                            ok: true,
+                            width: cw,
+                            height: ch,
+                            error: None,
+                        });
+                    }
+                    Err(e) => {
+                        warn!(width = rw, height = rh, error = %e, "failed to set display resolution");
+                        let (cw, ch) = capturer.dimensions();
+                        let _ = cap_ctrl_tx.try_send(ControlMsg::ResolutionChanged {
+                            ok: false,
+                            width: cw,
+                            height: ch,
+                            error: Some(e.to_string()),
+                        });
+                    }
                 }
             }
 
@@ -546,6 +649,12 @@ async fn run_host_session_with_shutdown(
                     None
                 }
             };
+
+            let cur_headless = capturer.is_headless();
+            if cur_headless != last_headless {
+                last_headless = cur_headless;
+                let _ = cap_ctrl_tx.try_send(build_display_list(capturer.as_ref()));
+            }
 
             for upd in capturer.take_cursor_updates() {
                 let msg = match upd {
@@ -646,7 +755,11 @@ async fn run_host_session_with_shutdown(
     let (clipboard, mut clip_rx) = ClipboardWorker::spawn();
     let mut clip_open = true;
     let mut cap_ctrl_open = true;
+    let (aux_ctrl_tx, mut aux_ctrl_rx) = mpsc::channel::<ControlMsg>(128);
+    let mut aux_ctrl_open = true;
     let mut file_engine = FileTransferEngine::new();
+    let mut term_mgr = HostTerminalManager::new(aux_ctrl_tx.clone());
+    let mut tunnel_mgr = HostTunnelManager::new(aux_ctrl_tx);
     let mut next_transfer_id: u64 = 1_000_000;
 
     loop {
@@ -661,6 +774,15 @@ async fn run_host_session_with_shutdown(
                     continue;
                 };
                 if ctrl_tx.send(&WireFrame::Control(cap_msg)).await.is_err() {
+                    break;
+                }
+            }
+            maybe_aux = aux_ctrl_rx.recv(), if aux_ctrl_open => {
+                let Some(aux_msg) = maybe_aux else {
+                    aux_ctrl_open = false;
+                    continue;
+                };
+                if ctrl_tx.send(&WireFrame::Control(aux_msg)).await.is_err() {
                     break;
                 }
             }
@@ -727,6 +849,11 @@ async fn run_host_session_with_shutdown(
                         ControlMsg::SelectDisplay { index } => {
                             pending_display.store(index as i32, Ordering::Release);
                         }
+                        ControlMsg::SetResolution { width, height } => {
+                            if let Ok(mut slot) = pending_resolution.lock() {
+                                *slot = Some((width, height));
+                            }
+                        }
                         ControlMsg::SetQuality {
                             bitrate_bps,
                             max_fps,
@@ -749,6 +876,7 @@ async fn run_host_session_with_shutdown(
                         }
                         msg @ (ControlMsg::FileListRequest { .. }
                         | ControlMsg::FileMkdirRequest { .. }
+                        | ControlMsg::FileRenameRequest { .. }
                         | ControlMsg::FileDeleteRequest { .. }
                         | ControlMsg::FileDownloadRequest { .. }
                         | ControlMsg::FileTransferStart { .. }
@@ -772,6 +900,23 @@ async fn run_host_session_with_shutdown(
                             if failed {
                                 break;
                             }
+                        }
+                        ControlMsg::TerminalOpen { id, cols, rows } => {
+                            term_mgr.open(id, cols, rows);
+                        }
+                        ControlMsg::TerminalInput { id, data } => {
+                            term_mgr.write(id, &data);
+                        }
+                        ControlMsg::TerminalResize { id, cols, rows } => {
+                            term_mgr.resize(id, cols, rows);
+                        }
+                        ControlMsg::TerminalClose { id } => {
+                            term_mgr.close(id);
+                        }
+                        msg @ (ControlMsg::TunnelOpen { .. }
+                        | ControlMsg::TunnelData { .. }
+                        | ControlMsg::TunnelClose { .. }) => {
+                            tunnel_mgr.handle_message(msg);
                         }
                         other => {
                             if let Err(e) = injector.apply_control(&other) {

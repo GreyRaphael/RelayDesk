@@ -77,6 +77,56 @@ fn launch_windows_service_uac(flag: &str) -> anyhow::Result<()> {
     }
 }
 
+fn is_windows_vdd_installed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        relaydesk_core::platform::windows_vdd::is_vdd_driver_installed()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn active_windows_vdd_count() -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        relaydesk_core::platform::windows_vdd::active_virtual_monitor_count()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+fn launch_windows_vdd_uac(flag: &str) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        relaydesk_core::platform::windows_vdd::launch_elevated_vdd_action(flag)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        anyhow::bail!("Windows Virtual Display is only supported on Windows")
+    }
+}
+
+fn plug_windows_vdd(plug_in: bool) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        if plug_in {
+            relaydesk_core::platform::windows_vdd::plug_in_virtual_monitor()
+        } else {
+            relaydesk_core::platform::windows_vdd::plug_out_virtual_monitor()
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = plug_in;
+        anyhow::bail!("Windows Virtual Display is only supported on Windows")
+    }
+}
+
 fn os_icon(os: &str) -> IconName {
     match os.trim().to_ascii_lowercase().as_str() {
         "linux" => IconName::Terminal,
@@ -579,6 +629,112 @@ impl RelayDeskApp {
         cx.notify();
     }
 
+    fn toggle_privacy_blackout(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let tr = self.tr();
+        self.config.privacy_blackout = enabled;
+        let _ = self.config.save(&self.config_path);
+        if self.service_managed {
+            let _ = reload_windows_service();
+        } else if self.host_enabled {
+            self.restart_host();
+        }
+        self.status_message = if enabled {
+            tr.pick(
+                "已开启被控黑屏防偷窥（远程接入时生效，断开自动恢复）",
+                "Privacy blackout enabled (activates during remote sessions)",
+            )
+            .to_string()
+        } else {
+            tr.pick("已关闭被控黑屏防偷窥", "Privacy blackout disabled")
+                .to_string()
+        };
+        cx.notify();
+    }
+
+    fn toggle_virtual_display(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let tr = self.tr();
+        self.config.virtual_display = enabled;
+        let _ = self.config.save(&self.config_path);
+        if self.service_managed {
+            let _ = reload_windows_service();
+        } else if self.host_enabled {
+            self.restart_host();
+        }
+        self.status_message = if enabled {
+            tr.pick(
+                "已开启无头自动虚拟显示器（需已安装虚拟显示器驱动）",
+                "Auto headless virtual display enabled",
+            )
+            .to_string()
+        } else {
+            tr.pick("已关闭自动虚拟显示器", "Auto headless virtual display disabled")
+                .to_string()
+        };
+        cx.notify();
+    }
+
+    fn trigger_windows_vdd_driver(&mut self, install: bool, cx: &mut Context<Self>) {
+        let tr = self.tr();
+        let flag = if install {
+            "--install-vdd"
+        } else {
+            "--uninstall-vdd"
+        };
+        match launch_windows_vdd_uac(flag) {
+            Ok(()) => {
+                self.status_message = if install {
+                    tr.pick(
+                        "已请求管理员权限安装虚拟显示器驱动，完成后请点击「刷新」",
+                        "Launched UAC VDD driver installer — click Check once done",
+                    )
+                    .to_string()
+                } else {
+                    tr.pick(
+                        "已请求管理员权限卸载虚拟显示器驱动，完成后请点击「刷新」",
+                        "Launched UAC VDD driver uninstaller — click Check once done",
+                    )
+                    .to_string()
+                };
+            }
+            Err(e) => {
+                self.status_message = if tr.is_zh() {
+                    format!("虚拟显示器驱动操作失败：{e}")
+                } else {
+                    format!("Virtual display driver action failed: {e}")
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    fn trigger_windows_vdd_plug(&mut self, plug_in: bool, cx: &mut Context<Self>) {
+        let tr = self.tr();
+        match plug_windows_vdd(plug_in) {
+            Ok(()) => {
+                let count = active_windows_vdd_count();
+                self.status_message = if tr.is_zh() {
+                    if plug_in {
+                        format!("已添加虚拟显示器（当前 {count} 块）")
+                    } else {
+                        format!("已移除虚拟显示器（当前 {count} 块）")
+                    }
+                } else if plug_in {
+                    format!("Virtual monitor plugged in ({count} active)")
+                } else {
+                    format!("Virtual monitor unplugged ({count} active)")
+                };
+            }
+            Err(e) => {
+                self.status_message = if tr.is_zh() {
+                    format!("虚拟显示器操作失败：{e}")
+                } else {
+                    format!("Virtual monitor action failed: {e}")
+                };
+            }
+        }
+        cx.notify();
+    }
+
     fn trigger_windows_service_action(&mut self, install: bool, cx: &mut Context<Self>) {
         let tr = self.tr();
         let _ = self.sync_inputs_to_config_result(cx);
@@ -893,6 +1049,8 @@ impl RelayDeskApp {
             },
             enable_lan_discovery: true,
             advertise_lan: true,
+            privacy_blackout: self.config.privacy_blackout,
+            virtual_display: self.config.virtual_display,
         };
         match self.host_runtime.start(cfg) {
             Ok(()) => {
@@ -981,7 +1139,7 @@ impl RelayDeskApp {
             return;
         }
 
-        if peer.pin_configured == Some(false) {
+        if !peer.pin_configured {
             let msg = if tr.is_zh() {
                 format!(
                     "「{}」尚未设置局域网直连 PIN 码，请先在对方电脑的「设置」中配置 PIN 码，保存后重新扫描。",
@@ -2657,24 +2815,13 @@ impl RelayDeskApp {
                                                             if !pin.trim().is_empty()
                                                     )
                                             });
-                                        let pin_badge: Option<(&str, Hsla)> =
-                                            match peer.pin_configured {
-                                                Some(false) => {
-                                                    Some((tr.pick("未设 PIN", "No PIN"), p.warning))
-                                                }
-                                                Some(true) if has_saved_pin => Some((
-                                                    tr.pick("已保存 PIN", "PIN Saved"),
-                                                    p.success,
-                                                )),
-                                                Some(true) => {
-                                                    Some((tr.pick("需 PIN", "PIN"), p.muted_fg))
-                                                }
-                                                None if has_saved_pin => Some((
-                                                    tr.pick("已保存 PIN", "PIN Saved"),
-                                                    p.success,
-                                                )),
-                                                None => None,
-                                            };
+                                        let pin_badge = if !peer.pin_configured {
+                                            Some((tr.pick("未设 PIN", "No PIN"), p.warning))
+                                        } else if has_saved_pin {
+                                            Some((tr.pick("已保存 PIN", "PIN Saved"), p.success))
+                                        } else {
+                                            Some((tr.pick("需 PIN", "PIN"), p.muted_fg))
+                                        };
                                         let icon_name = os_icon(&peer.os);
                                         div()
                                             .flex()
@@ -2884,6 +3031,57 @@ impl RelayDeskApp {
                                                     .text_color(p.muted_fg),
                                             )
                                             .child(Input::new(&self.direct_pin_input)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .pt_1()
+                                            .border_t_1()
+                                            .border_color(p.border)
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                Icon::new(IconName::EyeOff)
+                                                                    .xsmall()
+                                                                    .text_color(p.muted_fg),
+                                                            )
+                                                            .child(
+                                                                Label::new(
+                                                                    tr.privacy_blackout_label(),
+                                                                )
+                                                                .text_xs(),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Switch::new("sw-privacy-blackout")
+                                                            .checked(self.config.privacy_blackout)
+                                                            .on_click(cx.listener(
+                                                                |this, checked: &bool, _, cx| {
+                                                                    this.toggle_privacy_blackout(
+                                                                        *checked, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                Label::new(tr.privacy_blackout_desc())
+                                                    .text_xs()
+                                                    .text_color(p.muted_fg),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -3144,6 +3342,151 @@ impl RelayDeskApp {
                                                     .label(tr.check_status())
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.refresh_service_status(cx);
+                                                    })),
+                                            ),
+                                    )
+                            }))
+                            // Group 5: Windows Virtual Display Driver (Windows only)
+                            .children(supports_windows_service_controls().then(|| {
+                                let vdd_installed = is_windows_vdd_installed();
+                                let vdd_count = if vdd_installed {
+                                    active_windows_vdd_count()
+                                } else {
+                                    0
+                                };
+                                let badge_text = if vdd_installed {
+                                    if tr.is_zh() {
+                                        format!("已安装 · {vdd_count} 屏")
+                                    } else {
+                                        format!("Installed · {vdd_count}")
+                                    }
+                                } else {
+                                    tr.pick("未安装", "Not Installed").to_string()
+                                };
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .p_3p5()
+                                    .rounded_lg()
+                                    .bg(p.secondary)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                Label::new(tr.group_windows_vdd())
+                                                    .text_sm()
+                                                    .font_semibold(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(if vdd_installed {
+                                                        p.success
+                                                    } else {
+                                                        p.muted
+                                                    })
+                                                    .child(
+                                                        Label::new(badge_text)
+                                                            .text_xs()
+                                                            .text_color(if vdd_installed {
+                                                                p.primary_fg
+                                                            } else {
+                                                                p.muted_fg
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        Label::new(tr.windows_vdd_desc())
+                                            .text_xs()
+                                            .text_color(p.muted_fg),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(Label::new(tr.auto_vdd_label()).text_xs())
+                                            .child(
+                                                Switch::new("sw-auto-vdd")
+                                                    .checked(self.config.virtual_display)
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.toggle_virtual_display(
+                                                                *checked, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .child(
+                                                {
+                                                    let btn = Button::new("btn-win-vdd-drv")
+                                                        .xsmall()
+                                                        .icon(IconName::Monitor)
+                                                        .label(if vdd_installed {
+                                                            tr.pick("卸载驱动", "Uninstall Driver")
+                                                        } else {
+                                                            tr.pick(
+                                                                "安装驱动 (管理员)",
+                                                                "Install Driver (UAC)",
+                                                            )
+                                                        });
+                                                    if vdd_installed {
+                                                        btn.danger()
+                                                    } else {
+                                                        btn.primary()
+                                                    }
+                                                }
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_windows_vdd_driver(
+                                                        !vdd_installed,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .children(vdd_installed.then(|| {
+                                                Button::new("btn-win-vdd-add")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label(tr.pick("添加虚拟屏", "Add Screen"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.trigger_windows_vdd_plug(true, cx);
+                                                    }))
+                                            }))
+                                            .children((vdd_installed && vdd_count > 0).then(|| {
+                                                Button::new("btn-win-vdd-rm")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label(tr.pick("移除虚拟屏", "Remove Screen"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.trigger_windows_vdd_plug(false, cx);
+                                                    }))
+                                            }))
+                                            .child(
+                                                Button::new("btn-win-vdd-check")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .icon(IconName::RefreshCw)
+                                                    .tooltip(tr.check_status())
+                                                    .on_click(cx.listener(|_, _, _, cx| {
+                                                        cx.notify();
                                                     })),
                                             ),
                                     )

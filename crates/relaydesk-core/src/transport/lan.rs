@@ -499,10 +499,8 @@ async fn read_handshake_reply(stream: &mut TcpStream) -> Result<DirectHandshakeR
                     | std::io::ErrorKind::ConnectionAborted
             ) =>
         {
-            // Transient close (e.g. host rebooting mid-handshake) OR legacy host without
-            // structured `DirectHandshakeReply` rejecting a PIN. Keep this non-fatal so
-            // auto-reconnect can still recover across host restarts while giving a clear hint.
-            bail!("连接被对方关闭（对方可能正在重启，或未设置/填错局域网直连 PIN 码）");
+            // Keep transient connection drops non-fatal so auto-reconnect can recover across restarts.
+            bail!("连接被对方意外关闭（对方可能正在重启或网络中断）");
         }
         Err(e) => return Err(e).context("reading LAN handshake reply failed"),
     }
@@ -523,8 +521,7 @@ pub struct DiscoveredLanPeer {
     pub os: String,
     pub ip: String,
     pub direct_port: u16,
-    /// `Some(true)` if the peer has a LAN PIN set, `Some(false)` if not set, `None` if unknown.
-    pub pin_configured: Option<bool>,
+    pub pin_configured: bool,
 }
 
 /// Spawn a background UDP responder on `LAN_DISCOVERY_PORT` so peers on the same LAN
@@ -592,7 +589,7 @@ async fn spawn_lan_discovery_responder_on(
                     name: name.clone(),
                     os: os.clone(),
                     direct_port,
-                    pin_configured: Some(pin_configured),
+                    pin_configured,
                 };
                 if let Ok(encoded) = pong.encode() {
                     let _ = socket.send_to(&encoded, from).await;
@@ -842,7 +839,7 @@ mod tests {
         assert_eq!(peers[0].device_id, "peer-win10-b");
         assert_eq!(peers[0].name, "Office-Win10-B");
         assert_eq!(peers[0].direct_port, 21121);
-        assert_eq!(peers[0].pin_configured, Some(true));
+        assert!(peers[0].pin_configured);
     }
 
     #[tokio::test]

@@ -214,7 +214,6 @@ enum RemoteClipboardApply {
 pub struct ClipboardWorker {
     apply_tx: Option<std::sync::mpsc::SyncSender<RemoteClipboardApply>>,
     stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ClipboardWorker {
@@ -224,9 +223,12 @@ impl ClipboardWorker {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
-        let thread = std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("relaydesk-clipboard".into())
             .spawn(move || {
+                if stop_bg.load(Ordering::Acquire) {
+                    return;
+                }
                 let mut sync = ClipboardSync::new();
                 if !sync.is_available() {
                     return;
@@ -241,8 +243,13 @@ impl ClipboardWorker {
                             let _ = sync.set_files_from_remote(&paths);
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
                             if let Some(change) = sync.poll_local_change() {
-                                if local_tx.blocking_send(change).is_err() {
+                                if stop_bg.load(Ordering::Acquire)
+                                    || local_tx.blocking_send(change).is_err()
+                                {
                                     break;
                                 }
                             }
@@ -250,14 +257,12 @@ impl ClipboardWorker {
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-            })
-            .ok();
+            });
 
         (
             Self {
                 apply_tx: Some(apply_tx),
                 stop,
-                thread,
             },
             local_rx,
         )
@@ -286,10 +291,9 @@ impl Drop for ClipboardWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         // Dropping the sender immediately wakes `apply_rx.recv_timeout`.
+        // Never blockingly `join()` here: `Drop` runs inside Tokio async tasks, and Linux
+        // X11/Wayland clipboard selection queries inside `arboard` can block for several seconds.
         self.apply_tx.take();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
     }
 }
 

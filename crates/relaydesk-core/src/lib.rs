@@ -7,7 +7,9 @@ pub mod host;
 pub mod input;
 pub mod platform;
 pub mod service_ipc;
+pub mod terminal;
 pub mod transport;
+pub mod tunnel;
 pub mod viewer;
 
 use std::sync::Once;

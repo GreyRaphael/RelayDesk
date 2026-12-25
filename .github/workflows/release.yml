@@ -100,6 +100,18 @@ jobs:
         shell: pwsh
         run: cargo build --release -p relaydesk-app
 
+      - name: Bundle Windows Virtual Display Driver (usbmmidd_v2)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') {
+            throw 'usbmmidd_v2.zip: SHA-256 mismatch'
+          }
+          Expand-Archive usbmmidd_v2.zip -DestinationPath . -Force
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse -ErrorAction SilentlyContinue
+          Remove-Item -Path usbmmidd_v2\deviceinstaller64.exe, usbmmidd_v2\deviceinstaller.exe, usbmmidd_v2\usbmmidd.bat -ErrorAction SilentlyContinue
+
       - name: Package Windows client archive
         if: runner.os == 'Windows'
         env:
@@ -108,6 +120,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist, stage-app | Out-Null
           Copy-Item target\release\relaydesk-app.exe, README.md -Destination stage-app\
+          Copy-Item usbmmidd_v2 -Destination stage-app\usbmmidd_v2 -Recurse
           Compress-Archive -Path stage-app\* -DestinationPath "dist\relaydesk-app-${env:TAG}-windows-x86_64.zip"
 
       - name: Upload release artifacts

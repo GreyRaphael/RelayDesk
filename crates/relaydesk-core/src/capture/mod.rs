@@ -1,6 +1,6 @@
 use crate::codec::BgraFrame;
 use anyhow::Result;
-use relaydesk_proto::DisplayInfo;
+use relaydesk_proto::{DisplayInfo, DisplayResolution};
 
 /// Decoded hardware cursor image in tightly-packed BGRA format.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +51,30 @@ pub trait ScreenCapturer: Send {
     /// Switch active capture display (no-op on single-monitor capturers).
     fn select_display(&mut self, _index: u32) -> Result<()> {
         Ok(())
+    }
+
+    /// Returns `true` when the capturer is operating on a headless / monitor-less desktop
+    /// (e.g. Windows GDI fallback because no physical monitor output is attached).
+    fn is_headless(&self) -> bool {
+        false
+    }
+
+    /// List unique resolutions supported by the currently active display (sorted largest first).
+    fn available_resolutions(&self) -> Vec<DisplayResolution> {
+        let (w, h) = self.dimensions();
+        if w > 0 && h > 0 {
+            vec![DisplayResolution {
+                width: w,
+                height: h,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Change the currently active display's resolution.
+    fn set_resolution(&mut self, _width: u32, _height: u32) -> Result<()> {
+        anyhow::bail!("changing display resolution is not supported on this host backend")
     }
 
     /// Drain any pending hardware cursor shape/position updates produced since the last call.

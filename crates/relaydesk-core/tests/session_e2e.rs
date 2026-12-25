@@ -7,7 +7,7 @@ use relaydesk_core::{
     transport::{TransportKind, api_client::RelayApiClient, ws_client::ServerEndpoint},
     viewer::{ViewerEvent, ViewerSession},
 };
-use relaydesk_proto::{ControlMsg, MouseButton, UnifiedKeyCode};
+use relaydesk_proto::{ControlMsg, DisplayResolution, MouseButton, UnifiedKeyCode};
 use relaydesk_server::{build_router, db::Db, state::ServerState};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -140,6 +140,8 @@ async fn e2e_pure_lan_direct_session_streams_h264_and_input() {
             },
             enable_lan_discovery: false,
             advertise_lan: false,
+            privacy_blackout: false,
+            virtual_display: false,
         },
         factory,
     )
@@ -244,6 +246,8 @@ async fn e2e_relay_wss_session_streams_h264_and_input() {
             },
             enable_lan_discovery: false,
             advertise_lan: false,
+            privacy_blackout: false,
+            virtual_display: false,
         },
         factory,
     )
@@ -333,6 +337,8 @@ async fn e2e_file_browse_upload_download_and_displays() {
             },
             enable_lan_discovery: false,
             advertise_lan: false,
+            privacy_blackout: false,
+            virtual_display: false,
         },
         factory,
     )
@@ -437,6 +443,8 @@ async fn e2e_managed_viewer_auto_reconnects_after_host_restart() {
             },
             enable_lan_discovery: false,
             advertise_lan: false,
+            privacy_blackout: false,
+            virtual_display: false,
         },
         Arc::clone(&factory) as Arc<dyn HostBackendFactory>,
     )
@@ -498,6 +506,8 @@ async fn e2e_managed_viewer_auto_reconnects_after_host_restart() {
                 },
                 enable_lan_discovery: false,
                 advertise_lan: false,
+                privacy_blackout: false,
+                virtual_display: false,
             },
             Arc::clone(&factory) as Arc<dyn HostBackendFactory>,
         )
@@ -534,4 +544,269 @@ async fn e2e_managed_viewer_auto_reconnects_after_host_restart() {
 
     handle.disconnect();
     host2.stop();
+}
+
+struct ResizableCapturer {
+    w: u32,
+    h: u32,
+    tick: u32,
+    modes: Vec<DisplayResolution>,
+}
+
+impl ScreenCapturer for ResizableCapturer {
+    fn dimensions(&self) -> (u32, u32) {
+        (self.w, self.h)
+    }
+
+    fn is_headless(&self) -> bool {
+        true
+    }
+
+    fn available_resolutions(&self) -> Vec<DisplayResolution> {
+        self.modes.clone()
+    }
+
+    fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
+        if self.modes.iter().any(|m| m.width == width && m.height == height) {
+            self.w = width;
+            self.h = height;
+            Ok(())
+        } else {
+            anyhow::bail!("unsupported mode {width}x{height}")
+        }
+    }
+
+    fn capture_frame(&mut self) -> Result<Option<BgraFrame>> {
+        self.tick = self.tick.wrapping_add(1);
+        let stride = (self.w as usize) * 4;
+        let mut data = vec![0u8; stride * (self.h as usize)];
+        let bar = (self.tick * 16) % self.w.max(1);
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let idx = (y as usize) * stride + (x as usize) * 4;
+                if x >= bar && x < bar + 32 {
+                    data[idx] = 220;
+                    data[idx + 1] = 240;
+                    data[idx + 2] = 60;
+                    data[idx + 3] = 255;
+                } else {
+                    data[idx] = 40;
+                    data[idx + 1] = 120;
+                    data[idx + 2] = 180;
+                    data[idx + 3] = 255;
+                }
+            }
+        }
+        Ok(Some(BgraFrame {
+            width: self.w,
+            height: self.h,
+            stride,
+            data,
+        }))
+    }
+}
+
+struct ResizableFactory;
+
+impl HostBackendFactory for ResizableFactory {
+    fn create_session_io(&self) -> Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>)> {
+        Ok((
+            Box::new(ResizableCapturer {
+                w: 800,
+                h: 600,
+                tick: 0,
+                modes: vec![
+                    DisplayResolution { width: 1280, height: 720 },
+                    DisplayResolution { width: 800, height: 600 },
+                ],
+            }),
+            Box::new(RecordingInjector::default()),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn e2e_headless_resolution_query_and_dynamic_switch() {
+    let host = HostEngine::start(
+        HostConfig {
+            device_id: "res-host".into(),
+            device_name: "Headless Box".into(),
+            server: None,
+            auth_token: None,
+            direct_port: 0,
+            direct_token: Some("res-pin".into()),
+            encoder_cfg: EncoderConfig {
+                bitrate_bps: 1_500_000,
+                max_fps: 30.0,
+                skip_identical_frames: false,
+                preference: relaydesk_core::codec::CodecPreference::SoftwareOnly,
+            },
+            enable_lan_discovery: false,
+            advertise_lan: false,
+            privacy_blackout: false,
+            virtual_display: false,
+        },
+        Arc::new(ResizableFactory),
+    )
+    .await
+    .unwrap();
+
+    let (handle, mut events) = ViewerSession::connect_direct_lan_with_codec(
+        "127.0.0.1",
+        host.direct_port(),
+        "res-pin",
+        relaydesk_core::codec::CodecPreference::SoftwareOnly,
+    )
+    .await
+    .unwrap();
+
+    let mut saw_modes = false;
+    let mut switched_ok = false;
+    let mut saw_720p_frame = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while !(saw_modes && switched_ok && saw_720p_frame) {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for resolution switch events")
+            .expect("event channel closed early");
+        match ev {
+            ViewerEvent::Displays {
+                displays,
+                active_index,
+                modes,
+                is_headless,
+            } if !saw_modes => {
+                assert!(is_headless);
+                assert_eq!(active_index, 0);
+                assert_eq!((displays[0].width, displays[0].height), (800, 600));
+                assert_eq!(modes.len(), 2);
+                saw_modes = true;
+                handle.set_resolution(1280, 720);
+            }
+            ViewerEvent::ResolutionChanged {
+                ok, width, height, ..
+            } => {
+                assert!(ok);
+                assert_eq!((width, height), (1280, 720));
+                switched_ok = true;
+            }
+            ViewerEvent::Frame(f) if switched_ok && (f.width, f.height) == (1280, 720) => {
+                saw_720p_frame = true;
+            }
+            _ => {}
+        }
+    }
+
+    handle.disconnect();
+    host.stop();
+}
+
+#[tokio::test]
+async fn e2e_native_terminal_and_tcp_tunnel_over_session() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Start a mock remote TCP service on the host side.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        let (mut sock, _) = echo_listener.accept().await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = sock.read(&mut buf).await.unwrap();
+        sock.write_all(&buf[..n]).await.unwrap();
+    });
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(MockFactory {
+        recorded: Arc::clone(&recorded),
+    });
+
+    let host = HostEngine::start(
+        HostConfig {
+            device_id: "term-tun-host".into(),
+            device_name: "Dev Box".into(),
+            server: None,
+            auth_token: None,
+            direct_port: 0,
+            direct_token: Some("tt-pin".into()),
+            encoder_cfg: EncoderConfig {
+                bitrate_bps: 1_500_000,
+                max_fps: 20.0,
+                skip_identical_frames: false,
+                preference: relaydesk_core::codec::CodecPreference::SoftwareOnly,
+            },
+            enable_lan_discovery: false,
+            advertise_lan: false,
+            privacy_blackout: false,
+            virtual_display: false,
+        },
+        factory,
+    )
+    .await
+    .unwrap();
+
+    let (handle, mut events) = ViewerSession::connect_direct_lan_with_codec(
+        "127.0.0.1",
+        host.direct_port(),
+        "tt-pin",
+        relaydesk_core::codec::CodecPreference::SoftwareOnly,
+    )
+    .await
+    .unwrap();
+
+    // Wait for Connected, then open native PTY terminal AND add a TCP tunnel rule.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for connect")
+            .unwrap();
+        if matches!(ev, ViewerEvent::Connected { .. }) {
+            break;
+        }
+    }
+
+    handle.open_terminal(1, 80, 24);
+    handle.terminal_input(1, b"echo E2E_TERM_WORKS\nexit\n".to_vec());
+    handle.add_tunnel(0, "127.0.0.1".into(), echo_port);
+
+    let mut term_buf = Vec::new();
+    let mut term_done = false;
+    let mut local_tunnel_port: Option<u16> = None;
+    let mut tunnel_verified = false;
+
+    while !(term_done && tunnel_verified) {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for terminal & tunnel E2E")
+            .expect("event channel closed");
+        match ev {
+            ViewerEvent::TerminalOutput { id: 1, data } => term_buf.extend_from_slice(&data),
+            ViewerEvent::TerminalClosed { id: 1, .. } => term_done = true,
+            ViewerEvent::TunnelsUpdated(rules) if local_tunnel_port.is_none() && !rules.is_empty() => {
+                let lp = rules[0].local_port;
+                local_tunnel_port = Some(lp);
+                // Connect through the forwarded local port to the remote echo server.
+                let mut client = tokio::net::TcpStream::connect(("127.0.0.1", lp))
+                    .await
+                    .unwrap();
+                client.write_all(b"e2e-tunnel-ping").await.unwrap();
+                let mut resp = [0u8; 64];
+                let n = client.read(&mut resp).await.unwrap();
+                assert_eq!(&resp[..n], b"e2e-tunnel-ping");
+                tunnel_verified = true;
+            }
+            _ => {}
+        }
+    }
+
+    let term_out = String::from_utf8_lossy(&term_buf);
+    assert!(
+        term_out.contains("E2E_TERM_WORKS"),
+        "expected terminal marker in output, got: {term_out:?}"
+    );
+
+    handle.disconnect();
+    host.stop();
+    echo_task.abort();
 }

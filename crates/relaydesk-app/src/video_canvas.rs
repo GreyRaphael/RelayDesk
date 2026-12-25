@@ -1,5 +1,6 @@
 use crate::i18n::Tr;
 use crate::key_grab::{SystemKeyGrabber, send_shortcut, supports_os_key_grab};
+use crate::terminal_view::{RemoteTerminalState, render_terminal_header};
 use gpui_kit::{
     assets::IconName,
     base::StyledExt,
@@ -19,13 +20,16 @@ use relaydesk_core::{
     config::UiLanguage,
     file_transfer::default_downloads_dir,
     transport::TransportKind,
+    tunnel::TunnelRuleInfo,
     viewer::{QualityPreset, ViewerEvent, ViewerHandle},
 };
 use relaydesk_proto::{
-    ControlMsg, DisplayInfo, FileEntry, MouseButton as ProtoMouseButton, UnifiedKeyCode,
+    ControlMsg, DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry,
+    MouseButton as ProtoMouseButton, UnifiedKeyCode,
 };
 use std::cell::Cell;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -82,15 +86,66 @@ fn os_icon(os: &str) -> IconName {
     }
 }
 
-/// Computes 1:1 native-pixel rectangle centered inside `container` (or pinned at origin when larger).
-pub fn original_scale_bounds(container: Bounds<Pixels>, src_w: u32, src_h: u32) -> Bounds<Pixels> {
+/// Pick the remote resolution mode that best matches the viewer's physical display size
+/// `(target_w, target_h)`, preferring exact match, matching aspect ratio, and highest pixel area
+/// that fits within the viewer display.
+pub fn choose_best_resolution(
+    modes: &[DisplayResolution],
+    target_w: u32,
+    target_h: u32,
+) -> Option<DisplayResolution> {
+    if modes.is_empty() || target_w == 0 || target_h == 0 {
+        return None;
+    }
+    if let Some(&exact) = modes
+        .iter()
+        .find(|m| m.width == target_w && m.height == target_h)
+    {
+        return Some(exact);
+    }
+
+    let target_ratio = target_w as f64 / target_h as f64;
+    let target_area = (target_w as f64) * (target_h as f64);
+
+    let fitting: Vec<DisplayResolution> = modes
+        .iter()
+        .copied()
+        .filter(|m| m.width <= target_w && m.height <= target_h && m.width >= 640 && m.height >= 480)
+        .collect();
+    let pool: &[DisplayResolution] = if !fitting.is_empty() { &fitting } else { modes };
+
+    pool.iter()
+        .copied()
+        .max_by(|a, b| {
+            let score = |m: DisplayResolution| -> f64 {
+                let mw = m.width.max(1) as f64;
+                let mh = m.height.max(1) as f64;
+                let area = mw * mh;
+                let coverage = (area / target_area).min(target_area / area);
+                let aspect_diff = ((mw / mh) - target_ratio).abs();
+                coverage * 100.0 - aspect_diff * 45.0
+            };
+            score(*a)
+                .partial_cmp(&score(*b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
+/// Computes 1:1 physical-pixel rectangle centered inside `container` (or pinned at origin when larger).
+pub fn original_scale_bounds(
+    container: Bounds<Pixels>,
+    src_w: u32,
+    src_h: u32,
+    scale_factor: f32,
+) -> Bounds<Pixels> {
     if src_w == 0 || src_h == 0 {
         return container;
     }
+    let sf = scale_factor.max(1.0);
     let cw: f32 = container.size.width.into();
     let ch: f32 = container.size.height.into();
-    let w = src_w as f32;
-    let h = src_h as f32;
+    let w = (src_w as f32) / sf;
+    let h = (src_h as f32) / sf;
     let ox: f32 = container.origin.x.into();
     let oy: f32 = container.origin.y.into();
     let x = if cw > w { ox + (cw - w) * 0.5 } else { ox };
@@ -191,8 +246,9 @@ impl Element for VideoSurfaceElement {
                 style.size.height = relative(1.0).into();
             }
             ScaleMode::Original => {
-                style.size.width = px(self.frame_dims.0.max(1) as f32).into();
-                style.size.height = px(self.frame_dims.1.max(1) as f32).into();
+                let sf = window.scale_factor().max(1.0);
+                style.size.width = px((self.frame_dims.0.max(1) as f32) / sf).into();
+                style.size.height = px((self.frame_dims.1.max(1) as f32) / sf).into();
                 style.min_size.width = relative(1.0).into();
                 style.min_size.height = relative(1.0).into();
             }
@@ -206,14 +262,17 @@ impl Element for VideoSurfaceElement {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
         let fitted = match self.scale_mode {
             ScaleMode::Fit => fit_aspect_bounds(bounds, self.frame_dims.0, self.frame_dims.1),
-            ScaleMode::Original => {
-                original_scale_bounds(bounds, self.frame_dims.0, self.frame_dims.1)
-            }
+            ScaleMode::Original => original_scale_bounds(
+                bounds,
+                self.frame_dims.0,
+                self.frame_dims.1,
+                window.scale_factor(),
+            ),
         };
         self.fitted_bounds_out.set(fitted);
         fitted
@@ -364,9 +423,15 @@ pub struct RemoteViewerView {
     cursor_pos: (f32, f32),
     cursor_visible: bool,
 
-    // Multi-monitor state
+    // Multi-monitor & resolution state
     displays: Vec<DisplayInfo>,
     active_display: u32,
+    available_modes: Vec<DisplayResolution>,
+    remote_is_headless: bool,
+    initial_remote_res: Option<(u32, u32)>,
+    auto_adapted_headless: bool,
+    resolution_switching: bool,
+    show_resolution_menu: bool,
 
     // Native Chinese/CJK IME & system shortcut passthrough state
     ime_preedit: String,
@@ -388,9 +453,23 @@ pub struct RemoteViewerView {
     remote_entries: Vec<FileEntry>,
     files_error: Option<String>,
     pending_delete_path: Option<String>,
+    renaming_path: Option<String>,
+    file_conflict: FileConflictPolicy,
+    local_download_dir: PathBuf,
     new_folder_input: Entity<InputState>,
     _mkdir_enter_sub: Subscription,
+    rename_input: Entity<InputState>,
+    _rename_enter_sub: Subscription,
     transfers: Vec<TransferRow>,
+
+    // Native remote terminal & TCP tunnel state
+    terminal: RemoteTerminalState,
+    show_tunnels_panel: bool,
+    tunnels: Vec<TunnelRuleInfo>,
+    tunnel_local_port_input: Entity<InputState>,
+    tunnel_remote_host_input: Entity<InputState>,
+    tunnel_remote_port_input: Entity<InputState>,
+    _tunnel_enter_sub: Subscription,
 
     // View & quality state
     scale_mode: ScaleMode,
@@ -449,6 +528,35 @@ impl RemoteViewerView {
                     this.create_remote_folder(window, cx);
                 }
             });
+        let rename_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr.pick("输入新名称后回车...", "New name..."))
+        });
+        let rename_enter_sub =
+            cx.subscribe_in(&rename_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.commit_rename_entry(window, cx);
+                }
+            });
+
+        let tunnel_local_port_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.pick("本地端口", "Local")));
+        let tunnel_remote_host_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("127.0.0.1")
+                .default_value("127.0.0.1")
+        });
+        let tunnel_remote_port_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.pick("远端端口", "Remote")));
+        let tunnel_enter_sub = cx.subscribe_in(
+            &tunnel_remote_port_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_add_tunnel(window, cx);
+                }
+            },
+        );
+        let terminal = RemoteTerminalState::new(cx.focus_handle());
 
         let pump_task = cx.spawn_in(window, async move |weak, cx| {
             while let Some(first) = event_rx.recv().await {
@@ -476,6 +584,11 @@ impl RemoteViewerView {
                                 view.os = os;
                                 view.decoder_backend = decoder_backend;
                                 view.frame_dims = (width, height);
+                                view.initial_remote_res = None;
+                                view.auto_adapted_headless = false;
+                                view.resolution_switching = false;
+                                view.available_modes.clear();
+                                view.remote_is_headless = false;
                                 view.reconnecting = None;
                                 view.disconnected_reason = None;
                                 view.notice_banner = None;
@@ -502,9 +615,91 @@ impl RemoteViewerView {
                             ViewerEvent::Displays {
                                 displays,
                                 active_index,
+                                modes,
+                                is_headless,
                             } => {
+                                let (current_width, current_height) = displays
+                                    .iter()
+                                    .find(|d| d.index == active_index)
+                                    .map(|d| (d.width, d.height))
+                                    .unwrap_or(view.frame_dims);
                                 view.displays = displays;
                                 view.active_display = active_index;
+                                view.available_modes = modes;
+                                view.remote_is_headless = is_headless;
+                                if current_width > 0 && current_height > 0 {
+                                    view.initial_remote_res
+                                        .get_or_insert((current_width, current_height));
+                                }
+
+                                // Auto-upgrade headless Win10 hosts stuck at tiny default modes
+                                // (e.g. 1024x768 or 800x600) when the viewer runs on a larger
+                                // 1080p/2K/4K screen and the host driver supports a better mode.
+                                if !view.auto_adapted_headless
+                                    && is_headless
+                                    && (current_width <= 1280 || current_height <= 800)
+                                {
+                                    view.auto_adapted_headless = true;
+                                    let (vw, vh) = Self::viewer_physical_display_size(window, cx);
+                                    if vw >= 1600 && vh >= 900 {
+                                        let cur_area =
+                                            (current_width as u64) * (current_height as u64);
+                                        if let Some(best) =
+                                            choose_best_resolution(&view.available_modes, vw, vh)
+                                        {
+                                            let best_area =
+                                                (best.width as u64) * (best.height as u64);
+                                            if best_area > cur_area {
+                                                tracing::info!(
+                                                    from_w = current_width,
+                                                    from_h = current_height,
+                                                    to_w = best.width,
+                                                    to_h = best.height,
+                                                    viewer_w = vw,
+                                                    viewer_h = vh,
+                                                    "auto-adapting headless remote display resolution"
+                                                );
+                                                view.resolution_switching = true;
+                                                view.handle.set_resolution(best.width, best.height);
+                                            } else {
+                                                view.notice_banner = Some(if tr.is_zh() {
+                                                    format!(
+                                                        "远端无头主机驱动仅提供 {current_width}×{current_height}，点击工具栏分辨率可查看提升指引"
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Headless host driver only exposes {current_width}×{current_height}; click Resolution in toolbar for tips"
+                                                    )
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ViewerEvent::ResolutionChanged {
+                                ok,
+                                width,
+                                height,
+                                error,
+                            } => {
+                                view.resolution_switching = false;
+                                if ok {
+                                    if width > 0 && height > 0 {
+                                        view.frame_dims = (width, height);
+                                    }
+                                    view.notice_banner = Some(if tr.is_zh() {
+                                        format!("远端分辨率已切换为 {width}×{height}")
+                                    } else {
+                                        format!("Remote resolution switched to {width}×{height}")
+                                    });
+                                } else {
+                                    let detail = error.unwrap_or_else(|| "unsupported mode".into());
+                                    view.notice_banner = Some(if tr.is_zh() {
+                                        format!("切换远端分辨率失败：{detail}")
+                                    } else {
+                                        format!("Failed to change resolution: {detail}")
+                                    });
+                                }
                             }
                             ViewerEvent::CursorShape {
                                 width,
@@ -610,6 +805,19 @@ impl RemoteViewerView {
                                     view.handle.list_files(view.remote_dir.clone());
                                 }
                             }
+                            ViewerEvent::TerminalOutput { id, data } => {
+                                view.terminal.on_output(id, &data);
+                            }
+                            ViewerEvent::TerminalClosed {
+                                id,
+                                exit_code,
+                                error,
+                            } => {
+                                view.terminal.on_closed(id, exit_code, error);
+                            }
+                            ViewerEvent::TunnelsUpdated(rules) => {
+                                view.tunnels = rules;
+                            }
                             ViewerEvent::Notice(msg) => {
                                 view.notice_banner = Some(msg);
                             }
@@ -689,6 +897,12 @@ impl RemoteViewerView {
             cursor_visible: false,
             displays: Vec::new(),
             active_display: 0,
+            available_modes: Vec::new(),
+            remote_is_headless: false,
+            initial_remote_res: None,
+            auto_adapted_headless: false,
+            resolution_switching: false,
+            show_resolution_menu: false,
             ime_preedit: String::new(),
             last_mouse_window_pos: Rc::new(Cell::new(point(px(200.0), px(200.0)))),
             show_shortcuts_bar: false,
@@ -706,9 +920,21 @@ impl RemoteViewerView {
             remote_entries: Vec::new(),
             files_error: None,
             pending_delete_path: None,
+            renaming_path: None,
+            file_conflict: FileConflictPolicy::Rename,
+            local_download_dir: default_downloads_dir(),
             new_folder_input,
             _mkdir_enter_sub: mkdir_enter_sub,
+            rename_input,
+            _rename_enter_sub: rename_enter_sub,
             transfers: Vec::new(),
+            terminal,
+            show_tunnels_panel: false,
+            tunnels: Vec::new(),
+            tunnel_local_port_input,
+            tunnel_remote_host_input,
+            tunnel_remote_port_input,
+            _tunnel_enter_sub: tunnel_enter_sub,
             scale_mode: ScaleMode::Fit,
             quality_preset: QualityPreset::AutoAbr,
             reconnecting: None,
@@ -764,6 +990,132 @@ impl RemoteViewerView {
     fn sync_key_grab(&mut self) {
         self.key_grabber
             .set_active(self.grab_system_keys && self.canvas_focused);
+    }
+
+    fn viewer_physical_display_size(window: &Window, cx: &App) -> (u32, u32) {
+        let sf = window.scale_factor().max(1.0);
+        if let Some(disp) = window.display(cx).or_else(|| cx.primary_display()) {
+            let b = disp.bounds();
+            let w = (f32::from(b.size.width) * sf).round().max(640.0) as u32;
+            let h = (f32::from(b.size.height) * sf).round().max(480.0) as u32;
+            return (w, h);
+        }
+        let vp = window.viewport_size();
+        let w = (f32::from(vp.width) * sf).round().max(1280.0) as u32;
+        let h = (f32::from(vp.height) * sf).round().max(720.0) as u32;
+        (w, h)
+    }
+
+    fn request_remote_resolution(&mut self, width: u32, height: u32, cx: &mut Context<Self>) {
+        self.resolution_switching = true;
+        self.show_resolution_menu = false;
+        self.handle.set_resolution(width, height);
+        cx.notify();
+    }
+
+    fn toggle_resolution_menu(&mut self, cx: &mut Context<Self>) {
+        self.show_resolution_menu = !self.show_resolution_menu;
+        if self.show_resolution_menu {
+            self.show_conn_info = false;
+            self.show_tunnels_panel = false;
+            self.handle.select_display(self.active_display);
+        }
+        cx.notify();
+    }
+
+    fn toggle_tunnels_panel(&mut self, cx: &mut Context<Self>) {
+        self.show_tunnels_panel = !self.show_tunnels_panel;
+        if self.show_tunnels_panel {
+            self.show_conn_info = false;
+            self.show_resolution_menu = false;
+        }
+        cx.notify();
+    }
+
+    fn submit_add_tunnel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tr = Tr(self.language);
+        let local_raw = self.tunnel_local_port_input.read(cx).value().trim().to_string();
+        let host_raw = self.tunnel_remote_host_input.read(cx).value().trim().to_string();
+        let remote_raw = self.tunnel_remote_port_input.read(cx).value().trim().to_string();
+
+        let Ok(local_port) = local_raw.parse::<u16>() else {
+            self.notice_banner = Some(
+                tr.pick("请输入有效的本地端口号 (1-65535)", "Enter a valid local port (1-65535)")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let Ok(remote_port) = remote_raw.parse::<u16>() else {
+            self.notice_banner = Some(
+                tr.pick("请输入有效的远端端口号 (1-65535)", "Enter a valid remote port (1-65535)")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        if local_port == 0 || remote_port == 0 {
+            self.notice_banner = Some(
+                tr.pick("端口号必须在 1-65535 之间", "Ports must be between 1 and 65535")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let target_host = if host_raw.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            host_raw
+        };
+
+        self.handle.add_tunnel(local_port, target_host, remote_port);
+        self.tunnel_local_port_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        self.tunnel_remote_port_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal.open {
+            let was_full = self.terminal.full_mode;
+            self.terminal.close(&self.handle);
+            if was_full {
+                self.handle.set_stream_paused(false);
+            }
+            self.focus_handle.focus(window, cx);
+        } else {
+            self.terminal.open_or_reconnect(&self.handle);
+            self.terminal.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_terminal_full(&mut self, cx: &mut Context<Self>) {
+        let next_full = !self.terminal.full_mode;
+        self.terminal.set_full_mode(next_full, &self.handle);
+        self.handle.set_stream_paused(next_full);
+        cx.notify();
+    }
+
+    fn cycle_file_conflict(&mut self, cx: &mut Context<Self>) {
+        self.file_conflict = match self.file_conflict {
+            FileConflictPolicy::Rename => FileConflictPolicy::Overwrite,
+            FileConflictPolicy::Overwrite => FileConflictPolicy::Skip,
+            FileConflictPolicy::Skip => FileConflictPolicy::Rename,
+        };
+        cx.notify();
+    }
+
+    fn file_conflict_label(&self) -> &'static str {
+        let tr = Tr(self.language);
+        match self.file_conflict {
+            FileConflictPolicy::Rename => tr.pick("同名重命名", "Rename"),
+            FileConflictPolicy::Overwrite => tr.pick("同名覆盖", "Overwrite"),
+            FileConflictPolicy::Skip => tr.pick("同名跳过", "Skip"),
+        }
     }
 
     fn cycle_quality(&mut self, cx: &mut Context<Self>) {
@@ -869,6 +1221,457 @@ impl RemoteViewerView {
                         this.set_key_grab(*checked, cx);
                     }))
             }))
+    }
+
+    fn render_resolution_popover(
+        &self,
+        p: ViewerPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tr = Tr(self.language);
+        let (local_w, local_h) = Self::viewer_physical_display_size(window, cx);
+        let best_match = choose_best_resolution(&self.available_modes, local_w, local_h)
+            .unwrap_or(DisplayResolution {
+                width: local_w,
+                height: local_h,
+            });
+        let (cur_w, cur_h) = self.frame_dims;
+        let max_avail_w = self
+            .available_modes
+            .iter()
+            .map(|m| m.width)
+            .max()
+            .unwrap_or(cur_w);
+        let max_avail_h = self
+            .available_modes
+            .iter()
+            .map(|m| m.height)
+            .max()
+            .unwrap_or(cur_h);
+        let headless_driver_capped =
+            self.remote_is_headless && max_avail_w <= 1280 && max_avail_h <= 1024;
+        let restore_opt = self
+            .initial_remote_res
+            .filter(|&(iw, ih)| iw != cur_w || ih != cur_h);
+
+        let mut list_modes = self.available_modes.clone();
+        if list_modes.is_empty() && cur_w > 0 && cur_h > 0 {
+            list_modes.push(DisplayResolution {
+                width: cur_w,
+                height: cur_h,
+            });
+        }
+
+        div()
+            .absolute()
+            .top_2()
+            .right_3()
+            .w(px(276.0))
+            .p_3()
+            .gap_2()
+            .rounded_lg()
+            .bg(p.bg)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pb_1p5()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Icon::new(IconName::Monitor).xsmall().text_color(p.primary))
+                            .child(Label::new(tr.resolution_title()).text_xs().font_semibold()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("btn-refresh-res")
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .icon(IconName::RefreshCw)
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.handle.select_display(this.active_display);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-close-res")
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .icon(IconName::X)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_resolution_menu = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                Button::new("btn-match-local-res")
+                    .primary()
+                    .small()
+                    .icon(IconName::Expand)
+                    .label(tr.resolution_match_local(best_match.width, best_match.height))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_remote_resolution(best_match.width, best_match.height, cx);
+                    })),
+            )
+            .children(restore_opt.map(|(iw, ih)| {
+                Button::new("btn-restore-res")
+                    .outline()
+                    .xsmall()
+                    .label(tr.resolution_restore(iw, ih))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_remote_resolution(iw, ih, cx);
+                    }))
+            }))
+            .children(self.resolution_switching.then(|| {
+                Label::new(tr.resolution_switching())
+                    .text_xs()
+                    .text_color(p.muted_fg)
+            }))
+            .child(
+                div()
+                    .id("res-modes-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .children(list_modes.into_iter().enumerate().map(|(idx, mode)| {
+                        let active = mode.width == cur_w && mode.height == cur_h;
+                        let tag = match (mode.width, mode.height) {
+                            (3840, 2160) => " · 4K",
+                            (2560, 1440) => " · 2K",
+                            (1920, 1080) => " · 1080P",
+                            (1280, 720) => " · 720P",
+                            _ => "",
+                        };
+                        let label = format!("{} × {}{}", mode.width, mode.height, tag);
+                        let mut btn = Button::new(("res-mode", idx)).xsmall().label(label);
+                        btn = if active {
+                            btn.secondary().icon(IconName::Check)
+                        } else {
+                            btn.ghost()
+                        };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_remote_resolution(mode.width, mode.height, cx);
+                        }))
+                    })),
+            )
+            .children(headless_driver_capped.then(|| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_1p5()
+                    .p_2()
+                    .rounded_md()
+                    .bg(p.secondary)
+                    .border_1()
+                    .border_color(p.warning)
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .xsmall()
+                            .text_color(p.warning),
+                    )
+                    .child(
+                        Label::new(tr.resolution_headless_hint())
+                            .text_xs()
+                            .text_color(p.muted_fg),
+                    )
+            }))
+    }
+
+    fn render_tunnels_popover(
+        &self,
+        p: ViewerPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tr = Tr(self.language);
+        div()
+            .absolute()
+            .top_2()
+            .right_3()
+            .w(px(360.0))
+            .p_3()
+            .gap_2p5()
+            .rounded_lg()
+            .bg(p.bg)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pb_1p5()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::ArrowLeftRight)
+                                    .xsmall()
+                                    .text_color(p.primary),
+                            )
+                            .child(
+                                Label::new(tr.pick("TCP 端口转发隧道", "TCP Port Tunnels"))
+                                    .text_xs()
+                                    .font_semibold(),
+                            ),
+                    )
+                    .child(
+                        Button::new("btn-close-tunnels")
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .icon(IconName::X)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_tunnels_panel = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().w(px(78.0)).child(Input::new(&self.tunnel_local_port_input)))
+                    .child(Label::new("→").text_xs().text_color(p.muted_fg))
+                    .child(div().flex_1().child(Input::new(&self.tunnel_remote_host_input)))
+                    .child(Label::new(":").text_xs().text_color(p.muted_fg))
+                    .child(div().w(px(76.0)).child(Input::new(&self.tunnel_remote_port_input)))
+                    .child(
+                        Button::new("btn-add-tunnel")
+                            .primary()
+                            .small()
+                            .label(tr.pick("开启", "Add"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_add_tunnel(window, cx);
+                            })),
+                    ),
+            )
+            .child(if self.tunnels.is_empty() {
+                div()
+                    .px_2p5()
+                    .py_3()
+                    .rounded_md()
+                    .bg(p.secondary)
+                    .child(
+                        Label::new(tr.pick(
+                            "例：本地 8080 → 127.0.0.1:80，通过当前连接转发远端内网 TCP 端口。",
+                            "e.g. Local 8080 → 127.0.0.1:80 to forward remote TCP ports over this session.",
+                        ))
+                        .text_xs()
+                        .text_color(p.muted_fg),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .children(self.tunnels.iter().enumerate().map(|(idx, rule)| {
+                        let rid = rule.rule_id;
+                        let h = self.handle.clone();
+                        let mapping = format!(
+                            "127.0.0.1:{} → {}:{}",
+                            rule.local_port, rule.target_host, rule.target_port
+                        );
+                        let stats = format!(
+                            "{} conn · ↑{} · ↓{}",
+                            rule.active_conns,
+                            format_bytes(rule.bytes_up),
+                            format_bytes(rule.bytes_down)
+                        );
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(p.secondary)
+                            .border_1()
+                            .border_color(p.border)
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(p.success),
+                                            )
+                                            .child(Label::new(mapping).text_xs().font_medium()),
+                                    )
+                                    .child(
+                                        Label::new(stats)
+                                            .text_xs()
+                                            .text_color(p.muted_fg),
+                                    ),
+                            )
+                            .child(
+                                Button::new(("btn-rm-tunnel", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .icon(IconName::X)
+                                    .tooltip(tr.pick("停止转发", "Stop tunnel"))
+                                    .on_click(move |_, _, _| {
+                                        h.remove_tunnel(rid);
+                                    }),
+                            )
+                    }))
+                    .into_any_element()
+            })
+    }
+
+    fn render_terminal_panel(
+        &self,
+        p: ViewerPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mono_font = cx.theme().mono_font_family.clone();
+        let rows = self.terminal.render_screen_rows(mono_font);
+        let term_focus = self.terminal.focus_handle.clone();
+        let term_focus_click = term_focus.clone();
+
+        let container = div()
+            .id("remote-terminal-panel")
+            .flex()
+            .flex_col()
+            .w_full()
+            .bg(rgb(0x0f1218))
+            .border_t_1()
+            .border_color(p.border)
+            .track_focus(&term_focus);
+
+        let container = if self.terminal.full_mode {
+            container.flex_1().h_full()
+        } else {
+            container.h(px(310.0))
+        };
+
+        container
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                term_focus_click.focus(window, cx);
+            })
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(pt) => pt.y.round() as i32,
+                    ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
+                };
+                if dy != 0 {
+                    this.terminal.scroll_lines(dy);
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let mods = ev.keystroke.modifiers;
+                let key = ev.keystroke.key.as_str();
+                // Ctrl+Shift+V paste / Ctrl+Shift+C copy inside terminal
+                if mods.control && mods.shift && key.eq_ignore_ascii_case("v") {
+                    if let Some(item) = cx.read_from_clipboard() {
+                        if let Some(txt) = item.text() {
+                            this.handle
+                                .terminal_input(this.terminal.id, txt.into_bytes());
+                        }
+                    }
+                    return;
+                }
+                if mods.control && mods.shift && key.eq_ignore_ascii_case("c") {
+                    let txt = this.terminal.visible_plain_text();
+                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    return;
+                }
+                if let Some(bytes) = this.terminal.key_event_to_bytes(ev) {
+                    this.handle.terminal_input(this.terminal.id, bytes);
+                }
+            }))
+            .child(render_terminal_header(
+                self.language,
+                self.terminal.full_mode,
+                self.terminal.closed_notice.as_deref(),
+                cx.listener(|this, _, _, cx| {
+                    if let Some(item) = cx.read_from_clipboard() {
+                        if let Some(txt) = item.text() {
+                            this.handle
+                                .terminal_input(this.terminal.id, txt.into_bytes());
+                        }
+                    }
+                }),
+                cx.listener(|this, _, _, cx| {
+                    let txt = this.terminal.visible_plain_text();
+                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    let tr = Tr(this.language);
+                    this.notice_banner = Some(tr.copied().to_string());
+                    cx.notify();
+                }),
+                cx.listener(|this, _, window, cx| {
+                    this.terminal.open_or_reconnect(&this.handle);
+                    this.terminal.focus_handle.focus(window, cx);
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_terminal_full(cx);
+                }),
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_terminal(window, cx);
+                }),
+                cx,
+            ))
+            .child(
+                div()
+                    .id("remote-terminal-screen")
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .px_2p5()
+                    .py_1p5()
+                    .overflow_hidden()
+                    .children(rows),
+            )
     }
 
     fn render_conn_info_popover(
@@ -986,29 +1789,35 @@ impl RemoteViewerView {
         cx.notify();
     }
 
-    fn pick_and_upload_files(&mut self, cx: &mut Context<Self>) {
+    fn pick_and_upload_paths(&mut self, directories: bool, cx: &mut Context<Self>) {
         let tr = Tr(self.language);
+        let prompt = if directories {
+            tr.pick("选择要上传的文件夹", "Upload folder to remote machine")
+        } else {
+            tr.pick("选择要上传到远端的文件", "Upload files to remote machine")
+        };
         let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !directories,
+            directories,
             multiple: true,
-            prompt: Some(tr.pick("选择要上传到远端的文件", "Upload files to remote machine").into()),
+            prompt: Some(prompt.into()),
         });
         let handle = self.handle.clone();
         let dest_dir = self.remote_dir.clone();
+        let conflict = self.file_conflict;
         cx.spawn(async move |weak, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let count = paths.len();
                 for path in paths {
-                    handle.upload_file(path, dest_dir.clone());
+                    handle.upload_path(path, dest_dir.clone(), conflict);
                 }
                 if count > 0 {
                     let _ = weak.update(cx, |this, cx| {
                         let tr = Tr(this.language);
                         this.notice_banner = Some(if tr.is_zh() {
-                            format!("正在上传 {count} 个文件...")
+                            format!("已加入上传队列（{count} 项）")
                         } else {
-                            format!("Uploading {count} file(s)...")
+                            format!("Queued {count} item(s) for upload")
                         });
                         cx.notify();
                     });
@@ -1016,6 +1825,83 @@ impl RemoteViewerView {
             }
         })
         .detach();
+    }
+
+    fn upload_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let dest_dir = self.remote_dir.clone();
+        let conflict = self.file_conflict;
+        for path in paths {
+            self.handle.upload_path(path.clone(), dest_dir.clone(), conflict);
+        }
+        let tr = Tr(self.language);
+        let count = paths.len();
+        self.notice_banner = Some(if tr.is_zh() {
+            format!("拖拽上传已开始（{count} 项）")
+        } else {
+            format!("Uploading {count} dropped item(s)...")
+        });
+        if !self.show_files_panel {
+            self.show_files_panel = true;
+            self.handle.list_files(self.remote_dir.clone());
+        }
+        cx.notify();
+    }
+
+    fn pick_local_download_dir(&mut self, cx: &mut Context<Self>) {
+        let tr = Tr(self.language);
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr.pick("选择本地下载保存目录", "Choose local download folder").into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(dir) = paths.into_iter().next() {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.local_download_dir = dir;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn begin_rename_entry(
+        &mut self,
+        path: String,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_delete_path = None;
+        self.renaming_path = Some(path);
+        self.rename_input.update(cx, |state, cx| {
+            state.set_value(current_name, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_rename_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old_path) = self.renaming_path.take() else {
+            return;
+        };
+        let new_name = self.rename_input.read(cx).value().trim().to_string();
+        if !new_name.is_empty() && !new_name.contains(['/', '\\']) {
+            let new_path = join_remote_path(&self.remote_dir, &new_name);
+            if new_path != old_path {
+                self.handle.rename_remote(old_path, new_path);
+            }
+        }
+        self.rename_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        cx.notify();
     }
 
     fn create_remote_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1032,6 +1918,7 @@ impl RemoteViewerView {
     }
 
     pub fn cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.close(&self.handle);
         self.grab_system_keys = false;
         self.sync_key_grab();
         self.ime_preedit.clear();
@@ -1060,16 +1947,28 @@ impl RemoteViewerView {
             self.remote_dir.clone()
         };
 
+        let local_dl_name = self
+            .local_download_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.local_download_dir.to_string_lossy().to_string());
+        let dl_dir_for_rows = self.local_download_dir.clone();
+        let conflict_for_rows = self.file_conflict;
+
         div()
+            .id("remote-files-drawer")
             .flex()
             .flex_col()
-            .w(px(360.0))
+            .w(px(380.0))
             .h_full()
             .bg(p.bg)
             .border_l_1()
             .border_color(p.border)
             .p_3()
-            .gap_2p5()
+            .gap_2()
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.upload_dropped_paths(paths.paths(), cx);
+            }))
             .child(
                 div()
                     .flex()
@@ -1091,6 +1990,19 @@ impl RemoteViewerView {
                             .flex_row()
                             .items_center()
                             .gap_1()
+                            .child(
+                                Button::new("btn-file-conflict")
+                                    .outline()
+                                    .xsmall()
+                                    .label(self.file_conflict_label())
+                                    .tooltip(tr.pick(
+                                        "切换同名文件冲突策略（重命名 / 覆盖 / 跳过）",
+                                        "Toggle file conflict policy (Rename / Overwrite / Skip)",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_file_conflict(cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("btn-files-up")
                                     .ghost()
@@ -1116,16 +2028,6 @@ impl RemoteViewerView {
                                     }),
                             )
                             .child(
-                                Button::new("btn-files-upload")
-                                    .primary()
-                                    .xsmall()
-                                    .icon(IconName::Upload)
-                                    .label(tr.upload_files())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pick_and_upload_files(cx);
-                                    })),
-                            )
-                            .child(
                                 Button::new("btn-files-close")
                                     .ghost()
                                     .xsmall()
@@ -1134,9 +2036,61 @@ impl RemoteViewerView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_files_panel = false;
                                         this.pending_delete_path = None;
+                                        this.renaming_path = None;
                                         cx.notify();
                                     })),
                             ),
+                    ),
+            )
+            .child(
+                // Compact action row: Upload Files + Upload Folder + Save-To dir
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("btn-files-upload")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Upload)
+                                    .label(tr.upload_files())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_and_upload_paths(false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-folder-upload")
+                                    .outline()
+                                    .xsmall()
+                                    .icon(IconName::FolderUp)
+                                    .label(tr.upload_folder())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_and_upload_paths(true, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("btn-pick-dl-dir")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Download)
+                            .label(local_dl_name)
+                            .tooltip(format!(
+                                "{}: {}",
+                                tr.pick("本地下载目录", "Local download folder"),
+                                self.local_download_dir.display()
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_local_download_dir(cx);
+                            })),
                     ),
             )
             .child(
@@ -1154,6 +2108,40 @@ impl RemoteViewerView {
                             .text_color(p.muted_fg),
                     ),
             )
+            .children(self.renaming_path.is_some().then(|| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .p_1p5()
+                    .rounded_md()
+                    .bg(p.secondary)
+                    .border_1()
+                    .border_color(p.primary)
+                    .child(div().flex_1().child(Input::new(&self.rename_input)))
+                    .child(
+                        Button::new("btn-rename-ok")
+                            .primary()
+                            .xsmall()
+                            .compact()
+                            .icon(IconName::Check)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.commit_rename_entry(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-rename-cancel")
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .icon(IconName::X)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.renaming_path = None;
+                                cx.notify();
+                            })),
+                    )
+            }))
             .children(self.files_error.clone().map(|err| {
                 div()
                     .flex()
@@ -1218,8 +2206,11 @@ impl RemoteViewerView {
                             .map(|(idx, entry)| {
                                 let path_open = entry.path.clone();
                                 let path_dl = entry.path.clone();
+                                let path_rename = entry.path.clone();
+                                let name_rename = entry.name.clone();
                                 let path_del = entry.path.clone();
                                 let path_confirm = entry.path.clone();
+                                let dl_dir = dl_dir_for_rows.clone();
                                 let is_confirming = self
                                     .pending_delete_path
                                     .as_deref()
@@ -1330,30 +2321,46 @@ impl RemoteViewerView {
                                             .flex_row()
                                             .items_center()
                                             .gap_1()
-                                            .children(if is_dir {
-                                                vec![
-                                                    Icon::new(IconName::ChevronRight)
-                                                        .xsmall()
-                                                        .text_color(p.muted_fg)
-                                                        .into_any_element(),
-                                                ]
-                                            } else {
-                                                vec![
-                                                    Button::new(("file-dl", idx))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .compact()
-                                                        .icon(IconName::Download)
-                                                        .tooltip(tr.download_tip())
-                                                        .on_click(move |_, _, _| {
-                                                            h_dl.download_file(
-                                                                path_dl.clone(),
-                                                                default_downloads_dir(),
+                                            .child(
+                                                Button::new(("file-dl", idx))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .icon(IconName::Download)
+                                                    .tooltip(if is_dir {
+                                                        tr.pick(
+                                                            "递归下载整个文件夹",
+                                                            "Download entire folder",
+                                                        )
+                                                    } else {
+                                                        tr.download_tip()
+                                                    })
+                                                    .on_click(move |_, _, _| {
+                                                        h_dl.download_path(
+                                                            path_dl.clone(),
+                                                            dl_dir.clone(),
+                                                            conflict_for_rows,
+                                                        );
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new(("file-rename", idx))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .icon(IconName::Pencil)
+                                                    .tooltip(tr.rename_tip())
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.begin_rename_entry(
+                                                                path_rename.clone(),
+                                                                name_rename.clone(),
+                                                                window,
+                                                                cx,
                                                             );
-                                                        })
-                                                        .into_any_element(),
-                                                ]
-                                            })
+                                                        },
+                                                    )),
+                                            )
                                             .child(
                                                 Button::new(("file-del", idx))
                                                     .ghost()
@@ -1674,6 +2681,11 @@ impl Render for RemoteViewerView {
         } else {
             tr.viewer_files().to_string()
         };
+        let tunnels_label = if !self.tunnels.is_empty() {
+            format!("{} ({})", tr.viewer_tunnels(), self.tunnels.len())
+        } else {
+            tr.viewer_tunnels().to_string()
+        };
 
         div()
             .flex()
@@ -1723,6 +2735,10 @@ impl Render for RemoteViewerView {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_conn_info = !this.show_conn_info;
+                                        if this.show_conn_info {
+                                            this.show_resolution_menu = false;
+                                            this.show_tunnels_panel = false;
+                                        }
                                         cx.notify();
                                     }))
                                     .child(
@@ -1752,6 +2768,25 @@ impl Render for RemoteViewerView {
                             .flex_row()
                             .items_center()
                             .gap_1()
+                            .child(
+                                {
+                                    let res_label =
+                                        format!("{}×{}", self.frame_dims.0, self.frame_dims.1);
+                                    let btn = Button::new("btn-resolution")
+                                        .small()
+                                        .icon(IconName::Monitor)
+                                        .label(res_label)
+                                        .tooltip(tr.resolution_tip());
+                                    if self.show_resolution_menu {
+                                        btn.primary()
+                                    } else {
+                                        btn.ghost()
+                                    }
+                                }
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_resolution_menu(cx);
+                                })),
+                            )
                             .child(
                                 Button::new("btn-quality")
                                     .ghost()
@@ -1791,6 +2826,38 @@ impl Render for RemoteViewerView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_shortcuts_bar = !this.show_shortcuts_bar;
                                     cx.notify();
+                                })),
+                            )
+                            .child(
+                                {
+                                    let btn = Button::new("btn-terminal")
+                                        .small()
+                                        .icon(IconName::Terminal)
+                                        .label(tr.viewer_terminal());
+                                    if self.terminal.open {
+                                        btn.primary()
+                                    } else {
+                                        btn.ghost()
+                                    }
+                                }
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_terminal(window, cx);
+                                })),
+                            )
+                            .child(
+                                {
+                                    let btn = Button::new("btn-tunnels")
+                                        .small()
+                                        .icon(IconName::ArrowLeftRight)
+                                        .label(tunnels_label);
+                                    if self.show_tunnels_panel || !self.tunnels.is_empty() {
+                                        btn.primary()
+                                    } else {
+                                        btn.ghost()
+                                    }
+                                }
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_tunnels_panel(cx);
                                 })),
                             )
                             .child(
@@ -1845,6 +2912,8 @@ impl Render for RemoteViewerView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toolbar_collapsed = true;
                                         this.show_conn_info = false;
+                                        this.show_resolution_menu = false;
+                                        this.show_tunnels_panel = false;
                                         cx.notify();
                                     })),
                             )
@@ -1872,14 +2941,23 @@ impl Render for RemoteViewerView {
                     .then(|| self.render_shortcuts_bar(p, cx)),
             )
             .child(
-                // Main body: Interactive remote desktop canvas + optional Files drawer
+                // Main body: Interactive remote desktop canvas (+ optional Terminal split) + optional Files drawer
                 div()
+                    .relative()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .size_full()
                     .overflow_hidden()
                     .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .size_full()
+                            .overflow_hidden()
+                            .children((!(self.terminal.open && self.terminal.full_mode)).then(|| {
                         {
                             let canvas = div()
                                 .id("remote-video-canvas")
@@ -1893,6 +2971,11 @@ impl Render for RemoteViewerView {
                                 canvas
                             }
                         }
+                        .on_drop::<ExternalPaths>(cx.listener(
+                            |this, paths: &ExternalPaths, _, cx| {
+                                this.upload_dropped_paths(paths.paths(), cx);
+                            },
+                        ))
                         .on_mouse_move(move |ev: &MouseMoveEvent, _, _| {
                             mouse_pos_move.set(ev.position);
                             if let Some((x_norm, y_norm)) =
@@ -2102,42 +3185,6 @@ impl Render for RemoteViewerView {
                                         ),
                                 )
                         }))
-                        // Connection details popover
-                        .children(
-                            (!self.toolbar_collapsed && self.show_conn_info)
-                                .then(|| self.render_conn_info_popover(p, cx)),
-                        )
-                        // Subtle dismissible toast notice (errors / transfer feedback)
-                        .children(self.notice_banner.clone().map(|notice| {
-                            div()
-                                .absolute()
-                                .bottom_3()
-                                .right_3()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_lg()
-                                .bg(p.bg)
-                                .border_1()
-                                .border_color(p.border)
-                                .shadow_md()
-                                .child(Icon::new(IconName::Info).xsmall().text_color(p.primary))
-                                .child(Label::new(notice).text_xs())
-                                .child(
-                                    Button::new("btn-dismiss-notice")
-                                        .ghost()
-                                        .xsmall()
-                                        .compact()
-                                        .icon(IconName::X)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.notice_banner = None;
-                                            cx.notify();
-                                        })),
-                                )
-                        }))
                         // Auto-reconnect banner
                         .children(
                             self.reconnecting
@@ -2289,7 +3336,59 @@ impl Render for RemoteViewerView {
                                     ))
                                     .text_sm(),
                                 )
-                        })),
+                        }))
+                    }))
+                    .children(
+                        self.terminal
+                            .open
+                            .then(|| self.render_terminal_panel(p, cx)),
+                    )
+                    // Connection details popover (available in both Desktop & Terminal modes)
+                    .children(
+                        (!self.toolbar_collapsed && self.show_conn_info)
+                            .then(|| self.render_conn_info_popover(p, cx)),
+                    )
+                    // Remote resolution picker popover
+                    .children(
+                        (!self.toolbar_collapsed && self.show_resolution_menu)
+                            .then(|| self.render_resolution_popover(p, window, cx)),
+                    )
+                    // TCP tunnel popover
+                    .children(
+                        (!self.toolbar_collapsed && self.show_tunnels_panel)
+                            .then(|| self.render_tunnels_popover(p, cx)),
+                    )
+                    // Subtle dismissible toast notice (errors / transfer feedback)
+                    .children(self.notice_banner.clone().map(|notice| {
+                        div()
+                            .absolute()
+                            .bottom_3()
+                            .right_3()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_lg()
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .shadow_md()
+                            .child(Icon::new(IconName::Info).xsmall().text_color(p.primary))
+                            .child(Label::new(notice).text_xs())
+                            .child(
+                                Button::new("btn-dismiss-notice")
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .icon(IconName::X)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.notice_banner = None;
+                                        cx.notify();
+                                    })),
+                            )
+                    })),
                     )
                     .children(
                         self.show_files_panel
@@ -2302,9 +3401,11 @@ impl Render for RemoteViewerView {
 #[cfg(test)]
 mod tests {
     use super::{
-        fit_aspect_bounds, format_bytes, join_remote_path, original_scale_bounds, point_to_norm,
+        choose_best_resolution, fit_aspect_bounds, format_bytes, join_remote_path,
+        original_scale_bounds, point_to_norm,
     };
     use gpui_kit::{Bounds, point, px, size};
+    use relaydesk_proto::DisplayResolution;
 
     #[test]
     fn fit_aspect_letterboxes_correctly() {
@@ -2332,10 +3433,44 @@ mod tests {
         assert_eq!(join_remote_path("/home/gewei/", "docs"), "/home/gewei/docs");
         assert_eq!(join_remote_path("/", "docs"), "/docs");
 
-        let orig = original_scale_bounds(container, 1920, 1080);
+        let orig = original_scale_bounds(container, 1920, 1080, 1.0);
         let ow: f32 = orig.size.width.into();
         let oh: f32 = orig.size.height.into();
         assert!((ow - 1920.0).abs() < 0.1);
         assert!((oh - 1080.0).abs() < 0.1);
+
+        // At 150% DPI scaling, 1:1 physical pixels map to 1280x720 logical pixels.
+        let orig_hidpi = original_scale_bounds(container, 1920, 1080, 1.5);
+        let hw: f32 = orig_hidpi.size.width.into();
+        let hh: f32 = orig_hidpi.size.height.into();
+        assert!((hw - 1280.0).abs() < 0.1);
+        assert!((hh - 720.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn choose_best_resolution_prefers_exact_and_matching_aspect() {
+        let modes = vec![
+            DisplayResolution { width: 2560, height: 1440 },
+            DisplayResolution { width: 1920, height: 1080 },
+            DisplayResolution { width: 1600, height: 1200 },
+            DisplayResolution { width: 1280, height: 720 },
+            DisplayResolution { width: 1024, height: 768 },
+        ];
+        // Exact 2K match
+        assert_eq!(
+            choose_best_resolution(&modes, 2560, 1440),
+            Some(DisplayResolution { width: 2560, height: 1440 })
+        );
+        // Without 2K, 16:9 1080p beats 4:3 1600x1200 on a 2K 16:9 monitor
+        let no_2k = &modes[1..];
+        assert_eq!(
+            choose_best_resolution(no_2k, 2560, 1440),
+            Some(DisplayResolution { width: 1920, height: 1080 })
+        );
+        // On a 1080p monitor, does not overshoot to 2K
+        assert_eq!(
+            choose_best_resolution(&modes, 1920, 1080),
+            Some(DisplayResolution { width: 1920, height: 1080 })
+        );
     }
 }

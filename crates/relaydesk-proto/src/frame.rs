@@ -157,7 +157,10 @@ impl WireFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::{DisplayInfo, FileEntry, FileTransferPurpose, MouseButton};
+    use crate::control::{
+        DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry, FileTransferPurpose,
+        MouseButton,
+    };
     use crate::key::UnifiedKeyCode;
 
     #[test]
@@ -247,8 +250,29 @@ mod tests {
                     },
                 ],
                 active_index: 0,
+                modes: vec![
+                    DisplayResolution {
+                        width: 2560,
+                        height: 1440,
+                    },
+                    DisplayResolution {
+                        width: 1920,
+                        height: 1080,
+                    },
+                ],
+                is_headless: false,
             },
             ControlMsg::SelectDisplay { index: 1 },
+            ControlMsg::SetResolution {
+                width: 2560,
+                height: 1440,
+            },
+            ControlMsg::ResolutionChanged {
+                ok: true,
+                width: 2560,
+                height: 1440,
+                error: None,
+            },
             ControlMsg::ClipboardImage {
                 png: vec![0x89, b'P', b'N', b'G'],
             },
@@ -271,15 +295,20 @@ mod tests {
                 remote_path: "/home/gewei/report.pdf".into(),
                 transfer_id: 7,
             },
+            ControlMsg::FileRenameRequest {
+                old_path: "/home/gewei/a.txt".into(),
+                new_path: "/home/gewei/b.txt".into(),
+            },
             ControlMsg::FileTransferStart {
                 id: 7,
-                name: "report.pdf".into(),
+                name: "sub/report.pdf".into(),
                 total_bytes: 12345,
                 dest_dir: "/tmp".into(),
                 purpose: FileTransferPurpose::ClipboardStage {
                     batch_id: 99,
                     batch_total: 2,
                 },
+                conflict: FileConflictPolicy::Overwrite,
             },
             ControlMsg::FileTransferChunk {
                 id: 7,
@@ -297,6 +326,45 @@ mod tests {
             },
             ControlMsg::FileTransferCancel { id: 7 },
             ControlMsg::SetStreamPaused { paused: true },
+            ControlMsg::TerminalOpen {
+                id: 1,
+                cols: 120,
+                rows: 32,
+            },
+            ControlMsg::TerminalInput {
+                id: 1,
+                data: b"ls -la\n".to_vec(),
+            },
+            ControlMsg::TerminalResize {
+                id: 1,
+                cols: 100,
+                rows: 28,
+            },
+            ControlMsg::TerminalOutput {
+                id: 1,
+                data: b"hello\r\n".to_vec(),
+            },
+            ControlMsg::TerminalClose { id: 1 },
+            ControlMsg::TerminalClosed {
+                id: 1,
+                exit_code: Some(0),
+                error: None,
+            },
+            ControlMsg::TunnelOpen {
+                stream_id: 42,
+                target_host: "127.0.0.1".into(),
+                target_port: 5432,
+            },
+            ControlMsg::TunnelOpened {
+                stream_id: 42,
+                ok: true,
+                error: None,
+            },
+            ControlMsg::TunnelData {
+                stream_id: 42,
+                data: vec![0xde, 0xad, 0xbe, 0xef],
+            },
+            ControlMsg::TunnelClose { stream_id: 42 },
         ];
 
         for msg in samples {

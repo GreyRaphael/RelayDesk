@@ -7,8 +7,12 @@ use crate::transport::{
     lan::{DirectConnectError, connect_direct_lan},
     ws_client::{ServerEndpoint, connect_relay_session},
 };
+use crate::tunnel::{TunnelRuleInfo, ViewerTunnelManager};
 use anyhow::Result;
-use relaydesk_proto::{ControlMsg, DisplayInfo, FileEntry, FileTransferPurpose, WireFrame};
+use relaydesk_proto::{
+    ControlMsg, DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry, FileTransferPurpose,
+    WireFrame,
+};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -143,6 +147,14 @@ pub enum ViewerEvent {
     Displays {
         displays: Vec<DisplayInfo>,
         active_index: u32,
+        modes: Vec<DisplayResolution>,
+        is_headless: bool,
+    },
+    ResolutionChanged {
+        ok: bool,
+        width: u32,
+        height: u32,
+        error: Option<String>,
     },
     CursorShape {
         width: u32,
@@ -177,6 +189,16 @@ pub enum ViewerEvent {
         detail: String,
         is_upload: bool,
     },
+    TerminalOutput {
+        id: u32,
+        data: Vec<u8>,
+    },
+    TerminalClosed {
+        id: u32,
+        exit_code: Option<i32>,
+        error: Option<String>,
+    },
+    TunnelsUpdated(Vec<TunnelRuleInfo>),
     Notice(String),
     DecoderChanged(&'static str),
     Stats {
@@ -195,15 +217,23 @@ pub enum ViewerEvent {
 enum ViewerCommand {
     SendControl(ControlMsg),
     SetQualityPreset(QualityPreset),
-    UploadFile {
+    UploadPath {
         local_path: PathBuf,
         remote_dest_dir: String,
+        conflict: FileConflictPolicy,
     },
-    DownloadFile {
+    DownloadPath {
         remote_path: String,
         local_dest_dir: PathBuf,
+        conflict: FileConflictPolicy,
     },
     CancelTransfer(u64),
+    AddTunnel {
+        local_port: u16,
+        target_host: String,
+        target_port: u16,
+    },
+    RemoveTunnel(u32),
 }
 
 #[derive(Clone)]
@@ -248,6 +278,10 @@ impl ViewerHandle {
         self.send_control(ControlMsg::SelectDisplay { index });
     }
 
+    pub fn set_resolution(&self, width: u32, height: u32) {
+        self.send_control(ControlMsg::SetResolution { width, height });
+    }
+
     pub fn set_quality_preset(&self, preset: QualityPreset) {
         if !self.closed.load(Ordering::Relaxed) {
             let _ = self.cmd_tx.try_send(ViewerCommand::SetQualityPreset(preset));
@@ -274,24 +308,48 @@ impl ViewerHandle {
         self.send_control(ControlMsg::FileMkdirRequest { path });
     }
 
+    pub fn rename_remote(&self, old_path: String, new_path: String) {
+        self.send_control(ControlMsg::FileRenameRequest { old_path, new_path });
+    }
+
     pub fn delete_remote(&self, path: String) {
         self.send_control(ControlMsg::FileDeleteRequest { path });
     }
 
     pub fn upload_file(&self, local_path: PathBuf, remote_dest_dir: String) {
+        self.upload_path(local_path, remote_dest_dir, FileConflictPolicy::Rename);
+    }
+
+    pub fn upload_path(
+        &self,
+        local_path: PathBuf,
+        remote_dest_dir: String,
+        conflict: FileConflictPolicy,
+    ) {
         if !self.closed.load(Ordering::Relaxed) {
-            let _ = self.cmd_tx.try_send(ViewerCommand::UploadFile {
+            let _ = self.cmd_tx.try_send(ViewerCommand::UploadPath {
                 local_path,
                 remote_dest_dir,
+                conflict,
             });
         }
     }
 
     pub fn download_file(&self, remote_path: String, local_dest_dir: PathBuf) {
+        self.download_path(remote_path, local_dest_dir, FileConflictPolicy::Rename);
+    }
+
+    pub fn download_path(
+        &self,
+        remote_path: String,
+        local_dest_dir: PathBuf,
+        conflict: FileConflictPolicy,
+    ) {
         if !self.closed.load(Ordering::Relaxed) {
-            let _ = self.cmd_tx.try_send(ViewerCommand::DownloadFile {
+            let _ = self.cmd_tx.try_send(ViewerCommand::DownloadPath {
                 remote_path,
                 local_dest_dir,
+                conflict,
             });
         }
     }
@@ -299,6 +357,38 @@ impl ViewerHandle {
     pub fn cancel_transfer(&self, id: u64) {
         if !self.closed.load(Ordering::Relaxed) {
             let _ = self.cmd_tx.try_send(ViewerCommand::CancelTransfer(id));
+        }
+    }
+
+    pub fn open_terminal(&self, id: u32, cols: u16, rows: u16) {
+        self.send_control(ControlMsg::TerminalOpen { id, cols, rows });
+    }
+
+    pub fn terminal_input(&self, id: u32, data: Vec<u8>) {
+        self.send_control(ControlMsg::TerminalInput { id, data });
+    }
+
+    pub fn terminal_resize(&self, id: u32, cols: u16, rows: u16) {
+        self.send_control(ControlMsg::TerminalResize { id, cols, rows });
+    }
+
+    pub fn close_terminal(&self, id: u32) {
+        self.send_control(ControlMsg::TerminalClose { id });
+    }
+
+    pub fn add_tunnel(&self, local_port: u16, target_host: String, target_port: u16) {
+        if !self.closed.load(Ordering::Relaxed) {
+            let _ = self.cmd_tx.try_send(ViewerCommand::AddTunnel {
+                local_port,
+                target_host,
+                target_port,
+            });
+        }
+    }
+
+    pub fn remove_tunnel(&self, rule_id: u32) {
+        if !self.closed.load(Ordering::Relaxed) {
+            let _ = self.cmd_tx.try_send(ViewerCommand::RemoveTunnel(rule_id));
         }
     }
 
@@ -812,6 +902,9 @@ async fn run_viewer_transport(
     let mut clip_open = true;
     let mut file_engine = FileTransferEngine::new();
     let mut next_transfer_id: u64 = 1;
+    let (tunnel_ctrl_tx, mut tunnel_ctrl_rx) = mpsc::channel::<ControlMsg>(128);
+    let (mut tunnel_mgr, mut tunnel_accept_rx) = ViewerTunnelManager::new(tunnel_ctrl_tx);
+    let mut tunnel_ctrl_open = true;
 
     let reason = loop {
         if closed.load(Ordering::Acquire) {
@@ -850,6 +943,23 @@ async fn run_viewer_transport(
                     rtt_ms: rtt_ms.load(Ordering::Relaxed),
                     kbps: ((bytes as f32 * 8.0) / 1000.0 / dt) as u32,
                 });
+                let tunnels = tunnel_mgr.snapshot();
+                if !tunnels.is_empty() {
+                    let _ = event_tx.try_send(ViewerEvent::TunnelsUpdated(tunnels));
+                }
+            }
+            Some(conn) = tunnel_accept_rx.recv() => {
+                tunnel_mgr.on_accepted(conn);
+                let _ = event_tx.try_send(ViewerEvent::TunnelsUpdated(tunnel_mgr.snapshot()));
+            }
+            maybe_tmsg = tunnel_ctrl_rx.recv(), if tunnel_ctrl_open => {
+                let Some(tmsg) = maybe_tmsg else {
+                    tunnel_ctrl_open = false;
+                    continue;
+                };
+                if ctrl_tx.send(&WireFrame::Control(tmsg)).await.is_err() {
+                    break "control send failed".to_string();
+                }
             }
             _ = abr_tick.tick() => {
                 let dropped = frames_dropped.swap(0, Ordering::Relaxed);
@@ -963,13 +1073,21 @@ async fn run_viewer_transport(
                             break "control send failed".to_string();
                         }
                     }
-                    ViewerCommand::UploadFile { local_path, remote_dest_dir } => {
-                        next_transfer_id += 1;
-                        let (msgs, evs) = file_engine.start_outgoing(
-                            next_transfer_id,
+                    ViewerCommand::UploadPath {
+                        local_path,
+                        remote_dest_dir,
+                        conflict,
+                    } => {
+                        let mut alloc = || {
+                            next_transfer_id += 1;
+                            next_transfer_id
+                        };
+                        let (msgs, evs) = file_engine.enqueue_outgoing_path(
+                            &mut alloc,
                             &local_path,
                             remote_dest_dir,
                             FileTransferPurpose::DirectSave,
+                            conflict,
                             true,
                         );
                         dispatch_transfer_events(event_tx, &clipboard, evs).await;
@@ -984,9 +1102,14 @@ async fn run_viewer_transport(
                             break "control send failed".to_string();
                         }
                     }
-                    ViewerCommand::DownloadFile { remote_path, local_dest_dir } => {
+                    ViewerCommand::DownloadPath {
+                        remote_path,
+                        local_dest_dir,
+                        conflict,
+                    } => {
                         next_transfer_id += 1;
                         let id = next_transfer_id;
+                        file_engine.set_download_conflict(conflict);
                         file_engine.register_download_dest(id, local_dest_dir);
                         let req = ControlMsg::FileDownloadRequest {
                             remote_path,
@@ -1000,29 +1123,82 @@ async fn run_viewer_transport(
                         let cancel_msg = file_engine.cancel(id);
                         let _ = ctrl_tx.send(&WireFrame::Control(cancel_msg)).await;
                     }
+                    ViewerCommand::AddTunnel {
+                        local_port,
+                        target_host,
+                        target_port,
+                    } => {
+                        match tunnel_mgr
+                            .add_rule(local_port, target_host, target_port)
+                            .await
+                        {
+                            Ok(_) => {
+                                let _ = event_tx
+                                    .send(ViewerEvent::TunnelsUpdated(tunnel_mgr.snapshot()))
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = event_tx
+                                    .try_send(ViewerEvent::Notice(format!("TCP 隧道创建失败：{e}")));
+                            }
+                        }
+                    }
+                    ViewerCommand::RemoveTunnel(rule_id) => {
+                        tunnel_mgr.remove_rule(rule_id);
+                        let _ = event_tx
+                            .send(ViewerEvent::TunnelsUpdated(tunnel_mgr.snapshot()))
+                            .await;
+                    }
                 }
             }
             incoming = ctrl_rx.recv() => {
                 match incoming {
                     Ok(Some(WireFrame::Control(msg))) => match msg {
-                        ControlMsg::SessionHello { width, height, hostname, os, .. } => {
-                            let _ = event_tx.send(ViewerEvent::Connected {
-                                transport: kind,
-                                hostname,
-                                os,
-                                width,
-                                height,
-                                decoder_backend: decoder_label,
-                            }).await;
+                        ControlMsg::SessionHello {
+                            width,
+                            height,
+                            hostname,
+                            os,
+                            ..
+                        } => {
+                            let _ = event_tx
+                                .send(ViewerEvent::Connected {
+                                    transport: kind,
+                                    hostname,
+                                    os,
+                                    width,
+                                    height,
+                                    decoder_backend: decoder_label,
+                                })
+                                .await;
                         }
                         ControlMsg::DisplayList {
                             displays,
                             active_index,
+                            modes,
+                            is_headless,
                         } => {
                             let _ = event_tx
                                 .send(ViewerEvent::Displays {
                                     displays,
                                     active_index,
+                                    modes,
+                                    is_headless,
+                                })
+                                .await;
+                        }
+                        ControlMsg::ResolutionChanged {
+                            ok,
+                            width,
+                            height,
+                            error,
+                        } => {
+                            let _ = event_tx
+                                .send(ViewerEvent::ResolutionChanged {
+                                    ok,
+                                    width,
+                                    height,
+                                    error,
                                 })
                                 .await;
                         }
@@ -1095,6 +1271,30 @@ async fn run_viewer_transport(
                             }
                             if failed {
                                 break "control send failed".to_string();
+                            }
+                        }
+                        ControlMsg::TerminalOutput { id, data } => {
+                            let _ = event_tx.send(ViewerEvent::TerminalOutput { id, data }).await;
+                        }
+                        ControlMsg::TerminalClosed {
+                            id,
+                            exit_code,
+                            error,
+                        } => {
+                            let _ = event_tx
+                                .send(ViewerEvent::TerminalClosed {
+                                    id,
+                                    exit_code,
+                                    error,
+                                })
+                                .await;
+                        }
+                        msg @ (ControlMsg::TunnelOpened { .. }
+                        | ControlMsg::TunnelData { .. }
+                        | ControlMsg::TunnelClose { .. }) => {
+                            if let Some(err) = tunnel_mgr.handle_remote_msg(msg) {
+                                let _ = event_tx
+                                    .try_send(ViewerEvent::Notice(format!("TCP 隧道错误：{err}")));
                             }
                         }
                         ControlMsg::Pong(sent_ms) => {

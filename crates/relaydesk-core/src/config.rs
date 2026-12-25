@@ -132,6 +132,12 @@ pub struct AppConfig {
     /// UI display language (`zh` or `en`).
     #[serde(default)]
     pub language: UiLanguage,
+    /// Black out the host's local monitor(s) while a remote viewer is connected (without locking).
+    #[serde(default)]
+    pub privacy_blackout: bool,
+    /// Automatically plug in a Windows virtual display when no physical monitor is detected.
+    #[serde(default)]
+    pub virtual_display: bool,
 }
 
 impl Default for AppConfig {
@@ -157,6 +163,8 @@ impl Default for AppConfig {
             saved_devices: Vec::new(),
             dark_mode: false,
             language: UiLanguage::Zh,
+            privacy_blackout: false,
+            virtual_display: false,
         }
     }
 }

@@ -1,3 +1,4 @@
+pub mod privacy;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 #[cfg(target_os = "linux")]
@@ -6,6 +7,8 @@ pub mod x11;
 pub mod windows;
 #[cfg(target_os = "windows")]
 pub mod windows_service;
+#[cfg(target_os = "windows")]
+pub mod windows_vdd;
 
 use crate::capture::ScreenCapturer;
 use crate::host::HostBackendFactory;

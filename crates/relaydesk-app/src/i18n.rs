@@ -274,6 +274,12 @@ impl Tr {
     pub const fn viewer_keys(self) -> &'static str {
         self.pick("快捷键", "Keys")
     }
+    pub const fn viewer_terminal(self) -> &'static str {
+        self.pick("终端", "Term")
+    }
+    pub const fn viewer_tunnels(self) -> &'static str {
+        self.pick("隧道", "Tunnel")
+    }
     pub const fn viewer_files(self) -> &'static str {
         self.pick("文件", "Files")
     }
@@ -295,6 +301,35 @@ impl Tr {
     }
     pub const fn viewer_expand_toolbar(self) -> &'static str {
         self.pick("展开工具栏", "Toolbar")
+    }
+    pub const fn resolution_title(self) -> &'static str {
+        self.pick("远端分辨率", "Remote Resolution")
+    }
+    pub const fn resolution_tip(self) -> &'static str {
+        self.pick("切换远端显示器分辨率", "Change remote display resolution")
+    }
+    pub fn resolution_match_local(self, w: u32, h: u32) -> String {
+        if self.is_zh() {
+            format!("适配本机屏幕 ({w}×{h})")
+        } else {
+            format!("Match Local ({w}×{h})")
+        }
+    }
+    pub fn resolution_restore(self, w: u32, h: u32) -> String {
+        if self.is_zh() {
+            format!("恢复初始 ({w}×{h})")
+        } else {
+            format!("Restore ({w}×{h})")
+        }
+    }
+    pub const fn resolution_headless_hint(self) -> &'static str {
+        self.pick(
+            "远端未连接物理显示器且显卡驱动未暴露更高模式。如需 1080P/2K，请在远端安装虚拟显示器驱动（Virtual Display Driver）或插入 HDMI 显卡欺骗器。",
+            "Remote host has no physical monitor and its GPU driver exposes no higher mode. Install a Virtual Display Driver or plug an HDMI dummy plug on the host to unlock 1080p/2K.",
+        )
+    }
+    pub const fn resolution_switching(self) -> &'static str {
+        self.pick("正在切换远端分辨率...", "Switching remote resolution...")
     }
     pub const fn conn_info_title(self) -> &'static str {
         self.pick("连接详情", "Connection Details")
@@ -344,7 +379,34 @@ impl Tr {
         self.pick("返回上一级", "Parent Folder")
     }
     pub const fn upload_files(self) -> &'static str {
-        self.pick("上传", "Upload")
+        self.pick("传文件", "Files")
+    }
+    pub const fn upload_folder(self) -> &'static str {
+        self.pick("传目录", "Folder")
+    }
+    pub const fn rename_tip(self) -> &'static str {
+        self.pick("重命名", "Rename")
+    }
+    pub const fn privacy_blackout_label(self) -> &'static str {
+        self.pick("被控时黑屏防偷窥（不锁屏）", "Black out screen when controlled")
+    }
+    pub const fn privacy_blackout_desc(self) -> &'static str {
+        self.pick(
+            "有远程接入时隐藏本机显示器内容，不影响远程画面，断开自动恢复。",
+            "Hides local monitor output while remotely controlled without locking; restores on disconnect.",
+        )
+    }
+    pub const fn group_windows_vdd(self) -> &'static str {
+        self.pick("Windows 虚拟显示器（无头 / 2K）", "Windows Virtual Display (Headless / 2K)")
+    }
+    pub const fn windows_vdd_desc(self) -> &'static str {
+        self.pick(
+            "无物理显示器时启用虚拟屏，解锁 DXGI 硬件采集与 1080P/2K/4K 分辨率。",
+            "Creates a virtual monitor on headless hosts to unlock DXGI capture and 1080p/2K/4K modes.",
+        )
+    }
+    pub const fn auto_vdd_label(self) -> &'static str {
+        self.pick("无头主机连接时自动插入虚拟屏", "Auto-plug virtual monitor when headless")
     }
     pub const fn new_folder_placeholder(self) -> &'static str {
         self.pick("新建文件夹名称...", "New folder name...")

@@ -5,7 +5,8 @@ use crate::codec::BgraFrame;
 use crate::input::InputInjector;
 use crate::platform::MonitorRect;
 use anyhow::{Context, Result};
-use relaydesk_proto::{DisplayInfo, MouseButton, UnifiedKeyCode};
+use relaydesk_proto::{DisplayInfo, DisplayResolution, MouseButton, UnifiedKeyCode};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
 use x11rb::CURRENT_TIME;
@@ -61,7 +62,7 @@ pub fn open_x11_host_session() -> Result<(X11Capturer, X11Injector)> {
     let root_h = screen.height_in_pixels.max(1) as u32;
 
     let displays = enumerate_x11_displays(&cap_conn, root, root_w, root_h);
-    let initial_rect = displays[0].1;
+    let initial_rect = displays[0].rect;
     let shared_monitor: ActiveMonitorShared = Arc::new(Mutex::new(initial_rect));
 
     let xfixes_available = xfixes::query_version(&cap_conn, 4, 0)
@@ -97,6 +98,7 @@ pub fn open_x11_host_session() -> Result<(X11Capturer, X11Injector)> {
     let capturer = X11Capturer {
         conn: cap_conn,
         root,
+        screen_num,
         displays,
         active_index: 0,
         shared_monitor: Arc::clone(&shared_monitor),
@@ -116,25 +118,40 @@ pub fn open_x11_host_session() -> Result<(X11Capturer, X11Injector)> {
     Ok((capturer, injector))
 }
 
+#[derive(Clone)]
+struct X11DisplayEntry {
+    info: DisplayInfo,
+    rect: MonitorRect,
+    crtc: Option<randr::Crtc>,
+    outputs: Vec<randr::Output>,
+    rotation: randr::Rotation,
+}
+
 fn enumerate_x11_displays(
     conn: &RustConnection,
     root: Window,
     root_w: u32,
     root_h: u32,
-) -> Vec<(DisplayInfo, MonitorRect)> {
-    let mut rects: Vec<MonitorRect> = Vec::new();
+) -> Vec<X11DisplayEntry> {
+    let mut raw_entries: Vec<(MonitorRect, Option<randr::Crtc>, Vec<randr::Output>, randr::Rotation)> =
+        Vec::new();
     if let Ok(cookie) = randr::get_screen_resources_current(conn, root) {
         if let Ok(res) = cookie.reply() {
             for &crtc in &res.crtcs {
                 if let Ok(ci_cookie) = randr::get_crtc_info(conn, crtc, res.config_timestamp) {
                     if let Ok(ci) = ci_cookie.reply() {
                         if ci.width > 0 && ci.height > 0 && !ci.outputs.is_empty() {
-                            rects.push(MonitorRect {
-                                left: ci.x as i32,
-                                top: ci.y as i32,
-                                right: (ci.x as i32) + (ci.width as i32),
-                                bottom: (ci.y as i32) + (ci.height as i32),
-                            });
+                            raw_entries.push((
+                                MonitorRect {
+                                    left: ci.x as i32,
+                                    top: ci.y as i32,
+                                    right: (ci.x as i32) + (ci.width as i32),
+                                    bottom: (ci.y as i32) + (ci.height as i32),
+                                },
+                                Some(crtc),
+                                ci.outputs,
+                                ci.rotation,
+                            ));
                         }
                     }
                 }
@@ -142,22 +159,27 @@ fn enumerate_x11_displays(
         }
     }
 
-    if rects.is_empty() {
-        rects.push(MonitorRect {
-            left: 0,
-            top: 0,
-            right: root_w as i32,
-            bottom: root_h as i32,
-        });
+    if raw_entries.is_empty() {
+        raw_entries.push((
+            MonitorRect {
+                left: 0,
+                top: 0,
+                right: root_w as i32,
+                bottom: root_h as i32,
+            },
+            None,
+            Vec::new(),
+            randr::Rotation::ROTATE0,
+        ));
     }
 
     // Place primary (0, 0) monitor first, then sort left-to-right, top-to-bottom.
-    rects.sort_by_key(|r| (!(r.left == 0 && r.top == 0), r.left, r.top));
+    raw_entries.sort_by_key(|(r, _, _, _)| (!(r.left == 0 && r.top == 0), r.left, r.top));
 
-    rects
+    raw_entries
         .into_iter()
         .enumerate()
-        .map(|(idx, r)| {
+        .map(|(idx, (r, crtc, outputs, rotation))| {
             let primary = idx == 0;
             let info = DisplayInfo {
                 index: idx as u32,
@@ -172,7 +194,13 @@ fn enumerate_x11_displays(
                 y: r.top,
                 primary,
             };
-            (info, r)
+            X11DisplayEntry {
+                info,
+                rect: r,
+                crtc,
+                outputs,
+                rotation,
+            }
         })
         .collect()
 }
@@ -180,7 +208,8 @@ fn enumerate_x11_displays(
 pub struct X11Capturer {
     conn: RustConnection,
     root: Window,
-    displays: Vec<(DisplayInfo, MonitorRect)>,
+    screen_num: usize,
+    displays: Vec<X11DisplayEntry>,
     active_index: usize,
     shared_monitor: ActiveMonitorShared,
     xfixes_available: bool,
@@ -194,7 +223,23 @@ pub struct X11Capturer {
 
 impl X11Capturer {
     fn active_rect(&self) -> MonitorRect {
-        self.displays[self.active_index].1
+        self.displays[self.active_index].rect
+    }
+
+    fn refresh_displays(&mut self) {
+        let (root_w, root_h) = self
+            .conn
+            .setup()
+            .roots
+            .get(self.screen_num)
+            .map(|s| (s.width_in_pixels.max(1) as u32, s.height_in_pixels.max(1) as u32))
+            .unwrap_or((1920, 1080));
+        self.displays = enumerate_x11_displays(&self.conn, self.root, root_w, root_h);
+        self.active_index = self.active_index.min(self.displays.len().saturating_sub(1));
+        let rect = self.active_rect();
+        if let Ok(mut g) = self.shared_monitor.lock() {
+            *g = rect;
+        }
     }
 
     fn poll_cursor(&mut self, rect: MonitorRect) {
@@ -267,7 +312,7 @@ impl ScreenCapturer for X11Capturer {
     }
 
     fn displays(&self) -> Vec<DisplayInfo> {
-        self.displays.iter().map(|(d, _)| d.clone()).collect()
+        self.displays.iter().map(|d| d.info.clone()).collect()
     }
 
     fn active_display_index(&self) -> u32 {
@@ -286,6 +331,128 @@ impl ScreenCapturer for X11Capturer {
                 *g = rect;
             }
         }
+        Ok(())
+    }
+
+    fn available_resolutions(&self) -> Vec<DisplayResolution> {
+        let mut set: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let entry = &self.displays[self.active_index];
+        if let Ok(res_cookie) = randr::get_screen_resources_current(&self.conn, self.root) {
+            if let Ok(res) = res_cookie.reply() {
+                let mode_map: HashMap<u32, (u32, u32)> = res
+                    .modes
+                    .iter()
+                    .map(|m| (m.id, (m.width as u32, m.height as u32)))
+                    .collect();
+                if let Some(&first_out) = entry.outputs.first() {
+                    if let Ok(oi_cookie) =
+                        randr::get_output_info(&self.conn, first_out, res.config_timestamp)
+                    {
+                        if let Ok(oi) = oi_cookie.reply() {
+                            for mid in oi.modes {
+                                if let Some(&(mw, mh)) = mode_map.get(&mid) {
+                                    if mw >= 640 && mh >= 480 {
+                                        set.insert((mw, mh));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (cw, ch) = self.dimensions();
+        if cw > 0 && ch > 0 {
+            set.insert((cw, ch));
+        }
+        let mut out: Vec<DisplayResolution> = set
+            .into_iter()
+            .map(|(width, height)| DisplayResolution { width, height })
+            .collect();
+        out.sort_by(|a, b| {
+            let area_a = (a.width as u64) * (a.height as u64);
+            let area_b = (b.width as u64) * (b.height as u64);
+            area_b.cmp(&area_a).then_with(|| b.width.cmp(&a.width))
+        });
+        out
+    }
+
+    fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
+        let entry = self.displays[self.active_index].clone();
+        let crtc = entry
+            .crtc
+            .context("XRandR CRTC unavailable on this X11 display")?;
+        let first_out = *entry
+            .outputs
+            .first()
+            .context("XRandR output unavailable on this X11 display")?;
+
+        let res = randr::get_screen_resources_current(&self.conn, self.root)?
+            .reply()
+            .context("XRandR get_screen_resources_current failed")?;
+        let oi = randr::get_output_info(&self.conn, first_out, res.config_timestamp)?
+            .reply()
+            .context("XRandR get_output_info failed")?;
+
+        let mut best_mode: Option<(u32, u32)> = None;
+        for &mid in &oi.modes {
+            if let Some(mi) = res.modes.iter().find(|m| m.id == mid) {
+                if mi.width as u32 == width && mi.height as u32 == height {
+                    if best_mode.is_none_or(|(_, clk)| mi.dot_clock > clk) {
+                        best_mode = Some((mi.id, mi.dot_clock));
+                    }
+                }
+            }
+        }
+        let (mode_id, _) = best_mode.with_context(|| {
+            format!("XRandR output does not advertise {width}x{height} mode")
+        })?;
+
+        let mut max_w = (entry.rect.left.max(0) as u32) + width;
+        let mut max_h = (entry.rect.top.max(0) as u32) + height;
+        for (idx, d) in self.displays.iter().enumerate() {
+            if idx != self.active_index {
+                max_w = max_w.max(d.rect.right.max(1) as u32);
+                max_h = max_h.max(d.rect.bottom.max(1) as u32);
+            }
+        }
+        let screen_w = max_w.clamp(640, u16::MAX as u32) as u16;
+        let screen_h = max_h.clamp(480, u16::MAX as u32) as u16;
+        let mm_w = ((screen_w as u32) * 254 / 960).max(1);
+        let mm_h = ((screen_h as u32) * 254 / 960).max(1);
+
+        // Temporarily disable CRTC if shrinking screen bounds, update screen size, then apply mode.
+        let cur_geom = xproto::get_geometry(&self.conn, self.root)?.reply()?;
+        let growing = screen_w > cur_geom.width || screen_h > cur_geom.height;
+        if growing {
+            randr::set_screen_size(&self.conn, self.root, screen_w, screen_h, mm_w, mm_h)?;
+        }
+        let cfg = randr::set_crtc_config(
+            &self.conn,
+            crtc,
+            CURRENT_TIME,
+            res.config_timestamp,
+            entry.rect.left as i16,
+            entry.rect.top as i16,
+            mode_id,
+            entry.rotation,
+            &entry.outputs,
+        )?
+        .reply()
+        .context("XRandR set_crtc_config failed")?;
+        if cfg.status != randr::SetConfig::SUCCESS {
+            anyhow::bail!("XRandR set_crtc_config returned {:?}", cfg.status);
+        }
+        if !growing && (screen_w != cur_geom.width || screen_h != cur_geom.height) {
+            let _ = randr::set_screen_size(&self.conn, self.root, screen_w, screen_h, mm_w, mm_h);
+        }
+        let _ = self.conn.flush();
+
+        self.captured_first = false;
+        self.last_frame.clear();
+        self.last_cursor_pos = None;
+        self.refresh_displays();
+        info!(width, height, "X11 XRandR display resolution changed");
         Ok(())
     }
 

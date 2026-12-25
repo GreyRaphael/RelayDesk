@@ -133,9 +133,7 @@ pub enum LanBeacon {
         name: String,
         os: String,
         direct_port: u16,
-        /// Whether this host has configured a static LAN direct PIN (`None` from older versions).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pin_configured: Option<bool>,
+        pin_configured: bool,
     },
 }
 
@@ -166,24 +164,11 @@ mod tests {
             name: "win10-office".to_string(),
             os: "windows".to_string(),
             direct_port: 21121,
-            pin_configured: Some(true),
+            pin_configured: true,
         };
         let bytes = pong.encode().unwrap();
         assert_eq!(LanBeacon::decode(&bytes), Some(pong));
         assert_eq!(LanBeacon::decode(b"BAD!{}"), None);
-
-        // Older peers omitting `pin_configured` still decode cleanly.
-        let legacy = br#"RDSK{"type":"pong","device_id":"d2","name":"old","os":"windows","direct_port":21121}"#;
-        assert_eq!(
-            LanBeacon::decode(legacy),
-            Some(LanBeacon::Pong {
-                device_id: "d2".to_string(),
-                name: "old".to_string(),
-                os: "windows".to_string(),
-                direct_port: 21121,
-                pin_configured: None,
-            })
-        );
 
         let reply = DirectHandshakeReply::Rejected {
             reason: DirectRejectReason::InvalidPin,

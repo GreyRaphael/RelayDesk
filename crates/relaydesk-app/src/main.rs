@@ -4,8 +4,10 @@
 )]
 
 mod app_view;
+mod assets;
 mod i18n;
 mod key_grab;
+mod terminal_view;
 mod tray;
 mod video_canvas;
 
@@ -49,6 +51,14 @@ struct Cli {
     /// Stop and remove `RelayDeskService` (Windows Administrator required).
     #[arg(long)]
     uninstall_service: bool,
+
+    /// Install the bundled Windows Virtual Display Driver (Amyuni usbmmidd_v2; Administrator required).
+    #[arg(long)]
+    install_vdd: bool,
+
+    /// Uninstall the Windows Virtual Display Driver (Administrator required).
+    #[arg(long)]
+    uninstall_vdd: bool,
 
     /// Stream an animated synthetic 1280x720 test pattern instead of OS screen capture (for headless/WSL2 testing).
     #[arg(long)]
@@ -105,7 +115,26 @@ fn attach_parent_console_if_cli() {
     }
 }
 
+/// Opt into Per-Monitor V2 DPI awareness on Windows before creating any windows or
+/// invoking GDI/Display APIs. Without this, Windows DPI-virtualizes both 2K/4K viewer
+/// windows (blurry bitmap scaling) and headless host GDI captures (shrunk virtual pixels).
+#[cfg(target_os = "windows")]
+fn enable_per_monitor_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        SetProcessDpiAwarenessContext,
+    };
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    enable_per_monitor_dpi_awareness();
+
     #[cfg(all(not(debug_assertions), target_os = "windows"))]
     attach_parent_console_if_cli();
 
@@ -120,7 +149,7 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    if cli.install_service || cli.uninstall_service || cli.service {
+    if cli.install_service || cli.uninstall_service || cli.service || cli.install_vdd || cli.uninstall_vdd {
         #[cfg(target_os = "windows")]
         {
             if cli.install_service {
@@ -137,6 +166,16 @@ fn main() -> Result<()> {
                 println!("RelayDeskService stopped and removed.");
                 return Ok(());
             }
+            if cli.install_vdd {
+                relaydesk_core::platform::windows_vdd::install_vdd_driver()?;
+                println!("Windows virtual display driver installed.");
+                return Ok(());
+            }
+            if cli.uninstall_vdd {
+                relaydesk_core::platform::windows_vdd::uninstall_vdd_driver()?;
+                println!("Windows virtual display driver uninstalled.");
+                return Ok(());
+            }
             if cli.service {
                 return relaydesk_core::platform::windows_service::run_windows_service();
             }
@@ -144,7 +183,7 @@ fn main() -> Result<()> {
         #[cfg(not(target_os = "windows"))]
         {
             anyhow::bail!(
-                "--service, --install-service, and --uninstall-service are only supported on Windows"
+                "--service, --install-service, --uninstall-service, --install-vdd, and --uninstall-vdd are only supported on Windows"
             );
         }
     }
@@ -175,7 +214,7 @@ fn main() -> Result<()> {
     let initial_dark = initial_cfg.dark_mode;
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(assets::RelayDeskAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             gpui_kit::component::Theme::change(
@@ -187,10 +226,21 @@ fn main() -> Result<()> {
                 None,
                 cx,
             );
+            let initial_size = cx
+                .primary_display()
+                .map(|display| {
+                    let b = display.visible_bounds();
+                    let dw: f32 = b.size.width.into();
+                    let dh: f32 = b.size.height.into();
+                    let w = (dw * 0.74).clamp(960.0, 1440.0).min((dw - 40.0).max(800.0));
+                    let h = (dh * 0.80).clamp(640.0, 920.0).min((dh - 40.0).max(560.0));
+                    size(px(w), px(h))
+                })
+                .unwrap_or_else(|| size(px(1080.0), px(700.0)));
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1080.0), px(700.0)),
+                    initial_size,
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
@@ -254,6 +304,8 @@ fn run_host_only(
         },
         enable_lan_discovery: true,
         advertise_lan: true,
+        privacy_blackout: config.privacy_blackout,
+        virtual_display: config.virtual_display,
     };
 
     rt.block_on(async move {

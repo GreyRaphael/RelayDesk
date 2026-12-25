@@ -5,11 +5,12 @@ use crate::codec::BgraFrame;
 use crate::input::InputInjector;
 use crate::platform::{
     MonitorRect, convert_dxgi_pointer_to_bgra, monitor_norm_to_virtual_abs, norm_to_win32_abs,
-    windows_service,
+    windows_service, windows_vdd,
 };
 use anyhow::{Context, Result};
-use relaydesk_proto::{DisplayInfo, MouseButton, UnifiedKeyCode};
+use relaydesk_proto::{DisplayInfo, DisplayResolution, MouseButton, UnifiedKeyCode};
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,10 +29,17 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIOutputDuplication,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush,
-    GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY,
-    SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CDS_TEST, CDS_TYPE,
+    CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, ChangeDisplaySettingsW, CreateCompatibleDC,
+    CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DISP_CHANGE, DISP_CHANGE_BADDUALVIEW,
+    DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED,
+    DISP_CHANGE_NOTUPDATED, DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL,
+    DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
+    DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DeleteDC, DeleteObject,
+    EDS_RAWMODE, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW,
+    EnumDisplayMonitors, EnumDisplaySettingsExW, EnumDisplaySettingsW, GdiFlush, GetDC,
+    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC,
+    SRCCOPY, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{
@@ -48,6 +56,10 @@ use windows::Win32::System::StationsAndDesktops::{
     HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
@@ -62,7 +74,296 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SendNotifyMessageW,
     WM_SYSCOMMAND,
 };
-use windows::core::{BOOL, Interface, s, w};
+use windows::core::{BOOL, Interface, PCWSTR, s, w};
+
+/// Ensure the current process runs with Per-Monitor V2 DPI awareness so GDI capture,
+/// monitor enumeration, and display mode queries operate in true physical pixels rather
+/// than Windows DPI-virtualized coordinates.
+fn enable_per_monitor_dpi_awareness() {
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        }
+    }
+}
+
+fn utf16_z_from_fixed(buf: &[u16]) -> Vec<u16> {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(len + 1);
+    out.extend_from_slice(&buf[..len]);
+    out.push(0);
+    out
+}
+
+fn pcwstr_or_null(name: &[u16]) -> PCWSTR {
+    if name.len() <= 1 {
+        PCWSTR::null()
+    } else {
+        PCWSTR::from_raw(name.as_ptr())
+    }
+}
+
+fn find_primary_display_device_name() -> Vec<u16> {
+    let mut fallback = Vec::new();
+    unsafe {
+        for idx in 0u32..16 {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0).as_bool() {
+                break;
+            }
+            let dev = utf16_z_from_fixed(&dd.DeviceName);
+            if dev.is_empty() {
+                continue;
+            }
+            let flags = dd.StateFlags.0;
+            if (flags & DISPLAY_DEVICE_PRIMARY_DEVICE.0) != 0 {
+                return dev;
+            }
+            if fallback.is_empty() && (flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP.0) != 0 {
+                fallback = dev;
+            } else if fallback.is_empty() {
+                fallback = dev;
+            }
+        }
+    }
+    fallback
+}
+
+fn describe_disp_change(code: DISP_CHANGE) -> &'static str {
+    match code {
+        DISP_CHANGE_SUCCESSFUL => "DISP_CHANGE_SUCCESSFUL",
+        DISP_CHANGE_RESTART => "DISP_CHANGE_RESTART (restart required)",
+        DISP_CHANGE_FAILED => "DISP_CHANGE_FAILED (display driver failed)",
+        DISP_CHANGE_BADMODE => "DISP_CHANGE_BADMODE (resolution not supported by driver)",
+        DISP_CHANGE_NOTUPDATED => "DISP_CHANGE_NOTUPDATED",
+        DISP_CHANGE_BADFLAGS => "DISP_CHANGE_BADFLAGS",
+        DISP_CHANGE_BADPARAM => "DISP_CHANGE_BADPARAM",
+        DISP_CHANGE_BADDUALVIEW => "DISP_CHANGE_BADDUALVIEW",
+        _ => "DISP_CHANGE_UNKNOWN",
+    }
+}
+
+fn enumerate_windows_display_modes(
+    device_name: &[u16],
+    cur_w: u32,
+    cur_h: u32,
+    is_headless: bool,
+) -> Vec<DisplayResolution> {
+    let dev = pcwstr_or_null(device_name);
+    let mut modes_32: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut modes_any: BTreeSet<(u32, u32)> = BTreeSet::new();
+
+    unsafe {
+        for i in 0u32..2048 {
+            let mut dm = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsW(dev, ENUM_DISPLAY_SETTINGS_MODE(i), &mut dm).as_bool() {
+                break;
+            }
+            if dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480 {
+                if dm.dmBitsPerPel == 32 || dm.dmBitsPerPel == 0 {
+                    modes_32.insert((dm.dmPelsWidth, dm.dmPelsHeight));
+                }
+                if dm.dmBitsPerPel >= 16 || dm.dmBitsPerPel == 0 {
+                    modes_any.insert((dm.dmPelsWidth, dm.dmPelsHeight));
+                }
+            }
+        }
+    }
+
+    let mut set = if !modes_32.is_empty() {
+        modes_32
+    } else {
+        modes_any
+    };
+
+    // On headless Win10 hosts (no physical EDID), Windows often hides higher graphics modes
+    // from standard `EnumDisplaySettingsW`. Probe `EDS_RAWMODE` and standard desktop presets,
+    // verifying each candidate via `CDS_TEST` so we only advertise modes the driver accepts.
+    if is_headless || set.len() <= 1 {
+        unsafe {
+            for i in 0u32..2048 {
+                let mut dm = DEVMODEW {
+                    dmSize: size_of::<DEVMODEW>() as u16,
+                    ..Default::default()
+                };
+                if !EnumDisplaySettingsExW(
+                    dev,
+                    ENUM_DISPLAY_SETTINGS_MODE(i),
+                    &mut dm,
+                    EDS_RAWMODE,
+                )
+                .as_bool()
+                {
+                    break;
+                }
+                let pair = (dm.dmPelsWidth, dm.dmPelsHeight);
+                if pair.0 >= 800
+                    && pair.1 >= 600
+                    && pair.0 <= 3840
+                    && pair.1 <= 2160
+                    && (dm.dmBitsPerPel == 32 || dm.dmBitsPerPel == 0)
+                    && !set.contains(&pair)
+                {
+                    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+                    if dm.dmDisplayFrequency > 0 {
+                        dm.dmFields = dm.dmFields | DM_DISPLAYFREQUENCY;
+                    }
+                    if ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TEST, None)
+                        == DISP_CHANGE_SUCCESSFUL
+                    {
+                        set.insert(pair);
+                    }
+                }
+            }
+
+            const STANDARD_PRESETS: &[(u32, u32)] = &[
+                (2560, 1440),
+                (1920, 1200),
+                (1920, 1080),
+                (1680, 1050),
+                (1600, 900),
+                (1440, 900),
+                (1366, 768),
+                (1280, 800),
+                (1280, 720),
+            ];
+            for &(pw, ph) in STANDARD_PRESETS {
+                if set.contains(&(pw, ph)) {
+                    continue;
+                }
+                let dm = DEVMODEW {
+                    dmSize: size_of::<DEVMODEW>() as u16,
+                    dmBitsPerPel: 32,
+                    dmPelsWidth: pw,
+                    dmPelsHeight: ph,
+                    dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL,
+                    ..Default::default()
+                };
+                if ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TEST, None)
+                    == DISP_CHANGE_SUCCESSFUL
+                {
+                    set.insert((pw, ph));
+                }
+            }
+        }
+    }
+
+    if cur_w > 0 && cur_h > 0 {
+        set.insert((cur_w, cur_h));
+    }
+
+    let mut out: Vec<DisplayResolution> = set
+        .into_iter()
+        .map(|(width, height)| DisplayResolution { width, height })
+        .collect();
+    out.sort_by(|a, b| {
+        let area_a = (a.width as u64) * (a.height as u64);
+        let area_b = (b.width as u64) * (b.height as u64);
+        area_b.cmp(&area_a).then_with(|| b.width.cmp(&a.width))
+    });
+    out
+}
+
+fn find_matching_devmode(device_name: &[u16], width: u32, height: u32) -> Option<DEVMODEW> {
+    let dev = pcwstr_or_null(device_name);
+    let mut best: Option<DEVMODEW> = None;
+
+    for raw in [false, true] {
+        unsafe {
+            for i in 0u32..2048 {
+                let mut dm = DEVMODEW {
+                    dmSize: size_of::<DEVMODEW>() as u16,
+                    ..Default::default()
+                };
+                let ok = if raw {
+                    EnumDisplaySettingsExW(dev, ENUM_DISPLAY_SETTINGS_MODE(i), &mut dm, EDS_RAWMODE)
+                        .as_bool()
+                } else {
+                    EnumDisplaySettingsW(dev, ENUM_DISPLAY_SETTINGS_MODE(i), &mut dm).as_bool()
+                };
+                if !ok {
+                    break;
+                }
+                if dm.dmPelsWidth != width || dm.dmPelsHeight != height {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some(prev) => {
+                        (dm.dmBitsPerPel > prev.dmBitsPerPel)
+                            || (dm.dmBitsPerPel == prev.dmBitsPerPel
+                                && dm.dmDisplayFrequency > prev.dmDisplayFrequency)
+                    }
+                };
+                if better {
+                    best = Some(dm);
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best
+}
+
+fn apply_windows_display_resolution(device_name: &[u16], width: u32, height: u32) -> Result<()> {
+    if width < 640 || height < 480 {
+        anyhow::bail!("resolution {width}x{height} is below minimum supported size (640x480)");
+    }
+    let dev = pcwstr_or_null(device_name);
+    let mut dm = find_matching_devmode(device_name, width, height).unwrap_or_else(|| DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        dmBitsPerPel: 32,
+        dmPelsWidth: width,
+        dmPelsHeight: height,
+        ..Default::default()
+    });
+    dm.dmSize = size_of::<DEVMODEW>() as u16;
+    dm.dmPelsWidth = width;
+    dm.dmPelsHeight = height;
+    if dm.dmBitsPerPel == 0 {
+        dm.dmBitsPerPel = 32;
+    }
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+    if dm.dmDisplayFrequency > 0 {
+        dm.dmFields = dm.dmFields | DM_DISPLAYFREQUENCY;
+    }
+
+    unsafe {
+        let mut res = ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TYPE(0), None);
+        if res != DISP_CHANGE_SUCCESSFUL {
+            // Some drivers reject an explicit refresh rate; retry with width/height/bpp only.
+            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+            res = ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TYPE(0), None);
+        }
+        if res != DISP_CHANGE_SUCCESSFUL {
+            res = ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_UPDATEREGISTRY, None);
+        }
+        if res != DISP_CHANGE_SUCCESSFUL && !dev.is_null() {
+            let fallback = ChangeDisplaySettingsW(Some(&dm), CDS_TYPE(0));
+            if fallback == DISP_CHANGE_SUCCESSFUL {
+                res = fallback;
+            }
+        }
+        if res != DISP_CHANGE_SUCCESSFUL {
+            anyhow::bail!(
+                "failed to switch Windows display to {width}x{height}: {}",
+                describe_disp_change(res)
+            );
+        }
+    }
+    Ok(())
+}
 
 const XBUTTON1_DATA: u32 = 0x0001;
 const XBUTTON2_DATA: u32 = 0x0002;
@@ -110,24 +411,23 @@ fn release_display_awake() {
     }
 }
 
-fn enumerate_gdi_displays() -> Vec<(DisplayInfo, MonitorRect)> {
+fn enumerate_gdi_displays() -> Vec<(DisplayInfo, MonitorRect, Vec<u16>)> {
     unsafe extern "system" fn enum_proc(
         hmon: HMONITOR,
         _hdc: HDC,
         _rc: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let out = unsafe { &mut *(data.0 as *mut Vec<(DisplayInfo, MonitorRect)>) };
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
-            let r = info.rcMonitor;
+        let out = unsafe { &mut *(data.0 as *mut Vec<(DisplayInfo, MonitorRect, Vec<u16>)>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut MONITORINFO).as_bool() } {
+            let r = info.monitorInfo.rcMonitor;
             let w = (r.right - r.left).max(1) as u32;
             let h = (r.bottom - r.top).max(1) as u32;
             let idx = out.len() as u32;
-            let primary = (info.dwFlags & 1) != 0 || (r.left == 0 && r.top == 0);
+            let primary = (info.monitorInfo.dwFlags & 1) != 0 || (r.left == 0 && r.top == 0);
+            let dev_name = utf16_z_from_fixed(&info.szDevice);
             out.push((
                 DisplayInfo {
                     index: idx,
@@ -148,12 +448,13 @@ fn enumerate_gdi_displays() -> Vec<(DisplayInfo, MonitorRect)> {
                     right: r.right,
                     bottom: r.bottom,
                 },
+                dev_name,
             ));
         }
         BOOL(1)
     }
 
-    let mut list: Vec<(DisplayInfo, MonitorRect)> = Vec::new();
+    let mut list: Vec<(DisplayInfo, MonitorRect, Vec<u16>)> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
@@ -166,21 +467,34 @@ fn enumerate_gdi_displays() -> Vec<(DisplayInfo, MonitorRect)> {
         return list;
     }
 
-    // Fallback to virtual screen or primary metrics when no monitor handle is enumerated.
+    // Fallback to active display mode / virtual screen / primary metrics when no monitor handle is enumerated.
+    let dev_name = find_primary_display_device_name();
     let (left, top, w, h) = unsafe {
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        if vw > 0 && vh > 0 {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                vw as u32,
-                vh as u32,
-            )
+        let mut cur_dm = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if EnumDisplaySettingsW(pcwstr_or_null(&dev_name), ENUM_CURRENT_SETTINGS, &mut cur_dm)
+            .as_bool()
+            && cur_dm.dmPelsWidth > 0
+            && cur_dm.dmPelsHeight > 0
+        {
+            (0, 0, cur_dm.dmPelsWidth, cur_dm.dmPelsHeight)
         } else {
-            let pw = GetSystemMetrics(SM_CXSCREEN).max(1024) as u32;
-            let ph = GetSystemMetrics(SM_CYSCREEN).max(768) as u32;
-            (0, 0, pw, ph)
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if vw > 0 && vh > 0 {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    vw as u32,
+                    vh as u32,
+                )
+            } else {
+                let pw = GetSystemMetrics(SM_CXSCREEN).max(1024) as u32;
+                let ph = GetSystemMetrics(SM_CYSCREEN).max(768) as u32;
+                (0, 0, pw, ph)
+            }
         }
     };
     vec![(
@@ -199,6 +513,7 @@ fn enumerate_gdi_displays() -> Vec<(DisplayInfo, MonitorRect)> {
             right: left + w as i32,
             bottom: top + h as i32,
         },
+        dev_name,
     )]
 }
 
@@ -547,6 +862,7 @@ struct DuplicationState {
     height: u32,
     rect: MonitorRect,
     displays: Vec<DisplayInfo>,
+    device_names: Vec<Vec<u16>>,
     active_index: u32,
 }
 
@@ -579,12 +895,14 @@ pub struct WindowsDxgiCapturer {
     last_dims: (u32, u32),
     active_rect: MonitorRect,
     displays: Vec<DisplayInfo>,
+    display_device_names: Vec<Vec<u16>>,
     active_index: u32,
     shared_monitor: ActiveMonitorShared,
     captured_first_frame: bool,
     dxgi_wait_started_at: Instant,
     last_dxgi_reprobe_at: Instant,
     awake_applied_on_thread: bool,
+    plugged_vdd_for_session: bool,
     pointer_buf: Vec<u8>,
     cursor_updates: Vec<CursorUpdate>,
     recycled_bgra: Option<Vec<u8>>,
@@ -595,6 +913,11 @@ unsafe impl Send for WindowsDxgiCapturer {}
 
 impl Drop for WindowsDxgiCapturer {
     fn drop(&mut self) {
+        if self.plugged_vdd_for_session {
+            if let Err(e) = windows_vdd::plug_out_virtual_monitor() {
+                warn!(error = %e, "failed to unplug session virtual monitor on drop");
+            }
+        }
         if self.awake_applied_on_thread {
             release_display_awake();
         }
@@ -613,15 +936,39 @@ impl WindowsDxgiCapturer {
     }
 
     fn new_with_shared(shared_monitor: ActiveMonitorShared) -> Result<Self> {
+        enable_per_monitor_dpi_awareness();
         let _ = sync_thread_to_input_desktop();
         wake_windows_display();
         let now = Instant::now();
 
-        match init_duplication(0) {
+        let mut plugged_vdd_for_session = false;
+        let mut init_res = init_duplication(0);
+        if init_res.is_err()
+            && windows_vdd::auto_virtual_display_enabled()
+            && windows_vdd::is_vdd_driver_installed()
+            && windows_vdd::active_virtual_monitor_count() == 0
+        {
+            info!("no physical display detected on Windows host; auto-plugging virtual monitor");
+            if let Err(vdd_err) = windows_vdd::plug_in_virtual_monitor() {
+                warn!(error = %vdd_err, "failed to auto-plug virtual monitor");
+            } else {
+                plugged_vdd_for_session = true;
+                for _ in 0..15 {
+                    std::thread::sleep(Duration::from_millis(120));
+                    init_res = init_duplication(0);
+                    if init_res.is_ok() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        match init_res {
             Ok(state) => {
                 let last_dims = (state.width, state.height);
                 let active_rect = state.rect;
                 let displays = state.displays.clone();
+                let display_device_names = state.device_names.clone();
                 let active_index = state.active_index;
                 if let Ok(mut g) = shared_monitor.lock() {
                     *g = active_rect;
@@ -634,12 +981,14 @@ impl WindowsDxgiCapturer {
                     last_dims,
                     active_rect,
                     displays,
+                    display_device_names,
                     active_index,
                     shared_monitor,
                     captured_first_frame: false,
                     dxgi_wait_started_at: now,
                     last_dxgi_reprobe_at: now,
                     awake_applied_on_thread: false,
+                    plugged_vdd_for_session,
                     pointer_buf: Vec::new(),
                     cursor_updates: Vec::new(),
                     recycled_bgra: None,
@@ -652,7 +1001,9 @@ impl WindowsDxgiCapturer {
                 );
                 let gdi_list = enumerate_gdi_displays();
                 let displays: Vec<DisplayInfo> =
-                    gdi_list.iter().map(|(d, _)| d.clone()).collect();
+                    gdi_list.iter().map(|(d, _, _)| d.clone()).collect();
+                let display_device_names: Vec<Vec<u16>> =
+                    gdi_list.iter().map(|(_, _, n)| n.clone()).collect();
                 let active_rect = gdi_list[0].1;
                 let last_dims = (active_rect.width() as u32, active_rect.height() as u32);
                 if let Ok(mut g) = shared_monitor.lock() {
@@ -666,12 +1017,14 @@ impl WindowsDxgiCapturer {
                     last_dims,
                     active_rect,
                     displays,
+                    display_device_names,
                     active_index: 0,
                     shared_monitor,
                     captured_first_frame: false,
                     dxgi_wait_started_at: now,
                     last_dxgi_reprobe_at: now,
                     awake_applied_on_thread: false,
+                    plugged_vdd_for_session,
                     pointer_buf: Vec::new(),
                     cursor_updates: Vec::new(),
                     recycled_bgra: None,
@@ -680,10 +1033,18 @@ impl WindowsDxgiCapturer {
         }
     }
 
+    fn active_device_name(&self) -> &[u16] {
+        self.display_device_names
+            .get(self.active_index as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     fn refresh_gdi_displays(&mut self) {
         let gdi_list = enumerate_gdi_displays();
         let clamped = (self.active_index as usize).min(gdi_list.len().saturating_sub(1));
-        self.displays = gdi_list.iter().map(|(d, _)| d.clone()).collect();
+        self.displays = gdi_list.iter().map(|(d, _, _)| d.clone()).collect();
+        self.display_device_names = gdi_list.iter().map(|(_, _, n)| n.clone()).collect();
         self.active_index = clamped as u32;
         self.active_rect = gdi_list[clamped].1;
         self.last_dims = (
@@ -709,6 +1070,7 @@ impl WindowsDxgiCapturer {
                 self.last_dims = (rebuilt.width, rebuilt.height);
                 self.active_rect = rebuilt.rect;
                 self.displays = rebuilt.displays.clone();
+                self.display_device_names = rebuilt.device_names.clone();
                 self.active_index = rebuilt.active_index;
                 self.dxgi_wait_started_at = Instant::now();
                 if let Ok(mut g) = self.shared_monitor.lock() {
@@ -801,7 +1163,7 @@ fn init_duplication(requested_index: u32) -> Result<DuplicationState> {
             .GetAdapter()
             .context("IDXGIDevice::GetAdapter failed")?;
 
-        let mut outputs: Vec<(IDXGIOutput, DisplayInfo, MonitorRect)> = Vec::new();
+        let mut outputs: Vec<(IDXGIOutput, DisplayInfo, MonitorRect, Vec<u16>)> = Vec::new();
         for raw_idx in 0u32..16 {
             let Ok(output) = adapter.EnumOutputs(raw_idx) else {
                 break;
@@ -836,7 +1198,8 @@ fn init_duplication(requested_index: u32) -> Result<DuplicationState> {
                 right: r.right,
                 bottom: r.bottom,
             };
-            outputs.push((output, display, rect));
+            let dev_name = utf16_z_from_fixed(&desc.DeviceName);
+            outputs.push((output, display, rect, dev_name));
         }
 
         if outputs.is_empty() {
@@ -844,8 +1207,9 @@ fn init_duplication(requested_index: u32) -> Result<DuplicationState> {
         }
 
         let active_index = (requested_index as usize).min(outputs.len() - 1) as u32;
-        let displays: Vec<DisplayInfo> = outputs.iter().map(|(_, d, _)| d.clone()).collect();
-        let (selected_output, _, selected_rect) = outputs.swap_remove(active_index as usize);
+        let displays: Vec<DisplayInfo> = outputs.iter().map(|(_, d, _, _)| d.clone()).collect();
+        let device_names: Vec<Vec<u16>> = outputs.iter().map(|(_, _, _, n)| n.clone()).collect();
+        let (selected_output, _, selected_rect, _) = outputs.swap_remove(active_index as usize);
         let output1: IDXGIOutput1 = selected_output
             .cast()
             .context("cast IDXGIOutput1 failed")?;
@@ -896,6 +1260,7 @@ fn init_duplication(requested_index: u32) -> Result<DuplicationState> {
             height,
             rect: selected_rect,
             displays,
+            device_names,
             active_index,
         })
     }
@@ -931,6 +1296,41 @@ impl ScreenCapturer for WindowsDxgiCapturer {
                 self.refresh_gdi_displays();
             }
         }
+        Ok(())
+    }
+
+    fn is_headless(&self) -> bool {
+        self.gdi_fallback_active
+    }
+
+    fn available_resolutions(&self) -> Vec<DisplayResolution> {
+        let (w, h) = self.last_dims;
+        enumerate_windows_display_modes(self.active_device_name(), w, h, self.gdi_fallback_active)
+    }
+
+    fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
+        let _ = sync_thread_to_input_desktop();
+        let dev = self.active_device_name().to_vec();
+        apply_windows_display_resolution(&dev, width, height)?;
+
+        // Give DWM/GDI a brief moment to commit the new desktop geometry before re-initializing.
+        std::thread::sleep(Duration::from_millis(60));
+        self.state = None;
+        self.gdi = None;
+        self.captured_first_frame = false;
+        self.last_gdi_frame.clear();
+        self.dxgi_wait_started_at = Instant::now();
+        self.last_dxgi_reprobe_at = Instant::now() - DXGI_REPROBE_INTERVAL;
+        if !self.try_ensure_dxgi() {
+            self.refresh_gdi_displays();
+        }
+        info!(
+            requested_w = width,
+            requested_h = height,
+            actual_w = self.last_dims.0,
+            actual_h = self.last_dims.1,
+            "Windows display resolution changed"
+        );
         Ok(())
     }
 

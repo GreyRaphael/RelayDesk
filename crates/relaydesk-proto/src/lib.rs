@@ -8,7 +8,10 @@ pub use api::{
     DirectHandshake, DirectHandshakeReply, DirectRejectReason, LAN_DISCOVERY_PORT, LAN_MAGIC,
     LanBeacon, LoginRequest, LoginResponse, ServerToAgent, SessionChannel,
 };
-pub use control::{ControlMsg, DisplayInfo, FileEntry, FileTransferPurpose, MouseButton};
+pub use control::{
+    ControlMsg, DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry, FileTransferPurpose,
+    MouseButton,
+};
 pub use frame::{
     FRAME_HEADER_LEN, FrameType, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, ProtoError, VideoFrame,
     WireFrame, is_encoded_video_keyframe,
