@@ -2,9 +2,12 @@ use crate::codec::CodecPreference;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_SAVED_DEVICES: usize = 50;
+const CONFIG_FILE_NAME: &str = "config.json";
+static WRITE_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn default_true() -> bool {
     true
@@ -170,29 +173,58 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Machine-wide shared config path used by Windows Service (Session 0) so both the
-    /// SYSTEM service and the desktop GUI read/write the same credentials and settings.
-    pub fn shared_service_path() -> PathBuf {
+    /// OS-standard per-user config path used as fallback when `<exe_dir>` is read-only,
+    /// a protected system install directory (e.g. `Program Files`, `/usr/bin`), or a Cargo
+    /// test binary directory.
+    pub fn os_config_path() -> PathBuf {
+        let non_empty = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+        let base = non_empty("APPDATA")
+            .or_else(|| non_empty("XDG_CONFIG_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| non_empty("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("relaydesk").join(CONFIG_FILE_NAME)
+    }
+
+    /// OS-standard machine-wide config path used as fallback by Windows Service (Session 0)
+    /// when the service executable resides in a protected or unwritable directory.
+    pub fn os_shared_service_path() -> PathBuf {
         #[cfg(target_os = "windows")]
         {
             let base = std::env::var_os("ProgramData")
+                .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-            base.join("relaydesk").join("config.json")
+            base.join("relaydesk").join(CONFIG_FILE_NAME)
         }
         #[cfg(not(target_os = "windows"))]
         {
-            PathBuf::from("/etc/relaydesk/config.json")
+            PathBuf::from("/etc/relaydesk").join(CONFIG_FILE_NAME)
         }
     }
 
+    /// Shared config path used by Windows Service (Session 0) for a given service executable.
+    /// Uses portable `<exe_dir>/config.json` when `<exe_dir>` is writable and not a protected
+    /// system directory, falling back to [`Self::os_shared_service_path`] otherwise.
+    pub fn shared_service_path_for_exe(exe_path: Option<&Path>) -> PathBuf {
+        resolve_portable_path(exe_path, Self::os_shared_service_path())
+    }
+
+    /// Machine-wide shared config path used by Windows Service (Session 0) so both the
+    /// SYSTEM service and the desktop GUI read/write the same credentials and settings.
+    /// Prefers portable `<exe_dir>/config.json` when writable, falling back to
+    /// [`Self::os_shared_service_path`] for protected/read-only install locations.
+    pub fn shared_service_path() -> PathBuf {
+        let exe = std::env::current_exe().ok();
+        Self::shared_service_path_for_exe(exe.as_deref())
+    }
+
+    /// Default config path for GUI and `--host-only` runs.
+    /// Portable by default (`<exe_dir>/config.json`), falling back to [`Self::os_config_path`]
+    /// when `<exe_dir>` is read-only, a protected system directory, or a Cargo test directory.
     pub fn default_path() -> PathBuf {
-        let base = std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("relaydesk").join("config.json")
+        let exe = std::env::current_exe().ok();
+        resolve_portable_path(exe.as_deref(), Self::os_config_path())
     }
 
     pub fn load_or_default(path: &Path) -> Self {
@@ -204,8 +236,11 @@ impl AppConfig {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create config dir {}", parent.display())
+                })?;
+            }
         }
         let json = serde_json::to_string_pretty(self)?;
         std::fs::write(path, json)
@@ -269,9 +304,224 @@ impl AppConfig {
     }
 }
 
+fn resolve_portable_path(exe_path: Option<&Path>, fallback: PathBuf) -> PathBuf {
+    let protected = protected_system_dirs();
+    resolve_portable_path_with(exe_path, fallback, &protected, cfg!(target_os = "windows"))
+}
+
+fn resolve_portable_path_with(
+    exe_path: Option<&Path>,
+    fallback: PathBuf,
+    protected_roots: &[PathBuf],
+    windows_style: bool,
+) -> PathBuf {
+    let Some(exe) = exe_path else {
+        return fallback;
+    };
+    if is_cargo_test_exe(exe) {
+        return fallback;
+    }
+    let Some(exe_dir) = exe.parent() else {
+        return fallback;
+    };
+    if exe_dir.as_os_str().is_empty()
+        || is_dir_in_protected_roots(exe_dir, protected_roots, windows_style)
+    {
+        return fallback;
+    }
+    if is_portable_config_writable(exe_dir) {
+        exe_dir.join(CONFIG_FILE_NAME)
+    } else {
+        fallback
+    }
+}
+
+/// Detect Cargo test harness binaries (`.../deps/<crate>-<16-hex-hash>[.exe]`,
+/// `.../build/<pkg>/<16-hex-hash>/out/<crate>-<16-hex-hash>[.exe]`, or
+/// `rustdoctest*/rust_out`) so `cargo test` never probes or reads/writes a stale
+/// `config.json` inside Cargo's internal test binary directories.
+fn is_cargo_test_exe(exe_path: &Path) -> bool {
+    let Some(parent) = exe_path.parent() else {
+        return false;
+    };
+    let Some(parent_name) = parent.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if parent_name.starts_with("rustdoctest") {
+        return true;
+    }
+    let has_16_hex = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let Some(stem) = exe_path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some((_, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    if !has_16_hex(hash) {
+        return false;
+    }
+    if parent_name.eq_ignore_ascii_case("deps") {
+        return true;
+    }
+    if parent_name.eq_ignore_ascii_case("out") {
+        if let Some(gp_name) = parent
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+        {
+            if has_16_hex(gp_name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn protected_system_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut dirs = Vec::new();
+        for var in [
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "SystemRoot",
+            "WINDIR",
+        ] {
+            if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                dirs.push(PathBuf::from(val));
+            }
+        }
+        if dirs.is_empty() {
+            dirs.push(PathBuf::from(r"C:\Program Files"));
+            dirs.push(PathBuf::from(r"C:\Program Files (x86)"));
+            dirs.push(PathBuf::from(r"C:\Windows"));
+        }
+        dirs
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/sbin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/local/sbin"),
+        ]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        vec![
+            PathBuf::from("/bin"),
+            PathBuf::from("/sbin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/local/sbin"),
+        ]
+    }
+}
+
+fn is_dir_in_protected_roots(dir: &Path, roots: &[PathBuf], windows_style: bool) -> bool {
+    roots.iter().any(|root| path_is_under(dir, root, windows_style))
+}
+
+fn path_is_under(path: &Path, root: &Path, windows_style: bool) -> bool {
+    if windows_style {
+        let norm = |p: &Path| -> Vec<String> {
+            let s = p.to_string_lossy();
+            let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            s.split(['\\', '/'])
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+                .map(|seg| seg.to_ascii_lowercase())
+                .collect()
+        };
+        let p_parts = norm(path);
+        let r_parts = norm(root);
+        !r_parts.is_empty()
+            && p_parts.len() >= r_parts.len()
+            && p_parts[..r_parts.len()] == r_parts[..]
+    } else {
+        path.starts_with(root)
+    }
+}
+
+fn is_portable_config_writable(dir: &Path) -> bool {
+    let candidate = dir.join(CONFIG_FILE_NAME);
+    if candidate.is_file() {
+        return std::fs::OpenOptions::new()
+            .write(true)
+            .append(true)
+            .open(&candidate)
+            .is_ok();
+    }
+    if candidate.exists() {
+        // E.g. a directory named `config.json` sits next to the binary.
+        return false;
+    }
+    is_dir_writable(dir)
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let pid = std::process::id();
+    for _ in 0..4 {
+        let seq = WRITE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(".relaydesk-write-test-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(&probe);
+                return true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "relaydesk-cfg-test-{label}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let cfg = self.path.join(CONFIG_FILE_NAME);
+                if cfg.is_file() {
+                    let _ = std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644));
+                }
+                let _ =
+                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+            }
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn saved_devices_upsert_favorite_sort_and_filter() {
@@ -333,5 +583,217 @@ mod tests {
 
         cfg.remove_saved_device("lan:192.168.1.50:21121");
         assert_eq!(cfg.saved_devices.len(), 1);
+    }
+
+    #[test]
+    fn portable_path_uses_writable_exe_dir_and_cleans_up_probe() {
+        let dir = TempDirGuard::new("writable");
+        let exe = dir.path.join("relaydesk-app");
+        let fallback = PathBuf::from("/fallback/relaydesk/config.json");
+
+        let resolved = resolve_portable_path_with(Some(&exe), fallback.clone(), &[], false);
+        assert_eq!(resolved, dir.path.join("config.json"));
+
+        // Write probe file must be removed immediately after checking.
+        let leftover: Vec<_> = std::fs::read_dir(&dir.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(leftover.is_empty(), "unexpected leftover files: {leftover:?}");
+
+        // Saving and reloading at the portable path works cleanly.
+        let mut cfg = AppConfig::default();
+        cfg.username = "portable-user".into();
+        cfg.save(&resolved).unwrap();
+        let loaded = AppConfig::load_or_default(&resolved);
+        assert_eq!(loaded.username, "portable-user");
+
+        // Existing writable config.json is reused without touching its content.
+        let resolved_again = resolve_portable_path_with(Some(&exe), fallback, &[], false);
+        assert_eq!(resolved_again, dir.path.join("config.json"));
+        let loaded_again = AppConfig::load_or_default(&resolved_again);
+        assert_eq!(loaded_again.username, "portable-user");
+    }
+
+    #[test]
+    fn portable_path_falls_back_when_dir_missing_or_config_is_directory() {
+        let dir = TempDirGuard::new("edge");
+        let fallback = PathBuf::from("/fallback/relaydesk/config.json");
+
+        // None exe_path falls back.
+        assert_eq!(
+            resolve_portable_path_with(None, fallback.clone(), &[], false),
+            fallback
+        );
+
+        // Missing exe_dir falls back.
+        let missing_exe = dir.path.join("nonexistent").join("relaydesk-app");
+        assert_eq!(
+            resolve_portable_path_with(Some(&missing_exe), fallback.clone(), &[], false),
+            fallback
+        );
+
+        // A directory named `config.json` next to the binary falls back.
+        std::fs::create_dir_all(dir.path.join("config.json")).unwrap();
+        let exe = dir.path.join("relaydesk-app");
+        assert_eq!(
+            resolve_portable_path_with(Some(&exe), fallback.clone(), &[], false),
+            fallback
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_path_falls_back_on_readonly_dir_or_readonly_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDirGuard::new("readonly-dir");
+        std::fs::set_permissions(&dir.path, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Skip permission assertions only if the current user can still write to a 0555 dir (e.g. root).
+        if is_dir_writable(&dir.path) {
+            return;
+        }
+
+        let fallback = PathBuf::from("/fallback/relaydesk/config.json");
+        let exe = dir.path.join("relaydesk-app");
+        assert_eq!(
+            resolve_portable_path_with(Some(&exe), fallback.clone(), &[], false),
+            fallback
+        );
+
+        // Writable dir with an existing read-only config.json also falls back cleanly.
+        let dir2 = TempDirGuard::new("readonly-file");
+        let cfg_file = dir2.path.join("config.json");
+        std::fs::write(&cfg_file, "{}").unwrap();
+        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let exe2 = dir2.path.join("relaydesk-app");
+        assert_eq!(
+            resolve_portable_path_with(Some(&exe2), fallback.clone(), &[], false),
+            fallback
+        );
+    }
+
+    #[test]
+    fn protected_system_dirs_match_windows_and_unix_correctly() {
+        let win_roots = vec![
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+            PathBuf::from(r"C:\Windows"),
+        ];
+        assert!(is_dir_in_protected_roots(
+            Path::new(r"C:\Program Files\RelayDesk"),
+            &win_roots,
+            true
+        ));
+        assert!(is_dir_in_protected_roots(
+            Path::new(r"\\?\c:\program files\relaydesk"),
+            &win_roots,
+            true
+        ));
+        assert!(is_dir_in_protected_roots(
+            Path::new(r"C:\Program Files (x86)\RelayDesk"),
+            &win_roots,
+            true
+        ));
+        assert!(is_dir_in_protected_roots(
+            Path::new(r"C:\Windows\System32"),
+            &win_roots,
+            true
+        ));
+        // Component boundary: must NOT falsely match sibling directories or other drives.
+        assert!(!is_dir_in_protected_roots(
+            Path::new(r"C:\Program Files Custom\RelayDesk"),
+            &win_roots,
+            true
+        ));
+        assert!(!is_dir_in_protected_roots(
+            Path::new(r"D:\Tools\RelayDesk"),
+            &win_roots,
+            true
+        ));
+
+        let unix_roots = vec![PathBuf::from("/usr/bin"), PathBuf::from("/usr/local/bin")];
+        assert!(is_dir_in_protected_roots(
+            Path::new("/usr/bin"),
+            &unix_roots,
+            false
+        ));
+        assert!(is_dir_in_protected_roots(
+            Path::new("/usr/local/bin"),
+            &unix_roots,
+            false
+        ));
+        assert!(!is_dir_in_protected_roots(
+            Path::new("/usr/bin2"),
+            &unix_roots,
+            false
+        ));
+        assert!(!is_dir_in_protected_roots(
+            Path::new("/home/user/relaydesk"),
+            &unix_roots,
+            false
+        ));
+
+        // Even if a directory is writable on disk, listing it as protected forces fallback.
+        let dir = TempDirGuard::new("protected-override");
+        let exe = dir.path.join("relaydesk-app");
+        let fallback = PathBuf::from("/fallback/relaydesk/config.json");
+        assert_eq!(
+            resolve_portable_path_with(Some(&exe), fallback.clone(), &[dir.path.clone()], false),
+            fallback
+        );
+    }
+
+    #[test]
+    fn cargo_test_exe_detection_skips_deps_and_allows_real_binaries() {
+        assert!(is_cargo_test_exe(Path::new(
+            "/home/gewei/RelayDesk/target/debug/deps/relaydesk_core-0123456789abcdef"
+        )));
+        assert!(is_cargo_test_exe(Path::new(
+            "/home/gewei/RelayDesk/target/release/deps/relaydesk_app-FEDCBA9876543210.exe"
+        )));
+        assert!(is_cargo_test_exe(Path::new(
+            "/home/gewei/RelayDesk/target/debug/build/relaydesk-core/e2e7b677bac2a9e3/out/relaydesk_core-e2e7b677bac2a9e3"
+        )));
+        assert!(is_cargo_test_exe(Path::new(
+            "/tmp/rustdoctestAbCd12/rust_out"
+        )));
+
+        // Normal build outputs and user folders must remain portable.
+        assert!(!is_cargo_test_exe(Path::new(
+            "/home/gewei/RelayDesk/target/debug/relaydesk-app"
+        )));
+        assert!(!is_cargo_test_exe(Path::new(
+            "/home/gewei/RelayDesk/target/release/relaydesk-app.exe"
+        )));
+        assert!(!is_cargo_test_exe(Path::new("/opt/deps/relaydesk-app")));
+        assert!(!is_cargo_test_exe(Path::new("/opt/out/relaydesk-app")));
+
+        // Under `cargo test`, default_path and shared_service_path must never target Cargo's test dirs.
+        let current_exe = std::env::current_exe().unwrap();
+        assert!(
+            is_cargo_test_exe(&current_exe),
+            "expected cargo test exe detection for {}",
+            current_exe.display()
+        );
+        let exe_dir = current_exe.parent().unwrap();
+        let default_p = AppConfig::default_path();
+        let service_p = AppConfig::shared_service_path();
+        assert_eq!(default_p, AppConfig::os_config_path());
+        assert_eq!(service_p, AppConfig::os_shared_service_path());
+        assert!(!default_p.starts_with(exe_dir));
+        assert!(!service_p.starts_with(exe_dir));
+    }
+
+    #[test]
+    fn shared_service_path_for_exe_prefers_portable_when_writable() {
+        let dir = TempDirGuard::new("svc-portable");
+        let exe = dir.path.join("relaydesk-app");
+        assert_eq!(
+            AppConfig::shared_service_path_for_exe(Some(&exe)),
+            dir.path.join("config.json")
+        );
     }
 }

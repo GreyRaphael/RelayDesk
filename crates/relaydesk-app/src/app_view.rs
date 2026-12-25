@@ -50,6 +50,17 @@ fn is_windows_service_running() -> bool {
     }
 }
 
+fn running_windows_service_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        relaydesk_core::platform::windows_service::running_service_config_path()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 fn reload_windows_service() -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -772,13 +783,14 @@ impl RelayDeskApp {
 
     fn refresh_service_status(&mut self, cx: &mut Context<Self>) {
         let tr = self.tr();
-        self.service_managed = is_windows_service_running();
-        if self.service_managed {
+        if let Some(service_cfg) = running_windows_service_config_path() {
+            self.service_managed = true;
             self.host_runtime.stop();
             self.host_enabled = false;
-            self.config_path = AppConfig::shared_service_path();
+            self.config_path = service_cfg;
             self.status_message = tr.service_active_badge().to_string();
         } else {
+            self.service_managed = false;
             self.status_message = tr
                 .pick("RelayDesk Windows 服务当前未运行", "RelayDeskService is not running")
                 .to_string();

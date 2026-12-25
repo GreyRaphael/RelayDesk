@@ -10,7 +10,7 @@ use crate::service_ipc::{
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -54,9 +54,14 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 /// Install (or update) `RelayDeskService` as an AutoStart LocalSystem Windows Service
 /// running `<exe> --service`, and start it immediately.
 pub fn install_service(exe_path: &Path) -> Result<()> {
-    let shared_cfg = AppConfig::shared_service_path();
+    let shared_cfg = AppConfig::shared_service_path_for_exe(Some(exe_path));
     if !shared_cfg.exists() {
-        let user_cfg = AppConfig::load_or_default(&AppConfig::default_path());
+        let user_cfg_path = AppConfig::default_path();
+        let user_cfg = if user_cfg_path != shared_cfg && user_cfg_path.exists() {
+            AppConfig::load_or_default(&user_cfg_path)
+        } else {
+            AppConfig::default()
+        };
         user_cfg.save(&shared_cfg)?;
     }
 
@@ -173,15 +178,20 @@ struct SharedServiceState {
     reload_flag: AtomicBool,
     active_session_id: AtomicU32,
     worker_pid: Mutex<Option<u32>>,
+    config_path: PathBuf,
     wake: Notify,
 }
 
 fn run_service_inner() -> Result<()> {
+    let exe_path = std::env::current_exe().context("cannot determine current_exe")?;
+    let shared_cfg = AppConfig::shared_service_path_for_exe(Some(&exe_path));
+
     let shared = Arc::new(SharedServiceState {
         stop_flag: AtomicBool::new(false),
         reload_flag: AtomicBool::new(false),
         active_session_id: AtomicU32::new(0),
         worker_pid: Mutex::new(None),
+        config_path: shared_cfg.clone(),
         wake: Notify::new(),
     });
 
@@ -227,8 +237,6 @@ fn run_service_inner() -> Result<()> {
         run_named_pipe_server(ipc_shared).await;
     });
 
-    let exe_path = std::env::current_exe().context("cannot determine current_exe")?;
-    let shared_cfg = AppConfig::shared_service_path();
     let mut child: Option<ManagedWorker> = None;
 
     while !shared.stop_flag.load(Ordering::Acquire) {
@@ -438,7 +446,7 @@ async fn run_named_pipe_server(shared: Arc<SharedServiceState>) {
                     running: !shared_conn.stop_flag.load(Ordering::Relaxed),
                     active_session_id: shared_conn.active_session_id.load(Ordering::Relaxed),
                     worker_pid: shared_conn.worker_pid.lock().ok().and_then(|g| *g),
-                    config_path: AppConfig::shared_service_path().display().to_string(),
+                    config_path: shared_conn.config_path.display().to_string(),
                 },
                 Ok(ServiceRequest::ReloadConfig) => {
                     shared_conn.reload_flag.store(true, Ordering::Release);
@@ -533,6 +541,26 @@ fn send_ipc_request_sync(req: &ServiceRequest) -> Result<ServiceResponse> {
 
 pub fn query_service_status() -> Option<ServiceResponse> {
     send_ipc_request_sync(&ServiceRequest::Status).ok()
+}
+
+/// If `RelayDeskService` is running, return the active config path it reports over IPC
+/// (falling back to [`AppConfig::shared_service_path`] if the reported path is empty).
+pub fn running_service_config_path() -> Option<PathBuf> {
+    match query_service_status() {
+        Some(ServiceResponse::Status {
+            running: true,
+            config_path,
+            ..
+        }) => {
+            let trimmed = config_path.trim();
+            if trimmed.is_empty() {
+                Some(AppConfig::shared_service_path())
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        _ => None,
+    }
 }
 
 pub fn request_service_reload() -> Result<()> {

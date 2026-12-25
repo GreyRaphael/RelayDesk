@@ -65,10 +65,12 @@ cargo build --release -p relaydesk-app
 .\target\release\relaydesk-app.exe
 ```
 
+> **便携配置（默认 Portable）**：客户端默认将配置文件保存在可执行文件同目录的 `config.json`（也可通过 `--config <路径>` 显式指定）。若程序位于只读或受保护的系统目录（如 `C:\Program Files`、`/usr/bin`），会自动回落至系统配置目录（Windows `%APPDATA%\relaydesk\config.json` / Windows Service `%ProgramData%\relaydesk\config.json`；Linux `~/.config/relaydesk/config.json`）。
+
 #### 启用远程锁屏解锁与 UAC 穿透（Windows Service）
 以**管理员身份**打开 PowerShell / CMD：
 ```powershell
-# 1. 先在 GUI 中登录你的中继账号并保存配置（或直接编辑 C:\ProgramData\relaydesk\config.json）
+# 1. 先在 GUI 中登录你的中继账号并保存配置（默认保存在程序同目录 config.json；若部署在 Program Files 等受保护目录则自动回落至 C:\ProgramData\relaydesk\config.json）
 # 2. 安装并启动 LocalSystem 后台服务（开机自启）
 .\relaydesk-app.exe --install-service
 

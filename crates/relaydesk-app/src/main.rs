@@ -76,7 +76,7 @@ struct Cli {
     #[arg(long, default_value = "")]
     pin: String,
 
-    /// Optional custom config file path.
+    /// Optional custom config file path (defaults to portable `config.json` next to the binary).
     #[arg(long)]
     config: Option<PathBuf>,
 }
@@ -84,8 +84,10 @@ struct Cli {
 fn default_effective_config_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if relaydesk_core::platform::windows_service::IpcHostRuntime::is_service_running() {
-            return AppConfig::shared_service_path();
+        if let Some(path) =
+            relaydesk_core::platform::windows_service::running_service_config_path()
+        {
+            return path;
         }
     }
     AppConfig::default_path()
@@ -156,8 +158,8 @@ fn main() -> Result<()> {
                 let exe = std::env::current_exe()?;
                 relaydesk_core::platform::windows_service::install_service(&exe)?;
                 println!(
-                    "RelayDeskService installed and started.\nShared config: {}",
-                    AppConfig::shared_service_path().display()
+                    "RelayDeskService installed and started.\nService config: {}",
+                    AppConfig::shared_service_path_for_exe(Some(&exe)).display()
                 );
                 return Ok(());
             }
@@ -312,6 +314,7 @@ fn run_host_only(
         let engine = HostEngine::start(host_cfg, backend).await?;
         info!(
             direct_port = engine.direct_port(),
+            config = %config_path.display(),
             "RelayDesk host-only worker running (press Ctrl+C to stop)"
         );
         tokio::signal::ctrl_c().await?;
