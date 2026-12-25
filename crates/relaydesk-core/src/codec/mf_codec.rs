@@ -729,11 +729,11 @@ unsafe fn pull_encoded_output(active: &ActiveMfEncoder) -> Result<Option<Encoded
     let pre_sample = if active.provides_samples {
         None
     } else {
-        let s = MFCreateSample()
+        let s = unsafe { MFCreateSample() }
             .map_err(|e| CodecError::H264(format!("MFCreateSample out failed: {e}")))?;
-        let b = MFCreateMemoryBuffer(active.output_buf_size)
+        let b = unsafe { MFCreateMemoryBuffer(active.output_buf_size) }
             .map_err(|e| CodecError::H264(format!("MFCreateMemoryBuffer out failed: {e}")))?;
-        s.AddBuffer(&b)
+        unsafe { s.AddBuffer(&b) }
             .map_err(|e| CodecError::H264(format!("AddBuffer out failed: {e}")))?;
         Some(s)
     };
@@ -746,7 +746,7 @@ unsafe fn pull_encoded_output(active: &ActiveMfEncoder) -> Result<Option<Encoded
     }];
     let mut status = 0u32;
 
-    let res = active.transform.ProcessOutput(0, &mut out_buf, &mut status);
+    let res = unsafe { active.transform.ProcessOutput(0, &mut out_buf, &mut status) };
     let [out] = out_buf;
     let sample_opt = ManuallyDrop::into_inner(out.pSample);
     let _events_opt = ManuallyDrop::into_inner(out.pEvents);
@@ -756,7 +756,8 @@ unsafe fn pull_encoded_output(active: &ActiveMfEncoder) -> Result<Option<Encoded
             let Some(sample) = sample_opt else {
                 return Ok(None);
             };
-            let keyframe = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+            let keyframe =
+                unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
             let data = copy_sample_bytes(&sample)?;
             if data.is_empty() {
                 return Ok(None);

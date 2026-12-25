@@ -164,7 +164,9 @@ impl DesktopPlatformBridge {
         #[cfg(target_os = "windows")]
         let runtime: Box<dyn HostRuntime + Send> =
             if relaydesk_core::platform::windows_service::IpcHostRuntime::is_service_running() {
-                Box::new(relaydesk_core::platform::windows_service::IpcHostRuntime::new())
+                Box::new(relaydesk_core::platform::windows_service::IpcHostRuntime::new(
+                    initial_cfg.direct_port,
+                ))
             } else {
                 Box::new(InProcessHostRuntime::new(rt.handle().clone(), backend))
             };
