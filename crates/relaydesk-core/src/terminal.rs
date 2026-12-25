@@ -258,7 +258,7 @@ mod platform {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
     use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
     use windows::Win32::System::Console::{COORD, HPCON};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -682,6 +682,7 @@ mod platform {
         // Dedicated output reader thread.
         let closing_reader = Arc::clone(&closing);
         let exit_code_reader = Arc::clone(&exit_code);
+        let child_reader = Arc::clone(&child);
         std::thread::Builder::new()
             .name(format!("relaydesk-pty-out-{id}"))
             .spawn(move || {
@@ -713,10 +714,24 @@ mod platform {
                     }
                 }
                 if !closing_reader.load(Ordering::Acquire) {
-                    let code = exit_code_reader.lock().ok().and_then(|g| *g).or(Some(0));
+                    let mut code = exit_code_reader.lock().ok().and_then(|g| *g);
+                    if code.is_none() {
+                        // On Windows 11 / fast exits, ConPTY can break the output pipe slightly
+                        // before `relaydesk-pty-wait` stores the exit code; wait briefly and query
+                        // `GetExitCodeProcess` directly so non-zero exit codes are never lost.
+                        unsafe {
+                            let _ = WaitForSingleObject(child_reader.raw(), 1000);
+                            let mut raw_code: u32 = 0;
+                            if GetExitCodeProcess(child_reader.raw(), &mut raw_code).is_ok()
+                                && raw_code != STILL_ACTIVE.0 as u32
+                            {
+                                code = Some(raw_code as i32);
+                            }
+                        }
+                    }
                     let _ = tx.blocking_send(ControlMsg::TerminalClosed {
                         id,
-                        exit_code: code,
+                        exit_code: code.or(Some(0)),
                         error: None,
                     });
                 }

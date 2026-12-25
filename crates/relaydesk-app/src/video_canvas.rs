@@ -1827,14 +1827,27 @@ impl RemoteViewerView {
                     .px_2p5()
                     .py_1p5()
                     .overflow_hidden()
-                    .child(TerminalSurfaceElement {
-                        focus_handle: term_focus,
-                        entity: self_entity,
-                        mono_font,
-                        current_grid: (self.terminal.cols, self.terminal.rows),
-                        char_width_out: Rc::clone(&self.terminal_char_width),
-                    })
-                    .children(rows)
+                    .child(
+                        // Unpadded content box so `TerminalSurfaceElement`'s `absolute; inset: 0`
+                        // measures the exact row rendering area (excluding outer padding) and
+                        // aligns IME `bounds_for_range` with row 0 / col 0.
+                        div()
+                            .relative()
+                            .flex_1()
+                            .w_full()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(TerminalSurfaceElement {
+                                focus_handle: term_focus,
+                                entity: self_entity,
+                                mono_font,
+                                current_grid: (self.terminal.cols, self.terminal.rows),
+                                char_width_out: Rc::clone(&self.terminal_char_width),
+                            })
+                            .children(rows),
+                    )
                     .children(
                         (!self.terminal.has_received_output && self.terminal.closed_notice.is_none())
                             .then(|| {
