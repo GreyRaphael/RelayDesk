@@ -1,11 +1,14 @@
 use relaydesk_proto::ControlMsg;
 use std::collections::HashMap;
 use std::path::Path;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::mpsc::SyncSender;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const PTY_READ_CHUNK: usize = 4096;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const PTY_WRITE_QUEUE: usize = 256;
 
 /// Host-side native PTY manager (direct Windows ConPTY on Windows, `portable-pty` openpty on Unix).
@@ -749,7 +752,7 @@ mod platform {
 // ============================================================================
 // Unix (Linux / macOS) PTY backend (portable-pty openpty)
 // ============================================================================
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
 mod platform {
     use super::*;
     use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -896,6 +899,34 @@ mod platform {
             child,
             closing,
         })
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod platform {
+    use super::*;
+
+    pub(super) struct ActivePty;
+
+    impl ActivePty {
+        pub(super) fn write(&self, _data: Vec<u8>) -> anyhow::Result<()> {
+            anyhow::bail!("host PTY is not supported on mobile")
+        }
+
+        pub(super) fn resize(&self, _cols: u16, _rows: u16) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn shutdown(&mut self) {}
+    }
+
+    pub(super) fn spawn_platform_pty(
+        _id: u32,
+        _cols: u16,
+        _rows: u16,
+        _tx: mpsc::Sender<ControlMsg>,
+    ) -> anyhow::Result<ActivePty> {
+        anyhow::bail!("host PTY is not supported on mobile (viewer-only)")
     }
 }
 

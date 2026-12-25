@@ -269,6 +269,18 @@ impl ViewerHandle {
         }
     }
 
+    pub fn send_text(&self, text: String) {
+        if !text.is_empty() {
+            self.send_control(ControlMsg::TextInput { text });
+        }
+    }
+
+    pub fn send_clipboard_text(&self, text: String) {
+        if !text.is_empty() {
+            self.send_control(ControlMsg::ClipboardText { text });
+        }
+    }
+
     pub fn request_keyframe(&self) {
         self.send_control(ControlMsg::RequestKeyframe);
     }

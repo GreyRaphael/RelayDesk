@@ -172,17 +172,35 @@ impl Default for AppConfig {
     }
 }
 
+static APP_DATA_DIR_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
 impl AppConfig {
+    /// Register an explicit writable app data directory (e.g. from Android/mobile app storage)
+    /// used by [`Self::os_config_path`] and mobile downloads fallback.
+    pub fn set_app_data_dir_override(dir: PathBuf) {
+        if let Ok(mut slot) = APP_DATA_DIR_OVERRIDE.write() {
+            *slot = Some(dir);
+        }
+    }
+
+    /// Return the configured app data directory override, if any.
+    pub fn app_data_dir_override() -> Option<PathBuf> {
+        APP_DATA_DIR_OVERRIDE.read().ok().and_then(|g| g.clone())
+    }
+
     /// OS-standard per-user config path used as fallback when `<exe_dir>` is read-only,
     /// a protected system install directory (e.g. `Program Files`, `/usr/bin`), or a Cargo
     /// test binary directory.
     pub fn os_config_path() -> PathBuf {
+        if let Some(dir) = Self::app_data_dir_override() {
+            return dir.join(CONFIG_FILE_NAME);
+        }
         let non_empty = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
         let base = non_empty("APPDATA")
             .or_else(|| non_empty("XDG_CONFIG_HOME"))
             .map(PathBuf::from)
             .or_else(|| non_empty("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(|| PathBuf::from("."));
+            .unwrap_or_else(std::env::temp_dir);
         base.join("relaydesk").join(CONFIG_FILE_NAME)
     }
 
@@ -421,6 +439,8 @@ fn protected_system_dirs() -> Vec<PathBuf> {
             PathBuf::from("/usr/sbin"),
             PathBuf::from("/usr/local/bin"),
             PathBuf::from("/usr/local/sbin"),
+            PathBuf::from("/data/app"),
+            PathBuf::from("/system"),
         ]
     }
 }
@@ -714,9 +734,19 @@ mod tests {
             true
         ));
 
-        let unix_roots = vec![PathBuf::from("/usr/bin"), PathBuf::from("/usr/local/bin")];
+        let unix_roots = vec![
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/data/app"),
+            PathBuf::from("/system"),
+        ];
         assert!(is_dir_in_protected_roots(
             Path::new("/usr/bin"),
+            &unix_roots,
+            false
+        ));
+        assert!(is_dir_in_protected_roots(
+            Path::new("/data/app/~~abc/io.relaydesk.app-xyz/lib/arm64"),
             &unix_roots,
             false
         ));

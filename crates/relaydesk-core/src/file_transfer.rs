@@ -949,7 +949,27 @@ pub fn default_browse_dir() -> PathBuf {
         }
         PathBuf::from(r"C:\")
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "android")]
+    {
+        for candidate in [
+            PathBuf::from("/storage/emulated/0/Download"),
+            PathBuf::from("/storage/emulated/0"),
+        ] {
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+        if let Some(dir) = crate::config::AppConfig::app_data_dir_override() {
+            let dl = dir.join("downloads");
+            let _ = std::fs::create_dir_all(&dl);
+            if dl.is_dir() {
+                return dl;
+            }
+            return dir;
+        }
+        std::env::temp_dir()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
     {
         if let Ok(home) = std::env::var("HOME") {
             let p = PathBuf::from(home);

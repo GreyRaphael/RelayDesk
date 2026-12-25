@@ -1,14 +1,19 @@
 use anyhow::{Context, Result};
 use image::{ImageEncoder, codecs::png::PngEncoder};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::borrow::Cow;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::collections::hash_map::DefaultHasher;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::time::UNIX_EPOCH;
 use tokio::sync::mpsc;
 
 /// Maximum compressed PNG image size synchronized over clipboard (8 MiB).
@@ -26,11 +31,15 @@ pub enum ClipboardChange {
 }
 
 /// Text, PNG image, and file-list clipboard synchronizer with loop prevention.
-/// Degrades gracefully on headless environments where no OS clipboard is present.
+/// Degrades gracefully on headless or mobile environments where desktop `arboard` is absent.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub struct ClipboardSync {
     inner: Option<arboard::Clipboard>,
     last_hash: u64,
 }
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub struct ClipboardSync;
 
 impl Default for ClipboardSync {
     fn default() -> Self {
@@ -38,6 +47,32 @@ impl Default for ClipboardSync {
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+impl ClipboardSync {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn is_available(&self) -> bool {
+        false
+    }
+
+    pub fn set_from_remote(&mut self, _text: &str) {}
+
+    pub fn set_image_png_from_remote(&mut self, _png: &[u8]) -> bool {
+        false
+    }
+
+    pub fn set_files_from_remote(&mut self, _paths: &[PathBuf]) -> bool {
+        false
+    }
+
+    pub fn poll_local_change(&mut self) -> Option<ClipboardChange> {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl ClipboardSync {
     pub fn new() -> Self {
         let mut inner = arboard::Clipboard::new().ok();
@@ -183,6 +218,7 @@ pub fn decode_png_to_rgba(png: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
     Ok((w as usize, h as usize, img.into_raw()))
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn snapshot_current_hash(cb: &mut arboard::Clipboard) -> Option<u64> {
     if let Ok(paths) = cb.get().file_list() {
         let regular: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
@@ -297,6 +333,7 @@ impl Drop for ClipboardWorker {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hash_tagged(tag: u8, bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     tag.hash(&mut hasher);
@@ -304,6 +341,7 @@ fn hash_tagged(tag: u8, bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hash_image(width: usize, height: usize, rgba: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     2u8.hash(&mut hasher);
@@ -313,6 +351,7 @@ fn hash_image(width: usize, height: usize, rgba: &[u8]) -> u64 {
     hasher.finish()
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hash_files(paths: &[PathBuf]) -> u64 {
     let mut hasher = DefaultHasher::new();
     3u8.hash(&mut hasher);

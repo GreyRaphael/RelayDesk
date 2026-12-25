@@ -39,7 +39,7 @@ kodecs-vaapi = "0.7"
 pipewire = { version = "0.10", optional = true }
 x11rb = { version = "0.13", default-features = false, features = ["randr", "xtest", "xfixes"] }
 
-[target.'cfg(not(target_os = "windows"))'.dependencies]
+[target.'cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))'.dependencies]
 portable-pty = "0.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -78,7 +78,7 @@ windows = { version = "0.61", features = [
 ] }
 windows-service = "0.8"
 
-[target.'cfg(not(any(target_os = "linux", target_os = "windows")))'.dependencies]
+[target.'cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android", target_os = "ios")))'.dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 
 [dev-dependencies]
