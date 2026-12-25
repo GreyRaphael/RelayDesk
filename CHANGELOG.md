@@ -1,5 +1,34 @@
 # 更新日志 (Changelog)
 
+## v0.6.1
+
+发布 **RelayDesk v0.6.1** —— 紧急修复 **Android（含 Android 16）安装后启动闪退**，以及 **全平台点击连接时的会话生命周期崩溃** 问题。
+
+### 问题修复
+
+- **修复 Android 安装后启动即闪退（`UnsatisfiedLinkError: libc++_shared.so not found`）**：
+  - OpenH264 在 Android NDK 编译时默认链接动态 `libc++_shared.so`，而 `nsh package` 仅打包单库 `libnsh.so` 导致系统加载失败。
+  - 通过 `.cargo/config.toml`（`CXXSTDLIB_*=c++_static`）与 `relaydesk-core/build.rs`（链接 `c++abi`）将 C++ 运行时静态链接进 `libnsh.so`，最终产物仅依赖 Android 系统基础库（`libc/libm/libdl/liblog/libandroid/libjnigraphics`），且所有 `PT_LOAD` 段保持 `0x4000`（16 KB）对齐，兼容 Android 15/16 设备。
+  - Android / iOS 默认配置路径直接使用应用私有数据目录，不再探测只读系统目录。
+- **修复点击“连接”时的 Tokio 运行时与 NSH 信号生命周期崩溃（Android / Windows / Linux）**：
+  - 新增 `ViewerSession::prepare_managed`，在 `nsh_core::spawn` 的 Tokio 上下文内再启动会话网络与解码任务，避免在同步点击事件回调中调用 `tokio::spawn` 引发无运行时 Panic。
+  - 在 `AppState` 持有根级 `app_owner`，将 `SessionTab` 信号、会话事件循环、登录/扫描/刷新与文件重命名/删除弹窗异步任务统一托管至根级作用域，彻底解决切换页面或折叠局域网直连栏销毁临时 Owner 导致的信号访问 Panic。
+
+### 工程与质量加固
+
+- **CI / Release 增加 Android APK ELF 自动校验门禁**：每次构建自动检查 `libnsh.so` 的 `DT_NEEDED`（禁止未打包动态库）、`PT_LOAD` 16 KB 页对齐及 JNI 入口符号（`JNI_OnLoad` / `Java_com_longbridge_nsh_Native_runRust`）。
+- **新增移动端直连无头回归测试**：在 `relaydesk-ui` 测试中覆盖 Android 模式下展开局域网直连并点击立即连接的完整链路。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-app-v0.6.1-windows-x86_64.zip` | Windows 10/11 客户端（NSH Win32/Direct2D + `wgpu`、便携 `config.json`、含 `usbmmidd_v2` 虚拟显示器驱动与 Windows 服务） |
+| `relaydesk-app-v0.6.1-linux-x86_64.tar.gz` | Linux 客户端（NSH GTK 4.14+ + `wgpu`、Wayland PipeWire / X11、便携 `config.json`、远程终端与 TCP 隧道） |
+| `relaydesk-app-v0.6.1-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（静态 C++ 运行时、16 KB 页对齐、触控/触控板手势、手机端 IME、终端与文件传输） |
+| `relaydesk-server-v0.6.1-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（零 glibc 依赖，IDR 感知丢帧，附带 Caddyfile 与 systemd 模板） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.0
 
 发布 **RelayDesk v0.6.0** —— 全面迁移至纯 Rust 原生跨平台 GUI 架构 **Native Shell (`nsh 0.11`)**，彻底移除 `gpui-kit` 依赖，并首次推出 **Android ARMv8 (`arm64-v8a`) 纯控制端 APK**。
