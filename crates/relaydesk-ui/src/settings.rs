@@ -1,6 +1,8 @@
 use crate::icons::{Icon, icon_view};
 use crate::state::AppState;
-use crate::theme::{Palette, action_btn, badge, is_mobile, labeled_field, styled_input, toggle_row};
+use crate::theme::{
+    Palette, action_btn, badge, is_mobile, labeled_field, styled_input, tip, toggle_row,
+};
 use nsh_core::{geometry::Percentage, prelude::*};
 
 /// Slide-over Settings drawer (responsive width on mobile; hides host/service/VDD sections on Android).
@@ -49,6 +51,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                 .bg(move || Palette::for_dark(dark.get()).surface)
                 .border_l_1()
                 .border_color(move || Palette::for_dark(dark.get()).border)
+                .shadow_2xl()
                 // Drawer header
                 .child(
                     view()
@@ -71,7 +74,12 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                 .rounded(px(8.0))
                                 .items_center()
                                 .justify_center()
+                                .cursor(Cursor::Pointer)
+                                .hover(move |s| {
+                                    s.bg(Palette::for_dark(dark.get_untracked()).hover_surface)
+                                })
                                 .active(|s| s.opacity(0.6))
+                                .tooltip(tip(crate::i18n::Tr(lang.get_untracked()).close()))
                                 .role(AccessibilityRole::Button)
                                 .on_press(move |_: &PressEvent| {
                                     st_close_btn.settings_open.set(false);

@@ -1,3 +1,4 @@
+use crate::icons::{Icon, icon_view};
 use nsh_core::{element::Os, prelude::*};
 
 /// Semantic color palette supporting Light and Dark modes across Desktop & Android.
@@ -6,12 +7,14 @@ pub struct Palette {
     pub bg: Rgba,
     pub surface: Rgba,
     pub surface_alt: Rgba,
+    pub hover_surface: Rgba,
     pub border: Rgba,
     pub fg: Rgba,
     pub fg_hex: &'static str,
     pub muted: Rgba,
     pub muted_hex: &'static str,
     pub primary: Rgba,
+    pub primary_hover: Rgba,
     pub primary_fg: Rgba,
     pub success: Rgba,
     pub warning: Rgba,
@@ -30,12 +33,14 @@ impl Palette {
                 bg: rgb(0x0f172a),
                 surface: rgb(0x1e293b),
                 surface_alt: rgb(0x162033),
+                hover_surface: rgb(0x283548),
                 border: rgb(0x334155),
                 fg: rgb(0xf8fafc),
                 fg_hex: "#f8fafc",
                 muted: rgb(0x94a3b8),
                 muted_hex: "#94a3b8",
                 primary: rgb(0x3b82f6),
+                primary_hover: rgb(0x2563eb),
                 primary_fg: rgb(0xffffff),
                 success: rgb(0x22c55e),
                 warning: rgb(0xf59e0b),
@@ -51,12 +56,14 @@ impl Palette {
                 bg: rgb(0xf4f6fa),
                 surface: rgb(0xffffff),
                 surface_alt: rgb(0xf8fafc),
+                hover_surface: rgb(0xf1f5f9),
                 border: rgb(0xe2e8f0),
                 fg: rgb(0x0f172a),
                 fg_hex: "#0f172a",
                 muted: rgb(0x64748b),
                 muted_hex: "#64748b",
                 primary: rgb(0x2563eb),
+                primary_hover: rgb(0x1d4ed8),
                 primary_fg: rgb(0xffffff),
                 success: rgb(0x16a34a),
                 warning: rgb(0xd97706),
@@ -75,24 +82,44 @@ pub fn is_mobile() -> bool {
     matches!(os(), Os::Android | Os::Ios)
 }
 
-/// Compact pill button styled to match RelayDesk's clean flat aesthetic.
+/// Floating desktop tooltip bubble rendered by NSH's native overlay engine.
+pub fn tip(label: impl Into<SharedString>) -> AnyElement {
+    view()
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .bg(rgb(0x0f172a))
+        .border_1()
+        .border_color(rgb(0x334155))
+        .shadow_md()
+        .child(
+            text(label.into())
+                .text_size(px(11.5))
+                .text_color(rgb(0xf8fafc)),
+        )
+        .into_element()
+}
+
+/// Compact pill button with pointer cursor, hover highlight, and active feedback.
 pub fn action_btn(
     label: impl IntoReactive<SharedString>,
     bg: impl IntoReactive<AdaptiveColor>,
     fg: impl IntoReactive<AdaptiveColor>,
     border: Option<Rgba>,
     on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> View {
     let mut v = view()
         .flex_row()
         .items_center()
         .justify_center()
         .gap_1()
-        .px(px(10.0))
+        .px(px(11.0))
         .h(px(32.0))
         .rounded(px(8.0))
         .bg(bg)
-        .active(|s| s.opacity(0.75))
+        .cursor(Cursor::Pointer)
+        .hover(|s| s.opacity(0.88))
+        .active(|s| s.opacity(0.72))
         .role(AccessibilityRole::Button)
         .on_press(move |_: &PressEvent| on_press())
         .child(
@@ -103,23 +130,25 @@ pub fn action_btn(
         );
     if let Some(b) = border {
         v = v.border_1().border_color(b);
+    } else {
+        v = v.shadow_xs();
     }
     v
 }
 
-/// Compact toolbar pill button used on the dark remote viewer chrome.
+/// Compact dark toolbar button with crisp color hover & pointer cursor.
 pub fn toolbar_btn(
     label: impl IntoReactive<SharedString>,
     active: bool,
     danger: bool,
     on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    let bg = if danger {
-        rgb(0xdc2626)
+) -> View {
+    let (bg, hover_bg) = if danger {
+        (rgb(0xdc2626), rgb(0xef4444))
     } else if active {
-        rgb(0x2563eb)
+        (rgb(0x2563eb), rgb(0x3b82f6))
     } else {
-        rgb(0x243044)
+        (rgb(0x243044), rgb(0x334155))
     };
     view()
         .flex_row()
@@ -129,6 +158,8 @@ pub fn toolbar_btn(
         .h(px(28.0))
         .rounded(px(6.0))
         .bg(bg)
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(hover_bg))
         .active(|s| s.opacity(0.75))
         .role(AccessibilityRole::Button)
         .on_press(move |_: &PressEvent| on_press())
@@ -138,6 +169,32 @@ pub fn toolbar_btn(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(0xf8fafc)),
         )
+}
+
+/// Square icon button with pointer cursor, subtle hover surface, and optional tooltip.
+pub fn icon_btn(
+    icon: Icon,
+    icon_size: f32,
+    color_hex: &'static str,
+    hover_bg: Rgba,
+    tooltip_text: Option<&'static str>,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let mut btn = view()
+        .size(px(30.0))
+        .rounded(px(7.0))
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(hover_bg))
+        .active(|s| s.opacity(0.65))
+        .role(AccessibilityRole::Button)
+        .on_press(move |_: &PressEvent| on_press())
+        .child(icon_view(icon, icon_size, color_hex));
+    if let Some(t) = tooltip_text {
+        btn = btn.tooltip(tip(t));
+    }
+    btn
 }
 
 /// Small inline status badge.
@@ -155,7 +212,7 @@ pub fn badge(label: impl Into<SharedString>, bg: Rgba, fg: Rgba) -> impl IntoEle
         )
 }
 
-/// Fine-grained reactive single-line text input that never remounts on theme or language switches.
+/// Fine-grained reactive single-line text input with hover & focus border feedback.
 pub fn styled_input(
     value: Signal<String>,
     placeholder: impl IntoReactive<String>,
@@ -174,6 +231,8 @@ pub fn styled_input(
         .bg(move || Palette::for_dark(dark.get()).surface_alt)
         .border_1()
         .border_color(move || Palette::for_dark(dark.get()).border)
+        .hover(move |s| s.border_color(Palette::for_dark(dark.get_untracked()).muted))
+        .focus(move |s| s.border_color(Palette::for_dark(dark.get_untracked()).primary))
         .text_size(px(13.0))
         .text_color(move || Palette::for_dark(dark.get()).fg)
         .on_change(move |s: &str| value.set(s.to_owned()))
@@ -196,7 +255,7 @@ pub fn labeled_field(
         .child(field)
 }
 
-/// Clean styled on/off toggle switch.
+/// Clean styled on/off toggle switch with pointer cursor & elevated thumb.
 pub fn toggle_row(
     title: impl Into<SharedString>,
     subtitle: Option<SharedString>,
@@ -238,9 +297,17 @@ pub fn toggle_row(
                 .items_center()
                 .when(checked, |v| v.justify_end())
                 .when(!checked, |v| v.justify_start())
-                .active(|s| s.opacity(0.8))
+                .cursor(Cursor::Pointer)
+                .hover(|s| s.opacity(0.9))
+                .active(|s| s.opacity(0.75))
                 .role(AccessibilityRole::Switch)
                 .on_press(move |_: &PressEvent| on_toggle(!checked))
-                .child(view().size(px(20.0)).rounded(px(999.0)).bg(rgb(0xffffff))),
+                .child(
+                    view()
+                        .size(px(20.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(0xffffff))
+                        .shadow_xs(),
+                ),
         )
 }

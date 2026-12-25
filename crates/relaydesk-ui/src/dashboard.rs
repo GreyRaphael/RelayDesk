@@ -1,6 +1,8 @@
 use crate::icons::{Icon, icon_view};
 use crate::state::AppState;
-use crate::theme::{Palette, action_btn, badge, is_mobile, labeled_field, styled_input, toggle_row};
+use crate::theme::{
+    Palette, action_btn, badge, icon_btn, is_mobile, labeled_field, styled_input, toggle_row,
+};
 use nsh_core::prelude::*;
 use relaydesk_core::{HostStatus, config::SavedDeviceKind};
 
@@ -48,6 +50,7 @@ fn login_card(st: AppState) -> impl IntoElement {
                         .bg(move || Palette::for_dark(dark.get()).surface)
                         .border_1()
                         .border_color(move || Palette::for_dark(dark.get()).border)
+                        .shadow_lg()
                         .child(
                             view()
                                 .gap_1()
@@ -112,6 +115,8 @@ fn login_card(st: AppState) -> impl IntoElement {
                                     view()
                                         .flex_row()
                                         .items_center()
+                                        .cursor(Cursor::Pointer)
+                                        .hover(|s| s.opacity(0.8))
                                         .on_press(move |_: &PressEvent| {
                                             st_proxy.show_proxy.update(|v| *v = !*v);
                                         })
@@ -167,10 +172,13 @@ fn login_card(st: AppState) -> impl IntoElement {
                                         .h(px(40.0))
                                         .rounded(px(10.0))
                                         .bg(move || Palette::for_dark(dark.get()).primary)
+                                        .shadow_sm()
                                         .items_center()
                                         .justify_center()
                                         .disabled(move || signing_sig.get())
-                                        .active(|s| s.opacity(0.8))
+                                        .cursor(Cursor::Pointer)
+                                        .hover(|s| s.opacity(0.9))
+                                        .active(|s| s.opacity(0.78))
                                         .role(AccessibilityRole::Button)
                                         .on_press(move |_: &PressEvent| st_submit2.sign_in())
                                         .child(
@@ -195,6 +203,10 @@ fn login_card(st: AppState) -> impl IntoElement {
                                         .border_color(move || Palette::for_dark(dark.get()).border)
                                         .items_center()
                                         .justify_center()
+                                        .cursor(Cursor::Pointer)
+                                        .hover(move |s| {
+                                            s.bg(Palette::for_dark(dark.get_untracked()).hover_surface)
+                                        })
                                         .active(|s| s.opacity(0.75))
                                         .role(AccessibilityRole::Button)
                                         .on_press(move |_: &PressEvent| {
@@ -332,6 +344,7 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                             .bg(move || Palette::for_dark(dark.get()).surface)
                             .border_1()
                             .border_color(move || Palette::for_dark(dark.get()).primary)
+                            .shadow_sm()
                             .flex_row()
                             .flex_wrap()
                             .items_center()
@@ -724,6 +737,7 @@ fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
         .bg(pal.surface)
         .border_1()
         .border_color(pal.border)
+        .shadow_xs()
         .gap_3()
         .child(
             view()
@@ -844,6 +858,7 @@ fn section_block(
                 .bg(pal.surface)
                 .border_1()
                 .border_color(pal.border)
+                .shadow_xs()
                 .overflow_hidden()
                 .children(rows),
         )
@@ -871,6 +886,7 @@ fn device_row(
         .py(px(11.0))
         .border_b_1()
         .border_color(pal.border)
+        .hover(move |s| s.bg(pal.hover_surface))
         .child(
             view()
                 .flex_1()
@@ -898,32 +914,24 @@ fn device_row(
                 .items_center()
                 .gap_2()
                 .children(on_fav.map(|cb| {
-                    view()
-                        .size(px(30.0))
-                        .rounded(px(6.0))
-                        .items_center()
-                        .justify_center()
-                        .active(|s| s.opacity(0.6))
-                        .on_press(move |_: &PressEvent| cb())
-                        .child(icon_view(
-                            if favorite {
-                                Icon::StarFilled
-                            } else {
-                                Icon::Star
-                            },
-                            15.0,
-                            if favorite { "#f59e0b" } else { pal.muted_hex },
-                        ))
+                    icon_btn(
+                        if favorite { Icon::StarFilled } else { Icon::Star },
+                        15.0,
+                        if favorite { "#f59e0b" } else { pal.muted_hex },
+                        pal.surface_alt,
+                        Some(tr.tip_favorite()),
+                        move || cb(),
+                    )
                 }))
                 .children(on_remove.map(|cb| {
-                    view()
-                        .size(px(30.0))
-                        .rounded(px(6.0))
-                        .items_center()
-                        .justify_center()
-                        .active(|s| s.opacity(0.6))
-                        .on_press(move |_: &PressEvent| cb())
-                        .child(icon_view(Icon::Trash, 14.0, pal.muted_hex))
+                    icon_btn(
+                        Icon::Trash,
+                        14.0,
+                        pal.muted_hex,
+                        pal.danger_bg,
+                        Some(tr.tip_remove_history()),
+                        move || cb(),
+                    )
                 }))
                 .child(action_btn(
                     if existing_tab_id.is_some() {

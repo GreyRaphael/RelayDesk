@@ -1,7 +1,7 @@
 use crate::icons::{Icon, icon_view};
-use crate::keymap::map_key_event;
+use crate::keymap::map_key_event_for_platform;
 use crate::state::{AppState, SessionTab, TerminalMode, TouchControlMode};
-use crate::theme::{Palette, action_btn, is_mobile, styled_input, toolbar_btn};
+use crate::theme::{Palette, action_btn, icon_btn, is_mobile, styled_input, tip, toolbar_btn};
 use crate::video_renderer::{
     RemoteVideoRenderer, ScaleMode, VideoViewportRect, choose_best_resolution,
 };
@@ -21,6 +21,121 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// Tracks desktop mouse button down/up state across NSH pointer events so ALL buttons
+/// (Left, Right, Middle, Back, Forward) support both single clicks AND hold-and-drag:
+/// - Left: `on_press_down` -> `on_mouse_move` -> `on_mouse_up(Left)`
+/// - Right: `on_context_menu` (fires on press-down on Windows & Linux) -> `on_mouse_move` -> `on_mouse_up(Right)`
+/// - Middle/Back/Forward: first `on_mouse_move` with `pressed_button` emits `down: true` for smooth
+///   hold-and-drag; stationary click without move emits `down: true` + `down: false` on `on_mouse_up`.
+#[derive(Default)]
+struct DesktopMouseState {
+    held_mask: u8,
+}
+
+impl DesktopMouseState {
+    const fn bit(btn: ProtoMouseButton) -> u8 {
+        match btn {
+            ProtoMouseButton::Left => 1 << 0,
+            ProtoMouseButton::Right => 1 << 1,
+            ProtoMouseButton::Middle => 1 << 2,
+            ProtoMouseButton::Back => 1 << 3,
+            ProtoMouseButton::Forward => 1 << 4,
+        }
+    }
+
+    const fn to_proto(btn: MouseButton) -> ProtoMouseButton {
+        match btn {
+            MouseButton::Left => ProtoMouseButton::Left,
+            MouseButton::Right => ProtoMouseButton::Right,
+            MouseButton::Middle => ProtoMouseButton::Middle,
+            MouseButton::Back => ProtoMouseButton::Back,
+            MouseButton::Forward => ProtoMouseButton::Forward,
+        }
+    }
+
+    const fn is_down(&self, btn: ProtoMouseButton) -> bool {
+        (self.held_mask & Self::bit(btn)) != 0
+    }
+
+    fn set_down(&mut self, btn: ProtoMouseButton, down: bool) {
+        if down {
+            self.held_mask |= Self::bit(btn);
+        } else {
+            self.held_mask &= !Self::bit(btn);
+        }
+    }
+
+    fn on_press_down(&mut self, nx: f32, ny: f32, out: &mut Vec<ControlMsg>) {
+        out.push(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
+        if !self.is_down(ProtoMouseButton::Left) {
+            self.set_down(ProtoMouseButton::Left, true);
+            out.push(ControlMsg::MouseButton {
+                button: ProtoMouseButton::Left,
+                down: true,
+            });
+        }
+    }
+
+    /// On Windows (`WM_RBUTTONDOWN`) and Linux GTK (`BUTTON_SECONDARY` press), `on_context_menu`
+    /// fires immediately on right-button press-down; keeping `Right` held until `on_mouse_up`
+    /// enables both instant right-click and right-button hold-and-drag.
+    fn on_right_down(&mut self, nx: f32, ny: f32, out: &mut Vec<ControlMsg>) {
+        out.push(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
+        if !self.is_down(ProtoMouseButton::Right) {
+            self.set_down(ProtoMouseButton::Right, true);
+            out.push(ControlMsg::MouseButton {
+                button: ProtoMouseButton::Right,
+                down: true,
+            });
+        }
+    }
+
+    fn on_move(
+        &mut self,
+        nx: f32,
+        ny: f32,
+        pressed: Option<MouseButton>,
+        out: &mut Vec<ControlMsg>,
+    ) {
+        out.push(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
+        if let Some(btn) = pressed.map(Self::to_proto) {
+            // Middle/Back/Forward (and Right fallback when no context_menu fired) start dragging
+            // on the very first move pixel while held down.
+            if btn != ProtoMouseButton::Left && !self.is_down(btn) {
+                self.set_down(btn, true);
+                out.push(ControlMsg::MouseButton {
+                    button: btn,
+                    down: true,
+                });
+            }
+        }
+    }
+
+    fn on_up(&mut self, nx: f32, ny: f32, button: Option<MouseButton>, out: &mut Vec<ControlMsg>) {
+        let Some(btn) = button.map(Self::to_proto) else {
+            return;
+        };
+        out.push(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
+        if self.is_down(btn) {
+            self.set_down(btn, false);
+            out.push(ControlMsg::MouseButton {
+                button: btn,
+                down: false,
+            });
+        } else if btn != ProtoMouseButton::Left {
+            // Stationary Middle / Back / Forward click (released without moving 1px).
+            out.push(ControlMsg::MouseButton {
+                button: btn,
+                down: true,
+            });
+            out.push(ControlMsg::MouseButton {
+                button: btn,
+                down: false,
+            });
+        }
+    }
+}
 
 /// Active touch gesture tracker for Android / touchscreen remote control:
 /// - 1 finger tap -> left click
@@ -182,6 +297,10 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                     .child(
                         view()
                             .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .cursor(Cursor::Pointer)
+                            .hover(|s| s.bg(rgba(0xffffff22)))
                             .on_press(move |_: &PressEvent| t.notice.set(None))
                             .child(icon_view(Icon::Close, 13.0, "#e0f2fe")),
                     )
@@ -249,6 +368,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                                             .bg(pal.surface)
                                             .border_1()
                                             .border_color(pal.border)
+                                            .shadow_xl()
                                             .items_center()
                                             .gap_3()
                                             .child(
@@ -393,7 +513,10 @@ fn desktop_toolbar(
                         .h(px(26.0))
                         .rounded(px(999.0))
                         .bg(rgb(0x243044))
+                        .cursor(Cursor::Pointer)
+                        .hover(|s| s.bg(rgb(0x334155)))
                         .active(|s| s.opacity(0.75))
+                        .tooltip(tip(tr.tip_conn_info()))
                         .on_press(move |_: &PressEvent| {
                             t_info.show_conn_info.update(|v| *v = !*v);
                             t_info.show_res_menu.set(false);
@@ -431,6 +554,7 @@ fn desktop_toolbar(
                             t_res.show_tunnels.set(false);
                         },
                     )
+                    .tooltip(tip(tr.tip_resolution()))
                 })),
         )
         .child(
@@ -439,30 +563,36 @@ fn desktop_toolbar(
                 .flex_wrap()
                 .items_center()
                 .gap_1()
-                .child(toolbar_btn(tr.quality_short(preset), false, false, move || {
-                    let next = preset.next();
-                    t_qual.quality_preset.set(next);
-                    t_qual.handle.set_quality_preset(next);
-                }))
-                .child(toolbar_btn(
-                    match scale {
-                        ScaleMode::Fit => tr.viewer_fit(),
-                        ScaleMode::Original1to1 => tr.viewer_original(),
-                    },
-                    scale == ScaleMode::Original1to1,
-                    false,
-                    move || {
-                        let next = match t_scale.scale_mode.get_untracked() {
-                            ScaleMode::Fit => ScaleMode::Original1to1,
-                            ScaleMode::Original1to1 => ScaleMode::Fit,
-                        };
-                        t_scale.scale_mode.set(next);
-                        t_scale.zoom.set(1.0);
-                        t_scale.pan_x.set(0.0);
-                        t_scale.pan_y.set(0.0);
-                        t_scale.sync_video_transform();
-                    },
-                ))
+                .child(
+                    toolbar_btn(tr.quality_short(preset), false, false, move || {
+                        let next = preset.next();
+                        t_qual.quality_preset.set(next);
+                        t_qual.handle.set_quality_preset(next);
+                    })
+                    .tooltip(tip(tr.tip_quality())),
+                )
+                .child(
+                    toolbar_btn(
+                        match scale {
+                            ScaleMode::Fit => tr.viewer_fit(),
+                            ScaleMode::Original1to1 => tr.viewer_original(),
+                        },
+                        scale == ScaleMode::Original1to1,
+                        false,
+                        move || {
+                            let next = match t_scale.scale_mode.get_untracked() {
+                                ScaleMode::Fit => ScaleMode::Original1to1,
+                                ScaleMode::Original1to1 => ScaleMode::Fit,
+                            };
+                            t_scale.scale_mode.set(next);
+                            t_scale.zoom.set(1.0);
+                            t_scale.pan_x.set(0.0);
+                            t_scale.pan_y.set(0.0);
+                            t_scale.sync_video_transform();
+                        },
+                    )
+                    .tooltip(tip(tr.tip_scale_mode())),
+                )
                 .child(toolbar_btn(tr.viewer_keys(), shortcuts_open, false, move || {
                     t_keys.show_shortcuts.update(|v| *v = !*v);
                 }))
@@ -496,9 +626,12 @@ fn desktop_toolbar(
                         }
                     },
                 ))
-                .child(toolbar_btn(tr.viewer_keyframe(), false, false, move || {
-                    t_idr.handle.request_keyframe();
-                }))
+                .child(
+                    toolbar_btn(tr.viewer_keyframe(), false, false, move || {
+                        t_idr.handle.request_keyframe();
+                    })
+                    .tooltip(tip(tr.tip_keyframe())),
+                )
                 .child(toolbar_btn(tr.viewer_fullscreen(is_full), is_full, false, move || {
                     let next = !t_full.fullscreen.get_untracked();
                     t_full.fullscreen.set(next);
@@ -508,9 +641,12 @@ fn desktop_toolbar(
                         WindowMode::Normal
                     });
                 }))
-                .child(toolbar_btn(tr.viewer_collapse(), false, false, move || {
-                    t_coll.toolbar_collapsed.set(true);
-                }))
+                .child(
+                    toolbar_btn(tr.viewer_collapse(), false, false, move || {
+                        t_coll.toolbar_collapsed.set(true);
+                    })
+                    .tooltip(tip(tr.tip_collapse_bar())),
+                )
                 .child(toolbar_btn(tr.viewer_disconnect(), false, true, move || {
                     st_disc.close_session(disc_id);
                 })),
@@ -590,7 +726,11 @@ fn mobile_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> impl IntoEleme
                     },
                 ))
                 .child(toolbar_btn("IME", ime_open, false, move || {
-                    t_ime.show_mobile_ime.update(|v| *v = !*v);
+                    let next = !t_ime.show_mobile_ime.get_untracked();
+                    t_ime.show_mobile_ime.set(next);
+                    if !next {
+                        dismiss_keyboard();
+                    }
                 }))
                 .child(toolbar_btn(tr.mobile_keyboard(), keys_open, false, move || {
                     t_keys.show_mobile_keys.update(|v| *v = !*v);
@@ -712,6 +852,8 @@ fn mobile_ime_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
     let lang = st.language;
     let t_send = tab.clone();
     let t_send2 = tab.clone();
+    let t_bksp = tab.clone();
+    let t_enter = tab.clone();
     let t_clip = tab.clone();
 
     let do_send = move |t: &SessionTab| {
@@ -719,13 +861,15 @@ fn mobile_ime_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
         if !s.is_empty() {
             t.handle.send_text(s);
             t.mobile_ime_text.set(String::new());
+        } else {
+            t.handle.send_key_combo(vec![UnifiedKeyCode::Enter]);
         }
     };
 
     view()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap_1()
         .px(px(8.0))
         .py(px(6.0))
         .bg(rgb(0x162032))
@@ -742,6 +886,9 @@ fn mobile_ime_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
                 false,
                 dark,
             )
+            .auto_focus(true)
+            .return_key_type(ReturnKeyType::Send)
+            .submit_behavior(SubmitBehavior::Submit)
             .flex_1()
             .on_submit(move |_: &str| do_send(&t_send)),
         )
@@ -751,6 +898,12 @@ fn mobile_ime_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
             false,
             move || do_send(&t_send2),
         ))
+        .child(toolbar_btn("⌫", false, false, move || {
+            t_bksp.handle.send_key_combo(vec![UnifiedKeyCode::Backspace]);
+        }))
+        .child(toolbar_btn("↵", false, false, move || {
+            t_enter.handle.send_key_combo(vec![UnifiedKeyCode::Enter]);
+        }))
         .child(toolbar_btn(
             move || crate::i18n::Tr(lang.get()).send_clipboard(),
             false,
@@ -873,6 +1026,8 @@ fn mobile_virtual_keys_bar(tab: SessionTab, tr: crate::i18n::Tr) -> impl IntoEle
 
 fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
     let hub = tab.video_hub.clone();
+    let canvas_ref = element_ref();
+    let mouse_state = Rc::new(RefCell::new(DesktopMouseState::default()));
     let tracker = Rc::new(RefCell::new(TouchTracker {
         virtual_cursor: (0.5, 0.5),
         ..Default::default()
@@ -902,14 +1057,16 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
     let t_layout = tab.clone();
     let t_mmove = tab.clone();
     let mp_mmove = map_point.clone();
+    let ms_mmove = Rc::clone(&mouse_state);
     let t_pdown = tab.clone();
     let mp_pdown = map_point.clone();
+    let ms_pdown = Rc::clone(&mouse_state);
     let t_mup = tab.clone();
     let mp_mup = map_point.clone();
-    let t_aux = tab.clone();
-    let mp_aux = map_point.clone();
+    let ms_mup = Rc::clone(&mouse_state);
     let t_ctx = tab.clone();
     let mp_ctx = map_point.clone();
+    let ms_ctx = Rc::clone(&mouse_state);
     let t_wheel = tab.clone();
     let t_kdown = tab.clone();
     let t_kup = tab.clone();
@@ -921,6 +1078,7 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
     let mp_long = map_point.clone();
 
     view()
+        .element_ref(&canvas_ref)
         .flex_1()
         .w_full()
         .h_full()
@@ -933,89 +1091,54 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
                 .set((b.size.width.0.max(1.0), b.size.height.0.max(1.0)));
             t_layout.video_hub.request_redraw();
         })
-        // Desktop pointer events
+        // Desktop pointer events: full per-button down / drag / up for Left, Right, Middle, Back, Forward
         .on_mouse_move(move |ev: &MouseEvent| {
             if mobile {
                 return;
             }
             let (nx, ny) = mp_mmove(ev.position.x.0, ev.position.y.0);
-            t_mmove
-                .handle
-                .send_control(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
+            let mut msgs = Vec::with_capacity(2);
+            ms_mmove
+                .borrow_mut()
+                .on_move(nx, ny, ev.pressed_button, &mut msgs);
+            for msg in msgs {
+                t_mmove.handle.send_control(msg);
+            }
         })
         .on_press_down(move |ev: &PressEvent| {
             if mobile {
                 return;
             }
+            canvas_ref.focus();
             let (nx, ny) = mp_pdown(ev.position.x.0, ev.position.y.0);
-            t_pdown
-                .handle
-                .send_control(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
-            t_pdown.handle.send_control(ControlMsg::MouseButton {
-                button: ProtoMouseButton::Left,
-                down: true,
-            });
+            let mut msgs = Vec::with_capacity(2);
+            ms_pdown.borrow_mut().on_press_down(nx, ny, &mut msgs);
+            for msg in msgs {
+                t_pdown.handle.send_control(msg);
+            }
+        })
+        .on_context_menu(move |ev: &ContextMenuEvent| {
+            if mobile {
+                return;
+            }
+            canvas_ref.focus();
+            let (nx, ny) = mp_ctx(ev.position.x.0, ev.position.y.0);
+            let mut msgs = Vec::with_capacity(2);
+            ms_ctx.borrow_mut().on_right_down(nx, ny, &mut msgs);
+            for msg in msgs {
+                t_ctx.handle.send_control(msg);
+            }
         })
         .on_mouse_up(move |ev: &MouseEvent| {
             if mobile {
                 return;
             }
             let (nx, ny) = mp_mup(ev.position.x.0, ev.position.y.0);
-            let btn = match ev.button {
-                Some(MouseButton::Right) => ProtoMouseButton::Right,
-                Some(MouseButton::Middle) => ProtoMouseButton::Middle,
-                Some(MouseButton::Back) => ProtoMouseButton::Back,
-                Some(MouseButton::Forward) => ProtoMouseButton::Forward,
-                _ => ProtoMouseButton::Left,
-            };
-            t_mup
-                .handle
-                .send_control(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
-            t_mup.handle.send_control(ControlMsg::MouseButton {
-                button: btn,
-                down: false,
-            });
-        })
-        .on_aux_click(move |ev: &AuxClickEvent| {
-            if mobile {
-                return;
+            let mut msgs = Vec::with_capacity(3);
+            ms_mup.borrow_mut().on_up(nx, ny, ev.button, &mut msgs);
+            for msg in msgs {
+                t_mup.handle.send_control(msg);
             }
-            let (nx, ny) = mp_aux(ev.position.x.0, ev.position.y.0);
-            let btn = match ev.button {
-                AuxClickButton::Right => ProtoMouseButton::Right,
-                AuxClickButton::Middle => ProtoMouseButton::Middle,
-                AuxClickButton::Back => ProtoMouseButton::Back,
-                AuxClickButton::Forward => ProtoMouseButton::Forward,
-                AuxClickButton::Other(_) => return,
-            };
-            t_aux
-                .handle
-                .send_control(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
-            t_aux.handle.send_control(ControlMsg::MouseButton {
-                button: btn,
-                down: true,
-            });
-            t_aux.handle.send_control(ControlMsg::MouseButton {
-                button: btn,
-                down: false,
-            });
-        })
-        .on_context_menu(move |ev: &ContextMenuEvent| {
-            if mobile {
-                return;
-            }
-            let (nx, ny) = mp_ctx(ev.position.x.0, ev.position.y.0);
-            t_ctx
-                .handle
-                .send_control(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
-            t_ctx.handle.send_control(ControlMsg::MouseButton {
-                button: ProtoMouseButton::Right,
-                down: true,
-            });
-            t_ctx.handle.send_control(ControlMsg::MouseButton {
-                button: ProtoMouseButton::Right,
-                down: false,
-            });
         })
         .on_wheel(move |ev: &WheelEvent| {
             let (dx, dy) = match ev.delta {
@@ -1028,22 +1151,18 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
                     .send_control(ControlMsg::MouseWheel { dx, dy });
             }
         })
-        // Keyboard forwarding (physical DOM code -> UnifiedKeyCode)
+        // Keyboard forwarding:
+        // - PC desktop uses remote OS's input method (forwards physical scan code even if local IME is active).
+        // - Mobile uses client-side Android IME via `mobile_ime_bar` (skips composing key events here).
         .on_key_down(move |ev: &KeyEvent| {
-            if ev.is_composing {
-                return;
-            }
-            if let Some(code) = map_key_event(ev) {
+            if let Some(code) = map_key_event_for_platform(ev, mobile) {
                 t_kdown
                     .handle
                     .send_control(ControlMsg::KeyEvent { code, down: true });
             }
         })
         .on_key_up(move |ev: &KeyEvent| {
-            if ev.is_composing {
-                return;
-            }
-            if let Some(code) = map_key_event(ev) {
+            if let Some(code) = map_key_event_for_platform(ev, mobile) {
                 t_kup
                     .handle
                     .send_control(ControlMsg::KeyEvent { code, down: false });
@@ -1359,6 +1478,7 @@ fn connection_info_popover(
         .bg(pal.surface)
         .border_1()
         .border_color(pal.border)
+        .shadow_xl()
         .gap_2()
         .child(popover_header(tr.conn_info_title(), pal, move || {
             t_close.show_conn_info.set(false);
@@ -1408,6 +1528,7 @@ fn resolution_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> imp
         .bg(pal.surface)
         .border_1()
         .border_color(pal.border)
+        .shadow_xl()
         .gap_2()
         .child(popover_header(tr.resolution_title(), pal, move || {
             t_close.show_res_menu.set(false);
@@ -1481,6 +1602,7 @@ fn tunnels_popover(st: AppState, tab: SessionTab) -> impl IntoElement {
         .bg(move || Palette::for_dark(dark.get()).surface)
         .border_1()
         .border_color(move || Palette::for_dark(dark.get()).border)
+        .shadow_xl()
         .gap_3()
         .child(dynamic(move || {
             let pal = Palette::for_dark(dark.get());
@@ -1567,12 +1689,14 @@ fn tunnels_popover(st: AppState, tab: SessionTab) -> impl IntoElement {
                                         .text_color(pal.muted),
                                     ),
                             )
-                            .child(
-                                view()
-                                    .p(px(4.0))
-                                    .on_press(move |_: &PressEvent| t_rm.handle.remove_tunnel(rid))
-                                    .child(icon_view(Icon::Trash, 14.0, pal.muted_hex)),
-                            )
+                            .child(icon_btn(
+                                Icon::Trash,
+                                14.0,
+                                pal.muted_hex,
+                                pal.danger_bg,
+                                Some(tr.tip_stop_tunnel()),
+                                move || t_rm.handle.remove_tunnel(rid),
+                            ))
                     }))
             })),
         )
@@ -1602,6 +1726,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
         .bg(move || Palette::for_dark(dark.get()).surface)
         .border_l_1()
         .border_color(move || Palette::for_dark(dark.get()).border)
+        .shadow_xl()
         .on_file_drop(move |ev: &FileDropEvent| {
             let dest = t_drop.remote_path.get_untracked();
             let pol = t_drop.conflict_policy.get_untracked();
@@ -1655,14 +1780,14 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                 t_conflict.conflict_policy.set(next);
                             },
                         ))
-                        .child(
-                            view()
-                                .size(px(30.0))
-                                .items_center()
-                                .justify_center()
-                                .on_press(move |_: &PressEvent| t_close.show_files.set(false))
-                                .child(icon_view(Icon::Close, 15.0, pal.fg_hex)),
-                        ),
+                        .child(icon_btn(
+                            Icon::Close,
+                            15.0,
+                            pal.fg_hex,
+                            pal.hover_surface,
+                            Some(tr.close()),
+                            move || t_close.show_files.set(false),
+                        )),
                 )
         }))
         // Path & upload controls (mkdir input statically mounted so progress ticks never drop focus!)
@@ -1830,6 +1955,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                             .p(px(8.0))
                             .rounded(px(8.0))
                             .bg(pal.surface_alt)
+                            .hover(move |s| s.bg(pal.hover_surface))
                             .flex_row()
                             .items_center()
                             .justify_between()
@@ -1840,6 +1966,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
+                                    .when(is_dir, |v| v.cursor(Cursor::Pointer))
                                     .on_press(move |_: &PressEvent| {
                                         if is_dir {
                                             t_open.files_loading.set(true);
@@ -2018,11 +2145,14 @@ fn popover_header(
                 .font_weight(FontWeight::BOLD)
                 .text_color(pal.fg),
         )
-        .child(
-            view()
-                .on_press(move |_: &PressEvent| on_close())
-                .child(icon_view(Icon::Close, 14.0, pal.muted_hex)),
-        )
+        .child(icon_btn(
+            Icon::Close,
+            14.0,
+            pal.muted_hex,
+            pal.hover_surface,
+            None,
+            on_close,
+        ))
 }
 
 fn do_mkdir(tab: &SessionTab) {
@@ -2102,4 +2232,64 @@ fn kv_row(label: &'static str, val: String, pal: Palette) -> impl IntoElement {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(pal.fg),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_mouse_supports_right_and_middle_hold_drag_and_stationary_clicks() {
+        let mut st = DesktopMouseState::default();
+        let mut out = Vec::new();
+
+        // 1. Right-button hold & drag: context_menu (down) -> move(Right) -> mouse_up(Right)
+        st.on_right_down(0.2, 0.3, &mut out);
+        st.on_move(0.4, 0.5, Some(MouseButton::Right), &mut out);
+        st.on_up(0.4, 0.5, Some(MouseButton::Right), &mut out);
+        assert_eq!(
+            out,
+            vec![
+                ControlMsg::MouseMove { x_norm: 0.2, y_norm: 0.3 },
+                ControlMsg::MouseButton { button: ProtoMouseButton::Right, down: true },
+                ControlMsg::MouseMove { x_norm: 0.4, y_norm: 0.5 },
+                ControlMsg::MouseMove { x_norm: 0.4, y_norm: 0.5 },
+                ControlMsg::MouseButton { button: ProtoMouseButton::Right, down: false },
+            ]
+        );
+
+        // 2. Middle-button hold & drag: move(Middle) starts hold, subsequent moves stream, mouse_up releases.
+        out.clear();
+        st.on_move(0.1, 0.1, Some(MouseButton::Middle), &mut out);
+        st.on_move(0.6, 0.7, Some(MouseButton::Middle), &mut out);
+        st.on_up(0.6, 0.7, Some(MouseButton::Middle), &mut out);
+        assert_eq!(
+            out,
+            vec![
+                ControlMsg::MouseMove { x_norm: 0.1, y_norm: 0.1 },
+                ControlMsg::MouseButton { button: ProtoMouseButton::Middle, down: true },
+                ControlMsg::MouseMove { x_norm: 0.6, y_norm: 0.7 },
+                ControlMsg::MouseMove { x_norm: 0.6, y_norm: 0.7 },
+                ControlMsg::MouseButton { button: ProtoMouseButton::Middle, down: false },
+            ]
+        );
+
+        // 3. Stationary middle/back click without moving emits clean press + release.
+        out.clear();
+        st.on_up(0.5, 0.5, Some(MouseButton::Back), &mut out);
+        assert_eq!(
+            out,
+            vec![
+                ControlMsg::MouseMove { x_norm: 0.5, y_norm: 0.5 },
+                ControlMsg::MouseButton { button: ProtoMouseButton::Back, down: true },
+                ControlMsg::MouseButton { button: ProtoMouseButton::Back, down: false },
+            ]
+        );
+
+        // 4. Stray Left release without prior press_down (e.g., releasing after clicking toolbar)
+        //    only updates cursor position and never emits a phantom Left release.
+        out.clear();
+        st.on_up(0.3, 0.3, Some(MouseButton::Left), &mut out);
+        assert_eq!(out, vec![ControlMsg::MouseMove { x_norm: 0.3, y_norm: 0.3 }]);
+    }
 }

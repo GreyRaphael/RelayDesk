@@ -2,13 +2,27 @@ use nsh_core::prelude::KeyEvent;
 use relaydesk_proto::UnifiedKeyCode;
 
 /// Translate an NSH [`KeyEvent`] into RelayDesk's physical [`UnifiedKeyCode`].
-/// Prefers the platform's physical DOM `event.code` (Windows scan code / GTK hardware keycode /
-/// Android hardware keycode) and falls back to logical `event.key`.
-pub fn map_key_event(ev: &KeyEvent) -> Option<UnifiedKeyCode> {
+///
+/// Input-method policy:
+/// - **Desktop (PC, `is_mobile == false`)**: Uses the **remote OS's input method**. Always
+///   forwards the physical DOM `event.code` (hardware scancode on Windows/Linux/macOS), even
+///   when the local OS left its own IME active (`is_composing == true` / `VK_PROCESSKEY`),
+///   so keystrokes pass cleanly into the remote desktop's IME without drops. Only falls back
+///   to logical `event.key` when not composing.
+/// - **Mobile (`is_mobile == true`)**: Uses the **client-side (Android) input method** via
+///   `mobile_ime_bar` (`ControlMsg::TextInput`), so composing key events are skipped here
+///   while non-composing hardware keys still forward cleanly.
+pub fn map_key_event_for_platform(ev: &KeyEvent, is_mobile: bool) -> Option<UnifiedKeyCode> {
+    if is_mobile && ev.is_composing {
+        return None;
+    }
     if !ev.code.is_empty() {
         if let Some(k) = map_dom_code(ev.code.as_ref()) {
             return Some(k);
         }
+    }
+    if ev.is_composing {
+        return None;
     }
     map_logical_key(ev.key.as_ref())
 }
@@ -240,5 +254,29 @@ mod tests {
         assert_eq!(map_logical_key("Enter"), Some(UnifiedKeyCode::Enter));
         assert_eq!(map_logical_key("A"), Some(UnifiedKeyCode::KeyA));
         assert_eq!(map_logical_key("ArrowUp"), Some(UnifiedKeyCode::ArrowUp));
+    }
+
+    #[test]
+    fn desktop_uses_remote_ime_and_mobile_uses_client_ime() {
+        // Simulated Windows VK_PROCESSKEY when local PC has Chinese IME turned on:
+        // hardware DOM code is still "KeyN", while key is "Process" and is_composing is true.
+        let mut ev = KeyEvent::default();
+        ev.code = "KeyN".into();
+        ev.key = "Process".into();
+        ev.is_composing = true;
+
+        // Desktop MUST forward physical KeyN so remote OS's IME receives it cleanly.
+        assert_eq!(
+            map_key_event_for_platform(&ev, false),
+            Some(UnifiedKeyCode::KeyN)
+        );
+        // Mobile skips composing key events because Android client IME sends text via TextInput.
+        assert_eq!(map_key_event_for_platform(&ev, true), None);
+
+        // Composing event without a physical DOM code must never fabricate a logical key on desktop.
+        let mut synthetic = KeyEvent::default();
+        synthetic.key = "a".into();
+        synthetic.is_composing = true;
+        assert_eq!(map_key_event_for_platform(&synthetic, false), None);
     }
 }

@@ -11,7 +11,7 @@ pub mod video_renderer;
 
 use crate::icons::{Icon, TRAY_ICON_SVG, icon_view};
 use crate::state::AppState;
-use crate::theme::{Palette, is_mobile};
+use crate::theme::{Palette, is_mobile, tip};
 use nsh_core::{
     desktop::{CloseReason, MenuRole},
     element::{
@@ -209,6 +209,7 @@ fn root_shell(st: AppState) -> impl IntoElement {
                             .bg(rgb(0x0f172a))
                             .border_1()
                             .border_color(rgb(0x334155))
+                            .shadow_lg()
                             .child(
                                 text(msg)
                                     .text_size(px(12.5))
@@ -262,6 +263,14 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                             } else {
                                 pal.surface
                             })
+                            .cursor(Cursor::Pointer)
+                            .hover(move |s| {
+                                s.bg(if active_id.is_none() {
+                                    pal.badge_bg
+                                } else {
+                                    pal.hover_surface
+                                })
+                            })
                             .active(|s| s.opacity(0.75))
                             .role(AccessibilityRole::Tab)
                             .on_press(move |_: &PressEvent| st_home.active_tab.set(None))
@@ -303,6 +312,14 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                             .bg(if is_act { pal.badge_bg } else { pal.surface_alt })
                             .border_1()
                             .border_color(if is_act { pal.primary } else { pal.border })
+                            .cursor(Cursor::Pointer)
+                            .hover(move |s| {
+                                s.bg(if is_act {
+                                    pal.badge_bg
+                                } else {
+                                    pal.hover_surface
+                                })
+                            })
                             .on_press(move |_: &PressEvent| st_sel.active_tab.set(Some(sid)))
                             .child(view().size(px(7.0)).rounded(px(999.0)).bg(if conn {
                                 pal.success
@@ -321,7 +338,10 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                                     .rounded(px(999.0))
                                     .items_center()
                                     .justify_center()
+                                    .cursor(Cursor::Pointer)
+                                    .hover(move |s| s.bg(pal.danger_bg))
                                     .active(|s| s.opacity(0.6))
+                                    .tooltip(tip(tr.tip_close_tab()))
                                     .role(AccessibilityRole::Button)
                                     .on_press(move |_: &PressEvent| st_cls.close_session(sid))
                                     .child(icon_view(Icon::Close, 12.0, "#ef4444")),
@@ -345,7 +365,10 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                         .border_color(pal.border)
                         .items_center()
                         .justify_center()
+                        .cursor(Cursor::Pointer)
+                        .hover(move |s| s.bg(pal.hover_surface))
                         .active(|s| s.opacity(0.75))
+                        .tooltip(tip(tr.tip_switch_lang()))
                         .role(AccessibilityRole::Button)
                         .on_press(move |_: &PressEvent| st_lang.toggle_language())
                         .child(
@@ -364,7 +387,10 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                         .border_color(pal.border)
                         .items_center()
                         .justify_center()
+                        .cursor(Cursor::Pointer)
+                        .hover(move |s| s.bg(pal.hover_surface))
                         .active(|s| s.opacity(0.75))
+                        .tooltip(tip(tr.tip_switch_theme()))
                         .role(AccessibilityRole::Button)
                         .on_press(move |_: &PressEvent| st_theme.toggle_dark_mode())
                         .child(icon_view(
@@ -384,7 +410,10 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                         .bg(pal.surface_alt)
                         .border_1()
                         .border_color(pal.border)
+                        .cursor(Cursor::Pointer)
+                        .hover(move |s| s.bg(pal.hover_surface))
                         .active(|s| s.opacity(0.75))
+                        .tooltip(tip(tr.tip_open_settings()))
                         .role(AccessibilityRole::Button)
                         .on_press(move |_: &PressEvent| st_set.settings_open.update(|v| *v = !*v))
                         .child(icon_view(Icon::Settings, 14.0, pal.fg_hex))
