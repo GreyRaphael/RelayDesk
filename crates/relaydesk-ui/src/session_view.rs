@@ -2,8 +2,10 @@ use crate::icons::{Icon, icon_view};
 use crate::keymap::map_key_event;
 use crate::state::{AppState, SessionTab, TerminalMode, TouchControlMode};
 use crate::theme::{Palette, action_btn, is_mobile, styled_input, toolbar_btn};
-use crate::video_renderer::{RemoteVideoRenderer, ScaleMode, VideoViewportRect, choose_best_resolution};
-use nsh_base::TerminalEvent;
+use crate::video_renderer::{
+    RemoteVideoRenderer, ScaleMode, VideoViewportRect, choose_best_resolution,
+};
+use nsh_base::{AlertDialogInput, TerminalEvent, alert_dialog};
 use nsh_core::{
     TouchEvent, TouchPhase,
     desktop::WindowMode,
@@ -38,57 +40,108 @@ struct TouchTracker {
 }
 
 /// Complete remote session view (Desktop & Android responsive).
+/// Uses fine-grained NSH reactivity so `gpu_view()` (`RemoteVideoRenderer`) and
+/// `nsh_base::terminal()` stay mounted across 1s FPS/RTT ticks, toasts, drawers, and popovers.
 pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let win = current_window();
-    let st_dyn = st.clone();
-    let tab_dyn = tab.clone();
+    let mobile = is_mobile();
+    let dark = st.dark_mode;
 
-    dynamic(move || {
-        let pal = Palette::for_dark(st_dyn.dark_mode.get());
-        let tr = st_dyn.tr();
-        let mobile = is_mobile();
-        let collapsed = tab_dyn.toolbar_collapsed.get();
-        let term_mode = tab_dyn.terminal_mode.get();
-        let show_files = tab_dyn.show_files.get();
-        let show_tunnels = tab_dyn.show_tunnels.get();
-        let show_shortcuts = tab_dyn.show_shortcuts.get();
-        let show_conn_info = tab_dyn.show_conn_info.get();
-        let show_res_menu = tab_dyn.show_res_menu.get();
-        let show_mobile_keys = tab_dyn.show_mobile_keys.get();
-        let show_mobile_ime = tab_dyn.show_mobile_ime.get();
-        let reconnecting = tab_dyn.reconnecting.get();
-        let disconnected = tab_dyn.disconnected.get();
-        let notice = tab_dyn.notice.get();
+    let st_tb = st.clone();
+    let t_tb = tab.clone();
+    let t_tb_cond = tab.clone();
+    let win_tb = win.clone();
 
-        let tab_expand = tab_dyn.clone();
-        let tab_rec = tab_dyn.clone();
-        let st_disc_close = st_dyn.clone();
-        let disc_tab_id = tab_dyn.id;
-        let tab_notice_close = tab_dyn.clone();
+    let st_sc = st.clone();
+    let t_sc = tab.clone();
+    let t_sc_cond = tab.clone();
 
-        view()
-            .flex_1()
-            .bg(pal.canvas_bg)
-            // Top remote toolbar (or hidden when collapsed)
-            .children((!collapsed).then(|| {
-                if mobile {
-                    mobile_toolbar(st_dyn.clone(), tab_dyn.clone(), pal).into_element()
-                } else {
-                    desktop_toolbar(st_dyn.clone(), tab_dyn.clone(), win.clone(), pal)
-                        .into_element()
-                }
-            }))
-            // Desktop expandable shortcuts bar
-            .children((!mobile && !collapsed && show_shortcuts).then(|| {
-                desktop_shortcuts_bar(st_dyn.clone(), tab_dyn.clone(), pal)
-            }))
-            // Mobile soft keyboard text input bar
-            .children((mobile && show_mobile_ime).then(|| {
-                mobile_ime_bar(tab_dyn.clone(), tr, pal)
-            }))
-            // Reconnecting banner
-            .children(reconnecting.map(|(attempt, delay_secs, reason)| {
-                let t = tab_rec.clone();
+    let st_ime = st.clone();
+    let t_ime = tab.clone();
+    let t_ime_cond = tab.clone();
+
+    let st_rec = st.clone();
+    let t_rec = tab.clone();
+
+    let t_notice = tab.clone();
+
+    let st_vid = st.clone();
+    let t_vid = tab.clone();
+    let t_vid_cond = tab.clone();
+
+    let st_term = st.clone();
+    let t_term = tab.clone();
+    let t_term_cond = tab.clone();
+
+    let st_exp = st.clone();
+    let t_exp = tab.clone();
+    let t_exp_cond = tab.clone();
+
+    let st_disc = st.clone();
+    let t_disc = tab.clone();
+
+    let st_info = st.clone();
+    let t_info = tab.clone();
+    let t_info_cond = tab.clone();
+
+    let st_res = st.clone();
+    let t_res = tab.clone();
+    let t_res_cond = tab.clone();
+
+    let st_tun = st.clone();
+    let t_tun = tab.clone();
+    let t_tun_cond = tab.clone();
+
+    let st_files = st.clone();
+    let t_files = tab.clone();
+    let t_files_cond = tab.clone();
+
+    let st_mkeys = st.clone();
+    let t_mkeys = tab.clone();
+    let t_mkeys_cond = tab.clone();
+
+    view()
+        .flex_1()
+        .bg(move || Palette::for_dark(dark.get()).canvas_bg)
+        // 1. Top remote toolbar (re-renders independently on FPS/RTT ticks)
+        .child(when(
+            move || !t_tb_cond.toolbar_collapsed.get(),
+            move || {
+                let s = st_tb.clone();
+                let t = t_tb.clone();
+                let w = win_tb.clone();
+                dynamic(move || {
+                    let pal = Palette::for_dark(s.dark_mode.get());
+                    if mobile {
+                        mobile_toolbar(s.clone(), t.clone(), pal).into_element()
+                    } else {
+                        desktop_toolbar(s.clone(), t.clone(), w.clone(), pal).into_element()
+                    }
+                })
+            },
+        ))
+        // 2. Desktop expandable shortcuts bar
+        .child(when(
+            move || !mobile && !t_sc_cond.toolbar_collapsed.get() && t_sc_cond.show_shortcuts.get(),
+            move || {
+                let s = st_sc.clone();
+                let t = t_sc.clone();
+                dynamic(move || {
+                    let pal = Palette::for_dark(s.dark_mode.get());
+                    desktop_shortcuts_bar(s.clone(), t.clone(), pal)
+                })
+            },
+        ))
+        // 3. Mobile soft keyboard IME bar (statically mounted while open so input never loses focus)
+        .child(when(
+            move || mobile && t_ime_cond.show_mobile_ime.get(),
+            move || mobile_ime_bar(st_ime.clone(), t_ime.clone()),
+        ))
+        // 4. Reconnecting banner
+        .child(dynamic(move || {
+            let tr = st_rec.tr();
+            let t = t_rec.clone();
+            t_rec.reconnecting.get().map(|(attempt, delay_secs, reason)| {
                 view()
                     .flex_row()
                     .items_center()
@@ -106,10 +159,12 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                     .child(toolbar_btn(tr.reconnect_now(), true, false, move || {
                         t.handle.reconnect_now();
                     }))
-            }))
-            // Session notice bar
-            .children(notice.map(|msg| {
-                let t = tab_notice_close.clone();
+            })
+        }))
+        // 5. Session notice bar
+        .child(dynamic(move || {
+            let t = t_notice.clone();
+            t_notice.notice.get().map(|msg| {
                 view()
                     .flex_row()
                     .items_center()
@@ -130,45 +185,55 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                             .on_press(move |_: &PressEvent| t.notice.set(None))
                             .child(icon_view(Icon::Close, 13.0, "#e0f2fe")),
                     )
-            }))
-            // Main workspace area: video canvas + optional split/full terminal + optional files side drawer
-            .child(
-                view()
-                    .flex_1()
-                    .flex_row()
-                    .relative()
-                    .overflow_hidden()
-                    // Left/center column: video + optional split terminal
-                    .child(
-                        view()
-                            .flex_1()
-                            .h_full()
-                            .relative()
-                            // Video surface (hidden in Full terminal mode)
-                            .children((term_mode != TerminalMode::Full).then(|| {
-                                video_surface(st_dyn.clone(), tab_dyn.clone(), mobile)
-                            }))
-                            // Split or Full Native Remote Terminal
-                            .children((term_mode != TerminalMode::Closed).then(|| {
-                                terminal_panel(tab_dyn.clone(), tr, term_mode == TerminalMode::Full)
-                            }))
-                            // Floating expand pill when toolbar is collapsed
-                            .children(collapsed.then(|| {
-                                let t = tab_expand.clone();
+            })
+        }))
+        // 6. Main workspace: stable video canvas + stable native terminal + overlays
+        .child(
+            view()
+                .flex_1()
+                .flex_row()
+                .relative()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .flex_1()
+                        .h_full()
+                        .relative()
+                        // Video surface mounts ONCE per session (hidden only in Full terminal mode)
+                        .child(when(
+                            move || t_vid_cond.terminal_mode.get() != TerminalMode::Full,
+                            move || video_surface(st_vid.clone(), t_vid.clone(), mobile),
+                        ))
+                        // Native Terminal mounts ONCE while open and preserves buffer across Split <-> Full!
+                        .child(when(
+                            move || t_term_cond.terminal_mode.get() != TerminalMode::Closed,
+                            move || terminal_panel(st_term.clone(), t_term.clone()),
+                        ))
+                        // Floating expand pill when toolbar is collapsed
+                        .child(when(
+                            move || t_exp_cond.toolbar_collapsed.get(),
+                            move || {
+                                let t = t_exp.clone();
+                                let lang = st_exp.language;
                                 view()
                                     .absolute()
                                     .top(px(10.0))
                                     .left(px(12.0))
                                     .child(toolbar_btn(
-                                        tr.viewer_expand_toolbar(),
+                                        move || crate::i18n::Tr(lang.get()).viewer_expand_toolbar(),
                                         false,
                                         false,
                                         move || t.toolbar_collapsed.set(false),
                                     ))
-                            }))
-                            // Disconnected overlay
-                            .children(disconnected.map(|reason| {
-                                let st_c = st_disc_close.clone();
+                            },
+                        ))
+                        // Disconnected overlay
+                        .child(dynamic(move || {
+                            let pal = Palette::for_dark(st_disc.dark_mode.get());
+                            let tr = st_disc.tr();
+                            let st_c = st_disc.clone();
+                            let disc_id = t_disc.id;
+                            t_disc.disconnected.get().map(|reason| {
                                 view()
                                     .absolute()
                                     .inset_0()
@@ -196,33 +261,56 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                                                 pal.primary,
                                                 pal.primary_fg,
                                                 None,
-                                                move || st_c.close_session(disc_tab_id),
+                                                move || st_c.close_session(disc_id),
                                             )),
                                     )
-                            })),
-                    )
-                    // Connection details popover
-                    .children(show_conn_info.then(|| {
-                        connection_info_popover(tab_dyn.clone(), tr, pal)
-                    }))
-                    // Resolution picker popover
-                    .children(show_res_menu.then(|| {
-                        resolution_popover(tab_dyn.clone(), tr, pal)
-                    }))
-                    // TCP Tunnels popover
-                    .children(show_tunnels.then(|| {
-                        tunnels_popover(tab_dyn.clone(), tr, pal)
-                    }))
-                    // Remote Files Drawer
-                    .children(show_files.then(|| {
-                        files_drawer(tab_dyn.clone(), tr, pal, mobile)
-                    })),
-            )
-            // Android floating virtual shortcut/key bar at bottom
-            .children((mobile && show_mobile_keys).then(|| {
-                mobile_virtual_keys_bar(tab_dyn.clone(), tr)
-            }))
-    })
+                            })
+                        })),
+                )
+                // Connection details popover
+                .child(when(
+                    move || t_info_cond.show_conn_info.get(),
+                    move || {
+                        let s = st_info.clone();
+                        let t = t_info.clone();
+                        dynamic(move || {
+                            let pal = Palette::for_dark(s.dark_mode.get());
+                            connection_info_popover(t.clone(), s.tr(), pal)
+                        })
+                    },
+                ))
+                // Resolution picker popover
+                .child(when(
+                    move || t_res_cond.show_res_menu.get(),
+                    move || {
+                        let s = st_res.clone();
+                        let t = t_res.clone();
+                        dynamic(move || {
+                            let pal = Palette::for_dark(s.dark_mode.get());
+                            resolution_popover(t.clone(), s.tr(), pal)
+                        })
+                    },
+                ))
+                // TCP Tunnels popover (inputs mounted ONCE; rules list updates locally)
+                .child(when(
+                    move || t_tun_cond.show_tunnels.get(),
+                    move || tunnels_popover(st_tun.clone(), t_tun.clone()),
+                ))
+                // Remote Files Drawer (mkdir input mounted ONCE; entries & transfers update locally)
+                .child(when(
+                    move || t_files_cond.show_files.get(),
+                    move || files_drawer(st_files.clone(), t_files.clone(), mobile),
+                )),
+        )
+        // 7. Android floating virtual shortcut/key bar at bottom
+        .child(when(
+            move || mobile && t_mkeys_cond.show_mobile_keys.get(),
+            move || {
+                let s = st_mkeys.clone();
+                let t = t_mkeys.clone();
+                dynamic(move || mobile_virtual_keys_bar(t.clone(), s.tr()))
+            },
+        ))
 }
 
 fn desktop_toolbar(
@@ -283,7 +371,6 @@ fn desktop_toolbar(
         .bg(pal.toolbar_bg)
         .border_b_1()
         .border_color(pal.toolbar_border)
-        // Left: hostname + RTT health pill + display switcher + resolution button
         .child(
             view()
                 .flex_row()
@@ -324,17 +411,14 @@ fn desktop_toolbar(
                         ),
                 )
                 .children((displays.len() > 1).then(|| {
-                    view()
-                        .flex_row()
-                        .gap_1()
-                        .children(displays.iter().map(|d| {
-                            let idx = d.index;
-                            let t_d = tab.clone();
-                            toolbar_btn(tr.monitor_label(idx), idx == active_disp, false, move || {
-                                t_d.active_display.set(idx);
-                                t_d.handle.select_display(idx);
-                            })
-                        }))
+                    view().flex_row().gap_1().children(displays.iter().map(|d| {
+                        let idx = d.index;
+                        let t_d = tab.clone();
+                        toolbar_btn(tr.monitor_label(idx), idx == active_disp, false, move || {
+                            t_d.active_display.set(idx);
+                            t_d.handle.select_display(idx);
+                        })
+                    }))
                 }))
                 .children((rw > 0 && rh > 0).then(|| {
                     toolbar_btn(
@@ -349,7 +433,6 @@ fn desktop_toolbar(
                     )
                 })),
         )
-        // Right: controls
         .child(
             view()
                 .flex_row()
@@ -624,7 +707,9 @@ fn desktop_shortcuts_bar(st: AppState, tab: SessionTab, pal: Palette) -> impl In
         }))
 }
 
-fn mobile_ime_bar(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> impl IntoElement {
+fn mobile_ime_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
+    let dark = st.dark_mode;
+    let lang = st.language;
     let t_send = tab.clone();
     let t_send2 = tab.clone();
     let t_clip = tab.clone();
@@ -645,24 +730,41 @@ fn mobile_ime_bar(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> impl In
         .py(px(6.0))
         .bg(rgb(0x162032))
         .border_b_1()
-        .border_color(pal.toolbar_border)
+        .border_color(move || Palette::for_dark(dark.get()).toolbar_border)
         .child(
-            styled_input(tab.mobile_ime_text, tr.mobile_ime_placeholder(), false, pal)
-                .flex_1()
-                .on_submit(move |_: &str| do_send(&t_send)),
+            styled_input(
+                tab.mobile_ime_text,
+                move || {
+                    crate::i18n::Tr(lang.get())
+                        .mobile_ime_placeholder()
+                        .to_string()
+                },
+                false,
+                dark,
+            )
+            .flex_1()
+            .on_submit(move |_: &str| do_send(&t_send)),
         )
-        .child(toolbar_btn(tr.send_btn(), true, false, move || {
-            do_send(&t_send2);
-        }))
-        .child(toolbar_btn(tr.send_clipboard(), false, false, move || {
-            let h = t_clip.handle.clone();
-            spawn(async move {
-                let txt = clipboard_text().await;
-                if !txt.is_empty() {
-                    h.send_clipboard_text(txt);
-                }
-            });
-        }))
+        .child(toolbar_btn(
+            move || crate::i18n::Tr(lang.get()).send_btn(),
+            true,
+            false,
+            move || do_send(&t_send2),
+        ))
+        .child(toolbar_btn(
+            move || crate::i18n::Tr(lang.get()).send_clipboard(),
+            false,
+            false,
+            move || {
+                let h = t_clip.handle.clone();
+                spawn(async move {
+                    let txt = clipboard_text().await;
+                    if !txt.is_empty() {
+                        h.send_clipboard_text(txt);
+                    }
+                });
+            },
+        ))
 }
 
 fn mobile_virtual_keys_bar(tab: SessionTab, tr: crate::i18n::Tr) -> impl IntoElement {
@@ -733,7 +835,12 @@ fn mobile_virtual_keys_bar(tab: SessionTab, tr: crate::i18n::Tr) -> impl IntoEle
                 .child(toolbar_btn("Esc", false, false, send_with_mods(UnifiedKeyCode::Escape)))
                 .child(toolbar_btn("Tab", false, false, send_with_mods(UnifiedKeyCode::Tab)))
                 .child(toolbar_btn("Enter", false, false, send_with_mods(UnifiedKeyCode::Enter)))
-                .child(toolbar_btn("Bksp", false, false, send_with_mods(UnifiedKeyCode::Backspace)))
+                .child(toolbar_btn(
+                    "Bksp",
+                    false,
+                    false,
+                    send_with_mods(UnifiedKeyCode::Backspace),
+                ))
                 .child(toolbar_btn("Del", false, false, send_with_mods(UnifiedKeyCode::Delete)))
                 .child(toolbar_btn("↑", false, false, send_with_mods(UnifiedKeyCode::ArrowUp)))
                 .child(toolbar_btn("↓", false, false, send_with_mods(UnifiedKeyCode::ArrowDown)))
@@ -1088,7 +1195,6 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
                                 });
                             }
                         } else if ev.phase == TouchPhase::End {
-                            // Clean single-finger tap -> left click at cursor
                             let (nx, ny) = trk.virtual_cursor;
                             t_touch.handle.send_control(ControlMsg::MouseMove {
                                 x_norm: nx,
@@ -1119,11 +1225,10 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
         )
 }
 
-fn terminal_panel(tab: SessionTab, tr: crate::i18n::Tr, full: bool) -> impl IntoElement {
-    let exit_msg = tab.term_exit_msg.get();
-    let t_full = tab.clone();
-    let t_restart = tab.clone();
-    let t_close = tab.clone();
+fn terminal_panel(st: AppState, tab: SessionTab) -> impl IntoElement {
+    let lang = st.language;
+    let mode_sig = tab.terminal_mode;
+    let t_hdr = tab.clone();
     let t_data = tab.clone();
     let t_resize = tab.clone();
     let t_flush = tab.clone();
@@ -1133,15 +1238,34 @@ fn terminal_panel(tab: SessionTab, tr: crate::i18n::Tr, full: bool) -> impl Into
         t_flush.flush_pending_terminal_output();
     });
 
+    // Reactive height + flex_grow keep `nsh_base::terminal()` mounted across Split <-> Full!
     view()
         .w_full()
-        .when(full, |v| v.flex_1())
-        .when(!full, |v| v.h(px(300.0)))
+        .flex_grow(move || {
+            if mode_sig.get() == TerminalMode::Full {
+                1.0_f32
+            } else {
+                0.0_f32
+            }
+        })
+        .h(move || {
+            if mode_sig.get() == TerminalMode::Full {
+                auto()
+            } else {
+                px(300.0).into()
+            }
+        })
         .bg(rgb(0x0b0f17))
         .border_t_1()
         .border_color(rgb(0x263244))
-        // Terminal header
-        .child(
+        // Terminal header updates independently without touching the Terminal widget below
+        .child(dynamic(move || {
+            let tr = crate::i18n::Tr(lang.get());
+            let full = mode_sig.get() == TerminalMode::Full;
+            let exit_msg = t_hdr.term_exit_msg.get();
+            let t_restart = t_hdr.clone();
+            let t_full = t_hdr.clone();
+            let t_close = t_hdr.clone();
             view()
                 .flex_row()
                 .items_center()
@@ -1186,9 +1310,9 @@ fn terminal_panel(tab: SessionTab, tr: crate::i18n::Tr, full: bool) -> impl Into
                         .child(toolbar_btn(tr.close(), false, false, move || {
                             t_close.set_terminal_mode(TerminalMode::Closed);
                         })),
-                ),
-        )
-        // Built-in NSH cross-platform Terminal (full native IME & ANSI colors on Desktop + Android!)
+                )
+        }))
+        // Built-in NSH cross-platform Terminal (mounted ONCE for the terminal session lifetime!)
         .child(
             nsh_base::terminal()
                 .component_ref(&tab.term_ref)
@@ -1236,23 +1360,9 @@ fn connection_info_popover(
         .border_1()
         .border_color(pal.border)
         .gap_2()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(tr.conn_info_title())
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(pal.fg),
-                )
-                .child(
-                    view()
-                        .on_press(move |_: &PressEvent| t_close.show_conn_info.set(false))
-                        .child(icon_view(Icon::Close, 14.0, pal.muted_hex)),
-                ),
-        )
+        .child(popover_header(tr.conn_info_title(), pal, move || {
+            t_close.show_conn_info.set(false);
+        }))
         .child(kv_row(
             tr.conn_transport(),
             tr.transport_label(tab.transport.get()).to_string(),
@@ -1299,23 +1409,9 @@ fn resolution_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> imp
         .border_1()
         .border_color(pal.border)
         .gap_2()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(tr.resolution_title())
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(pal.fg),
-                )
-                .child(
-                    view()
-                        .on_press(move |_: &PressEvent| t_close.show_res_menu.set(false))
-                        .child(icon_view(Icon::Close, 14.0, pal.muted_hex)),
-                ),
-        )
+        .child(popover_header(tr.resolution_title(), pal, move || {
+            t_close.show_res_menu.set(false);
+        }))
         .children(best_match.map(|m| {
             action_btn(
                 tr.resolution_match_local(m.width, m.height),
@@ -1370,10 +1466,12 @@ fn resolution_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> imp
         }))
 }
 
-fn tunnels_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> impl IntoElement {
-    let rules = tab.tunnels.get();
+fn tunnels_popover(st: AppState, tab: SessionTab) -> impl IntoElement {
+    let dark = st.dark_mode;
+    let lang = st.language;
     let t_close = tab.clone();
     let t_add = tab.clone();
+    let t_rules = tab.clone();
 
     view()
         .absolute()
@@ -1383,40 +1481,30 @@ fn tunnels_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> impl I
         .max_h(px(420.0))
         .p(px(14.0))
         .rounded(px(12.0))
-        .bg(pal.surface)
+        .bg(move || Palette::for_dark(dark.get()).surface)
         .border_1()
-        .border_color(pal.border)
+        .border_color(move || Palette::for_dark(dark.get()).border)
         .gap_3()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(tr.tunnels_title())
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(pal.fg),
-                )
-                .child(
-                    view()
-                        .on_press(move |_: &PressEvent| t_close.show_tunnels.set(false))
-                        .child(icon_view(Icon::Close, 14.0, pal.muted_hex)),
-                ),
-        )
+        .child(dynamic(move || {
+            let pal = Palette::for_dark(dark.get());
+            let tr = crate::i18n::Tr(lang.get());
+            let t = t_close.clone();
+            popover_header(tr.tunnels_title(), pal, move || t.show_tunnels.set(false))
+        }))
+        // Statically mounted inputs so traffic byte updates never drop focus
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .child(styled_input(tab.tunnel_local_port, "Local", false, pal).w(px(76.0)))
-                .child(styled_input(tab.tunnel_target_host, "127.0.0.1", false, pal).flex_1())
-                .child(styled_input(tab.tunnel_target_port, "Port", false, pal).w(px(72.0))),
+                .child(styled_input(tab.tunnel_local_port, "Local", false, dark).w(px(76.0)))
+                .child(styled_input(tab.tunnel_target_host, "127.0.0.1", false, dark).flex_1())
+                .child(styled_input(tab.tunnel_target_port, "Port", false, dark).w(px(72.0))),
         )
         .child(action_btn(
-            tr.tunnel_add(),
-            pal.primary,
-            pal.primary_fg,
+            move || crate::i18n::Tr(lang.get()).tunnel_add(),
+            move || Palette::for_dark(dark.get()).primary,
+            rgb(0xffffff),
             None,
             move || {
                 let lp = t_add
@@ -1438,7 +1526,10 @@ fn tunnels_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> impl I
             },
         ))
         .child(
-            scroll().max_h(px(220.0)).child(
+            scroll().max_h(px(220.0)).child(dynamic(move || {
+                let pal = Palette::for_dark(dark.get());
+                let tr = crate::i18n::Tr(lang.get());
+                let rules = t_rules.tunnels.get();
                 view()
                     .gap_2()
                     .children(rules.is_empty().then(|| {
@@ -1447,7 +1538,7 @@ fn tunnels_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> impl I
                             .text_color(pal.muted)
                     }))
                     .children(rules.into_iter().map(|r| {
-                        let t_rm = tab.clone();
+                        let t_rm = t_rules.clone();
                         let rid = r.rule_id;
                         view()
                             .flex_row()
@@ -1485,42 +1576,24 @@ fn tunnels_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> impl I
                                     .on_press(move |_: &PressEvent| t_rm.handle.remove_tunnel(rid))
                                     .child(icon_view(Icon::Trash, 14.0, pal.muted_hex)),
                             )
-                    })),
-            ),
+                    }))
+            })),
         )
 }
 
-fn files_drawer(
-    tab: SessionTab,
-    tr: crate::i18n::Tr,
-    pal: Palette,
-    mobile: bool,
-) -> impl IntoElement {
-    let cur_path = tab.remote_path.get();
-    let parent = tab.remote_parent.get();
-    let entries = tab.remote_entries.get();
-    let loading = tab.files_loading.get();
-    let err = tab.files_error.get();
-    let transfers = tab.transfers.get();
-    let conflict = tab.conflict_policy.get();
-    let renaming = tab.renaming_path.get();
-    let confirm_del = tab.confirm_delete_path.get();
+fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
+    let dark = st.dark_mode;
+    let lang = st.language;
 
-    let t_close = tab.clone();
-    let t_up = tab.clone();
-    let t_ref = tab.clone();
+    let t_drop = tab.clone();
+    let t_hdr = tab.clone();
+    let t_path = tab.clone();
     let t_ul_file = tab.clone();
     let t_ul_dir = tab.clone();
-    let t_conflict = tab.clone();
     let t_mkdir = tab.clone();
     let t_mkdir2 = tab.clone();
-    let t_drop = tab.clone();
-
-    let conflict_label = match conflict {
-        FileConflictPolicy::Rename => tr.pick("冲突:重命名", "Conflict:Rename"),
-        FileConflictPolicy::Overwrite => tr.pick("冲突:覆盖", "Conflict:Overwrite"),
-        FileConflictPolicy::Skip => tr.pick("冲突:跳过", "Conflict:Skip"),
-    };
+    let t_entries = tab.clone();
+    let t_xfers = tab.clone();
 
     view()
         .w(if mobile {
@@ -1529,9 +1602,9 @@ fn files_drawer(
             px(380.0).into()
         })
         .h_full()
-        .bg(pal.surface)
+        .bg(move || Palette::for_dark(dark.get()).surface)
         .border_l_1()
-        .border_color(pal.border)
+        .border_color(move || Palette::for_dark(dark.get()).border)
         .on_file_drop(move |ev: &FileDropEvent| {
             let dest = t_drop.remote_path.get_untracked();
             let pol = t_drop.conflict_policy.get_untracked();
@@ -1542,7 +1615,17 @@ fn files_drawer(
             }
         })
         // Drawer header
-        .child(
+        .child(dynamic(move || {
+            let pal = Palette::for_dark(dark.get());
+            let tr = crate::i18n::Tr(lang.get());
+            let conflict = t_hdr.conflict_policy.get();
+            let t_conflict = t_hdr.clone();
+            let t_close = t_hdr.clone();
+            let conflict_label = match conflict {
+                FileConflictPolicy::Rename => tr.pick("冲突:重命名", "Conflict:Rename"),
+                FileConflictPolicy::Overwrite => tr.pick("冲突:覆盖", "Conflict:Overwrite"),
+                FileConflictPolicy::Skip => tr.pick("冲突:跳过", "Conflict:Skip"),
+            };
             view()
                 .flex_row()
                 .items_center()
@@ -1583,16 +1666,22 @@ fn files_drawer(
                                 .on_press(move |_: &PressEvent| t_close.show_files.set(false))
                                 .child(icon_view(Icon::Close, 15.0, pal.fg_hex)),
                         ),
-                ),
-        )
-        // Path & upload controls
+                )
+        }))
+        // Path & upload controls (mkdir input statically mounted so progress ticks never drop focus!)
         .child(
             view()
                 .p(px(10.0))
                 .gap_2()
                 .border_b_1()
-                .border_color(pal.border)
-                .child(
+                .border_color(move || Palette::for_dark(dark.get()).border)
+                .child(dynamic(move || {
+                    let pal = Palette::for_dark(dark.get());
+                    let tr = crate::i18n::Tr(lang.get());
+                    let cur_path = t_path.remote_path.get();
+                    let parent = t_path.remote_parent.get();
+                    let t_up = t_path.clone();
+                    let t_ref = t_path.clone();
                     view()
                         .flex_row()
                         .items_center()
@@ -1607,7 +1696,7 @@ fn files_drawer(
                             text(if cur_path.is_empty() {
                                 "/".to_string()
                             } else {
-                                cur_path.clone()
+                                cur_path
                             })
                             .flex_1()
                             .text_size(px(12.0))
@@ -1622,17 +1711,17 @@ fn files_drawer(
                                 t_ref.files_loading.set(true);
                                 t_ref.handle.list_files(t_ref.remote_path.get_untracked());
                             },
-                        )),
-                )
+                        ))
+                }))
                 .child(
                     view()
                         .flex_row()
                         .flex_wrap()
                         .gap_1()
                         .child(action_btn(
-                            tr.upload_files(),
-                            pal.primary,
-                            pal.primary_fg,
+                            move || crate::i18n::Tr(lang.get()).upload_files(),
+                            move || Palette::for_dark(dark.get()).primary,
+                            rgb(0xffffff),
                             None,
                             move || {
                                 let t = t_ul_file.clone();
@@ -1658,10 +1747,10 @@ fn files_drawer(
                         ))
                         .children((!mobile).then(|| {
                             action_btn(
-                                tr.upload_folder(),
-                                pal.surface_alt,
-                                pal.fg,
-                                Some(pal.border),
+                                move || crate::i18n::Tr(lang.get()).upload_folder(),
+                                move || Palette::for_dark(dark.get()).surface_alt,
+                                move || Palette::for_dark(dark.get()).fg,
+                                None,
                                 move || {
                                     let t = t_ul_dir.clone();
                                     spawn(async move {
@@ -1682,31 +1771,39 @@ fn files_drawer(
                         .child(
                             styled_input(
                                 tab.mkdir_text,
-                                tr.new_folder_placeholder(),
+                                move || {
+                                    crate::i18n::Tr(lang.get())
+                                        .new_folder_placeholder()
+                                        .to_string()
+                                },
                                 false,
-                                pal,
+                                dark,
                             )
                             .flex_1()
                             .on_submit(move |_: &str| do_mkdir(&t_mkdir)),
                         )
                         .child(action_btn(
-                            tr.create_folder(),
-                            pal.surface_alt,
-                            pal.fg,
-                            Some(pal.border),
+                            move || crate::i18n::Tr(lang.get()).create_folder(),
+                            move || Palette::for_dark(dark.get()).surface_alt,
+                            move || Palette::for_dark(dark.get()).fg,
+                            None,
                             move || do_mkdir(&t_mkdir2),
                         )),
                 ),
         )
-        // Remote file list
+        // Remote file list (uses native OS alert dialogs for Rename & Delete confirmation!)
         .child(
-            scroll().flex_1().child(
+            scroll().flex_1().child(dynamic(move || {
+                let pal = Palette::for_dark(dark.get());
+                let tr = crate::i18n::Tr(lang.get());
+                let entries = t_entries.remote_entries.get();
+                let loading = t_entries.files_loading.get();
+                let err = t_entries.files_error.get();
+
                 view()
                     .p(px(8.0))
                     .gap_1()
-                    .children(err.map(|e| {
-                        text(e).text_size(px(12.0)).text_color(pal.danger)
-                    }))
+                    .children(err.map(|e| text(e).text_size(px(12.0)).text_color(pal.danger)))
                     .children(loading.then(|| {
                         text(tr.loading())
                             .text_size(px(12.5))
@@ -1718,219 +1815,217 @@ fn files_drawer(
                             .text_color(pal.muted)
                     }))
                     .children(entries.into_iter().map(|entry| {
-                        let is_renaming = renaming.as_deref() == Some(entry.path.as_str());
-                        let is_confirm_del = confirm_del.as_deref() == Some(entry.path.as_str());
-                        let t_open = tab.clone();
-                        let t_dl = tab.clone();
-                        let t_rn_start = tab.clone();
-                        let t_rn_go = tab.clone();
-                        let t_del = tab.clone();
-                        let t_del_ok = tab.clone();
-                        let t_del_no = tab.clone();
+                        let t_open = t_entries.clone();
+                        let t_dl = t_entries.clone();
+                        let t_rn = t_entries.clone();
+                        let t_del = t_entries.clone();
 
                         let ep = entry.path.clone();
                         let ep_dl = entry.path.clone();
                         let ep_rn = entry.path.clone();
-                        let ep_rn2 = entry.path.clone();
                         let ep_del = entry.path.clone();
-                        let ep_del2 = entry.path.clone();
                         let ename = entry.name.clone();
                         let ename_rn = entry.name.clone();
+                        let ename_del = entry.name.clone();
                         let is_dir = entry.is_dir;
 
                         view()
                             .p(px(8.0))
                             .rounded(px(8.0))
                             .bg(pal.surface_alt)
-                            .gap_1()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
                             .child(
+                                view()
+                                    .flex_1()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .on_press(move |_: &PressEvent| {
+                                        if is_dir {
+                                            t_open.files_loading.set(true);
+                                            t_open.handle.list_files(ep.clone());
+                                        }
+                                    })
+                                    .child(icon_view(
+                                        if is_dir { Icon::Folder } else { Icon::File },
+                                        15.0,
+                                        if is_dir { "#f59e0b" } else { pal.muted_hex },
+                                    ))
+                                    .child(
+                                        text(ename)
+                                            .flex_1()
+                                            .text_size(px(12.5))
+                                            .text_color(pal.fg),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(action_btn(
+                                        tr.download(),
+                                        pal.surface,
+                                        pal.fg,
+                                        Some(pal.border),
+                                        move || {
+                                            let dst = t_dl.local_download_dir.get_untracked();
+                                            let pol = t_dl.conflict_policy.get_untracked();
+                                            t_dl.handle.download_path(ep_dl.clone(), dst, pol);
+                                        },
+                                    ))
+                                    .child(action_btn(
+                                        tr.rename(),
+                                        pal.surface,
+                                        pal.muted,
+                                        Some(pal.border),
+                                        move || {
+                                            let t = t_rn.clone();
+                                            let old_path = ep_rn.clone();
+                                            let answer = alert_dialog()
+                                                .title(tr.rename())
+                                                .input(
+                                                    AlertDialogInput::new()
+                                                        .default_value(ename_rn.clone())
+                                                        .select_text_on_focus(true)
+                                                        .required(true),
+                                                )
+                                                .cancel("cancel", tr.cancel())
+                                                .action("rename", tr.rename())
+                                                .show();
+                                            spawn(async move {
+                                                if let Ok(res) = answer.await {
+                                                    if res.action.as_deref() == Some("rename") {
+                                                        if let Some(new_name) = res
+                                                            .value
+                                                            .map(|s| s.trim().to_string())
+                                                            .filter(|s| !s.is_empty())
+                                                        {
+                                                            let new_path = join_remote_sibling(
+                                                                &old_path, &new_name,
+                                                            );
+                                                            t.handle
+                                                                .rename_remote(old_path, new_path);
+                                                            t.handle.list_files(
+                                                                t.remote_path.get_untracked(),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        },
+                                    ))
+                                    .child(action_btn(
+                                        tr.delete(),
+                                        pal.danger_bg,
+                                        pal.danger,
+                                        None,
+                                        move || {
+                                            let t = t_del.clone();
+                                            let target_path = ep_del.clone();
+                                            let answer = alert_dialog()
+                                                .title(tr.confirm_delete())
+                                                .description(ename_del.clone())
+                                                .cancel("cancel", tr.cancel())
+                                                .destructive("delete", tr.delete())
+                                                .show();
+                                            spawn(async move {
+                                                if answer.await.is_ok_and(|r| {
+                                                    r.action.as_deref() == Some("delete")
+                                                }) {
+                                                    t.handle.delete_remote(target_path);
+                                                    t.handle
+                                                        .list_files(t.remote_path.get_untracked());
+                                                }
+                                            });
+                                        },
+                                    )),
+                            )
+                    }))
+            })),
+        )
+        // Transfers queue footer (isolated so progress updates never disturb file list or inputs)
+        .child(dynamic(move || {
+            let pal = Palette::for_dark(dark.get());
+            let tr = crate::i18n::Tr(lang.get());
+            let transfers = t_xfers.transfers.get();
+            (!transfers.is_empty()).then(|| {
+                view()
+                    .max_h(px(150.0))
+                    .p(px(10.0))
+                    .border_t_1()
+                    .border_color(pal.border)
+                    .gap_1()
+                    .child(
+                        text(tr.transfers_title())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted),
+                    )
+                    .child(
+                        scroll().flex_1().child(
+                            view().gap_1().children(transfers.into_iter().map(|xf| {
+                                let pct_val = if xf.total_bytes > 0 {
+                                    ((xf.done_bytes as f64 / xf.total_bytes as f64) * 100.0)
+                                        .clamp(0.0, 100.0) as u32
+                                } else {
+                                    100
+                                };
+                                let status = match &xf.finished {
+                                    Some((true, _)) => tr.transfer_done().to_string(),
+                                    Some((false, err)) => format!("{}: {err}", tr.transfer_failed()),
+                                    None => format!("{pct_val}%"),
+                                };
+                                let arrow = if xf.is_upload { "↑" } else { "↓" };
                                 view()
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
                                     .child(
-                                        view()
+                                        text(format!("{arrow} {}", xf.name))
                                             .flex_1()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .on_press(move |_: &PressEvent| {
-                                                if is_dir {
-                                                    t_open.files_loading.set(true);
-                                                    t_open.handle.list_files(ep.clone());
-                                                }
-                                            })
-                                            .child(icon_view(
-                                                if is_dir { Icon::Folder } else { Icon::File },
-                                                15.0,
-                                                if is_dir { "#f59e0b" } else { pal.muted_hex },
-                                            ))
-                                            .child(
-                                                text(ename)
-                                                    .flex_1()
-                                                    .text_size(px(12.5))
-                                                    .text_color(pal.fg),
-                                            ),
+                                            .text_size(px(11.5))
+                                            .text_color(pal.fg),
                                     )
                                     .child(
-                                        view()
-                                            .flex_row()
-                                            .gap_1()
-                                            .child(action_btn(
-                                                tr.download(),
-                                                pal.surface,
-                                                pal.fg,
-                                                Some(pal.border),
-                                                move || {
-                                                    let dst = t_dl.local_download_dir.get_untracked();
-                                                    let pol = t_dl.conflict_policy.get_untracked();
-                                                    t_dl.handle.download_path(
-                                                        ep_dl.clone(),
-                                                        dst,
-                                                        pol,
-                                                    );
-                                                },
-                                            ))
-                                            .child(action_btn(
-                                                tr.rename(),
-                                                pal.surface,
-                                                pal.muted,
-                                                Some(pal.border),
-                                                move || {
-                                                    t_rn_start.renaming_path.set(Some(ep_rn.clone()));
-                                                    t_rn_start.rename_text.set(ename_rn.clone());
-                                                },
-                                            ))
-                                            .child(action_btn(
-                                                tr.delete(),
-                                                pal.danger_bg,
-                                                pal.danger,
-                                                None,
-                                                move || {
-                                                    t_del
-                                                        .confirm_delete_path
-                                                        .set(Some(ep_del.clone()));
-                                                },
-                                            )),
-                                    ),
-                            )
-                            .children(is_renaming.then(|| {
-                                let t_c = tab.clone();
-                                view()
-                                    .flex_row()
-                                    .gap_1()
-                                    .child(
-                                        styled_input(tab.rename_text, tr.rename(), false, pal)
-                                            .flex_1(),
+                                        text(status)
+                                            .text_size(px(11.0))
+                                            .text_color(match xf.finished {
+                                                Some((true, _)) => pal.success,
+                                                Some((false, _)) => pal.danger,
+                                                None => pal.primary,
+                                            }),
                                     )
-                                    .child(action_btn(
-                                        tr.send_btn(),
-                                        pal.primary,
-                                        pal.primary_fg,
-                                        None,
-                                        move || {
-                                            let new_name =
-                                                t_rn_go.rename_text.get_untracked().trim().to_string();
-                                            if !new_name.is_empty() {
-                                                let new_path = join_remote_sibling(&ep_rn2, &new_name);
-                                                t_rn_go.handle.rename_remote(ep_rn2.clone(), new_path);
-                                                t_rn_go.renaming_path.set(None);
-                                                t_rn_go
-                                                    .handle
-                                                    .list_files(t_rn_go.remote_path.get_untracked());
-                                            }
-                                        },
-                                    ))
-                                    .child(action_btn(
-                                        tr.cancel(),
-                                        pal.surface,
-                                        pal.muted,
-                                        Some(pal.border),
-                                        move || t_c.renaming_path.set(None),
-                                    ))
-                            }))
-                            .children(is_confirm_del.then(|| {
-                                view()
-                                    .flex_row()
-                                    .gap_1()
-                                    .child(action_btn(
-                                        tr.confirm_delete(),
-                                        pal.danger,
-                                        rgb(0xffffff),
-                                        None,
-                                        move || {
-                                            t_del_ok.handle.delete_remote(ep_del2.clone());
-                                            t_del_ok.confirm_delete_path.set(None);
-                                            t_del_ok
-                                                .handle
-                                                .list_files(t_del_ok.remote_path.get_untracked());
-                                        },
-                                    ))
-                                    .child(action_btn(
-                                        tr.cancel(),
-                                        pal.surface,
-                                        pal.muted,
-                                        Some(pal.border),
-                                        move || t_del_no.confirm_delete_path.set(None),
-                                    ))
-                            }))
-                    })),
-            ),
-        )
-        // Transfers queue footer
-        .children((!transfers.is_empty()).then(|| {
-            view()
-                .max_h(px(150.0))
-                .p(px(10.0))
-                .border_t_1()
-                .border_color(pal.border)
-                .gap_1()
-                .child(
-                    text(tr.transfers_title())
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.muted),
-                )
-                .child(
-                    scroll().flex_1().child(
-                        view().gap_1().children(transfers.into_iter().map(|xf| {
-                            let pct_val = if xf.total_bytes > 0 {
-                                ((xf.done_bytes as f64 / xf.total_bytes as f64) * 100.0)
-                                    .clamp(0.0, 100.0) as u32
-                            } else {
-                                100
-                            };
-                            let status = match &xf.finished {
-                                Some((true, _)) => tr.transfer_done().to_string(),
-                                Some((false, err)) => format!("{}: {err}", tr.transfer_failed()),
-                                None => format!("{pct_val}%"),
-                            };
-                            let arrow = if xf.is_upload { "↑" } else { "↓" };
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    text(format!("{arrow} {}", xf.name))
-                                        .flex_1()
-                                        .text_size(px(11.5))
-                                        .text_color(pal.fg),
-                                )
-                                .child(
-                                    text(status)
-                                        .text_size(px(11.0))
-                                        .text_color(match xf.finished {
-                                            Some((true, _)) => pal.success,
-                                            Some((false, _)) => pal.danger,
-                                            None => pal.primary,
-                                        }),
-                                )
-                        })),
-                    ),
-                )
+                            })),
+                        ),
+                    )
+            })
         }))
+}
+
+fn popover_header(
+    title: &'static str,
+    pal: Palette,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            text(title)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(pal.fg),
+        )
+        .child(
+            view()
+                .on_press(move |_: &PressEvent| on_close())
+                .child(icon_view(Icon::Close, 14.0, pal.muted_hex)),
+        )
 }
 
 fn do_mkdir(tab: &SessionTab) {

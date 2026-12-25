@@ -12,7 +12,6 @@ pub struct Palette {
     pub muted: Rgba,
     pub muted_hex: &'static str,
     pub primary: Rgba,
-    pub primary_hover: Rgba,
     pub primary_fg: Rgba,
     pub success: Rgba,
     pub warning: Rgba,
@@ -37,7 +36,6 @@ impl Palette {
                 muted: rgb(0x94a3b8),
                 muted_hex: "#94a3b8",
                 primary: rgb(0x3b82f6),
-                primary_hover: rgb(0x2563eb),
                 primary_fg: rgb(0xffffff),
                 success: rgb(0x22c55e),
                 warning: rgb(0xf59e0b),
@@ -59,7 +57,6 @@ impl Palette {
                 muted: rgb(0x64748b),
                 muted_hex: "#64748b",
                 primary: rgb(0x2563eb),
-                primary_hover: rgb(0x1d4ed8),
                 primary_fg: rgb(0xffffff),
                 success: rgb(0x16a34a),
                 warning: rgb(0xd97706),
@@ -80,9 +77,9 @@ pub fn is_mobile() -> bool {
 
 /// Compact pill button styled to match RelayDesk's clean flat aesthetic.
 pub fn action_btn(
-    label: impl Into<SharedString>,
-    bg: Rgba,
-    fg: Rgba,
+    label: impl IntoReactive<SharedString>,
+    bg: impl IntoReactive<AdaptiveColor>,
+    fg: impl IntoReactive<AdaptiveColor>,
     border: Option<Rgba>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -99,7 +96,7 @@ pub fn action_btn(
         .role(AccessibilityRole::Button)
         .on_press(move |_: &PressEvent| on_press())
         .child(
-            text(label.into())
+            text(label)
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg),
@@ -112,7 +109,7 @@ pub fn action_btn(
 
 /// Compact toolbar pill button used on the dark remote viewer chrome.
 pub fn toolbar_btn(
-    label: impl Into<SharedString>,
+    label: impl IntoReactive<SharedString>,
     active: bool,
     danger: bool,
     on_press: impl Fn() + 'static,
@@ -124,7 +121,6 @@ pub fn toolbar_btn(
     } else {
         rgb(0x243044)
     };
-    let fg = rgb(0xf8fafc);
     view()
         .flex_row()
         .items_center()
@@ -137,10 +133,10 @@ pub fn toolbar_btn(
         .role(AccessibilityRole::Button)
         .on_press(move |_: &PressEvent| on_press())
         .child(
-            text(label.into())
+            text(label)
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(fg),
+                .text_color(rgb(0xf8fafc)),
         )
 }
 
@@ -159,28 +155,45 @@ pub fn badge(label: impl Into<SharedString>, bg: Rgba, fg: Rgba) -> impl IntoEle
         )
 }
 
-/// Styled single-line text input box.
+/// Fine-grained reactive single-line text input that never remounts on theme or language switches.
 pub fn styled_input(
     value: Signal<String>,
-    placeholder: impl Into<String>,
+    placeholder: impl IntoReactive<String>,
     masked: bool,
-    pal: Palette,
+    dark: Signal<bool>,
 ) -> Input {
     nsh_base::input()
         .value(move || value.get())
-        .placeholder(placeholder.into())
-        .placeholder_color(Hsla::from(pal.muted))
-        .caret_color(Hsla::from(pal.primary))
+        .placeholder(placeholder)
+        .placeholder_color(move || Hsla::from(Palette::for_dark(dark.get()).muted))
+        .caret_color(move || Hsla::from(Palette::for_dark(dark.get()).primary))
         .masked(masked)
         .h(px(36.0))
         .px(px(10.0))
         .rounded(px(8.0))
-        .bg(pal.surface_alt)
+        .bg(move || Palette::for_dark(dark.get()).surface_alt)
         .border_1()
-        .border_color(pal.border)
+        .border_color(move || Palette::for_dark(dark.get()).border)
         .text_size(px(13.0))
-        .text_color(pal.fg)
+        .text_color(move || Palette::for_dark(dark.get()).fg)
         .on_change(move |s: &str| value.set(s.to_owned()))
+}
+
+/// Shared label + input field block used across login and settings forms.
+pub fn labeled_field(
+    label: impl IntoReactive<SharedString>,
+    field: Input,
+    dark: Signal<bool>,
+) -> impl IntoElement {
+    view()
+        .gap_1()
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || Palette::for_dark(dark.get()).muted),
+        )
+        .child(field)
 }
 
 /// Clean styled on/off toggle switch.

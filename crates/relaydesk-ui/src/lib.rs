@@ -38,6 +38,16 @@ pub fn RelayDeskApp() -> impl IntoElement {
     let st = AppState::init();
     let st_for_window = st.clone();
 
+    // Sync RelayDesk's dark/light toggle to the native window chrome / Android status bar.
+    let dark_sig = st.dark_mode;
+    effect(move || {
+        set_color_scheme(if dark_sig.get() {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        });
+    });
+
     // Register graceful shutdown hook (especially important on Windows where `run_app` exits directly).
     let st_quit = st.clone();
     on_app_quit(move || {
@@ -78,7 +88,6 @@ fn root_shell(st: AppState) -> impl IntoElement {
 
     // Desktop-only native system tray integration.
     if !is_mobile() && st.is_host_capable() {
-
         let st_tray = st.clone();
         let win_tray = win.clone();
         effect(move || {
@@ -130,33 +139,62 @@ fn root_shell(st: AppState) -> impl IntoElement {
         cleanup(|| set_tray(None));
     }
 
-    let st_dyn = st.clone();
-    dynamic(move || {
-        let pal = Palette::for_dark(st_dyn.dark_mode.get());
-        let mobile = is_mobile();
-        let active_id = st_dyn.active_tab.get();
-        let sessions = st_dyn.sessions.get();
-        let active_session = active_id.and_then(|id| sessions.iter().find(|s| s.id == id).cloned());
-        let hide_top_bar = active_session
-            .as_ref()
-            .is_some_and(|s| mobile || s.fullscreen.get() || s.toolbar_collapsed.get());
-        let toast = st_dyn.toast.get();
+    let dark_sig = st.dark_mode;
+    let st_top_cond = st.clone();
+    let st_top_bar = st.clone();
+    let st_page = st.clone();
+    let st_toast = st.clone();
 
-        view()
-            .flex_1()
-            .bg(pal.bg)
-            .relative()
-            // Top bar with multi-session tabs (hidden during mobile remote session or desktop fullscreen/collapsed)
-            .children((!hide_top_bar).then(|| top_chrome_bar(st_dyn.clone(), pal)))
-            // Active view: either Remote Session or Dashboard/Login
-            .child(match active_session {
-                Some(tab) => session_view::session_view(st_dyn.clone(), tab).into_element(),
-                None => dashboard::dashboard_view(st_dyn.clone()).into_element(),
-            })
-            // Settings drawer overlay
-            .child(settings::settings_drawer(st_dyn.clone()))
-            // Toast notification banner
-            .children(toast.map(|msg| {
+    // Fine-grained root layout: top bar, active page, settings drawer, and toast overlay
+    // each update independently so toasts / tab badges / toolbar collapse never remount
+    // the active `gpu_view()` video surface or `nsh_base::terminal()`!
+    view()
+        .flex_1()
+        .bg(move || Palette::for_dark(dark_sig.get()).bg)
+        .relative()
+        // 1. Top chrome bar (hidden during mobile remote session or desktop fullscreen/collapsed)
+        .child(when(
+            move || {
+                let mobile = is_mobile();
+                let active_id = st_top_cond.active_tab.get();
+                let Some(id) = active_id else {
+                    return true;
+                };
+                let sessions = st_top_cond.sessions.get();
+                !sessions
+                    .iter()
+                    .find(|s| s.id == id)
+                    .is_some_and(|s| mobile || s.fullscreen.get() || s.toolbar_collapsed.get())
+            },
+            move || {
+                let st_b = st_top_bar.clone();
+                dynamic(move || {
+                    let pal = Palette::for_dark(st_b.dark_mode.get());
+                    top_chrome_bar(st_b.clone(), pal)
+                })
+            },
+        ))
+        // 2. Active page: subscribes ONLY to `active_tab` so background tab updates or toasts
+        //    never tear down the mounted remote session or dashboard inputs.
+        .child(dynamic(move || {
+            let active_id = st_page.active_tab.get();
+            let active_session = active_id.and_then(|id| {
+                st_page
+                    .sessions
+                    .get_untracked()
+                    .into_iter()
+                    .find(|s| s.id == id)
+            });
+            match active_session {
+                Some(tab) => session_view::session_view(st_page.clone(), tab).into_element(),
+                None => dashboard::dashboard_view(st_page.clone()).into_element(),
+            }
+        }))
+        // 3. Settings drawer overlay
+        .child(settings::settings_drawer(st.clone()))
+        // 4. Isolated toast banner
+        .child(dynamic(move || {
+            st_toast.toast.get().map(|msg| {
                 view()
                     .absolute()
                     .bottom(px(16.0))
@@ -177,8 +215,8 @@ fn root_shell(st: AppState) -> impl IntoElement {
                                     .text_color(rgb(0xf8fafc)),
                             ),
                     )
-            }))
-    })
+            })
+        }))
 }
 
 fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {

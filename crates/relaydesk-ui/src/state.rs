@@ -124,9 +124,6 @@ pub struct SessionTab {
     pub conflict_policy: Signal<FileConflictPolicy>,
     pub local_download_dir: Signal<PathBuf>,
     pub mkdir_text: Signal<String>,
-    pub renaming_path: Signal<Option<String>>,
-    pub rename_text: Signal<String>,
-    pub confirm_delete_path: Signal<Option<String>>,
 
     // Remote Terminal (PTY) state
     pub term_id: Signal<u32>,
@@ -831,9 +828,6 @@ impl AppState {
             conflict_policy: signal(FileConflictPolicy::Rename),
             local_download_dir: signal(default_downloads_dir()),
             mkdir_text: signal(String::new()),
-            renaming_path: signal(None),
-            rename_text: signal(String::new()),
-            confirm_delete_path: signal(None),
             term_id: signal(0),
             term_ref: component_ref(),
             term_open_sent: signal(false),
