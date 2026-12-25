@@ -420,12 +420,19 @@ impl ViewerHandle {
 pub struct ViewerSession;
 
 impl ViewerSession {
-    /// Connect with automatic exponential-backoff reconnect on network drop or remote reboot.
-    /// Returns immediately with a persistent `(ViewerHandle, Receiver<ViewerEvent>)`.
-    pub fn connect_managed(
+    /// Prepare a managed viewer session without immediately calling `tokio::spawn`.
+    ///
+    /// Useful for UI event handlers (such as NSH `on_press` callbacks) that run outside a Tokio
+    /// runtime guard: the returned `ViewerHandle` and `Receiver<ViewerEvent>` can be wired into UI
+    /// state synchronously, and the returned driver future spawned once inside a Tokio context.
+    pub fn prepare_managed(
         target: ConnectTarget,
         codec_pref: CodecPreference,
-    ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
+    ) -> (
+        ViewerHandle,
+        mpsc::Receiver<ViewerEvent>,
+        impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
         let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(64);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ViewerCommand>(256);
         let latest_mouse = Arc::new(Mutex::new(None));
@@ -442,7 +449,7 @@ impl ViewerSession {
             reconnect_wake: Arc::clone(&reconnect_wake),
         };
 
-        tokio::spawn(async move {
+        let driver = async move {
             let mut quality_preset = QualityPreset::AutoAbr;
             let mut attempt: u32 = 0;
 
@@ -525,8 +532,19 @@ impl ViewerSession {
                     }
                 }
             }
-        });
+        };
 
+        (handle, event_rx, driver)
+    }
+
+    /// Connect with automatic exponential-backoff reconnect on network drop or remote reboot.
+    /// Returns immediately with a persistent `(ViewerHandle, Receiver<ViewerEvent>)`.
+    pub fn connect_managed(
+        target: ConnectTarget,
+        codec_pref: CodecPreference,
+    ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
+        let (handle, event_rx, driver) = Self::prepare_managed(target, codec_pref);
+        tokio::spawn(driver);
         (handle, event_rx)
     }
 

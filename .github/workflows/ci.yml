@@ -56,3 +56,105 @@ jobs:
           cargo test -p relaydesk-core --lib
           cargo test -p relaydesk-ui
           cargo test -p relaydesk-app
+
+  android:
+    name: Android Viewer APK (arm64-v8a + ELF check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK & NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=""
+          for cand in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/tools/bin/sdkmanager" \
+            "$(command -v sdkmanager || true)"; do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then
+              SDKMANAGER="$cand"
+              break
+            fi
+          done
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platforms;android-36" \
+            "build-tools;35.0.1" \
+            "platform-tools" \
+            "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64-v8a-cxxstatic
+
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
+          components: android
+
+      - name: Build & verify Android ARMv8 APK
+        working-directory: crates/relaydesk-ui
+        env:
+          CXXSTDLIB_aarch64_linux_android: c++_static
+        run: |
+          set -euo pipefail
+          mkdir -p ../../dist-android
+          nsh package \
+            --target android \
+            --abi arm64-v8a \
+            --out ../../dist-android
+          APK_SRC="$(find ../../dist-android -maxdepth 2 -name '*.apk' | head -n 1)"
+          test -f "$APK_SRC"
+          VERIFY_DIR="${RUNNER_TEMP}/apk-verify"
+          rm -rf "$VERIFY_DIR"
+          unzip -q "$APK_SRC" "lib/arm64-v8a/*" -d "$VERIFY_DIR"
+          SO_PATH="$VERIFY_DIR/lib/arm64-v8a/libnsh.so"
+          test -f "$SO_PATH"
+          readelf -d "$SO_PATH" | grep NEEDED
+          readelf -lW "$SO_PATH" | grep LOAD
+          python3 - "$VERIFY_DIR/lib/arm64-v8a" "$SO_PATH" <<'PY'
+          import os, re, subprocess, sys
+          lib_dir, so_path = sys.argv[1], sys.argv[2]
+          bundled = set(os.listdir(lib_dir))
+          android_system = {
+              "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
+              "libjnigraphics.so", "libz.so", "libEGL.so", "libGLESv2.so",
+              "libGLESv3.so", "libvulkan.so", "libOpenSLES.so", "libaaudio.so",
+              "libmediandk.so", "libcamera2ndk.so", "libneuralnetworks.so",
+          }
+          dyn = subprocess.check_output(["readelf", "-d", so_path], text=True)
+          needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dyn)
+          missing = [lib for lib in needed if lib not in android_system and lib not in bundled]
+          if missing:
+              sys.exit(f"ERROR: libnsh.so requires unbundled shared libraries: {missing} (bundled={sorted(bundled)})")
+          ph = subprocess.check_output(["readelf", "-lW", so_path], text=True)
+          for line in ph.splitlines():
+              parts = line.split()
+              if parts and parts[0] == "LOAD":
+                  align = int(parts[-1], 16)
+                  if align < 0x4000:
+                      sys.exit(f"ERROR: PT_LOAD alignment {hex(align)} < 0x4000 (16 KB) in line: {line}")
+          syms = subprocess.check_output(["nm", "-D", so_path], text=True)
+          for req in ("JNI_OnLoad", "Java_com_longbridge_nsh_Native_runRust"):
+              if req not in syms:
+                  sys.exit(f"ERROR: missing exported JNI symbol {req}")
+          print(f"APK ELF verification passed: NEEDED={needed}, 16KB aligned, JNI exports OK")
+          PY

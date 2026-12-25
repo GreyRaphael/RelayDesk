@@ -231,6 +231,7 @@ impl SessionTab {
 /// Global reactive store for RelayDesk across Desktop and Android.
 #[derive(Clone)]
 pub struct AppState {
+    pub app_owner: Owner,
     pub bridge: Arc<dyn PlatformBridge>,
     pub config_path: Signal<PathBuf>,
     config_data: Rc<RefCell<AppConfig>>,
@@ -301,11 +302,13 @@ impl AppState {
             .unwrap_or_else(|| bridge.initial_config_path());
         let cfg = AppConfig::load_or_default(&cfg_path);
 
+        let app_owner = Owner::current();
         let dark_mode = signal(cfg.dark_mode);
         let language = signal(cfg.language);
         let signed_in = cfg.auth_token.is_some();
 
         let state = Self {
+            app_owner,
             bridge: Arc::clone(&bridge),
             config_path: signal(cfg_path),
             server_input: signal(cfg.server_host.clone()),
@@ -426,11 +429,13 @@ impl AppState {
         let text = msg.into();
         self.toast.set(Some(text.clone()));
         let toast = self.toast;
-        spawn(async move {
-            timer(Duration::from_secs(4)).await;
-            if toast.get_untracked().as_deref() == Some(text.as_str()) {
-                toast.set(None);
-            }
+        self.app_owner.run(|| {
+            spawn(async move {
+                timer(Duration::from_secs(4)).await;
+                if toast.get_untracked().as_deref() == Some(text.as_str()) {
+                    toast.set(None);
+                }
+            });
         });
     }
 
@@ -521,37 +526,39 @@ impl AppState {
         self.login_error.set(None);
         let st = self.clone();
 
-        spawn(async move {
-            let res: anyhow::Result<String> = async {
-                let api = RelayApiClient::new(endpoint)?;
-                let resp = api.login(&user, &pass).await?;
-                Ok(resp.token)
-            }
-            .await;
+        self.app_owner.run(|| {
+            spawn(async move {
+                let res: anyhow::Result<String> = async {
+                    let api = RelayApiClient::new(endpoint)?;
+                    let resp = api.login(&user, &pass).await?;
+                    Ok(resp.token)
+                }
+                .await;
 
-            st.signing_in.set(false);
-            match res {
-                Ok(token) => {
-                    st.update_config(|c| {
-                        c.server_host = norm_host;
-                        c.use_tls = use_tls;
-                        c.username = user;
-                        c.auth_token = Some(token);
-                        c.http_proxy = proxy_opt;
-                    });
-                    st.password_input.set(String::new());
-                    st.lan_only_mode.set(false);
-                    st.save_config();
-                    st.refresh_devices();
-                    if st.is_host_capable() && st.host_running.get_untracked() {
-                        let cfg = st.get_config_untracked();
-                        let _ = st.bridge.start_host(&cfg);
+                st.signing_in.set(false);
+                match res {
+                    Ok(token) => {
+                        st.update_config(|c| {
+                            c.server_host = norm_host;
+                            c.use_tls = use_tls;
+                            c.username = user;
+                            c.auth_token = Some(token);
+                            c.http_proxy = proxy_opt;
+                        });
+                        st.password_input.set(String::new());
+                        st.lan_only_mode.set(false);
+                        st.save_config();
+                        st.refresh_devices();
+                        if st.is_host_capable() && st.host_running.get_untracked() {
+                            let cfg = st.get_config_untracked();
+                            let _ = st.bridge.start_host(&cfg);
+                        }
+                    }
+                    Err(e) => {
+                        st.login_error.set(Some(e.to_string()));
                     }
                 }
-                Err(e) => {
-                    st.login_error.set(Some(e.to_string()));
-                }
-            }
+            });
         });
     }
 
@@ -573,20 +580,22 @@ impl AppState {
         };
         self.devices_loading.set(true);
         let st = self.clone();
-        spawn(async move {
-            let res: anyhow::Result<Vec<DeviceInfo>> = async {
-                let api = RelayApiClient::new(endpoint)?;
-                api.list_devices(&token).await
-            }
-            .await;
-            st.devices_loading.set(false);
-            match res {
-                Ok(list) => st.devices.set(list),
-                Err(e) => {
-                    warn!(error = %e, "failed to refresh devices");
-                    st.show_toast(format!("刷新设备失败：{e}"));
+        self.app_owner.run(|| {
+            spawn(async move {
+                let res: anyhow::Result<Vec<DeviceInfo>> = async {
+                    let api = RelayApiClient::new(endpoint)?;
+                    api.list_devices(&token).await
                 }
-            }
+                .await;
+                st.devices_loading.set(false);
+                match res {
+                    Ok(list) => st.devices.set(list),
+                    Err(e) => {
+                        warn!(error = %e, "failed to refresh devices");
+                        st.show_toast(format!("刷新设备失败：{e}"));
+                    }
+                }
+            });
         });
     }
 
@@ -597,12 +606,14 @@ impl AppState {
         self.lan_scanning.set(true);
         let st = self.clone();
         let self_id = self.get_config_untracked().device_id;
-        spawn(async move {
-            let peers = scan_lan_peers(&self_id, Duration::from_millis(1200))
-                .await
-                .unwrap_or_default();
-            st.lan_peers.set(peers);
-            st.lan_scanning.set(false);
+        self.app_owner.run(|| {
+            spawn(async move {
+                let peers = scan_lan_peers(&self_id, Duration::from_millis(1200))
+                    .await
+                    .unwrap_or_default();
+                st.lan_peers.set(peers);
+                st.lan_scanning.set(false);
+            });
         });
     }
 
@@ -751,10 +762,14 @@ impl AppState {
         lan_pin_key: Option<String>,
     ) {
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        let (handle, mut event_rx) = ViewerSession::connect_managed(target, codec_pref);
+        let (handle, mut event_rx, driver_fut) =
+            ViewerSession::prepare_managed(target, codec_pref);
         let video_hub = Arc::new(VideoFrameHub::new());
 
-        let tab = SessionTab {
+        // Always allocate `SessionTab` signals and spawn its event pump under `app_owner`,
+        // NOT the caller's transient `when(...)`/`dynamic(...)` owner (e.g. `dashboard_view` or
+        // the collapsible LAN direct bar), which is immediately disposed when `active_tab` switches.
+        let tab = self.app_owner.run(|| SessionTab {
             id,
             target_key: target_key.clone(),
             title: signal(title),
@@ -818,15 +833,20 @@ impl AppState {
             tunnel_local_port: signal("18080".to_string()),
             tunnel_target_host: signal("127.0.0.1".to_string()),
             tunnel_target_port: signal("8080".to_string()),
-        };
+        });
 
         self.sessions.update(|list| list.push(tab.clone()));
         self.active_tab.set(Some(id));
 
         let st = self.clone();
         let tab_ev = tab.clone();
-        spawn(async move {
-            while let Some(ev) = event_rx.recv().await {
+        self.app_owner.run(|| {
+            spawn(async move {
+                // Inside `nsh_core::spawn`, NSH has entered its multi-threaded Tokio runtime,
+                // so spawning the viewer network/decode driver here never panics when triggered
+                // from synchronous UI `on_press` handlers or `AppState::init`.
+                tokio::spawn(driver_fut);
+                while let Some(ev) = event_rx.recv().await {
                 match ev {
                     ViewerEvent::Connected {
                         transport,
@@ -1061,6 +1081,7 @@ impl AppState {
                     }
                 }
             }
+            });
         });
     }
 

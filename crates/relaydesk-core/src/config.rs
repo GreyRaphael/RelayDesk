@@ -273,8 +273,15 @@ impl AppConfig {
     /// Portable by default (`<exe_dir>/config.json`), falling back to [`Self::os_config_path`]
     /// when `<exe_dir>` is read-only, a protected system directory, or a Cargo test directory.
     pub fn default_path() -> PathBuf {
-        let exe = std::env::current_exe().ok();
-        resolve_portable_path(exe.as_deref(), Self::os_config_path())
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            Self::os_config_path()
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let exe = std::env::current_exe().ok();
+            resolve_portable_path(exe.as_deref(), Self::os_config_path())
+        }
     }
 
     pub fn load_or_default(path: &Path) -> Self {

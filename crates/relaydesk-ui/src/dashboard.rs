@@ -821,9 +821,11 @@ fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
                         let _ = set_clipboard_text(copy_addr.clone());
                         st_copy.copied_lan.set(true);
                         let sig = st_copy.copied_lan;
-                        spawn(async move {
-                            timer(std::time::Duration::from_secs(2)).await;
-                            sig.set(false);
+                        st_copy.app_owner.run(|| {
+                            spawn(async move {
+                                timer(std::time::Duration::from_secs(2)).await;
+                                sig.set(false);
+                            });
                         });
                     },
                 ))

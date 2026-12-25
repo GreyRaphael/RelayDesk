@@ -198,7 +198,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: android-arm64-v8a
+          key: android-arm64-v8a-cxxstatic
 
       - uses: native-shell/setup-nsh@v1
         with:
@@ -211,6 +211,7 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           APP_VER: ${{ steps.meta.outputs.app_ver }}
           BUILD_NUM: ${{ steps.meta.outputs.build_num }}
+          CXXSTDLIB_aarch64_linux_android: c++_static
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -236,8 +237,48 @@ jobs:
             ls -la ../../dist-android
             exit 1
           fi
-          cp "$APK_SRC" "../../dist/relaydesk-app-${TAG}-android-arm64-v8a.apk"
-          ls -lh "../../dist/relaydesk-app-${TAG}-android-arm64-v8a.apk"
+          APK_PATH="../../dist/relaydesk-app-${TAG}-android-arm64-v8a.apk"
+          cp "$APK_SRC" "$APK_PATH"
+          ls -lh "$APK_PATH"
+
+          # Verify APK native libraries: every DT_NEEDED library must either be an Android NDK
+          # system library or bundled inside lib/arm64-v8a/, and every PT_LOAD segment must be
+          # 16 KB aligned (required on Android 15/16 devices).
+          VERIFY_DIR="${RUNNER_TEMP}/apk-verify"
+          rm -rf "$VERIFY_DIR"
+          unzip -q "$APK_PATH" "lib/arm64-v8a/*" -d "$VERIFY_DIR"
+          SO_PATH="$VERIFY_DIR/lib/arm64-v8a/libnsh.so"
+          test -f "$SO_PATH"
+          readelf -d "$SO_PATH" | grep NEEDED
+          readelf -lW "$SO_PATH" | grep LOAD
+          python3 - "$VERIFY_DIR/lib/arm64-v8a" "$SO_PATH" <<'PY'
+          import os, re, subprocess, sys
+          lib_dir, so_path = sys.argv[1], sys.argv[2]
+          bundled = set(os.listdir(lib_dir))
+          android_system = {
+              "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
+              "libjnigraphics.so", "libz.so", "libEGL.so", "libGLESv2.so",
+              "libGLESv3.so", "libvulkan.so", "libOpenSLES.so", "libaaudio.so",
+              "libmediandk.so", "libcamera2ndk.so", "libneuralnetworks.so",
+          }
+          dyn = subprocess.check_output(["readelf", "-d", so_path], text=True)
+          needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dyn)
+          missing = [lib for lib in needed if lib not in android_system and lib not in bundled]
+          if missing:
+              sys.exit(f"ERROR: libnsh.so requires unbundled shared libraries: {missing} (bundled={sorted(bundled)})")
+          ph = subprocess.check_output(["readelf", "-lW", so_path], text=True)
+          for line in ph.splitlines():
+              parts = line.split()
+              if parts and parts[0] == "LOAD":
+                  align = int(parts[-1], 16)
+                  if align < 0x4000:
+                      sys.exit(f"ERROR: PT_LOAD alignment {hex(align)} < 0x4000 (16 KB) in line: {line}")
+          syms = subprocess.check_output(["nm", "-D", so_path], text=True)
+          for req in ("JNI_OnLoad", "Java_com_longbridge_nsh_Native_runRust"):
+              if req not in syms:
+                  sys.exit(f"ERROR: missing exported JNI symbol {req}")
+          print(f"APK ELF verification passed: NEEDED={needed}, 16KB aligned, JNI exports OK")
+          PY
 
       - name: Upload Android release artifact
         uses: actions/upload-artifact@v4

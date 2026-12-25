@@ -1,0 +1,9 @@
+# Link the Android NDK C++ runtime statically into the single `libnsh.so` shared library.
+# OpenH264's `cc` build defaults to `c++_shared` on Android, which `nsh package` does not bundle
+# into the APK (causing an immediate `UnsatisfiedLinkError: library "libc++_shared.so" not found`
+# on launch). Paired with `crates/relaydesk-core/build.rs` linking `c++abi`.
+[env]
+CXXSTDLIB_aarch64_linux_android = "c++_static"
+CXXSTDLIB_armv7_linux_androideabi = "c++_static"
+CXXSTDLIB_x86_64_linux_android = "c++_static"
+CXXSTDLIB_i686_linux_android = "c++_static"

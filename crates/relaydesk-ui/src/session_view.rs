@@ -1703,6 +1703,7 @@ fn tunnels_popover(st: AppState, tab: SessionTab) -> impl IntoElement {
 }
 
 fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
+    let app_owner = st.app_owner;
     let dark = st.dark_mode;
     let lang = st.language;
 
@@ -1847,23 +1848,26 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                             None,
                             move || {
                                 let t = t_ul_file.clone();
-                                spawn(async move {
-                                    let dest = t.remote_path.get_untracked();
-                                    let pol = t.conflict_policy.get_untracked();
-                                    if is_mobile() {
-                                        let picked =
-                                            pick_files(nsh_core::picker::FilePickRequest::default())
-                                                .await;
-                                        for f in picked {
-                                            if let Some(path) = persist_picked_file(&f) {
-                                                t.handle.upload_path(path, dest.clone(), pol);
+                                app_owner.run(|| {
+                                    spawn(async move {
+                                        let dest = t.remote_path.get_untracked();
+                                        let pol = t.conflict_policy.get_untracked();
+                                        if is_mobile() {
+                                            let picked = pick_files(
+                                                nsh_core::picker::FilePickRequest::default(),
+                                            )
+                                            .await;
+                                            for f in picked {
+                                                if let Some(path) = persist_picked_file(&f) {
+                                                    t.handle.upload_path(path, dest.clone(), pol);
+                                                }
+                                            }
+                                        } else if let Ok(paths) = file_dialog().open_files().await {
+                                            for p in paths {
+                                                t.handle.upload_path(p, dest.clone(), pol);
                                             }
                                         }
-                                    } else if let Ok(paths) = file_dialog().open_files().await {
-                                        for p in paths {
-                                            t.handle.upload_path(p, dest.clone(), pol);
-                                        }
-                                    }
+                                    });
                                 });
                             },
                         ))
@@ -1875,12 +1879,16 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                 None,
                                 move || {
                                     let t = t_ul_dir.clone();
-                                    spawn(async move {
-                                        let dest = t.remote_path.get_untracked();
-                                        let pol = t.conflict_policy.get_untracked();
-                                        if let Ok(Some(dir)) = file_dialog().open_folder().await {
-                                            t.handle.upload_path(dir, dest, pol);
-                                        }
+                                    app_owner.run(|| {
+                                        spawn(async move {
+                                            let dest = t.remote_path.get_untracked();
+                                            let pol = t.conflict_policy.get_untracked();
+                                            if let Ok(Some(dir)) =
+                                                file_dialog().open_folder().await
+                                            {
+                                                t.handle.upload_path(dir, dest, pol);
+                                            }
+                                        });
                                     });
                                 },
                             )
@@ -2019,25 +2027,28 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                                 .cancel("cancel", tr.cancel())
                                                 .action("rename", tr.rename())
                                                 .show();
-                                            spawn(async move {
-                                                if let Ok(res) = answer.await {
-                                                    if res.action.as_deref() == Some("rename") {
-                                                        if let Some(new_name) = res
-                                                            .value
-                                                            .map(|s| s.trim().to_string())
-                                                            .filter(|s| !s.is_empty())
-                                                        {
-                                                            let new_path = join_remote_sibling(
-                                                                &old_path, &new_name,
-                                                            );
-                                                            t.handle
-                                                                .rename_remote(old_path, new_path);
-                                                            t.handle.list_files(
-                                                                t.remote_path.get_untracked(),
-                                                            );
+                                            app_owner.run(|| {
+                                                spawn(async move {
+                                                    if let Ok(res) = answer.await {
+                                                        if res.action.as_deref() == Some("rename") {
+                                                            if let Some(new_name) = res
+                                                                .value
+                                                                .map(|s| s.trim().to_string())
+                                                                .filter(|s| !s.is_empty())
+                                                            {
+                                                                let new_path = join_remote_sibling(
+                                                                    &old_path, &new_name,
+                                                                );
+                                                                t.handle.rename_remote(
+                                                                    old_path, new_path,
+                                                                );
+                                                                t.handle.list_files(
+                                                                    t.remote_path.get_untracked(),
+                                                                );
+                                                            }
                                                         }
                                                     }
-                                                }
+                                                });
                                             });
                                         },
                                     ))
@@ -2055,14 +2066,17 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                                 .cancel("cancel", tr.cancel())
                                                 .destructive("delete", tr.delete())
                                                 .show();
-                                            spawn(async move {
-                                                if answer.await.is_ok_and(|r| {
-                                                    r.action.as_deref() == Some("delete")
-                                                }) {
-                                                    t.handle.delete_remote(target_path);
-                                                    t.handle
-                                                        .list_files(t.remote_path.get_untracked());
-                                                }
+                                            app_owner.run(|| {
+                                                spawn(async move {
+                                                    if answer.await.is_ok_and(|r| {
+                                                        r.action.as_deref() == Some("delete")
+                                                    }) {
+                                                        t.handle.delete_remote(target_path);
+                                                        t.handle.list_files(
+                                                            t.remote_path.get_untracked(),
+                                                        );
+                                                    }
+                                                });
                                             });
                                         },
                                     )),

@@ -485,5 +485,15 @@ mod tests {
             !texts.iter().any(|t| t.contains("Windows 虚拟显示器")),
             "Android must never render Windows VDD controls"
         );
+
+        // Regression test: tapping LAN Direct -> Connect runs inside a synchronous UI press
+        // callback (outside a Tokio runtime guard) and must NOT panic when starting a viewer session.
+        app.press("局域网直连").expect("opens LAN direct form");
+        app.wait_for("立即连接").expect("shows Connect button");
+        app.type_text("输入对方 IP:端口（如 192.168.1.50:21121）", "127.0.0.1:1")
+            .expect("types LAN target address");
+        app.press("立即连接").expect("starts viewer session without Tokio panic");
+        // Mobile session view mounts with floating touch controls pill (top bar hidden).
+        app.wait_for("IME").expect("opens mobile session viewer controls");
     }
 }
