@@ -920,7 +920,17 @@ async fn run_host_session_with_shutdown(
                         }
                         other => {
                             if let Err(e) = injector.apply_control(&other) {
-                                debug!(error = %e, "input injection error");
+                                warn!(error = %e, "input injection error");
+                                if matches!(
+                                    other,
+                                    ControlMsg::SendCtrlAltDel | ControlMsg::SendKeyCombo { .. }
+                                ) {
+                                    let _ = ctrl_tx
+                                        .send(&WireFrame::Control(ControlMsg::HostNotice {
+                                            message: e.to_string(),
+                                        }))
+                                        .await;
+                                }
                             }
                         }
                     },

@@ -1129,8 +1129,15 @@ impl RemoteViewerView {
         cx.notify();
     }
 
-    fn set_key_grab(&mut self, active: bool, cx: &mut Context<Self>) {
+    fn set_key_grab(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.grab_system_keys = active;
+        if active {
+            // Clicking the Switch moves focus off the video canvas and fires `on_blur`,
+            // which sets `canvas_focused = false`; immediately restore canvas focus so
+            // `SystemKeyGrabber` actually activates right away.
+            self.canvas_focused = true;
+            self.focus_handle.focus(window, cx);
+        }
         self.sync_key_grab();
         cx.notify();
     }
@@ -1167,10 +1174,10 @@ impl RemoteViewerView {
             (tr.shortcut_prtsc(), &[UnifiedKeyCode::PrintScreen]),
         ];
 
-        let handle_cad = self.handle.clone();
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .px_3()
@@ -1183,6 +1190,7 @@ impl RemoteViewerView {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_1p5()
                     .child(Icon::new(IconName::Keyboard).xsmall().text_color(p.muted_fg))
@@ -1192,15 +1200,18 @@ impl RemoteViewerView {
                             .text_color(p.muted_fg),
                     )
                     .children(shortcuts.iter().enumerate().map(|(idx, (label, keys))| {
-                        let h = self.handle.clone();
+                        let label_name = *label;
                         let seq: Vec<UnifiedKeyCode> = keys.to_vec();
                         Button::new(("sc-btn", idx))
                             .outline()
                             .xsmall()
-                            .label(*label)
-                            .on_click(move |_, _, _| {
-                                send_shortcut(&h, &seq);
-                            })
+                            .label(label_name)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                tracing::info!(shortcut = label_name, "sending remote shortcut");
+                                this.release_modifiers();
+                                send_shortcut(&this.handle, &seq);
+                                this.focus_handle.focus(window, cx);
+                            }))
                     }))
                     .child(
                         Button::new("sc-cad")
@@ -1208,17 +1219,20 @@ impl RemoteViewerView {
                             .xsmall()
                             .icon(IconName::Shield)
                             .label("Ctrl+Alt+Del")
-                            .on_click(move |_, _, _| {
-                                handle_cad.send_control(ControlMsg::SendCtrlAltDel);
-                            }),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                tracing::info!("sending remote Ctrl+Alt+Del");
+                                this.release_modifiers();
+                                this.handle.send_control(ControlMsg::SendCtrlAltDel);
+                                this.focus_handle.focus(window, cx);
+                            })),
                     ),
             )
             .children(supports_os_key_grab().then(|| {
                 Switch::new("sw-grab-keys")
                     .checked(self.grab_system_keys)
                     .label(tr.grab_system_keys())
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.set_key_grab(*checked, cx);
+                    .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                        this.set_key_grab(*checked, window, cx);
                     }))
             }))
     }

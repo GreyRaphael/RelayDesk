@@ -1,14 +1,14 @@
 use relaydesk_core::viewer::ViewerHandle;
 use relaydesk_proto::{ControlMsg, UnifiedKeyCode};
 
-/// Send an ordered key combination (e.g. `[MetaLeft, KeyD]` or `[AltLeft, Tab]`):
-/// presses every key in order, then releases them in reverse order.
+/// Send an atomic shortcut key combination (e.g. `[MetaLeft, KeyD]` or `[AltLeft, Tab]`)
+/// so the host injects it atomically and applies OS-native handling for restricted shortcuts
+/// (such as Windows `Win+L`, `Alt+Tab`, `Ctrl+Shift+Esc`, `Win+D/E/R`).
 pub fn send_shortcut(handle: &ViewerHandle, keys: &[UnifiedKeyCode]) {
-    for &code in keys {
-        handle.send_control(ControlMsg::KeyEvent { code, down: true });
-    }
-    for &code in keys.iter().rev() {
-        handle.send_control(ControlMsg::KeyEvent { code, down: false });
+    if !keys.is_empty() {
+        handle.send_control(ControlMsg::SendKeyCombo {
+            keys: keys.to_vec(),
+        });
     }
 }
 
@@ -16,12 +16,12 @@ pub fn send_shortcut(handle: &ViewerHandle, keys: &[UnifiedKeyCode]) {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub const fn vk_to_system_unified_key(vk: u32) -> Option<UnifiedKeyCode> {
     match vk {
-        0x5B => Some(UnifiedKeyCode::MetaLeft),     // VK_LWIN
-        0x5C => Some(UnifiedKeyCode::MetaRight),    // VK_RWIN
-        0x09 => Some(UnifiedKeyCode::Tab),          // VK_TAB
-        0x1B => Some(UnifiedKeyCode::Escape),       // VK_ESCAPE
-        0x2C => Some(UnifiedKeyCode::PrintScreen),  // VK_SNAPSHOT
-        0x5D => Some(UnifiedKeyCode::ContextMenu),  // VK_APPS
+        0x5B => Some(UnifiedKeyCode::MetaLeft),    // VK_LWIN
+        0x5C => Some(UnifiedKeyCode::MetaRight),   // VK_RWIN
+        0x09 => Some(UnifiedKeyCode::Tab),         // VK_TAB
+        0x1B => Some(UnifiedKeyCode::Escape),      // VK_ESCAPE
+        0x2C => Some(UnifiedKeyCode::PrintScreen), // VK_SNAPSHOT
+        0x5D => Some(UnifiedKeyCode::ContextMenu), // VK_APPS
         _ => None,
     }
 }
@@ -43,6 +43,68 @@ pub const fn should_grab_windows_key(vk: u32, alt_down: bool, ctrl_down: bool) -
     }
 }
 
+/// Tracks system keys whose key-down was swallowed by `WH_KEYBOARD_LL` so their matching
+/// key-up is ALWAYS swallowed and forwarded even if the user releases `Alt`/`Ctrl` before
+/// releasing `Tab`/`Esc` (preventing stuck keys on the remote host).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Default)]
+pub struct GrabbedKeyTracker {
+    swallowed_mask: std::sync::atomic::AtomicU8,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl GrabbedKeyTracker {
+    pub const fn new() -> Self {
+        Self {
+            swallowed_mask: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    const fn vk_bit(vk: u32) -> u8 {
+        match vk {
+            0x5B => 1 << 0, // VK_LWIN
+            0x5C => 1 << 1, // VK_RWIN
+            0x09 => 1 << 2, // VK_TAB
+            0x1B => 1 << 3, // VK_ESCAPE
+            0x2C => 1 << 4, // VK_SNAPSHOT
+            0x5D => 1 << 5, // VK_APPS
+            _ => 0,
+        }
+    }
+
+    /// Evaluate a low-level hook key event; returns `Some(code)` if the event must be swallowed
+    /// locally and forwarded to the remote host.
+    pub fn decide(
+        &self,
+        vk: u32,
+        down: bool,
+        alt_down: bool,
+        ctrl_down: bool,
+    ) -> Option<UnifiedKeyCode> {
+        use std::sync::atomic::Ordering;
+        let code = vk_to_system_unified_key(vk)?;
+        let bit = Self::vk_bit(vk);
+        if down {
+            if should_grab_windows_key(vk, alt_down, ctrl_down) {
+                self.swallowed_mask.fetch_or(bit, Ordering::AcqRel);
+                return Some(code);
+            }
+            None
+        } else {
+            let prev = self.swallowed_mask.fetch_and(!bit, Ordering::AcqRel);
+            if (prev & bit) != 0 || should_grab_windows_key(vk, alt_down, ctrl_down) {
+                return Some(code);
+            }
+            None
+        }
+    }
+
+    pub fn clear(&self) {
+        self.swallowed_mask
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Returns `true` on platforms where OS-level system key grabbing (`Win` / `Alt+Tab`) is supported.
 pub const fn supports_os_key_grab() -> bool {
     cfg!(target_os = "windows")
@@ -60,6 +122,7 @@ mod imp {
     const WM_SYSKEYUP: usize = 0x0105;
     const WM_QUIT: u32 = 0x0012;
     const LLKHF_INJECTED: u32 = 0x10;
+    const LLKHF_ALTDOWN: u32 = 0x20;
     const VK_MENU: i32 = 0x12;
     const VK_CONTROL: i32 = 0x11;
 
@@ -87,8 +150,12 @@ mod imp {
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn SetWindowsHookExW(id_hook: i32, lpfn: HookProc, hmod: isize, dw_thread_id: u32)
-            -> isize;
+        fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: HookProc,
+            hmod: isize,
+            dw_thread_id: u32,
+        ) -> isize;
         fn UnhookWindowsHookEx(hhk: isize) -> i32;
         fn CallNextHookEx(hhk: isize, n_code: i32, w_param: usize, l_param: isize) -> isize;
         fn GetMessageW(
@@ -112,6 +179,7 @@ mod imp {
     }
 
     static ACTIVE_TARGET: OnceLock<Mutex<Option<ViewerHandle>>> = OnceLock::new();
+    static SWALLOWED_TRACKER: GrabbedKeyTracker = GrabbedKeyTracker::new();
 
     fn active_target() -> &'static Mutex<Option<ViewerHandle>> {
         ACTIVE_TARGET.get_or_init(|| Mutex::new(None))
@@ -129,15 +197,15 @@ mod imp {
                 let down = matches!(w_param, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let up = matches!(w_param, WM_KEYUP | WM_SYSKEYUP);
                 if down || up {
-                    let alt_down = unsafe { (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0 };
+                    let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0
+                        || unsafe { (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0 };
                     let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0 };
-                    if should_grab_windows_key(kb.vk_code, alt_down, ctrl_down) {
-                        if let Some(code) = vk_to_system_unified_key(kb.vk_code) {
-                            if let Ok(guard) = active_target().try_lock() {
-                                if let Some(handle) = guard.as_ref() {
-                                    handle.send_control(ControlMsg::KeyEvent { code, down });
-                                    return 1;
-                                }
+                    if let Some(code) = SWALLOWED_TRACKER.decide(kb.vk_code, down, alt_down, ctrl_down)
+                    {
+                        if let Ok(guard) = active_target().try_lock() {
+                            if let Some(handle) = guard.as_ref() {
+                                handle.send_control(ControlMsg::KeyEvent { code, down });
+                                return 1;
                             }
                         }
                     }
@@ -191,6 +259,7 @@ mod imp {
         }
 
         fn stop(&mut self) {
+            SWALLOWED_TRACKER.clear();
             if let Ok(mut g) = active_target().lock() {
                 *g = None;
             }
@@ -247,5 +316,94 @@ mod tests {
         assert!(!should_grab_windows_key(0x1B, false, false));
         assert!(should_grab_windows_key(0x1B, false, true));
         assert!(should_grab_windows_key(0x1B, true, false));
+    }
+
+    #[test]
+    fn grabbed_key_tracker_releases_swallowed_keys_even_after_modifier_released() {
+        let tracker = GrabbedKeyTracker::new();
+
+        // Plain Tab is not swallowed.
+        assert_eq!(tracker.decide(0x09, true, false, false), None);
+        assert_eq!(tracker.decide(0x09, false, false, false), None);
+
+        // Alt+Tab down is swallowed; even if Alt is released before Tab up, Tab up MUST still
+        // be swallowed & forwarded so remote Tab never sticks down.
+        assert_eq!(
+            tracker.decide(0x09, true, true, false),
+            Some(UnifiedKeyCode::Tab)
+        );
+        assert_eq!(
+            tracker.decide(0x09, false, false, false),
+            Some(UnifiedKeyCode::Tab)
+        );
+        // Subsequent plain Tab up is no longer swallowed.
+        assert_eq!(tracker.decide(0x09, false, false, false), None);
+
+        // Same for Ctrl+Shift+Esc when Ctrl is released before Escape.
+        assert_eq!(
+            tracker.decide(0x1B, true, false, true),
+            Some(UnifiedKeyCode::Escape)
+        );
+        assert_eq!(
+            tracker.decide(0x1B, false, false, false),
+            Some(UnifiedKeyCode::Escape)
+        );
+        assert_eq!(tracker.decide(0x1B, false, false, false), None);
+    }
+
+    #[test]
+    fn send_shortcut_emits_atomic_key_combo_over_transport() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let (c_vid, s_vid) = tokio::join!(
+                tokio::net::TcpStream::connect(addr),
+                listener.accept()
+            );
+            let (c_ctrl, s_ctrl) = tokio::join!(
+                tokio::net::TcpStream::connect(addr),
+                listener.accept()
+            );
+
+            let client_transport = relaydesk_core::transport::DualSessionTransport {
+                kind: relaydesk_core::transport::TransportKind::LanDirect,
+                video: relaydesk_core::transport::FrameChannel::from_tcp(c_vid.unwrap()),
+                ctrl: relaydesk_core::transport::FrameChannel::from_tcp(c_ctrl.unwrap()),
+            };
+            let mut server_ctrl =
+                relaydesk_core::transport::FrameChannel::from_tcp(s_ctrl.unwrap().0);
+            let _server_vid = s_vid.unwrap().0;
+
+            let (handle, _events) = relaydesk_core::viewer::ViewerSession::start_with_transport_and_codec(
+                client_transport,
+                relaydesk_core::codec::CodecPreference::SoftwareOnly,
+            );
+
+            // Empty slice is a no-op; non-empty emits a single atomic SendKeyCombo frame.
+            send_shortcut(&handle, &[]);
+            send_shortcut(&handle, &[UnifiedKeyCode::MetaLeft, UnifiedKeyCode::KeyD]);
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut got_combo = None;
+            while got_combo.is_none() {
+                let frame = tokio::time::timeout_at(deadline, server_ctrl.rx.recv())
+                    .await
+                    .expect("timed out waiting for SendKeyCombo")
+                    .unwrap()
+                    .unwrap();
+                if let relaydesk_proto::WireFrame::Control(ControlMsg::SendKeyCombo { keys }) =
+                    frame
+                {
+                    got_combo = Some(keys);
+                }
+            }
+            assert_eq!(
+                got_combo,
+                Some(vec![UnifiedKeyCode::MetaLeft, UnifiedKeyCode::KeyD])
+            );
+            handle.disconnect();
+        });
     }
 }

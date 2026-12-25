@@ -810,3 +810,153 @@ async fn e2e_native_terminal_and_tcp_tunnel_over_session() {
     host.stop();
     echo_task.abort();
 }
+
+struct ShortcutRecordingInjector {
+    combos: Arc<Mutex<Vec<Vec<UnifiedKeyCode>>>>,
+    fail_cad: bool,
+}
+
+impl InputInjector for ShortcutRecordingInjector {
+    fn mouse_move(&mut self, _x_norm: f32, _y_norm: f32) -> Result<()> {
+        Ok(())
+    }
+    fn mouse_button(&mut self, _button: MouseButton, _down: bool) -> Result<()> {
+        Ok(())
+    }
+    fn mouse_wheel(&mut self, _dx: f32, _dy: f32) -> Result<()> {
+        Ok(())
+    }
+    fn key_event(&mut self, _code: UnifiedKeyCode, _down: bool) -> Result<()> {
+        Ok(())
+    }
+    fn text_input(&mut self, _text: &str) -> Result<()> {
+        Ok(())
+    }
+    fn send_key_combo(&mut self, keys: &[UnifiedKeyCode]) -> Result<()> {
+        self.combos.lock().unwrap().push(keys.to_vec());
+        Ok(())
+    }
+    fn send_ctrl_alt_del(&mut self) -> Result<()> {
+        if self.fail_cad {
+            anyhow::bail!("Ctrl+Alt+Del requires RelayDesk Windows Service");
+        }
+        Ok(())
+    }
+}
+
+struct ShortcutMockFactory {
+    combos: Arc<Mutex<Vec<Vec<UnifiedKeyCode>>>>,
+    fail_cad: bool,
+}
+
+impl HostBackendFactory for ShortcutMockFactory {
+    fn create_session_io(&self) -> Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>)> {
+        Ok((
+            Box::new(SyntheticCapturer {
+                w: 640,
+                h: 360,
+                tick: 0,
+            }),
+            Box::new(ShortcutRecordingInjector {
+                combos: Arc::clone(&self.combos),
+                fail_cad: self.fail_cad,
+            }),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn e2e_send_key_combo_and_host_notice_propagation() {
+    let combos = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(ShortcutMockFactory {
+        combos: Arc::clone(&combos),
+        fail_cad: true,
+    });
+
+    let host = HostEngine::start(
+        HostConfig {
+            device_id: "sc-host".into(),
+            device_name: "Shortcut Host".into(),
+            server: None,
+            auth_token: None,
+            direct_port: 0,
+            direct_token: Some("sc-pin".into()),
+            encoder_cfg: EncoderConfig {
+                bitrate_bps: 1_500_000,
+                max_fps: 20.0,
+                skip_identical_frames: false,
+                preference: relaydesk_core::codec::CodecPreference::SoftwareOnly,
+            },
+            enable_lan_discovery: false,
+            advertise_lan: false,
+            privacy_blackout: false,
+            virtual_display: false,
+        },
+        factory,
+    )
+    .await
+    .unwrap();
+
+    let (handle, mut events) = ViewerSession::connect_direct_lan_with_codec(
+        "127.0.0.1",
+        host.direct_port(),
+        "sc-pin",
+        relaydesk_core::codec::CodecPreference::SoftwareOnly,
+    )
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for connect")
+            .unwrap();
+        if matches!(ev, ViewerEvent::Connected { .. }) {
+            break;
+        }
+    }
+
+    handle.send_key_combo(vec![UnifiedKeyCode::MetaLeft, UnifiedKeyCode::KeyL]);
+    handle.send_key_combo(vec![UnifiedKeyCode::AltLeft, UnifiedKeyCode::Tab]);
+    handle.send_key_combo(vec![
+        UnifiedKeyCode::ControlLeft,
+        UnifiedKeyCode::ShiftLeft,
+        UnifiedKeyCode::Escape,
+    ]);
+    handle.send_control(ControlMsg::SendCtrlAltDel);
+
+    let mut notice = None;
+    while notice.is_none() {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for HostNotice on failed Ctrl+Alt+Del")
+            .expect("event channel closed");
+        if let ViewerEvent::Notice(msg) = ev {
+            notice = Some(msg);
+        }
+    }
+
+    let got_notice = notice.unwrap();
+    assert!(
+        got_notice.contains("Windows Service"),
+        "expected service hint notice, got: {got_notice:?}"
+    );
+
+    let got_combos = combos.lock().unwrap().clone();
+    assert_eq!(
+        got_combos,
+        vec![
+            vec![UnifiedKeyCode::MetaLeft, UnifiedKeyCode::KeyL],
+            vec![UnifiedKeyCode::AltLeft, UnifiedKeyCode::Tab],
+            vec![
+                UnifiedKeyCode::ControlLeft,
+                UnifiedKeyCode::ShiftLeft,
+                UnifiedKeyCode::Escape,
+            ],
+        ]
+    );
+
+    handle.disconnect();
+    host.stop();
+}

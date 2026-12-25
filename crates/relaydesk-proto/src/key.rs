@@ -242,6 +242,112 @@ impl UnifiedKeyCode {
         }
     }
 
+    /// Returns the IBM PS/2 Set-1 hardware scan code (low byte, without `0xE0` prefix;
+    /// pair with `to_windows_vk().1` for `KEYEVENTF_EXTENDEDKEY`).
+    /// Used as a reliable fallback when `MapVirtualKeyExW` returns 0 (left/right modifiers
+    /// or extended keys on some layouts) or returns `0x54` (SysRq) for `PrintScreen` instead
+    /// of the standard `0x37` (`E0 37`) scan code.
+    pub const fn to_windows_scancode(self) -> u16 {
+        use UnifiedKeyCode::*;
+        match self {
+            Escape => 0x01,
+            Digit1 => 0x02,
+            Digit2 => 0x03,
+            Digit3 => 0x04,
+            Digit4 => 0x05,
+            Digit5 => 0x06,
+            Digit6 => 0x07,
+            Digit7 => 0x08,
+            Digit8 => 0x09,
+            Digit9 => 0x0A,
+            Digit0 => 0x0B,
+            Minus => 0x0C,
+            Equal => 0x0D,
+            Backspace => 0x0E,
+
+            Tab => 0x0F,
+            KeyQ => 0x10,
+            KeyW => 0x11,
+            KeyE => 0x12,
+            KeyR => 0x13,
+            KeyT => 0x14,
+            KeyY => 0x15,
+            KeyU => 0x16,
+            KeyI => 0x17,
+            KeyO => 0x18,
+            KeyP => 0x19,
+            BracketLeft => 0x1A,
+            BracketRight => 0x1B,
+            Enter | NumpadEnter => 0x1C,
+            ControlLeft | ControlRight => 0x1D,
+
+            KeyA => 0x1E,
+            KeyS => 0x1F,
+            KeyD => 0x20,
+            KeyF => 0x21,
+            KeyG => 0x22,
+            KeyH => 0x23,
+            KeyJ => 0x24,
+            KeyK => 0x25,
+            KeyL => 0x26,
+            Semicolon => 0x27,
+            Quote => 0x28,
+            Backquote => 0x29,
+            ShiftLeft => 0x2A,
+            Backslash => 0x2B,
+
+            KeyZ => 0x2C,
+            KeyX => 0x2D,
+            KeyC => 0x2E,
+            KeyV => 0x2F,
+            KeyB => 0x30,
+            KeyN => 0x31,
+            KeyM => 0x32,
+            Comma => 0x33,
+            Period => 0x34,
+            Slash | NumpadDivide => 0x35,
+            ShiftRight => 0x36,
+            NumpadMultiply | PrintScreen => 0x37,
+            AltLeft | AltRight => 0x38,
+            Space => 0x39,
+            CapsLock => 0x3A,
+
+            F1 => 0x3B,
+            F2 => 0x3C,
+            F3 => 0x3D,
+            F4 => 0x3E,
+            F5 => 0x3F,
+            F6 => 0x40,
+            F7 => 0x41,
+            F8 => 0x42,
+            F9 => 0x43,
+            F10 => 0x44,
+            NumLock | Pause => 0x45,
+            ScrollLock => 0x46,
+
+            Numpad7 | Home => 0x47,
+            Numpad8 | ArrowUp => 0x48,
+            Numpad9 | PageUp => 0x49,
+            NumpadSubtract => 0x4A,
+            Numpad4 | ArrowLeft => 0x4B,
+            Numpad5 => 0x4C,
+            Numpad6 | ArrowRight => 0x4D,
+            NumpadAdd => 0x4E,
+            Numpad1 | End => 0x4F,
+            Numpad2 | ArrowDown => 0x50,
+            Numpad3 | PageDown => 0x51,
+            Numpad0 | Insert => 0x52,
+            NumpadDecimal | Delete => 0x53,
+
+            F11 => 0x57,
+            F12 => 0x58,
+
+            MetaLeft => 0x5B,
+            MetaRight => 0x5C,
+            ContextMenu => 0x5D,
+        }
+    }
+
     /// Returns Linux `evdev` keycode (`linux/input-event-codes.h`), used by
     /// Wayland `org.freedesktop.portal.RemoteDesktop.NotifyKeyboardKeycode`.
     pub const fn to_linux_evdev(self) -> i32 {
@@ -465,5 +571,36 @@ mod tests {
         assert_eq!(UnifiedKeyCode::KeyA.to_linux_evdev(), 30);
         assert_eq!(UnifiedKeyCode::from_gpui_key("Enter"), Some(UnifiedKeyCode::Enter));
         assert_eq!(UnifiedKeyCode::from_gpui_key("up"), Some(UnifiedKeyCode::ArrowUp));
+    }
+
+    #[test]
+    fn verify_windows_shortcut_scancodes() {
+        use UnifiedKeyCode::*;
+        assert_eq!(MetaLeft.to_windows_vk(), (0x5B, true));
+        assert_eq!(MetaLeft.to_windows_scancode(), 0x5B);
+        assert_eq!(MetaRight.to_windows_vk(), (0x5C, true));
+        assert_eq!(MetaRight.to_windows_scancode(), 0x5C);
+        assert_eq!(AltLeft.to_windows_vk(), (0xA4, false));
+        assert_eq!(AltLeft.to_windows_scancode(), 0x38);
+        assert_eq!(AltRight.to_windows_vk(), (0xA5, true));
+        assert_eq!(AltRight.to_windows_scancode(), 0x38);
+        assert_eq!(ControlLeft.to_windows_vk(), (0xA2, false));
+        assert_eq!(ControlLeft.to_windows_scancode(), 0x1D);
+        assert_eq!(ControlRight.to_windows_vk(), (0xA3, true));
+        assert_eq!(ControlRight.to_windows_scancode(), 0x1D);
+        assert_eq!(ShiftLeft.to_windows_vk(), (0xA0, false));
+        assert_eq!(ShiftLeft.to_windows_scancode(), 0x2A);
+        assert_eq!(ShiftRight.to_windows_vk(), (0xA1, false));
+        assert_eq!(ShiftRight.to_windows_scancode(), 0x36);
+        assert_eq!(Tab.to_windows_scancode(), 0x0F);
+        assert_eq!(Escape.to_windows_scancode(), 0x01);
+        // PrintScreen must map to hardware Set-1 0x37 (E0 37), NOT 0x54 (SysRq).
+        assert_eq!(PrintScreen.to_windows_vk(), (0x2C, true));
+        assert_eq!(PrintScreen.to_windows_scancode(), 0x37);
+        assert_eq!(KeyD.to_windows_scancode(), 0x20);
+        assert_eq!(KeyE.to_windows_scancode(), 0x12);
+        assert_eq!(KeyR.to_windows_scancode(), 0x13);
+        assert_eq!(KeyL.to_windows_scancode(), 0x26);
+        assert_eq!(Delete.to_windows_scancode(), 0x53);
     }
 }

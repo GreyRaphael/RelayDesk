@@ -248,4 +248,14 @@ pub enum ControlMsg {
     TunnelClose {
         stream_id: u32,
     },
+    /// Execute an atomic keyboard shortcut combination (e.g. Win, Alt+Tab, Win+D/E/R/L, Ctrl+Shift+Esc).
+    /// Allows platform backends (notably Windows) to inject chords atomically and use OS-native
+    /// shell/lock APIs where synthetic `SendInput` is blocked by Windows security boundaries.
+    SendKeyCombo {
+        keys: Vec<UnifiedKeyCode>,
+    },
+    /// Human-readable status or error notice sent from host to viewer (e.g. SAS requires service).
+    HostNotice {
+        message: String,
+    },
 }

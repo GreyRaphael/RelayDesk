@@ -365,6 +365,12 @@ mod tests {
                 data: vec![0xde, 0xad, 0xbe, 0xef],
             },
             ControlMsg::TunnelClose { stream_id: 42 },
+            ControlMsg::SendKeyCombo {
+                keys: vec![UnifiedKeyCode::MetaLeft, UnifiedKeyCode::KeyD],
+            },
+            ControlMsg::HostNotice {
+                message: "Ctrl+Alt+Del requires Windows Service".into(),
+            },
         ];
 
         for msg in samples {

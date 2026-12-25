@@ -263,6 +263,12 @@ impl ViewerHandle {
         let _ = self.cmd_tx.try_send(ViewerCommand::SendControl(msg));
     }
 
+    pub fn send_key_combo(&self, keys: Vec<relaydesk_proto::UnifiedKeyCode>) {
+        if !keys.is_empty() {
+            self.send_control(ControlMsg::SendKeyCombo { keys });
+        }
+    }
+
     pub fn request_keyframe(&self) {
         self.send_control(ControlMsg::RequestKeyframe);
     }
@@ -1300,6 +1306,9 @@ async fn run_viewer_transport(
                         ControlMsg::Pong(sent_ms) => {
                             let rtt = now_ms().saturating_sub(sent_ms);
                             rtt_ms.store(rtt, Ordering::Relaxed);
+                        }
+                        ControlMsg::HostNotice { message } => {
+                            let _ = event_tx.try_send(ViewerEvent::Notice(message));
                         }
                         _ => {}
                     },

@@ -2,7 +2,10 @@
 
 use crate::capture::{CursorShapeData, CursorUpdate, ScreenCapturer};
 use crate::codec::BgraFrame;
-use crate::input::InputInjector;
+use crate::input::{
+    HeldWindowsModifiers, InputInjector, WindowsSystemShortcut, classify_windows_shortcut,
+    stale_modifier_vks_for_chord,
+};
 use crate::platform::{
     MonitorRect, convert_dxgi_pointer_to_bgra, monitor_norm_to_virtual_abs, norm_to_win32_abs,
     windows_service, windows_vdd,
@@ -15,7 +18,9 @@ use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HMODULE, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_SUCCESS, GetLastError, HANDLE, HMODULE, LPARAM, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -41,6 +46,14 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC,
     SRCCOPY, SelectObject,
 };
+use windows::Win32::Security::{
+    CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, PSID, SecurityImpersonation,
+    TOKEN_ALL_ACCESS, TokenPrimary, WinLocalSystemSid,
+};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
@@ -49,32 +62,40 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_VALUE_TYPE, RegCloseKey,
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEMENU,
     DESKTOP_CREATEWINDOW, DESKTOP_ENUMERATE, DESKTOP_HOOKCONTROL, DESKTOP_READOBJECTS,
     DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS, GetThreadDesktop, GetUserObjectInformationW,
     HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentThreadId,
+    NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
-    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+    GetAsyncKeyState, GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MAPVK_VK_TO_VSC, MAPVK_VK_TO_VSC_EX, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    MapVirtualKeyExW, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo,
-    GetSystemMetrics, HWND_BROADCAST, ICONINFO, SC_MONITORPOWER, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
-    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SendNotifyMessageW,
-    WM_SYSCOMMAND,
+    CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, FindWindowW, GetCursorInfo,
+    GetForegroundWindow, GetIconInfo, GetSystemMetrics, GetWindowThreadProcessId, HWND_BROADCAST,
+    ICONINFO, PostMessageW, SC_MONITORPOWER, SC_TASKLIST, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNORMAL,
+    SendNotifyMessageW, WM_SYSCOMMAND,
 };
-use windows::core::{BOOL, Interface, PCWSTR, s, w};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR, s, w};
 
 /// Ensure the current process runs with Per-Monitor V2 DPI awareness so GDI capture,
 /// monitor enumeration, and display mode queries operate in true physical pixels rather
@@ -1572,10 +1593,297 @@ impl ScreenCapturer for WindowsDxgiCapturer {
     }
 }
 
+/// Returns `true` when the current process runs under `NT AUTHORITY\SYSTEM`
+/// (e.g. `RelayDeskService` or its Session-1 SYSTEM worker). Cached for process lifetime.
+fn is_running_as_local_system() -> bool {
+    static IS_SYSTEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_SYSTEM.get_or_init(|| unsafe {
+        let mut sid_buf = [0u8; 68]; // SECURITY_MAX_SID_SIZE
+        let mut sid_len = sid_buf.len() as u32;
+        let psid = PSID(sid_buf.as_mut_ptr() as *mut std::ffi::c_void);
+        if CreateWellKnownSid(WinLocalSystemSid, None, Some(psid), &mut sid_len).is_err() {
+            return false;
+        }
+        let mut is_member = BOOL(0);
+        CheckTokenMembership(None, psid, &mut is_member).is_ok() && is_member.as_bool()
+    })
+}
+
+/// Resolve `(vk, hardware_scancode, is_extended)` for Windows `SendInput`.
+/// Uses the active foreground thread's keyboard layout with `MAPVK_VK_TO_VSC_EX`
+/// and falls back to the deterministic IBM Set-1 hardware scan code table so
+/// left/right modifiers (`VK_LCONTROL`, `VK_LMENU`, `VK_LWIN`) never get scan code `0`
+/// and `PrintScreen` (`VK_SNAPSHOT`) always uses `0x37` (`E0 37`) rather than `0x54` (SysRq).
+fn resolve_vk_and_scan(code: UnifiedKeyCode) -> (u16, u16, bool) {
+    let (vk, mut is_extended) = code.to_windows_vk();
+    let fallback_scan = code.to_windows_scancode();
+    if code == UnifiedKeyCode::PrintScreen {
+        return (vk, fallback_scan, true);
+    }
+
+    let raw = unsafe {
+        let fg = GetForegroundWindow();
+        let tid = if !fg.is_invalid() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let hkl = GetKeyboardLayout(tid);
+        let hkl_opt = (!hkl.is_invalid()).then_some(hkl);
+        let mapped = MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC_EX, hkl_opt);
+        if mapped != 0 {
+            mapped
+        } else {
+            MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC)
+        }
+    };
+
+    let prefix = raw >> 8;
+    if prefix == 0xE0 || prefix == 0xE1 {
+        is_extended = true;
+    }
+    let low = (raw & 0xFF) as u16;
+    let scan = if low != 0 { low } else { fallback_scan };
+    (vk, scan, is_extended)
+}
+
+fn make_keyboard_input(vk: u16, scan: u16, is_extended: bool, down: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if is_extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn send_input_batch(inputs: &[INPUT]) -> Result<()> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let _ = sync_thread_to_input_desktop();
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if sent == 0 {
+        let err = unsafe { GetLastError().0 };
+        warn!(
+            win32_err = err,
+            count = inputs.len(),
+            "SendInput returned 0 (blocked by UIPI or desktop restriction)"
+        );
+        anyhow::bail!(
+            "被控端 Windows 拦截了模拟按键（当前可能聚焦在管理员权限窗口；建议在被控端安装 RelayDesk 服务或以管理员身份运行）"
+        );
+    }
+    if (sent as usize) < inputs.len() {
+        warn!(
+            sent,
+            expected = inputs.len(),
+            "SendInput injected fewer keyboard events than requested"
+        );
+    }
+    Ok(())
+}
+
+/// Atomically release any unrelated stuck modifier keys and press+release `keys` in a single
+/// `SendInput` batch so Windows never interleaves events or traps a stuck Win/Alt/Ctrl modifier.
+fn send_key_chord_atomic(keys: &[UnifiedKeyCode]) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut batch: Vec<INPUT> = Vec::with_capacity(keys.len() * 2 + 8);
+    for (vk, scan, is_ext) in stale_modifier_vks_for_chord(keys) {
+        let held = unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
+        if held {
+            batch.push(make_keyboard_input(vk, scan, is_ext, false));
+        }
+    }
+    for &code in keys {
+        let (vk, scan, is_ext) = resolve_vk_and_scan(code);
+        batch.push(make_keyboard_input(vk, scan, is_ext, true));
+    }
+    for &code in keys.iter().rev() {
+        let (vk, scan, is_ext) = resolve_vk_and_scan(code);
+        batch.push(make_keyboard_input(vk, scan, is_ext, false));
+    }
+    send_input_batch(&batch)
+}
+
+/// Invoke `ShellExecuteW("open", file, params)` on a short-lived STA COM thread so it works
+/// reliably from Tokio worker threads without conflicting with MTA COM initialization.
+fn shell_execute_in_sta(file: &str, params: Option<&str>) -> Result<()> {
+    let file_owned = file.to_string();
+    let params_owned = params.map(str::to_string);
+    let handle = std::thread::spawn(move || unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let file_w: Vec<u16> = file_owned.encode_utf16().chain(std::iter::once(0)).collect();
+        let params_w: Option<Vec<u16>> = params_owned
+            .as_deref()
+            .map(|p| p.encode_utf16().chain(std::iter::once(0)).collect());
+        let params_ptr = params_w
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+        let res = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(file_w.as_ptr()),
+            params_ptr,
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if com_hr.is_ok() {
+            CoUninitialize();
+        }
+        let code = res.0 as isize;
+        if code <= 32 {
+            anyhow::bail!("ShellExecuteW({file_owned}) failed with code {code}");
+        }
+        Ok(())
+    });
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("ShellExecuteW helper thread panicked"))?
+}
+
+/// Spawn an interactive shell command under the currently logged-in console user's token.
+/// Required when the host worker runs as `LocalSystem` (`RelayDeskService`) so Explorer /
+/// LockWorkStation / TaskMgr execute inside the logged-in user's desktop profile.
+fn spawn_in_active_user_session(cmd_line: &str, hidden: bool) -> Result<()> {
+    let sid = unsafe { WTSGetActiveConsoleSessionId() };
+    if sid == u32::MAX {
+        anyhow::bail!("no active interactive Windows console session");
+    }
+    unsafe {
+        let mut raw_token = HANDLE::default();
+        WTSQueryUserToken(sid, &mut raw_token)
+            .context("WTSQueryUserToken failed (no logged-in interactive user)")?;
+
+        let mut primary_token = HANDLE::default();
+        let dup_res = DuplicateTokenEx(
+            raw_token,
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_token,
+        );
+        let _ = CloseHandle(raw_token);
+        dup_res.context("DuplicateTokenEx failed")?;
+
+        let mut env_block: *mut std::ffi::c_void = std::ptr::null_mut();
+        let has_env = CreateEnvironmentBlock(&mut env_block, Some(primary_token), false).is_ok()
+            && !env_block.is_null();
+
+        let mut cmd_w: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut desktop_w: Vec<u16> = "winsta0\\default"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: if hidden { 0 } else { SW_SHOWNORMAL.0 as u16 },
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let mut flags = if hidden {
+            CREATE_NO_WINDOW
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        if has_env {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+        let env_ptr = has_env.then_some(env_block as *const std::ffi::c_void);
+
+        let launch_res = CreateProcessAsUserW(
+            Some(primary_token),
+            PCWSTR::null(),
+            Some(PWSTR(cmd_w.as_mut_ptr())),
+            None,
+            None,
+            false,
+            flags,
+            env_ptr,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        );
+
+        if has_env {
+            let _ = DestroyEnvironmentBlock(env_block as *const std::ffi::c_void);
+        }
+        let _ = CloseHandle(primary_token);
+        launch_res.with_context(|| format!("CreateProcessAsUserW({cmd_line}) failed"))?;
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(())
+}
+
+fn windows_system_exe(rel_path: &str) -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    format!("{}\\{rel_path}", root.trim_end_matches('\\'))
+}
+
+fn launch_user_shell_action(exe_rel_path: &str, args: Option<&str>, hidden: bool) -> Result<()> {
+    let exe_full = windows_system_exe(exe_rel_path);
+    if is_running_as_local_system() {
+        let cmd = match args {
+            Some(a) if !a.is_empty() => format!("\"{exe_full}\" {a}"),
+            _ => format!("\"{exe_full}\""),
+        };
+        spawn_in_active_user_session(&cmd, hidden)
+    } else {
+        shell_execute_in_sta(&exe_full, args)
+    }
+}
+
+fn lock_windows_workstation() -> Result<()> {
+    if is_running_as_local_system() {
+        let rundll = windows_system_exe(r"System32\rundll32.exe");
+        let cmd = format!("\"{rundll}\" user32.dll,LockWorkStation");
+        if spawn_in_active_user_session(&cmd, true).is_ok() {
+            return Ok(());
+        }
+    }
+    unsafe { LockWorkStation() }.context("LockWorkStation failed")
+}
+
+fn trigger_start_menu_shell_fallback() -> Result<()> {
+    unsafe {
+        let hwnd = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+            .context("FindWindowW(Shell_TrayWnd) failed")?;
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(SC_TASKLIST as usize),
+            LPARAM(0),
+        )
+        .context("PostMessageW(SC_TASKLIST) failed")
+    }
+}
+
 /// Windows input injector backed by Win32 `SendInput`, with multi-monitor virtual desktop
-/// coordinate mapping, automatic secure-desktop switching (`Winlogon` / UAC), and `SendSAS`.
+/// coordinate mapping, automatic secure-desktop switching (`Winlogon` / UAC), native OS
+/// shortcut handling (`LockWorkStation`, Explorer Shell CLSIDs, `taskmgr.exe`), and `SendSAS`.
 pub struct WindowsInputInjector {
     active_monitor: ActiveMonitorShared,
+    held_mods: HeldWindowsModifiers,
 }
 
 impl WindowsInputInjector {
@@ -1590,7 +1898,10 @@ impl WindowsInputInjector {
 
     fn with_shared_monitor(active_monitor: ActiveMonitorShared) -> Self {
         let _ = sync_thread_to_input_desktop();
-        Self { active_monitor }
+        Self {
+            active_monitor,
+            held_mods: HeldWindowsModifiers::default(),
+        }
     }
 
     fn send_mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, mouse_data: u32) {
@@ -1613,23 +1924,32 @@ impl WindowsInputInjector {
         }
     }
 
-    fn send_key(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) {
-        let _ = sync_thread_to_input_desktop();
-        let input = INPUT {
+    fn send_unicode_unit(unit: u16) -> Result<()> {
+        let down = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: scan,
-                    dwFlags: flags,
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
                     time: 0,
                     dwExtraInfo: 0,
                 },
             },
         };
-        unsafe {
-            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
-        }
+        let up = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        send_input_batch(&[down, up])
     }
 }
 
@@ -1711,33 +2031,134 @@ impl InputInjector for WindowsInputInjector {
     }
 
     fn key_event(&mut self, code: UnifiedKeyCode, down: bool) -> Result<()> {
-        let (vk, is_extended) = code.to_windows_vk();
-        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
-        let mut flags = KEYBD_EVENT_FLAGS(0);
-        if is_extended {
-            flags |= KEYEVENTF_EXTENDEDKEY;
+        let is_system = is_running_as_local_system();
+        if let Some((shortcut, to_release)) = self.held_mods.on_key_event(code, down, is_system) {
+            let ups: Vec<INPUT> = to_release
+                .into_iter()
+                .map(|m| {
+                    let (vk, scan, ext) = resolve_vk_and_scan(m);
+                    make_keyboard_input(vk, scan, ext, false)
+                })
+                .collect();
+            let _ = send_input_batch(&ups);
+            return match shortcut {
+                WindowsSystemShortcut::LockScreen => lock_windows_workstation(),
+                WindowsSystemShortcut::SwitchWindows => launch_user_shell_action(
+                    "explorer.exe",
+                    Some("shell:::{3080F90E-D7AD-11D9-BD98-0000947B0257}"),
+                    false,
+                ),
+                WindowsSystemShortcut::TaskManager => {
+                    launch_user_shell_action(r"System32\taskmgr.exe", None, false)
+                }
+                _ => Ok(()),
+            };
         }
-        if !down {
-            flags |= KEYEVENTF_KEYUP;
+
+        let (vk, scan, is_extended) = resolve_vk_and_scan(code);
+        send_input_batch(&[make_keyboard_input(vk, scan, is_extended, down)])
+    }
+
+    fn send_key_combo(&mut self, keys: &[UnifiedKeyCode]) -> Result<()> {
+        self.held_mods.clear();
+
+        match classify_windows_shortcut(keys) {
+            Some(WindowsSystemShortcut::LockScreen) => {
+                info!("executing Windows LockScreen shortcut via LockWorkStation");
+                lock_windows_workstation()
+            }
+            Some(WindowsSystemShortcut::SwitchWindows) => {
+                // Windows 10 blocks SendInput(Alt+Tab) for all non-UIAccess processes; invoke
+                // the official Task View / Window Switcher shell namespace CLSID instead.
+                info!("executing Windows SwitchWindows shortcut via Task View shell CLSID");
+                launch_user_shell_action(
+                    "explorer.exe",
+                    Some("shell:::{3080F90E-D7AD-11D9-BD98-0000947B0257}"),
+                    false,
+                )
+                .or_else(|e| {
+                    warn!(error = %e, "Task View shell launch failed; falling back to SendInput");
+                    send_key_chord_atomic(keys)
+                })
+            }
+            Some(WindowsSystemShortcut::ShowDesktop) => {
+                // Shell ToggleDesktop CLSID works even when an elevated window has focus (UIPI).
+                info!("executing Windows ShowDesktop shortcut via shell CLSID");
+                launch_user_shell_action(
+                    "explorer.exe",
+                    Some("shell:::{3080F90D-D7AD-11D9-BD98-0000947B0257}"),
+                    false,
+                )
+                .or_else(|e| {
+                    warn!(error = %e, "Show Desktop shell launch failed; falling back to SendInput");
+                    send_key_chord_atomic(keys)
+                })
+            }
+            Some(WindowsSystemShortcut::FileExplorer) => {
+                info!("executing Windows FileExplorer shortcut via explorer.exe");
+                launch_user_shell_action("explorer.exe", None, false).or_else(|e| {
+                    warn!(error = %e, "explorer.exe launch failed; falling back to SendInput");
+                    send_key_chord_atomic(keys)
+                })
+            }
+            Some(WindowsSystemShortcut::RunDialog) => {
+                info!("executing Windows RunDialog shortcut via shell CLSID");
+                launch_user_shell_action(
+                    "explorer.exe",
+                    Some("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
+                    false,
+                )
+                .or_else(|e| {
+                    warn!(error = %e, "Run dialog shell launch failed; falling back to SendInput");
+                    send_key_chord_atomic(keys)
+                })
+            }
+            Some(WindowsSystemShortcut::TaskManager) => {
+                // Non-elevated SendInput(Ctrl+Shift+Esc) is ignored on Windows 10; launch
+                // taskmgr.exe directly in standard user sessions, or use atomic SendInput
+                // when running as LocalSystem.
+                info!("executing Windows TaskManager shortcut");
+                if is_running_as_local_system() {
+                    send_key_chord_atomic(keys).or_else(|e| {
+                        warn!(error = %e, "SYSTEM SendInput(Ctrl+Shift+Esc) failed; launching taskmgr.exe");
+                        launch_user_shell_action(r"System32\taskmgr.exe", None, false)
+                    })
+                } else {
+                    launch_user_shell_action(r"System32\taskmgr.exe", None, false).or_else(|e| {
+                        warn!(error = %e, "taskmgr.exe launch failed; falling back to SendInput");
+                        send_key_chord_atomic(keys)
+                    })
+                }
+            }
+            Some(WindowsSystemShortcut::StartMenu) => {
+                info!("executing Windows StartMenu shortcut");
+                send_key_chord_atomic(keys).or_else(|e| {
+                    warn!(error = %e, "SendInput(Win) blocked; trying Shell_TrayWnd SC_TASKLIST fallback");
+                    trigger_start_menu_shell_fallback().map_err(|_| e)
+                })
+            }
+            Some(WindowsSystemShortcut::PrintScreen) | None => send_key_chord_atomic(keys),
         }
-        Self::send_key(vk, scan, flags);
-        Ok(())
     }
 
     fn text_input(&mut self, text: &str) -> Result<()> {
         for unit in text.encode_utf16() {
-            Self::send_key(0, unit, KEYEVENTF_UNICODE);
-            Self::send_key(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+            Self::send_unicode_unit(unit)?;
         }
         Ok(())
     }
 
     fn send_ctrl_alt_del(&mut self) -> Result<()> {
         // Prefer asking the Session-0 LocalSystem service to call SendSAS(FALSE);
-        // fall back to calling locally if running directly as LocalSystem.
+        // fall back to calling locally only when this process itself runs as LocalSystem.
         if windows_service::request_service_send_sas().is_ok() {
             return Ok(());
         }
-        invoke_send_sas_local()
+        if is_running_as_local_system() {
+            return invoke_send_sas_local();
+        }
+        anyhow::bail!(
+            "Ctrl+Alt+Del 需要被控端安装并运行 RelayDesk Windows 服务（请在被控端「设置」中一键安装服务）"
+        )
     }
 }
