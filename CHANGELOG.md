@@ -1,5 +1,35 @@
 # 更新日志 (Changelog)
 
+## v0.5.1
+
+发布 **RelayDesk v0.5.1** —— 重点修复 **Windows 10 → Windows 10 远程原生终端（PTY）不可用** 与 **工具栏发送系统快捷键无响应** 问题，并将默认配置路径升级为 **Portable 便携模式（可执行文件同目录 `config.json`）**。
+
+### 新功能与改进
+
+- **默认 Portable 便携配置路径**：
+  - GUI 与 `--host-only` 默认优先读写 **`<可执行文件所在目录>/config.json`**（`--config <路径>` 仍具最高优先级），方便免安装绿色拷贝与 U 盘/多目录独立配置。
+  - 当程序位于 `Program Files`、`Windows`、`/usr/bin` 等只读/系统受保护目录时自动安全回退至系统配置目录（`%APPDATA%\relaydesk\config.json` 或 `~/.config/relaydesk/config.json`）。
+  - Windows 后台服务（`RelayDeskService`）在便携目录安装时与 GUI 共享同一份 `<exe_dir>\config.json`，并通过 IPC 回传实际生效路径。
+
+### 修复与优化
+
+- **彻底修复 Windows 10 → Windows 10 远程 PTY 终端无法使用**：
+  - **被控端改用原生 Win32 ConPTY**：替换会向 Win10 系统 `kernel32.dll` 传递不兼容标志（`0x7` → `E_INVALIDARG`）并导致光标查询阻塞的 `portable-pty 0.9` Windows 路径，直接使用 `CreatePseudoConsole(..., dwFlags = 0)`；移除会闪黑框和阻塞的 `powershell -Version` 探测，按 `pwsh.exe → powershell.exe → cmd.exe` 自动启动并初始化 UTF-8（中文正常显示），优化子进程退出码检测与无死锁回收。
+  - **控端终端渲染、IME 与按键补齐**：为 `vt100` 补充 `ESC[6n`/`ESC[5n`/`ESC[c`/`ESC[>c` 终端查询自动应答；改为按无内边距内容区动态计算行列数（彻底解决 310px 分屏裁切底部光标与提示符的问题）并对齐 Windows 输入法（IME）候选框坐标；补齐 `Alt+<key>`、`F1–F12`、`Ctrl+方向键`、`Shift+Insert` 粘贴、重连恢复与事件冒泡拦截。
+- **彻底修复 Windows 10 工具栏「发送快捷键」与系统键捕获无响应**：
+  - 针对 Win10 拦截或丢弃合成 `SendInput` 的系统快捷键提供原生执行通道：`Win+L` 走原生 `LockWorkStation`（支持 `LocalSystem` 服务向当前控制台用户会话锁屏）；`Alt+Tab` / `Win+D` / `Win+E` / `Win+R` 走官方 Explorer Shell CLSID（绕过 UIPI 权限隔离）；`Ctrl+Shift+Esc` 直接拉起任务管理器；其余组合键改用新增原子 `SendKeyCombo` 批量注入并自动清理残留修饰键、补齐 IBM Set-1 扫描码（修正 `PrintScreen` 与左右修饰键）。
+  - 未安装 Windows 后台服务时点击 `Ctrl+Alt+Del` 不再静默无反应，通过 `HostNotice` 在界面给出明确提示。
+  - 修复点击「捕获 Win / Alt+Tab」开关抢占画布焦点导致 `WH_KEYBOARD_LL` 钩子未激活，以及提前松开修饰键导致 `Tab`/`Esc` 卡键的问题。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-app-v0.5.1-windows-x86_64.zip` | Windows 10/11 客户端（便携 `config.json`、修复 Win10 ConPTY 与系统快捷键、含 `usbmmidd_v2` 虚拟显示器驱动与 Windows 服务） |
+| `relaydesk-app-v0.5.1-linux-x86_64.tar.gz` | Linux 客户端（便携 `config.json`、Wayland + PipeWire / X11 XRandR、远程终端/TCP 隧道、完整图标包） |
+| `relaydesk-server-v0.5.1-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（零 glibc 依赖，IDR 感知丢帧，附带 Caddyfile 与 systemd 模板） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.5.0
 
 发布 **RelayDesk v0.5.0** —— 重磅新增 **Windows 虚拟显示器（无头主机 / 2K 支持）**、**被控端黑屏防偷窥（不锁屏）**、**远程分辨率切换与 2K HiDPI 修复**、**文件传输增强（文件夹递归 / 拖拽上传 / 冲突策略 / 重命名）**，以及**原生远程终端（PTY）与 TCP 端口转发隧道**，同时彻底修复多处 UI 图标缺失问题。
