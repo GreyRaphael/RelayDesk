@@ -2,7 +2,7 @@ use crate::icons::{Icon, icon_view};
 use crate::state::AppState;
 use crate::theme::{Palette, action_btn, badge, is_mobile, styled_input, toggle_row};
 use nsh_core::prelude::*;
-use relaydesk_core::{config::SavedDeviceKind, host::HostStatus};
+use relaydesk_core::{HostStatus, config::SavedDeviceKind};
 
 /// Main Devices Dashboard or Login Onboarding Card.
 pub fn dashboard_view(st: AppState) -> impl IntoElement {

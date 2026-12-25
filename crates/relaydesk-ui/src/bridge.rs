@@ -1,7 +1,7 @@
 use anyhow::Result;
 use relaydesk_core::{
+    HostStatus,
     config::AppConfig,
-    host::HostStatus,
     viewer::ViewerHandle,
 };
 use std::path::PathBuf;

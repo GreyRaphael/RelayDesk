@@ -5,19 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["host"]
+# Desktop remote-control host agent (screen capture, input injection, PTY host, Windows Service/VDD).
+# Disabled by `relaydesk-ui` (so Android viewer-only APK excludes all host code) and enabled by `relaydesk-app`.
+host = ["dep:ashpd", "dep:x11rb", "dep:portable-pty", "dep:windows-service"]
 # Enable live PipeWire video frame capture on Linux Wayland (requires libpipewire-0.3-dev / pipewire-devel headers).
-wayland-pipewire = ["dep:pipewire"]
+wayland-pipewire = ["host", "dep:pipewire"]
 
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 if-addrs = "0.16"
-image = { version = "0.25", default-features = false, features = ["png"] }
 openh264.workspace = true
 relaydesk-proto.workspace = true
-reqwest.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -26,21 +27,25 @@ tokio.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
+ureq.workspace = true
 url = "2"
 uuid.workspace = true
 webpki-roots = "1"
 yuvutils-rs.workspace = true
 
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 # Use `async-io` backend for XDG Desktop Portal communication on Linux Wayland.
-ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"], optional = true }
 kodecs-vaapi = "0.7"
 pipewire = { version = "0.10", optional = true }
-x11rb = { version = "0.13", default-features = false, features = ["randr", "xtest", "xfixes"] }
+x11rb = { version = "0.13", default-features = false, features = ["randr", "xtest", "xfixes"], optional = true }
 
 [target.'cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))'.dependencies]
-portable-pty = "0.9"
+portable-pty = { version = "0.9", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }
@@ -76,7 +81,7 @@ windows = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows-service = "0.8"
+windows-service = { version = "0.8", optional = true }
 
 [target.'cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android", target_os = "ios")))'.dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }

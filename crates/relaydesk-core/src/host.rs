@@ -93,15 +93,7 @@ impl Drop for SessionPrivacyGuard {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostStatus {
-    Stopped,
-    Running {
-        direct_port: u16,
-        relay_connected: bool,
-        active_sessions: usize,
-    },
-}
+pub use crate::HostStatus;
 
 /// Factory creating OS capture + input handles on demand when a viewer connects.
 pub trait HostBackendFactory: Send + Sync + 'static {

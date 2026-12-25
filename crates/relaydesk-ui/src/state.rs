@@ -4,10 +4,10 @@ use crate::video_renderer::{ScaleMode, VideoFrameHub, choose_best_resolution};
 use nsh_base::{Terminal, TerminalApi};
 use nsh_core::prelude::*;
 use relaydesk_core::{
+    HostStatus,
     codec::CodecPreference,
     config::{AppConfig, SavedDeviceKind, UiLanguage},
     file_transfer::default_downloads_dir,
-    host::HostStatus,
     transport::{
         TransportKind,
         api_client::RelayApiClient,

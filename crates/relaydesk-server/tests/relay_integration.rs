@@ -25,34 +25,47 @@ async fn end_to_end_login_register_and_dual_channel_relay() {
 
     let base_http = format!("http://{addr}");
     let base_ws = format!("ws://{addr}");
-    let http = reqwest::Client::new();
+    let http = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build(),
+    );
 
     // 1. Login fails with wrong password, succeeds with valid credentials.
-    let bad = http
-        .post(format!("{base_http}/api/login"))
-        .json(&LoginRequest {
-            username: "gewei".into(),
-            password: "wrong".into(),
+    let bad_status = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/login");
+        tokio::task::spawn_blocking(move || {
+            http.post(&url)
+                .send_json(&LoginRequest {
+                    username: "gewei".into(),
+                    password: "wrong".into(),
+                })
+                .unwrap()
+                .status()
         })
-        .send()
         .await
-        .unwrap();
-    assert_eq!(bad.status(), reqwest::StatusCode::UNAUTHORIZED);
+        .unwrap()
+    };
+    assert_eq!(bad_status, 401);
 
-    let login: LoginResponse = http
-        .post(format!("{base_http}/api/login"))
-        .json(&LoginRequest {
-            username: "gewei".into(),
-            password: "secret1234".into(),
+    let login: LoginResponse = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/login");
+        tokio::task::spawn_blocking(move || {
+            let mut resp = http
+                .post(&url)
+                .send_json(&LoginRequest {
+                    username: "gewei".into(),
+                    password: "secret1234".into(),
+                })
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.body_mut().read_json().unwrap()
         })
-        .send()
         .await
         .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    };
     assert_eq!(login.username, "gewei");
 
     // 2. Host agent connects over /ws/agent and registers device.
@@ -74,36 +87,41 @@ async fn end_to_end_login_register_and_dual_channel_relay() {
     assert!(matches!(ack_msg, ServerToAgent::Registered { device_id } if device_id == "win10-work"));
 
     // 3. Viewer lists devices and sees Win10 Office online.
-    let list: DeviceListResponse = http
-        .get(format!("{base_http}/api/devices"))
-        .bearer_auth(&login.token)
-        .send()
+    let list: DeviceListResponse = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/devices");
+        let auth = format!("Bearer {}", login.token);
+        tokio::task::spawn_blocking(move || {
+            let mut resp = http.get(&url).header("Authorization", &auth).call().unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.body_mut().read_json().unwrap()
+        })
         .await
         .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    };
     assert_eq!(list.devices.len(), 1);
     assert_eq!(list.devices[0].device_id, "win10-work");
     assert_eq!(list.devices[0].direct_port, Some(21121));
 
     // 4. Viewer requests session -> Host receives SessionInvite over /ws/agent.
-    let session: CreateSessionResponse = http
-        .post(format!("{base_http}/api/sessions"))
-        .bearer_auth(&login.token)
-        .json(&CreateSessionRequest {
-            target_device_id: "win10-work".into(),
+    let session: CreateSessionResponse = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/sessions");
+        let auth = format!("Bearer {}", login.token);
+        tokio::task::spawn_blocking(move || {
+            let mut resp = http
+                .post(&url)
+                .header("Authorization", &auth)
+                .send_json(&CreateSessionRequest {
+                    target_device_id: "win10-work".into(),
+                })
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.body_mut().read_json().unwrap()
         })
-        .send()
         .await
         .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    };
 
     let invite_raw = agent_ws.next().await.unwrap().unwrap();
     let invite: ServerToAgent = serde_json::from_str(&invite_raw.into_text().unwrap()).unwrap();
@@ -188,33 +206,47 @@ async fn tenant_isolation_prevents_cross_user_device_access() {
 
     let base_http = format!("http://{addr}");
     let base_ws = format!("ws://{addr}");
-    let http = reqwest::Client::new();
+    let http = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build(),
+    );
 
-    let alice: LoginResponse = http
-        .post(format!("{base_http}/api/login"))
-        .json(&LoginRequest {
-            username: "alice".into(),
-            password: "pass1234".into(),
+    let alice: LoginResponse = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/login");
+        tokio::task::spawn_blocking(move || {
+            http.post(&url)
+                .send_json(&LoginRequest {
+                    username: "alice".into(),
+                    password: "pass1234".into(),
+                })
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
         })
-        .send()
         .await
         .unwrap()
-        .json()
-        .await
-        .unwrap();
+    };
 
-    let bob: LoginResponse = http
-        .post(format!("{base_http}/api/login"))
-        .json(&LoginRequest {
-            username: "bob".into(),
-            password: "pass5678".into(),
+    let bob: LoginResponse = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/login");
+        tokio::task::spawn_blocking(move || {
+            http.post(&url)
+                .send_json(&LoginRequest {
+                    username: "bob".into(),
+                    password: "pass5678".into(),
+                })
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
         })
-        .send()
         .await
         .unwrap()
-        .json()
-        .await
-        .unwrap();
+    };
 
     let (mut alice_ws, _) = connect_async(format!("{base_ws}/ws/agent?token={}", alice.token))
         .await
@@ -231,27 +263,41 @@ async fn tenant_isolation_prevents_cross_user_device_access() {
     let _ = alice_ws.next().await.unwrap().unwrap();
 
     // Bob must not see Alice's device or be allowed to open a session to it.
-    let bob_devices: DeviceListResponse = http
-        .get(format!("{base_http}/api/devices"))
-        .bearer_auth(&bob.token)
-        .send()
+    let bob_devices: DeviceListResponse = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/devices");
+        let auth = format!("Bearer {}", bob.token);
+        tokio::task::spawn_blocking(move || {
+            http.get(&url)
+                .header("Authorization", &auth)
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        })
         .await
         .unwrap()
-        .json()
-        .await
-        .unwrap();
+    };
     assert!(bob_devices.devices.is_empty());
 
-    let denied = http
-        .post(format!("{base_http}/api/sessions"))
-        .bearer_auth(&bob.token)
-        .json(&CreateSessionRequest {
-            target_device_id: "alice-pc".into(),
+    let denied_status = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/sessions");
+        let auth = format!("Bearer {}", bob.token);
+        tokio::task::spawn_blocking(move || {
+            http.post(&url)
+                .header("Authorization", &auth)
+                .send_json(&CreateSessionRequest {
+                    target_device_id: "alice-pc".into(),
+                })
+                .unwrap()
+                .status()
         })
-        .send()
         .await
-        .unwrap();
-    assert_eq!(denied.status(), reqwest::StatusCode::NOT_FOUND);
+        .unwrap()
+    };
+    assert_eq!(denied_status, 404);
 
     server_handle.abort();
 }

@@ -18,7 +18,7 @@ clap = { version = "4", features = ["derive"] }
 relaydesk-core.workspace = true
 relaydesk-proto.workspace = true
 relaydesk-ui = { path = "../relaydesk-ui" }
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

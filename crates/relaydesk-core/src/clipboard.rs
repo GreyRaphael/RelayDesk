@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use image::{ImageEncoder, codecs::png::PngEncoder};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::borrow::Cow;
@@ -201,6 +202,7 @@ impl ClipboardSync {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn encode_rgba_to_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let encoder = PngEncoder::new(&mut out);
@@ -210,6 +212,7 @@ pub fn encode_rgba_to_png(width: usize, height: usize, rgba: &[u8]) -> Result<Ve
     Ok(out)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn decode_png_to_rgba(png: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .context("failed to decode clipboard PNG image")?
@@ -369,7 +372,7 @@ fn hash_files(paths: &[PathBuf]) -> u64 {
     hasher.finish()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 mod tests {
     use super::*;
 
