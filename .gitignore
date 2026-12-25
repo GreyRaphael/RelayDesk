@@ -1,4 +1,6 @@
 /target
+/.nsh
+**/.nsh
 Cargo.lock
 *.db
 *.db-shm

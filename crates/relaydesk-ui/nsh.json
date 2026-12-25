@@ -1,0 +1,21 @@
+{
+  "name": "RelayDesk",
+  "id": "io.relaydesk.app",
+  "version": "0.5.1",
+  "build": 51,
+  "icon": "assets/icon.svg",
+  "appearance": "system",
+  "rust": ".",
+  "root": "RelayDeskApp",
+  "features": ["shader", "term", "svg"],
+  "android": {
+    "minSdk": 26,
+    "targetSdk": 36,
+    "usesCleartextTraffic": true,
+    "allowBackup": false,
+    "permissions": [
+      "ACCESS_WIFI_STATE",
+      "CHANGE_WIFI_MULTICAST_STATE"
+    ]
+  }
+}

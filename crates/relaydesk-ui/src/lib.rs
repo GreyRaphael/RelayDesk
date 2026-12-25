@@ -1,0 +1,409 @@
+pub mod bridge;
+pub mod dashboard;
+pub mod i18n;
+pub mod icons;
+pub mod keymap;
+pub mod session_view;
+pub mod settings;
+pub mod state;
+pub mod theme;
+pub mod video_renderer;
+
+use crate::icons::{Icon, TRAY_ICON_SVG, icon_view};
+use crate::state::AppState;
+use crate::theme::{Palette, is_mobile};
+use nsh_core::{
+    desktop::{CloseReason, MenuRole},
+    element::{
+        ImageSrc,
+        desktop::{
+            MenuItem, current_window, on_app_quit, quit, set_tray, tray,
+            window as app_window,
+        },
+    },
+    prelude::*,
+};
+
+/// NSH native module declaration (`nsh.json` `"rust"`).
+#[native_module("relaydesk/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<RelayDeskApp>();
+}
+
+/// Root NSH application component shared across Windows, Linux, macOS, and Android.
+/// On desktops, renders inside a native window with system tray support.
+/// On Android, renders viewer-only directly in the native Android activity surface.
+#[component]
+pub fn RelayDeskApp() -> impl IntoElement {
+    let st = AppState::init();
+    let st_for_window = st.clone();
+
+    // Register graceful shutdown hook (especially important on Windows where `run_app` exits directly).
+    let st_quit = st.clone();
+    on_app_quit(move || {
+        let s = st_quit.clone();
+        async move {
+            s.shutdown_all();
+        }
+    });
+
+    app_window()
+        .id("main")
+        .title("RelayDesk")
+        .content(move || root_shell(st_for_window.clone()))
+}
+
+fn root_shell(st: AppState) -> impl IntoElement {
+    let win = current_window();
+
+    // Desktop-only close-to-tray + native system tray integration.
+    if !is_mobile() && st.is_host_capable() {
+        let st_close = st.clone();
+        let win_close = win.clone();
+        win.on_close_press(move |_reason: CloseReason| {
+            if st_close.get_config_untracked().minimize_to_tray {
+                win_close.hide();
+            } else {
+                st_close.shutdown_all();
+                quit();
+            }
+        });
+
+        let st_tray = st.clone();
+        let win_tray = win.clone();
+        effect(move || {
+            let tr = st_tray.tr();
+            let running = st_tray.host_running.get();
+            let win_click = win_tray.clone();
+            let win_show = win_tray.clone();
+            let st_host = st_tray.clone();
+            let st_exit = st_tray.clone();
+
+            set_tray(
+                tray()
+                    .icon(ImageSrc::svg_markup(TRAY_ICON_SVG))
+                    .tooltip(if running {
+                        tr.pick("RelayDesk · 允许远程控制中", "RelayDesk · Host Active")
+                    } else {
+                        "RelayDesk"
+                    })
+                    .on_click(move |_| {
+                        win_click.show();
+                        win_click.focus();
+                    })
+                    .menu([
+                        MenuItem::new(tr.pick("显示主窗口", "Show RelayDesk")).on_select(
+                            move || {
+                                win_show.show();
+                                win_show.focus();
+                            },
+                        ),
+                        MenuItem::new(if running {
+                            tr.pick("停止远程控制", "Stop Remote Host")
+                        } else {
+                            tr.pick("允许远程控制", "Start Remote Host")
+                        })
+                        .on_select(move || {
+                            let cur = st_host.host_running.get_untracked();
+                            st_host.toggle_host(!cur);
+                        }),
+                        MenuItem::separator(),
+                        MenuItem::role(MenuRole::Quit)
+                            .label(tr.pick("退出 RelayDesk", "Quit RelayDesk"))
+                            .on_select(move || {
+                                st_exit.shutdown_all();
+                                quit();
+                            }),
+                    ]),
+            );
+        });
+        cleanup(|| set_tray(None));
+    }
+
+    let st_dyn = st.clone();
+    dynamic(move || {
+        let pal = Palette::for_dark(st_dyn.dark_mode.get());
+        let mobile = is_mobile();
+        let active_id = st_dyn.active_tab.get();
+        let sessions = st_dyn.sessions.get();
+        let active_session = active_id.and_then(|id| sessions.iter().find(|s| s.id == id).cloned());
+        let hide_top_bar = active_session
+            .as_ref()
+            .is_some_and(|s| mobile || s.fullscreen.get() || s.toolbar_collapsed.get());
+        let toast = st_dyn.toast.get();
+
+        view()
+            .flex_1()
+            .bg(pal.bg)
+            .relative()
+            // Top bar with multi-session tabs (hidden during mobile remote session or desktop fullscreen/collapsed)
+            .children((!hide_top_bar).then(|| top_chrome_bar(st_dyn.clone(), pal)))
+            // Active view: either Remote Session or Dashboard/Login
+            .child(match active_session {
+                Some(tab) => session_view::session_view(st_dyn.clone(), tab).into_element(),
+                None => dashboard::dashboard_view(st_dyn.clone()).into_element(),
+            })
+            // Settings drawer overlay
+            .child(settings::settings_drawer(st_dyn.clone()))
+            // Toast notification banner
+            .children(toast.map(|msg| {
+                view()
+                    .absolute()
+                    .bottom(px(16.0))
+                    .left(px(16.0))
+                    .right(px(16.0))
+                    .items_center()
+                    .child(
+                        view()
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .rounded(px(999.0))
+                            .bg(rgb(0x0f172a))
+                            .border_1()
+                            .border_color(rgb(0x334155))
+                            .child(
+                                text(msg)
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(0xf8fafc)),
+                            ),
+                    )
+            }))
+    })
+}
+
+fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
+    let tr = st.tr();
+    let mobile = is_mobile();
+    let dark = st.dark_mode.get();
+    let active_id = st.active_tab.get();
+    let sessions = st.sessions.get();
+
+    let st_home = st.clone();
+    let st_lang = st.clone();
+    let st_theme = st.clone();
+    let st_set = st.clone();
+
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px(px(10.0))
+        .when(mobile, |v| v.pt_safe_area_plus(px(6.0)).pb(px(6.0)))
+        .when(!mobile, |v| v.h(px(44.0)))
+        .bg(pal.surface)
+        .border_b_1()
+        .border_color(pal.border)
+        // Left: Devices tab + open remote session tabs
+        .child(
+            scroll().horizontal().flex_1().child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .px(px(10.0))
+                            .h(px(30.0))
+                            .rounded(px(8.0))
+                            .bg(if active_id.is_none() {
+                                pal.badge_bg
+                            } else {
+                                pal.surface
+                            })
+                            .active(|s| s.opacity(0.75))
+                            .role(AccessibilityRole::Tab)
+                            .on_press(move |_: &PressEvent| st_home.active_tab.set(None))
+                            .child(icon_view(
+                                Icon::Monitor,
+                                14.0,
+                                if active_id.is_none() {
+                                    "#2563eb"
+                                } else {
+                                    pal.muted_hex
+                                },
+                            ))
+                            .child(
+                                text(tr.tab_devices())
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if active_id.is_none() {
+                                        pal.primary
+                                    } else {
+                                        pal.fg
+                                    }),
+                            ),
+                    )
+                    .children(sessions.into_iter().map(|s| {
+                        let sid = s.id;
+                        let is_act = active_id == Some(sid);
+                        let st_sel = st.clone();
+                        let st_cls = st.clone();
+                        let title = s.title.get();
+                        let conn = s.connected.get();
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .pl(px(10.0))
+                            .pr(px(6.0))
+                            .h(px(30.0))
+                            .rounded(px(8.0))
+                            .bg(if is_act { pal.badge_bg } else { pal.surface_alt })
+                            .border_1()
+                            .border_color(if is_act { pal.primary } else { pal.border })
+                            .on_press(move |_: &PressEvent| st_sel.active_tab.set(Some(sid)))
+                            .child(view().size(px(7.0)).rounded(px(999.0)).bg(if conn {
+                                pal.success
+                            } else {
+                                pal.warning
+                            }))
+                            .child(
+                                text(title)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.fg),
+                            )
+                            .child(
+                                view()
+                                    .size(px(20.0))
+                                    .rounded(px(999.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|s| s.opacity(0.6))
+                                    .role(AccessibilityRole::Button)
+                                    .on_press(move |_: &PressEvent| st_cls.close_session(sid))
+                                    .child(icon_view(Icon::Close, 12.0, "#ef4444")),
+                            )
+                    })),
+            ),
+        )
+        // Right: Language, Theme, Settings
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    view()
+                        .px(px(8.0))
+                        .h(px(30.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface_alt)
+                        .border_1()
+                        .border_color(pal.border)
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.opacity(0.75))
+                        .role(AccessibilityRole::Button)
+                        .on_press(move |_: &PressEvent| st_lang.toggle_language())
+                        .child(
+                            text(if tr.is_zh() { "中文" } else { "EN" })
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.fg),
+                        ),
+                )
+                .child(
+                    view()
+                        .size(px(30.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface_alt)
+                        .border_1()
+                        .border_color(pal.border)
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.opacity(0.75))
+                        .role(AccessibilityRole::Button)
+                        .on_press(move |_: &PressEvent| st_theme.toggle_dark_mode())
+                        .child(icon_view(
+                            if dark { Icon::Sun } else { Icon::Moon },
+                            15.0,
+                            pal.fg_hex,
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px(px(9.0))
+                        .h(px(30.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface_alt)
+                        .border_1()
+                        .border_color(pal.border)
+                        .active(|s| s.opacity(0.75))
+                        .role(AccessibilityRole::Button)
+                        .on_press(move |_: &PressEvent| st_set.settings_open.update(|v| *v = !*v))
+                        .child(icon_view(Icon::Settings, 14.0, pal.fg_hex))
+                        .children((!mobile).then(|| {
+                            text(tr.settings())
+                                .text_size(px(12.5))
+                                .text_color(pal.fg)
+                        })),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::element::Os;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+    use relaydesk_core::config::AppConfig;
+
+    fn ensure_isolated_test_config_dir() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let dir = std::env::temp_dir().join(format!(
+                "relaydesk-ui-test-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            AppConfig::set_app_data_dir_override(dir);
+        });
+    }
+
+    #[test]
+    fn headless_desktop_login_skip_settings_and_language_toggle() {
+        ensure_isolated_test_config_dir();
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<RelayDeskApp>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("headless NSH engine starts");
+        app.wait_for("RelayDesk").expect("shows branding");
+        app.press("暂不登录，仅使用局域网直连")
+            .expect("skip sign-in to LAN mode");
+        app.wait_for("局域网直连").expect("shows LAN direct button");
+        app.press("设置").expect("opens settings drawer");
+        app.wait_for("应用设置").expect("shows settings title");
+        app.press("简体中文").expect("switches language to English");
+        app.wait_for("Settings").expect("UI switches to English");
+    }
+
+    #[test]
+    fn headless_android_is_viewer_only_without_host_controls() {
+        ensure_isolated_test_config_dir();
+        let mut cfg = EngineConfig::new(Root::of::<RelayDeskApp>());
+        cfg.environment.os = Os::Android;
+        let mut app = Headless::start(cfg).expect("headless Android engine starts");
+        app.wait_for("RelayDesk").expect("shows branding");
+        app.press("暂不登录，仅使用局域网直连")
+            .expect("enters LAN direct mode on Android");
+        app.wait_for("扫描局域网").expect("shows Scan LAN on Android");
+
+        let texts = app.screen().texts();
+        assert!(
+            !texts.iter().any(|t| t.contains("允许远程控制")),
+            "Android must be viewer-only and never render desktop host toggle; got: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Windows 虚拟显示器")),
+            "Android must never render Windows VDD controls"
+        );
+    }
+}

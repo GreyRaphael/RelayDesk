@@ -1,0 +1,790 @@
+use nsh_gpu::{GpuContext, GpuFrame, GpuRenderer, GpuWaker, wgpu};
+use relaydesk_core::codec::BgraFrame;
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
+
+/// Display scaling mode for the remote desktop surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScaleMode {
+    /// Fit entire remote screen inside the viewport preserving aspect ratio (with optional mobile zoom/pan).
+    #[default]
+    Fit,
+    /// Native 1:1 physical pixel mapping (centered, with pan support).
+    Original1to1,
+}
+
+#[derive(Debug, Clone)]
+pub struct CursorBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: u32,
+    pub hotspot_y: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// Viewport transform parameters computed identically for both GPU rendering and pointer hit-testing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoViewportRect {
+    /// Top-left corner of the rendered remote image inside the canvas (points).
+    pub x: f32,
+    pub y: f32,
+    /// Rendered size of the remote image inside the canvas (points).
+    pub w: f32,
+    pub h: f32,
+}
+
+impl VideoViewportRect {
+    /// Compute the destination rectangle of a `remote_w x remote_h` frame inside a
+    /// `canvas_w x canvas_h` viewport (in logical points at `scale` pixels/point),
+    /// applying [`ScaleMode`] plus user zoom & pan offsets.
+    pub fn compute(
+        canvas_w: f32,
+        canvas_h: f32,
+        scale: f32,
+        remote_w: u32,
+        remote_h: u32,
+        mode: ScaleMode,
+        zoom: f32,
+        pan_x: f32,
+        pan_y: f32,
+    ) -> Self {
+        let cw = canvas_w.max(1.0);
+        let ch = canvas_h.max(1.0);
+        let rw = remote_w.max(1) as f32;
+        let rh = remote_h.max(1) as f32;
+        let scale = scale.max(0.5);
+        let zoom = zoom.clamp(1.0, 5.0);
+
+        let (base_w, base_h) = match mode {
+            ScaleMode::Fit => {
+                let s = (cw / rw).min(ch / rh);
+                (rw * s, rh * s)
+            }
+            ScaleMode::Original1to1 => (rw / scale, rh / scale),
+        };
+
+        let w = base_w * zoom;
+        let h = base_h * zoom;
+        let max_pan_x = ((w - cw) * 0.5).max(0.0);
+        let max_pan_y = ((h - ch) * 0.5).max(0.0);
+        let clamped_px = pan_x.clamp(-max_pan_x, max_pan_x);
+        let clamped_py = pan_y.clamp(-max_pan_y, max_pan_y);
+        let x = (cw - w) * 0.5 + clamped_px;
+        let y = (ch - h) * 0.5 + clamped_py;
+        Self { x, y, w, h }
+    }
+
+    /// Map a canvas-local point `(px, py)` (in points) into normalized remote coordinates `[0.0, 1.0]`.
+    pub fn point_to_norm(self, px: f32, py: f32) -> (f32, f32) {
+        let nx = ((px - self.x) / self.w.max(1.0)).clamp(0.0, 1.0);
+        let ny = ((py - self.y) / self.h.max(1.0)).clamp(0.0, 1.0);
+        (nx, ny)
+    }
+}
+
+struct SharedVideoState {
+    frame: Option<BgraFrame>,
+    frame_gen: u64,
+    cursor_shape: Option<CursorBitmap>,
+    cursor_gen: u64,
+    cursor_pos: (f32, f32, bool),
+    scale_mode: ScaleMode,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    waker: Option<GpuWaker>,
+}
+
+/// Thread-safe bridge between the Tokio `ViewerEvent` stream and NSH's off-thread `wgpu` renderer.
+/// Calling [`Self::push_frame`] wakes the GPU render thread on demand without 60 Hz idle polling.
+pub struct VideoFrameHub {
+    inner: Mutex<SharedVideoState>,
+}
+
+impl Default for VideoFrameHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VideoFrameHub {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(SharedVideoState {
+                frame: None,
+                frame_gen: 0,
+                cursor_shape: None,
+                cursor_gen: 0,
+                cursor_pos: (0.5, 0.5, false),
+                scale_mode: ScaleMode::Fit,
+                zoom: 1.0,
+                pan_x: 0.0,
+                pan_y: 0.0,
+                waker: None,
+            }),
+        }
+    }
+
+    fn wake(&self, guard: &SharedVideoState) {
+        if let Some(w) = &guard.waker {
+            w.wake();
+        }
+    }
+
+    pub fn push_frame(&self, frame: BgraFrame) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.frame = Some(frame);
+            g.frame_gen = g.frame_gen.wrapping_add(1);
+            self.wake(&g);
+        }
+    }
+
+    pub fn set_cursor_shape(
+        &self,
+        width: u32,
+        height: u32,
+        hotspot_x: u32,
+        hotspot_y: u32,
+        bgra: Vec<u8>,
+    ) {
+        if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            g.cursor_shape = Some(CursorBitmap {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                bgra,
+            });
+            g.cursor_gen = g.cursor_gen.wrapping_add(1);
+            self.wake(&g);
+        }
+    }
+
+    pub fn set_cursor_pos(&self, x_norm: f32, y_norm: f32, visible: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.cursor_pos = (x_norm.clamp(0.0, 1.0), y_norm.clamp(0.0, 1.0), visible);
+            self.wake(&g);
+        }
+    }
+
+    pub fn set_view_transform(&self, scale_mode: ScaleMode, zoom: f32, pan_x: f32, pan_y: f32) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.scale_mode = scale_mode;
+            g.zoom = zoom.clamp(1.0, 5.0);
+            g.pan_x = pan_x;
+            g.pan_y = pan_y;
+            self.wake(&g);
+        }
+    }
+
+    pub fn request_redraw(&self) {
+        if let Ok(g) = self.inner.lock() {
+            self.wake(&g);
+        }
+    }
+
+    pub fn remote_dimensions(&self) -> (u32, u32) {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.frame.as_ref().map(|f| (f.width, f.height)))
+            .unwrap_or((1920, 1080))
+    }
+
+    pub fn view_transform(&self) -> (ScaleMode, f32, f32, f32) {
+        self.inner
+            .lock()
+            .map(|g| (g.scale_mode, g.zoom, g.pan_x, g.pan_y))
+            .unwrap_or((ScaleMode::Fit, 1.0, 0.0, 0.0))
+    }
+}
+
+/// Uniform buffer passed to the remote-desktop WGSL shader (16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VideoUniforms {
+    /// Destination rect in normalized canvas UV space: `(x0, y0, width, height)`.
+    rect: [f32; 4],
+    /// Cursor rect in normalized remote-frame UV space: `(x0, y0, width, height)`.
+    cursor_rect: [f32; 4],
+    /// `(has_video, has_cursor, 0.0, 0.0)`.
+    flags: [f32; 4],
+}
+
+impl VideoUniforms {
+    fn as_bytes(&self) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(
+                (self as *const Self).cast::<u8>(),
+                std::mem::size_of::<Self>(),
+            )
+        }
+    }
+}
+
+const VIDEO_WGSL: &str = r#"
+struct Uniforms {
+    rect: vec4<f32>,
+    cursor_rect: vec4<f32>,
+    flags: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var video_tex: texture_2d<f32>;
+@group(0) @binding(2) var cursor_tex: texture_2d<f32>;
+@group(0) @binding(3) var tex_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    // Full-screen triangle covering [0, 1] UV.
+    var p = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 3.0,  1.0),
+    );
+    let xy = p[idx];
+    var out: VsOut;
+    out.pos = vec4<f32>(xy, 0.0, 1.0);
+    out.uv = vec2<f32>((xy.x + 1.0) * 0.5, (1.0 - xy.y) * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let bg = vec4<f32>(0.043, 0.059, 0.090, 1.0);
+    if u.flags.x < 0.5 {
+        return bg;
+    }
+    let rx = (in.uv.x - u.rect.x) / max(u.rect.z, 1e-5);
+    let ry = (in.uv.y - u.rect.y) / max(u.rect.w, 1e-5);
+    if rx < 0.0 || rx > 1.0 || ry < 0.0 || ry > 1.0 {
+        return bg;
+    }
+    // Uploaded as Rgba8Unorm from raw BGRA bytes so it works on 100% of Android GLES/Vulkan/D3D12
+    // GPUs with zero CPU swizzle: channel .b is R, .g is G, .r is B.
+    let raw = textureSample(video_tex, tex_sampler, vec2<f32>(rx, ry));
+    var color = vec3<f32>(raw.b, raw.g, raw.r);
+
+    if u.flags.y > 0.5 {
+        let cx = (rx - u.cursor_rect.x) / max(u.cursor_rect.z, 1e-5);
+        let cy = (ry - u.cursor_rect.y) / max(u.cursor_rect.w, 1e-5);
+        if cx >= 0.0 && cx <= 1.0 && cy >= 0.0 && cy <= 1.0 {
+            let craw = textureSample(cursor_tex, tex_sampler, vec2<f32>(cx, cy));
+            let crgb = vec3<f32>(craw.b, craw.g, craw.r);
+            color = mix(color, crgb, craw.a);
+        }
+    }
+    return vec4<f32>(color, 1.0);
+}
+"#;
+
+/// `nsh-gpu` renderer uploading decoded BGRA frames directly to a `wgpu::Texture`
+/// and presenting to the native surface (Android `TextureView`, Windows D3D12->D3D11, Linux Vulkan).
+pub struct RemoteVideoRenderer {
+    hub: Arc<VideoFrameHub>,
+    bind_group_layout: Option<wgpu::BindGroupLayout>,
+    pipeline_layout: Option<wgpu::PipelineLayout>,
+    shader_module: Option<wgpu::ShaderModule>,
+    pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    uniform_buf: Option<wgpu::Buffer>,
+    sampler: Option<wgpu::Sampler>,
+    video_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    cursor_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    bind_group: Option<wgpu::BindGroup>,
+    uploaded_frame_gen: u64,
+    uploaded_cursor_gen: u64,
+    cursor_meta: (u32, u32, u32, u32), // (w, h, hot_x, hot_y)
+    has_video: bool,
+    has_cursor: bool,
+}
+
+impl RemoteVideoRenderer {
+    pub fn new(hub: Arc<VideoFrameHub>) -> Self {
+        Self {
+            hub,
+            bind_group_layout: None,
+            pipeline_layout: None,
+            shader_module: None,
+            pipeline: None,
+            uniform_buf: None,
+            sampler: None,
+            video_tex: None,
+            cursor_tex: None,
+            bind_group: None,
+            uploaded_frame_gen: 0,
+            uploaded_cursor_gen: 0,
+            cursor_meta: (1, 1, 0, 0),
+            has_video: false,
+            has_cursor: false,
+        }
+    }
+
+    fn make_texture(
+        device: &wgpu::Device,
+        label: &str,
+        width: u32,
+        height: u32,
+    ) -> (u32, u32, wgpu::Texture, wgpu::TextureView) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (w, h, tex, view)
+    }
+
+    fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
+        let (Some(layout), Some(ubuf), Some(sampler), Some((_, _, _, vview)), Some((_, _, _, cview))) = (
+            self.bind_group_layout.as_ref(),
+            self.uniform_buf.as_ref(),
+            self.sampler.as_ref(),
+            self.video_tex.as_ref(),
+            self.cursor_tex.as_ref(),
+        ) else {
+            return;
+        };
+        self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relaydesk-video-bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(vview),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(cview),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        }));
+    }
+
+    fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.pipeline.as_ref().is_some_and(|(f, _)| *f == format) {
+            return;
+        }
+        let (Some(layout), Some(module)) =
+            (self.pipeline_layout.as_ref(), self.shader_module.as_ref())
+        else {
+            return;
+        };
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("relaydesk-video-pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipeline = Some((format, pipe));
+    }
+}
+
+impl GpuRenderer for RemoteVideoRenderer {
+    fn prepare(&mut self, cx: &GpuContext<'_>) {
+        if let Ok(mut g) = self.hub.inner.lock() {
+            g.waker = Some(cx.waker());
+        }
+        let device = cx.device();
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relaydesk-video-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relaydesk-video-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relaydesk-video-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(VIDEO_WGSL)),
+        });
+
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relaydesk-video-uniforms"),
+            size: std::mem::size_of::<VideoUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("relaydesk-video-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let vtex = Self::make_texture(device, "relaydesk-video-tex", 1, 1);
+        let ctex = Self::make_texture(device, "relaydesk-cursor-tex", 1, 1);
+
+        self.bind_group_layout = Some(bgl);
+        self.pipeline_layout = Some(pl);
+        self.shader_module = Some(module);
+        self.uniform_buf = Some(ubuf);
+        self.sampler = Some(sampler);
+        self.video_tex = Some(vtex);
+        self.cursor_tex = Some(ctex);
+        self.rebuild_bind_group(device);
+    }
+
+    fn render(&mut self, frame: &mut GpuFrame<'_>) {
+        let device = frame.device();
+        let queue = frame.queue();
+        self.ensure_pipeline(device, frame.format());
+
+        // Snapshot pending video/cursor uploads quickly under lock.
+        let (pending_frame, pending_cursor, cursor_pos, scale_mode, zoom, pan_x, pan_y) = {
+            let Ok(g) = self.hub.inner.lock() else {
+                return;
+            };
+            let pf = if g.frame_gen != self.uploaded_frame_gen {
+                g.frame.clone().map(|f| (g.frame_gen, f))
+            } else {
+                None
+            };
+            let pc = if g.cursor_gen != self.uploaded_cursor_gen {
+                g.cursor_shape.clone().map(|c| (g.cursor_gen, c))
+            } else {
+                None
+            };
+            (pf, pc, g.cursor_pos, g.scale_mode, g.zoom, g.pan_x, g.pan_y)
+        };
+
+        let mut need_rebind = false;
+
+        if let Some((generation, bgra)) = pending_frame {
+            if bgra.width > 0 && bgra.height > 0 && bgra.stride >= (bgra.width as usize) * 4 {
+                let realloc = self
+                    .video_tex
+                    .as_ref()
+                    .is_none_or(|(w, h, _, _)| *w != bgra.width || *h != bgra.height);
+                if realloc {
+                    self.video_tex = Some(Self::make_texture(
+                        device,
+                        "relaydesk-video-tex",
+                        bgra.width,
+                        bgra.height,
+                    ));
+                    need_rebind = true;
+                }
+                if let Some((_, _, tex, _)) = self.video_tex.as_ref() {
+                    let row_bytes = (bgra.width as usize) * 4;
+                    let needed = bgra.stride * (bgra.height as usize);
+                    if bgra.data.len() >= needed {
+                        queue.write_texture(
+                            tex.as_image_copy(),
+                            &bgra.data[..needed],
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(bgra.stride as u32),
+                                rows_per_image: Some(bgra.height),
+                            },
+                            wgpu::Extent3d {
+                                width: bgra.width,
+                                height: bgra.height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        self.has_video = true;
+                    } else if bgra.data.len() >= row_bytes * (bgra.height as usize) {
+                        queue.write_texture(
+                            tex.as_image_copy(),
+                            &bgra.data[..row_bytes * (bgra.height as usize)],
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(row_bytes as u32),
+                                rows_per_image: Some(bgra.height),
+                            },
+                            wgpu::Extent3d {
+                                width: bgra.width,
+                                height: bgra.height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        self.has_video = true;
+                    }
+                }
+                self.uploaded_frame_gen = generation;
+            }
+        }
+
+        if let Some((generation, cur)) = pending_cursor {
+            let realloc = self
+                .cursor_tex
+                .as_ref()
+                .is_none_or(|(w, h, _, _)| *w != cur.width || *h != cur.height);
+            if realloc {
+                self.cursor_tex = Some(Self::make_texture(
+                    device,
+                    "relaydesk-cursor-tex",
+                    cur.width,
+                    cur.height,
+                ));
+                need_rebind = true;
+            }
+            if let Some((_, _, tex, _)) = self.cursor_tex.as_ref() {
+                let row_bytes = cur.width * 4;
+                let total = (row_bytes as usize) * (cur.height as usize);
+                if cur.bgra.len() >= total {
+                    queue.write_texture(
+                        tex.as_image_copy(),
+                        &cur.bgra[..total],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row_bytes),
+                            rows_per_image: Some(cur.height),
+                        },
+                        wgpu::Extent3d {
+                            width: cur.width,
+                            height: cur.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.cursor_meta = (cur.width, cur.height, cur.hotspot_x, cur.hotspot_y);
+                    self.has_cursor = true;
+                }
+            }
+            self.uploaded_cursor_gen = generation;
+        }
+
+        if need_rebind {
+            self.rebuild_bind_group(device);
+        }
+
+        let (rw, rh) = self
+            .video_tex
+            .as_ref()
+            .map(|(w, h, _, _)| (*w, *h))
+            .unwrap_or((1, 1));
+        let size = frame.size();
+        let vp = VideoViewportRect::compute(
+            size.width.0,
+            size.height.0,
+            frame.scale(),
+            rw,
+            rh,
+            scale_mode,
+            zoom,
+            pan_x,
+            pan_y,
+        );
+        let cw = size.width.0.max(1.0);
+        let ch = size.height.0.max(1.0);
+
+        let (cur_w, cur_h, hot_x, hot_y) = self.cursor_meta;
+        let show_cursor = self.has_cursor && cursor_pos.2;
+        let cursor_rect = if show_cursor && rw > 0 && rh > 0 {
+            let cw_u = cur_w as f32 / rw as f32;
+            let ch_u = cur_h as f32 / rh as f32;
+            let cx0 = cursor_pos.0 - (hot_x as f32 / rw as f32);
+            let cy0 = cursor_pos.1 - (hot_y as f32 / rh as f32);
+            [cx0, cy0, cw_u, ch_u]
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
+
+        let uniforms = VideoUniforms {
+            rect: [vp.x / cw, vp.y / ch, vp.w / cw, vp.h / ch],
+            cursor_rect,
+            flags: [
+                if self.has_video { 1.0 } else { 0.0 },
+                if show_cursor { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
+        };
+
+        if let Some(ubuf) = self.uniform_buf.as_ref() {
+            queue.write_buffer(ubuf, 0, uniforms.as_bytes());
+        }
+
+        let target = frame.target().clone();
+        let mut pass = frame
+            .encoder()
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relaydesk-video-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.043,
+                            g: 0.059,
+                            b: 0.090,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        if let (Some((_, pipe)), Some(bg)) = (self.pipeline.as_ref(), self.bind_group.as_ref()) {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+/// Choose the closest remote display resolution matching the local viewport size & aspect ratio.
+pub fn choose_best_resolution(
+    modes: &[relaydesk_proto::DisplayResolution],
+    local_w: u32,
+    local_h: u32,
+) -> Option<relaydesk_proto::DisplayResolution> {
+    if modes.is_empty() || local_w == 0 || local_h == 0 {
+        return None;
+    }
+    if let Some(exact) = modes.iter().find(|m| m.width == local_w && m.height == local_h) {
+        return Some(*exact);
+    }
+    let target_aspect = local_w as f64 / local_h as f64;
+    let target_area = (local_w as f64) * (local_h as f64);
+    modes
+        .iter()
+        .copied()
+        .filter(|m| m.width >= 800 && m.height >= 600)
+        .min_by(|a, b| {
+            let score = |m: &relaydesk_proto::DisplayResolution| {
+                let aspect = m.width as f64 / m.height as f64;
+                let aspect_diff = (aspect - target_aspect).abs();
+                let area = (m.width as f64) * (m.height as f64);
+                let size_penalty = if m.width <= local_w && m.height <= local_h {
+                    ((target_area - area) / target_area).abs()
+                } else {
+                    0.5 + ((area - target_area) / target_area).abs()
+                };
+                aspect_diff * 4.0 + size_penalty
+            };
+            score(a)
+                .partial_cmp(&score(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relaydesk_proto::DisplayResolution;
+
+    #[test]
+    fn viewport_fit_and_norm_mapping_are_exact() {
+        // 16:9 remote inside 16:10 viewport -> letterboxed top/bottom
+        let r = VideoViewportRect::compute(1600.0, 1000.0, 1.0, 1920, 1080, ScaleMode::Fit, 1.0, 0.0, 0.0);
+        assert!((r.w - 1600.0).abs() < 0.01);
+        assert!((r.h - 900.0).abs() < 0.01);
+        assert!((r.y - 50.0).abs() < 0.01);
+
+        let (nx, ny) = r.point_to_norm(800.0, 500.0);
+        assert!((nx - 0.5).abs() < 0.001);
+        assert!((ny - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn choose_best_resolution_prefers_exact_and_matching_aspect() {
+        let modes = vec![
+            DisplayResolution { width: 2560, height: 1440 },
+            DisplayResolution { width: 1920, height: 1080 },
+            DisplayResolution { width: 1280, height: 1024 },
+            DisplayResolution { width: 1024, height: 768 },
+        ];
+        assert_eq!(
+            choose_best_resolution(&modes, 2560, 1440),
+            Some(DisplayResolution { width: 2560, height: 1440 })
+        );
+        assert_eq!(
+            choose_best_resolution(&modes, 2048, 1152),
+            Some(DisplayResolution { width: 1920, height: 1080 })
+        );
+    }
+}

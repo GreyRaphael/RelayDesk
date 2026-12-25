@@ -1,0 +1,1122 @@
+use crate::bridge::{AutoConnectRequest, PlatformBridge, platform_bridge};
+use crate::i18n::Tr;
+use crate::video_renderer::{ScaleMode, VideoFrameHub, choose_best_resolution};
+use nsh_base::{Terminal, TerminalApi};
+use nsh_core::prelude::*;
+use relaydesk_core::{
+    codec::CodecPreference,
+    config::{AppConfig, SavedDeviceKind, UiLanguage},
+    file_transfer::default_downloads_dir,
+    host::HostStatus,
+    transport::{
+        TransportKind,
+        api_client::RelayApiClient,
+        lan::{DiscoveredLanPeer, local_lan_ipv4s, scan_lan_peers},
+        ws_client::ServerEndpoint,
+    },
+    tunnel::TunnelRuleInfo,
+    viewer::{ConnectTarget, QualityPreset, ViewerEvent, ViewerHandle, ViewerSession},
+};
+use relaydesk_proto::{
+    DeviceInfo, DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry,
+};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tracing::{info, warn};
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalMode {
+    Closed,
+    Split,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchControlMode {
+    /// Tapping directly clicks at the touched remote coordinate.
+    Direct,
+    /// Finger dragging moves the remote cursor relatively like a laptop trackpad.
+    Trackpad,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransferItem {
+    pub id: u64,
+    pub name: String,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub is_upload: bool,
+    pub finished: Option<(bool, String)>,
+}
+
+/// Active remote viewer session state (one tab per connected device).
+#[derive(Clone)]
+pub struct SessionTab {
+    pub id: u64,
+    pub target_key: String,
+    pub title: Signal<String>,
+    pub remote_os: Signal<String>,
+    pub handle: ViewerHandle,
+    pub video_hub: Arc<VideoFrameHub>,
+
+    // Telemetry & connection status
+    pub connected: Signal<bool>,
+    pub transport: Signal<Option<TransportKind>>,
+    pub decoder_backend: Signal<String>,
+    pub remote_size: Signal<(u32, u32)>,
+    pub fps: Signal<f32>,
+    pub rtt_ms: Signal<u64>,
+    pub kbps: Signal<u32>,
+    pub reconnecting: Signal<Option<(u32, u64, String)>>,
+    pub disconnected: Signal<Option<String>>,
+    pub notice: Signal<Option<String>>,
+
+    // Displays & resolutions
+    pub displays: Signal<Vec<DisplayInfo>>,
+    pub active_display: Signal<u32>,
+    pub modes: Signal<Vec<DisplayResolution>>,
+    pub is_headless: Signal<bool>,
+    pub initial_res: Signal<Option<(u32, u32)>>,
+    pub auto_res_tried: Signal<bool>,
+    pub res_switching: Signal<bool>,
+
+    // Toolbar & panel visibility
+    pub scale_mode: Signal<ScaleMode>,
+    pub quality_preset: Signal<QualityPreset>,
+    pub show_conn_info: Signal<bool>,
+    pub show_res_menu: Signal<bool>,
+    pub show_shortcuts: Signal<bool>,
+    pub show_files: Signal<bool>,
+    pub show_tunnels: Signal<bool>,
+    pub terminal_mode: Signal<TerminalMode>,
+    pub toolbar_collapsed: Signal<bool>,
+    pub fullscreen: Signal<bool>,
+    pub key_grab_enabled: Signal<bool>,
+
+    // Mobile / Touch & Zoom state
+    pub touch_mode: Signal<TouchControlMode>,
+    pub zoom: Signal<f32>,
+    pub pan_x: Signal<f32>,
+    pub pan_y: Signal<f32>,
+    pub show_mobile_keys: Signal<bool>,
+    pub show_mobile_ime: Signal<bool>,
+    pub mobile_ime_text: Signal<String>,
+    pub virtual_ctrl: Signal<bool>,
+    pub virtual_alt: Signal<bool>,
+    pub virtual_shift: Signal<bool>,
+    pub virtual_meta: Signal<bool>,
+    pub canvas_bounds: Signal<(f32, f32)>,
+
+    // Files drawer state
+    pub remote_path: Signal<String>,
+    pub remote_parent: Signal<Option<String>>,
+    pub remote_entries: Signal<Vec<FileEntry>>,
+    pub files_loading: Signal<bool>,
+    pub files_error: Signal<Option<String>>,
+    pub transfers: Signal<Vec<TransferItem>>,
+    pub conflict_policy: Signal<FileConflictPolicy>,
+    pub local_download_dir: Signal<PathBuf>,
+    pub mkdir_text: Signal<String>,
+    pub renaming_path: Signal<Option<String>>,
+    pub rename_text: Signal<String>,
+    pub confirm_delete_path: Signal<Option<String>>,
+
+    // Remote Terminal (PTY) state
+    pub term_id: Signal<u32>,
+    pub term_ref: ComponentRef<Terminal>,
+    pub term_open_sent: Signal<bool>,
+    pub term_exit_msg: Signal<Option<String>>,
+    pub term_pending: Rc<RefCell<Vec<Vec<u8>>>>,
+
+    // TCP Tunnels state
+    pub tunnels: Signal<Vec<TunnelRuleInfo>>,
+    pub tunnel_local_port: Signal<String>,
+    pub tunnel_target_host: Signal<String>,
+    pub tunnel_target_port: Signal<String>,
+}
+
+impl PartialEq for SessionTab {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl SessionTab {
+    pub fn open_or_restart_terminal(&self, cols: u16, rows: u16) {
+        let prev = self.term_id.get_untracked();
+        if prev > 0 && self.term_open_sent.get_untracked() {
+            self.handle.close_terminal(prev);
+        }
+        let next_id = prev.saturating_add(1).max(1);
+        self.term_id.set(next_id);
+        self.term_open_sent.set(true);
+        self.term_exit_msg.set(None);
+        if let Some(api) = self.term_ref.api::<TerminalApi>() {
+            api.reset();
+        }
+        self.handle.open_terminal(next_id, cols.max(20), rows.max(6));
+    }
+
+    pub fn set_terminal_mode(&self, next: TerminalMode) {
+        let prev = self.terminal_mode.get_untracked();
+        if prev == next {
+            return;
+        }
+        self.terminal_mode.set(next);
+        match next {
+            TerminalMode::Closed => {
+                if prev == TerminalMode::Full {
+                    self.handle.set_stream_paused(false);
+                }
+            }
+            TerminalMode::Split => {
+                if prev == TerminalMode::Full {
+                    self.handle.set_stream_paused(false);
+                }
+                if !self.term_open_sent.get_untracked() {
+                    self.open_or_restart_terminal(100, 24);
+                }
+            }
+            TerminalMode::Full => {
+                self.handle.set_stream_paused(true);
+                if !self.term_open_sent.get_untracked() {
+                    self.open_or_restart_terminal(110, 34);
+                }
+            }
+        }
+    }
+
+    pub fn flush_pending_terminal_output(&self) {
+        let Some(api) = self.term_ref.api::<TerminalApi>() else {
+            return;
+        };
+        let chunks: Vec<Vec<u8>> = self.term_pending.borrow_mut().drain(..).collect();
+        for c in chunks {
+            api.write_bytes(&c);
+        }
+    }
+
+    pub fn close_and_disconnect(&self) {
+        if self.term_open_sent.get_untracked() {
+            let tid = self.term_id.get_untracked();
+            if tid > 0 {
+                self.handle.close_terminal(tid);
+            }
+            self.term_open_sent.set(false);
+        }
+        self.handle.disconnect();
+    }
+
+    pub fn sync_video_transform(&self) {
+        self.video_hub.set_view_transform(
+            self.scale_mode.get_untracked(),
+            self.zoom.get_untracked(),
+            self.pan_x.get_untracked(),
+            self.pan_y.get_untracked(),
+        );
+    }
+
+    pub fn active_transfer_count(&self) -> usize {
+        self.transfers
+            .get()
+            .iter()
+            .filter(|t| t.finished.is_none())
+            .count()
+    }
+}
+
+/// Global reactive store for RelayDesk across Desktop and Android.
+#[derive(Clone)]
+pub struct AppState {
+    pub bridge: Arc<dyn PlatformBridge>,
+    pub config_path: Signal<PathBuf>,
+    config_data: Rc<RefCell<AppConfig>>,
+    pub config_rev: Signal<u64>,
+
+    // Theme & language
+    pub dark_mode: Signal<bool>,
+    pub language: Signal<UiLanguage>,
+
+    // Navigation & overlays
+    pub lan_only_mode: Signal<bool>,
+    pub settings_open: Signal<bool>,
+    pub active_tab: Signal<Option<u64>>, // None = Devices dashboard
+    pub sessions: Signal<Vec<SessionTab>>,
+    pub toast: Signal<Option<String>>,
+
+    // Login form
+    pub server_input: Signal<String>,
+    pub username_input: Signal<String>,
+    pub password_input: Signal<String>,
+    pub proxy_input: Signal<String>,
+    pub show_proxy: Signal<bool>,
+    pub signing_in: Signal<bool>,
+    pub login_error: Signal<Option<String>>,
+
+    // Settings inputs
+    pub device_name_input: Signal<String>,
+    pub lan_pin_input: Signal<String>,
+
+    // Devices & LAN discovery
+    pub search_query: Signal<String>,
+    pub devices: Signal<Vec<DeviceInfo>>,
+    pub devices_loading: Signal<bool>,
+    pub lan_peers: Signal<Vec<DiscoveredLanPeer>>,
+    pub lan_scanning: Signal<bool>,
+    pub remembered_lan_pins: Rc<RefCell<HashMap<String, String>>>,
+
+    // Quick LAN Direct bar
+    pub direct_open: Signal<bool>,
+    pub direct_ip: Signal<String>,
+    pub direct_pin: Signal<String>,
+
+    // Desktop-only host & Windows Service / VDD state
+    pub host_running: Signal<bool>,
+    pub host_status: Signal<HostStatus>,
+    pub local_lan_addrs: Signal<Vec<String>>,
+    pub copied_lan: Signal<bool>,
+    pub service_running: Signal<bool>,
+    pub vdd_installed: Signal<bool>,
+    pub vdd_count: Signal<usize>,
+    pub admin_status_msg: Signal<Option<String>>,
+}
+
+impl AppState {
+    pub fn init() -> Self {
+        relaydesk_core::init_tls_provider();
+
+        // On mobile (Android), register NSH's writable app data directory for AppConfig & downloads.
+        if let Some(dir) = data_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            if cfg!(any(target_os = "android", target_os = "ios")) {
+                AppConfig::set_app_data_dir_override(dir);
+            }
+        }
+
+        let bridge = platform_bridge();
+        let cfg_path = bridge
+            .running_windows_service_config_path()
+            .unwrap_or_else(|| bridge.initial_config_path());
+        let cfg = AppConfig::load_or_default(&cfg_path);
+
+        let dark_mode = signal(cfg.dark_mode);
+        let language = signal(cfg.language);
+        let signed_in = cfg.auth_token.is_some();
+
+        let state = Self {
+            bridge: Arc::clone(&bridge),
+            config_path: signal(cfg_path),
+            server_input: signal(cfg.server_host.clone()),
+            username_input: signal(cfg.username.clone()),
+            password_input: signal(String::new()),
+            proxy_input: signal(cfg.http_proxy.clone().unwrap_or_default()),
+            show_proxy: signal(cfg.http_proxy.is_some()),
+            signing_in: signal(false),
+            login_error: signal(None),
+            device_name_input: signal(cfg.device_name.clone()),
+            lan_pin_input: signal(cfg.direct_token.clone().unwrap_or_default()),
+            lan_only_mode: signal(!signed_in && cfg.saved_devices.iter().any(|d| matches!(d.kind, SavedDeviceKind::DirectLan { .. }))),
+            settings_open: signal(false),
+            active_tab: signal(None),
+            sessions: signal(Vec::new()),
+            toast: signal(None),
+            search_query: signal(String::new()),
+            devices: signal(Vec::new()),
+            devices_loading: signal(false),
+            lan_peers: signal(Vec::new()),
+            lan_scanning: signal(false),
+            remembered_lan_pins: Rc::new(RefCell::new(HashMap::new())),
+            direct_open: signal(false),
+            direct_ip: signal(String::new()),
+            direct_pin: signal(String::new()),
+            host_running: signal(false),
+            host_status: signal(bridge.host_status()),
+            local_lan_addrs: signal(if bridge.is_host_capable() {
+                local_lan_ipv4s()
+            } else {
+                Vec::new()
+            }),
+            copied_lan: signal(false),
+            service_running: signal(bridge.is_windows_service_running()),
+            vdd_installed: signal(bridge.is_windows_vdd_installed()),
+            vdd_count: signal(bridge.active_windows_vdd_count()),
+            admin_status_msg: signal(None),
+            config_data: Rc::new(RefCell::new(cfg)),
+            config_rev: signal(0),
+            dark_mode,
+            language,
+        };
+
+        // Initial background refreshes
+        if state.is_signed_in() {
+            state.refresh_devices();
+        }
+        state.scan_lan();
+
+        // Desktop-only periodic host status poll
+        if state.bridge.is_host_capable() {
+            let st = state.clone();
+            set_interval(Duration::from_secs(2), move || {
+                let status = st.bridge.host_status();
+                let running = matches!(status, HostStatus::Running { .. });
+                st.host_status.set(status);
+                st.host_running.set(running);
+            });
+        }
+
+        // Handle desktop CLI startup auto-connect (`--connect-lan` / `--connect-relay`)
+        if let Some(auto) = state.bridge.initial_auto_connect() {
+            state.lan_only_mode.set(true);
+            match auto {
+                AutoConnectRequest::Lan { ip, port, pin } => {
+                    state.connect_lan(ip, port, pin, None);
+                }
+                AutoConnectRequest::Relay { device_id } => {
+                    state.connect_relay(device_id.clone(), device_id, String::new());
+                }
+            }
+        }
+
+        state
+    }
+
+    pub fn get_config(&self) -> AppConfig {
+        let _ = self.config_rev.get();
+        self.config_data.borrow().clone()
+    }
+
+    pub fn get_config_untracked(&self) -> AppConfig {
+        self.config_data.borrow().clone()
+    }
+
+    pub fn set_config(&self, cfg: AppConfig) {
+        *self.config_data.borrow_mut() = cfg;
+        self.config_rev.update(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn update_config(&self, f: impl FnOnce(&mut AppConfig)) {
+        f(&mut self.config_data.borrow_mut());
+        self.config_rev.update(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn tr(&self) -> Tr {
+        Tr(self.language.get())
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        let _ = self.config_rev.get();
+        self.config_data.borrow().auth_token.is_some()
+    }
+
+    pub fn is_host_capable(&self) -> bool {
+        self.bridge.is_host_capable()
+    }
+
+    pub fn save_config(&self) {
+        let cfg = self.get_config_untracked();
+        let path = self.config_path.get_untracked();
+        if let Err(e) = cfg.save(&path) {
+            warn!(error = %e, path = %path.display(), "failed to save config");
+            self.show_toast(format!("保存配置失败：{e}"));
+        }
+    }
+
+    pub fn show_toast(&self, msg: impl Into<String>) {
+        let text = msg.into();
+        self.toast.set(Some(text.clone()));
+        let toast = self.toast;
+        spawn(async move {
+            timer(Duration::from_secs(4)).await;
+            if toast.get_untracked().as_deref() == Some(text.as_str()) {
+                toast.set(None);
+            }
+        });
+    }
+
+    pub fn toggle_dark_mode(&self) {
+        let next = !self.dark_mode.get_untracked();
+        self.dark_mode.set(next);
+        self.update_config(|c| c.dark_mode = next);
+        self.save_config();
+    }
+
+    pub fn toggle_language(&self) {
+        let next = match self.language.get_untracked() {
+            UiLanguage::Zh => UiLanguage::En,
+            UiLanguage::En => UiLanguage::Zh,
+        };
+        self.language.set(next);
+        self.update_config(|c| c.language = next);
+        self.save_config();
+    }
+
+    pub fn cycle_codec_preference(&self) {
+        self.update_config(|c| c.codec_preference = c.codec_preference.next());
+        self.save_config();
+    }
+
+    pub fn save_settings_inputs(&self) {
+        let name = self.device_name_input.get_untracked().trim().to_string();
+        let pin = self.lan_pin_input.get_untracked().trim().to_string();
+        let server = self.server_input.get_untracked().trim().to_string();
+        let proxy = self.proxy_input.get_untracked().trim().to_string();
+
+        self.update_config(|c| {
+            if !name.is_empty() {
+                c.device_name = name;
+            }
+            c.direct_token = if pin.is_empty() { None } else { Some(pin) };
+            if !server.is_empty() {
+                if let Some((norm_host, tls)) = ServerEndpoint::parse_user_input(&server) {
+                    c.server_host = norm_host;
+                    c.use_tls = tls;
+                } else {
+                    c.server_host = server;
+                }
+            }
+            c.http_proxy = if proxy.is_empty() { None } else { Some(proxy) };
+        });
+        self.save_config();
+
+        if self.is_host_capable() && self.host_running.get_untracked() {
+            if self.service_running.get_untracked() {
+                let _ = self.bridge.reload_windows_service();
+            } else {
+                let cfg = self.get_config_untracked();
+                let _ = self.bridge.start_host(&cfg);
+            }
+        }
+        let tr = Tr(self.language.get_untracked());
+        self.show_toast(tr.pick("设置已保存", "Settings saved"));
+    }
+
+    pub fn sign_in(&self) {
+        let server = self.server_input.get_untracked().trim().to_string();
+        let user = self.username_input.get_untracked().trim().to_string();
+        let pass = self.password_input.get_untracked();
+        let proxy = self.proxy_input.get_untracked().trim().to_string();
+        let tr = Tr(self.language.get_untracked());
+
+        if server.is_empty() || user.is_empty() || pass.is_empty() {
+            self.login_error.set(Some(
+                tr.pick("请填写服务器地址、用户名和密码", "Please enter server, username, and password")
+                    .to_string(),
+            ));
+            return;
+        }
+
+        let proxy_opt = if proxy.is_empty() { None } else { Some(proxy) };
+        let Some((norm_host, use_tls)) = ServerEndpoint::parse_user_input(&server) else {
+            self.login_error.set(Some("无效的服务器地址".to_string()));
+            return;
+        };
+        let endpoint = ServerEndpoint {
+            host: norm_host.clone(),
+            use_tls,
+            http_proxy: proxy_opt.clone(),
+        };
+
+        self.signing_in.set(true);
+        self.login_error.set(None);
+        let st = self.clone();
+
+        spawn(async move {
+            let res: anyhow::Result<String> = async {
+                let api = RelayApiClient::new(endpoint)?;
+                let resp = api.login(&user, &pass).await?;
+                Ok(resp.token)
+            }
+            .await;
+
+            st.signing_in.set(false);
+            match res {
+                Ok(token) => {
+                    st.update_config(|c| {
+                        c.server_host = norm_host;
+                        c.use_tls = use_tls;
+                        c.username = user;
+                        c.auth_token = Some(token);
+                        c.http_proxy = proxy_opt;
+                    });
+                    st.password_input.set(String::new());
+                    st.lan_only_mode.set(false);
+                    st.save_config();
+                    st.refresh_devices();
+                    if st.is_host_capable() && st.host_running.get_untracked() {
+                        let cfg = st.get_config_untracked();
+                        let _ = st.bridge.start_host(&cfg);
+                    }
+                }
+                Err(e) => {
+                    st.login_error.set(Some(e.to_string()));
+                }
+            }
+        });
+    }
+
+    pub fn sign_out(&self) {
+        self.update_config(|c| c.auth_token = None);
+        self.devices.set(Vec::new());
+        self.lan_only_mode.set(false);
+        self.save_config();
+        if self.is_host_capable() && self.host_running.get_untracked() {
+            let cfg = self.get_config_untracked();
+            let _ = self.bridge.start_host(&cfg);
+        }
+    }
+
+    pub fn refresh_devices(&self) {
+        let cfg = self.get_config_untracked();
+        let Some(token) = cfg.auth_token.clone() else {
+            return;
+        };
+        let endpoint = ServerEndpoint {
+            host: cfg.server_host.clone(),
+            use_tls: cfg.use_tls,
+            http_proxy: cfg.http_proxy.clone(),
+        };
+        self.devices_loading.set(true);
+        let st = self.clone();
+        spawn(async move {
+            let res: anyhow::Result<Vec<DeviceInfo>> = async {
+                let api = RelayApiClient::new(endpoint)?;
+                api.list_devices(&token).await
+            }
+            .await;
+            st.devices_loading.set(false);
+            match res {
+                Ok(list) => st.devices.set(list),
+                Err(e) => {
+                    warn!(error = %e, "failed to refresh devices");
+                    st.show_toast(format!("刷新设备失败：{e}"));
+                }
+            }
+        });
+    }
+
+    pub fn scan_lan(&self) {
+        if self.lan_scanning.get_untracked() {
+            return;
+        }
+        self.lan_scanning.set(true);
+        let st = self.clone();
+        let self_id = self.get_config_untracked().device_id;
+        spawn(async move {
+            let peers = scan_lan_peers(&self_id, Duration::from_millis(1200))
+                .await
+                .unwrap_or_default();
+            st.lan_peers.set(peers);
+            st.lan_scanning.set(false);
+        });
+    }
+
+    pub fn toggle_host(&self, enable: bool) {
+        if !self.is_host_capable() {
+            return;
+        }
+        if enable {
+            let cfg = self.get_config_untracked();
+            match self.bridge.start_host(&cfg) {
+                Ok(()) => {
+                    self.host_running.set(true);
+                    self.host_status.set(self.bridge.host_status());
+                    self.local_lan_addrs.set(local_lan_ipv4s());
+                }
+                Err(e) => {
+                    self.show_toast(format!("启动被控端失败：{e}"));
+                }
+            }
+        } else {
+            self.bridge.stop_host();
+            self.host_running.set(false);
+            self.host_status.set(HostStatus::Stopped);
+        }
+    }
+
+    pub fn refresh_windows_admin_status(&self) {
+        if let Some(svc_cfg) = self.bridge.running_windows_service_config_path() {
+            if svc_cfg != self.config_path.get_untracked() {
+                self.config_path.set(svc_cfg.clone());
+                self.set_config(AppConfig::load_or_default(&svc_cfg));
+            }
+        }
+        self.service_running
+            .set(self.bridge.is_windows_service_running());
+        self.vdd_installed
+            .set(self.bridge.is_windows_vdd_installed());
+        self.vdd_count.set(self.bridge.active_windows_vdd_count());
+    }
+
+    pub fn connect_relay(&self, device_id: String, name: String, os: String) {
+        let key = format!("relay:{device_id}");
+        if let Some(existing) = self
+            .sessions
+            .get_untracked()
+            .iter()
+            .find(|s| s.target_key == key)
+        {
+            self.active_tab.set(Some(existing.id));
+            return;
+        }
+        let cfg = self.get_config_untracked();
+        let Some(token) = cfg.auth_token.clone() else {
+            self.show_toast("请先登录中继服务器");
+            return;
+        };
+        let endpoint = ServerEndpoint {
+            host: cfg.server_host.clone(),
+            use_tls: cfg.use_tls,
+            http_proxy: cfg.http_proxy.clone(),
+        };
+
+        self.update_config(|c| {
+            c.record_connection(
+                key.clone(),
+                name.clone(),
+                os.clone(),
+                SavedDeviceKind::Relay {
+                    device_id: device_id.clone(),
+                },
+            );
+        });
+        self.save_config();
+
+        let target = ConnectTarget::Relay {
+            endpoint,
+            auth_token: token,
+            target_device_id: device_id,
+        };
+        self.spawn_session(key, name, os, target, cfg.codec_preference, None);
+    }
+
+    pub fn connect_lan(&self, ip: String, port: u16, pin: String, display_name: Option<String>) {
+        let key = format!("lan:{ip}:{port}");
+        if let Some(existing) = self
+            .sessions
+            .get_untracked()
+            .iter()
+            .find(|s| s.target_key == key)
+        {
+            self.active_tab.set(Some(existing.id));
+            return;
+        }
+        let title = display_name.unwrap_or_else(|| format!("{ip}:{port}"));
+        let cfg = self.get_config_untracked();
+        if !pin.is_empty() {
+            self.remembered_lan_pins
+                .borrow_mut()
+                .insert(key.clone(), pin.clone());
+        }
+        self.update_config(|c| {
+            c.record_connection(
+                key.clone(),
+                title.clone(),
+                String::new(),
+                SavedDeviceKind::DirectLan {
+                    ip: ip.clone(),
+                    port,
+                    pin: pin.clone(),
+                },
+            );
+        });
+        self.save_config();
+
+        let target = ConnectTarget::DirectLan {
+            ip,
+            port,
+            direct_token: pin,
+        };
+        self.spawn_session(
+            key.clone(),
+            title,
+            String::new(),
+            target,
+            cfg.codec_preference,
+            Some(key),
+        );
+    }
+
+    pub fn connect_direct_form(&self) {
+        let raw = self.direct_ip.get_untracked().trim().to_string();
+        let pin = self.direct_pin.get_untracked().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let (ip, port) = match raw.rsplit_once(':') {
+            Some((h, p)) => (h.trim().to_string(), p.trim().parse::<u16>().unwrap_or(21121)),
+            None => (raw, 21121),
+        };
+        self.direct_open.set(false);
+        self.connect_lan(ip, port, pin, None);
+    }
+
+    fn spawn_session(
+        &self,
+        target_key: String,
+        title: String,
+        os: String,
+        target: ConnectTarget,
+        codec_pref: CodecPreference,
+        lan_pin_key: Option<String>,
+    ) {
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let (handle, mut event_rx) = ViewerSession::connect_managed(target, codec_pref);
+        let video_hub = Arc::new(VideoFrameHub::new());
+        let is_mob = crate::theme::is_mobile();
+
+        let tab = SessionTab {
+            id,
+            target_key: target_key.clone(),
+            title: signal(title),
+            remote_os: signal(os),
+            handle: handle.clone(),
+            video_hub: Arc::clone(&video_hub),
+            connected: signal(false),
+            transport: signal(None),
+            decoder_backend: signal(String::new()),
+            remote_size: signal((0, 0)),
+            fps: signal(0.0),
+            rtt_ms: signal(0),
+            kbps: signal(0),
+            reconnecting: signal(None),
+            disconnected: signal(None),
+            notice: signal(None),
+            displays: signal(Vec::new()),
+            active_display: signal(0),
+            modes: signal(Vec::new()),
+            is_headless: signal(false),
+            initial_res: signal(None),
+            auto_res_tried: signal(false),
+            res_switching: signal(false),
+            scale_mode: signal(ScaleMode::Fit),
+            quality_preset: signal(QualityPreset::AutoAbr),
+            show_conn_info: signal(false),
+            show_res_menu: signal(false),
+            show_shortcuts: signal(false),
+            show_files: signal(false),
+            show_tunnels: signal(false),
+            terminal_mode: signal(TerminalMode::Closed),
+            toolbar_collapsed: signal(false),
+            fullscreen: signal(false),
+            key_grab_enabled: signal(false),
+            touch_mode: signal(if is_mob {
+                TouchControlMode::Direct
+            } else {
+                TouchControlMode::Direct
+            }),
+            zoom: signal(1.0),
+            pan_x: signal(0.0),
+            pan_y: signal(0.0),
+            show_mobile_keys: signal(false),
+            show_mobile_ime: signal(false),
+            mobile_ime_text: signal(String::new()),
+            virtual_ctrl: signal(false),
+            virtual_alt: signal(false),
+            virtual_shift: signal(false),
+            virtual_meta: signal(false),
+            canvas_bounds: signal((1280.0, 720.0)),
+            remote_path: signal(String::new()),
+            remote_parent: signal(None),
+            remote_entries: signal(Vec::new()),
+            files_loading: signal(false),
+            files_error: signal(None),
+            transfers: signal(Vec::new()),
+            conflict_policy: signal(FileConflictPolicy::Rename),
+            local_download_dir: signal(default_downloads_dir()),
+            mkdir_text: signal(String::new()),
+            renaming_path: signal(None),
+            rename_text: signal(String::new()),
+            confirm_delete_path: signal(None),
+            term_id: signal(0),
+            term_ref: component_ref(),
+            term_open_sent: signal(false),
+            term_exit_msg: signal(None),
+            term_pending: Rc::new(RefCell::new(Vec::new())),
+            tunnels: signal(Vec::new()),
+            tunnel_local_port: signal("18080".to_string()),
+            tunnel_target_host: signal("127.0.0.1".to_string()),
+            tunnel_target_port: signal("8080".to_string()),
+        };
+
+        self.sessions.update(|list| list.push(tab.clone()));
+        self.active_tab.set(Some(id));
+
+        let st = self.clone();
+        let tab_ev = tab.clone();
+        spawn(async move {
+            while let Some(ev) = event_rx.recv().await {
+                match ev {
+                    ViewerEvent::Connected {
+                        transport,
+                        hostname,
+                        os,
+                        width,
+                        height,
+                        decoder_backend,
+                    } => {
+                        tab_ev.connected.set(true);
+                        tab_ev.transport.set(Some(transport));
+                        tab_ev.decoder_backend.set(decoder_backend.to_string());
+                        if !hostname.is_empty() {
+                            tab_ev.title.set(hostname.clone());
+                        }
+                        if !os.is_empty() {
+                            tab_ev.remote_os.set(os.clone());
+                        }
+                        tab_ev.remote_size.set((width, height));
+                        if tab_ev.initial_res.get_untracked().is_none() && width > 0 && height > 0 {
+                            tab_ev.initial_res.set(Some((width, height)));
+                        }
+                        tab_ev.reconnecting.set(None);
+                        tab_ev.disconnected.set(None);
+                        info!(session = id, %hostname, width, height, "viewer connected");
+                    }
+                    ViewerEvent::Frame(bgra) => {
+                        let (w, h) = (bgra.width, bgra.height);
+                        if tab_ev.remote_size.get_untracked() != (w, h) {
+                            tab_ev.remote_size.set((w, h));
+                        }
+                        tab_ev.video_hub.push_frame(bgra);
+                    }
+                    ViewerEvent::CursorShape {
+                        width,
+                        height,
+                        hotspot_x,
+                        hotspot_y,
+                        bgra,
+                    } => {
+                        tab_ev.video_hub.set_cursor_shape(
+                            width,
+                            height,
+                            hotspot_x.max(0) as u32,
+                            hotspot_y.max(0) as u32,
+                            bgra,
+                        );
+                    }
+                    ViewerEvent::CursorPos {
+                        x_norm,
+                        y_norm,
+                        visible,
+                    } => {
+                        tab_ev.video_hub.set_cursor_pos(x_norm, y_norm, visible);
+                    }
+                    ViewerEvent::Displays {
+                        displays,
+                        active_index,
+                        modes,
+                        is_headless,
+                    } => {
+                        tab_ev.displays.set(displays);
+                        tab_ev.active_display.set(active_index);
+                        tab_ev.modes.set(modes.clone());
+                        tab_ev.is_headless.set(is_headless);
+
+                        // Auto-upgrade tiny headless resolution on high-res viewers once per session.
+                        if is_headless && !tab_ev.auto_res_tried.get_untracked() {
+                            let (rw, rh) = tab_ev.remote_size.get_untracked();
+                            let (cw, ch) = tab_ev.canvas_bounds.get_untracked();
+                            let scale = pixel_ratio().max(1.0);
+                            let target_w = (cw * scale).round() as u32;
+                            let target_h = (ch * scale).round() as u32;
+                            if rw > 0 && rw <= 1280 && rh <= 800 && target_w >= 1440 {
+                                tab_ev.auto_res_tried.set(true);
+                                if let Some(best) = choose_best_resolution(&modes, target_w, target_h) {
+                                    if best.width > rw || best.height > rh {
+                                        tab_ev.res_switching.set(true);
+                                        tab_ev.handle.set_resolution(best.width, best.height);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ViewerEvent::ResolutionChanged {
+                        ok,
+                        width,
+                        height,
+                        error,
+                    } => {
+                        tab_ev.res_switching.set(false);
+                        if ok {
+                            tab_ev.remote_size.set((width, height));
+                            tab_ev
+                                .notice
+                                .set(Some(format!("分辨率已切换至 {width}×{height}")));
+                        } else if let Some(err) = error {
+                            tab_ev.notice.set(Some(format!("切换分辨率失败：{err}")));
+                        }
+                    }
+                    ViewerEvent::Clipboard(text) => {
+                        // Sync remote clipboard text directly into NSH's cross-platform clipboard (works on Android too!).
+                        let _ = set_clipboard_text(text);
+                    }
+                    ViewerEvent::FileList {
+                        path,
+                        parent,
+                        entries,
+                        error,
+                    } => {
+                        tab_ev.files_loading.set(false);
+                        tab_ev.remote_path.set(path);
+                        tab_ev.remote_parent.set(parent);
+                        tab_ev.remote_entries.set(entries);
+                        tab_ev.files_error.set(error);
+                    }
+                    ViewerEvent::TransferProgress {
+                        id: tid,
+                        name,
+                        done_bytes,
+                        total_bytes,
+                        is_upload,
+                    } => {
+                        tab_ev.transfers.update(|list| {
+                            if let Some(item) = list.iter_mut().find(|t| t.id == tid) {
+                                item.done_bytes = done_bytes;
+                                item.total_bytes = total_bytes;
+                            } else {
+                                list.insert(
+                                    0,
+                                    TransferItem {
+                                        id: tid,
+                                        name,
+                                        done_bytes,
+                                        total_bytes,
+                                        is_upload,
+                                        finished: None,
+                                    },
+                                );
+                                list.truncate(20);
+                            }
+                        });
+                    }
+                    ViewerEvent::TransferFinished {
+                        id: tid,
+                        name,
+                        ok,
+                        detail,
+                        is_upload,
+                    } => {
+                        tab_ev.transfers.update(|list| {
+                            if let Some(item) = list.iter_mut().find(|t| t.id == tid) {
+                                item.finished = Some((ok, detail.clone()));
+                                if ok {
+                                    item.done_bytes = item.total_bytes;
+                                }
+                            } else {
+                                list.insert(
+                                    0,
+                                    TransferItem {
+                                        id: tid,
+                                        name,
+                                        done_bytes: if ok { 1 } else { 0 },
+                                        total_bytes: 1,
+                                        is_upload,
+                                        finished: Some((ok, detail)),
+                                    },
+                                );
+                                list.truncate(20);
+                            }
+                        });
+                        if is_upload && ok && tab_ev.show_files.get_untracked() {
+                            tab_ev
+                                .handle
+                                .list_files(tab_ev.remote_path.get_untracked());
+                        }
+                    }
+                    ViewerEvent::TerminalOutput { id: tid, data } => {
+                        if tid == tab_ev.term_id.get_untracked() {
+                            if let Some(api) = tab_ev.term_ref.api::<TerminalApi>() {
+                                api.write_bytes(&data);
+                            } else {
+                                tab_ev.term_pending.borrow_mut().push(data);
+                            }
+                        }
+                    }
+                    ViewerEvent::TerminalClosed {
+                        id: tid,
+                        exit_code,
+                        error,
+                    } => {
+                        if tid == tab_ev.term_id.get_untracked() {
+                            tab_ev.term_open_sent.set(false);
+                            let msg = match (exit_code, error) {
+                                (_, Some(err)) => format!("终端启动失败：{err}"),
+                                (Some(code), None) => format!("终端已退出 (exit {code})"),
+                                (None, None) => "终端会话已结束".to_string(),
+                            };
+                            tab_ev.term_exit_msg.set(Some(msg));
+                        }
+                    }
+                    ViewerEvent::TunnelsUpdated(rules) => {
+                        tab_ev.tunnels.set(rules);
+                    }
+                    ViewerEvent::Notice(msg) => {
+                        tab_ev.notice.set(Some(msg));
+                    }
+                    ViewerEvent::DecoderChanged(label) => {
+                        tab_ev.decoder_backend.set(label.to_string());
+                    }
+                    ViewerEvent::Stats { fps, rtt_ms, kbps } => {
+                        tab_ev.fps.set(fps);
+                        tab_ev.rtt_ms.set(rtt_ms);
+                        tab_ev.kbps.set(kbps);
+                    }
+                    ViewerEvent::Reconnecting {
+                        attempt,
+                        delay_secs,
+                        reason,
+                    } => {
+                        tab_ev.connected.set(false);
+                        tab_ev.reconnecting.set(Some((attempt, delay_secs, reason)));
+                    }
+                    ViewerEvent::Disconnected(reason) => {
+                        tab_ev.connected.set(false);
+                        tab_ev.reconnecting.set(None);
+                        tab_ev.disconnected.set(Some(reason.clone()));
+                        if let Some(pk) = &lan_pin_key {
+                            if reason.contains("PIN") {
+                                st.remembered_lan_pins.borrow_mut().remove(pk);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn close_session(&self, id: u64) {
+        self.bridge.set_key_grab(None);
+        let mut to_close = None;
+        self.sessions.update(|list| {
+            if let Some(pos) = list.iter().position(|s| s.id == id) {
+                to_close = Some(list.remove(pos));
+            }
+        });
+        if let Some(tab) = to_close {
+            tab.close_and_disconnect();
+        }
+        if self.active_tab.get_untracked() == Some(id) {
+            let next = self.sessions.get_untracked().last().map(|s| s.id);
+            self.active_tab.set(next);
+        }
+    }
+
+    pub fn shutdown_all(&self) {
+        self.bridge.set_key_grab(None);
+        let all = self.sessions.get_untracked();
+        for s in all {
+            s.close_and_disconnect();
+        }
+        self.sessions.set(Vec::new());
+        if self.is_host_capable() {
+            self.bridge.stop_host();
+        }
+    }
+}

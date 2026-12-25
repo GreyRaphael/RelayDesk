@@ -4,6 +4,7 @@ members = [
     "crates/relaydesk-proto",
     "crates/relaydesk-core",
     "crates/relaydesk-server",
+    "crates/relaydesk-ui",
     "crates/relaydesk-app",
 ]
 
