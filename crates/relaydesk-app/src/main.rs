@@ -3,34 +3,32 @@
     windows_subsystem = "windows"
 )]
 
-mod app_view;
-mod assets;
-mod i18n;
 mod key_grab;
-mod terminal_view;
-mod tray;
-mod video_canvas;
 
 use anyhow::Result;
-use app_view::{AutoConnect, RelayDeskApp};
 use clap::Parser;
-use gpui_kit::*;
+use key_grab::SystemKeyGrabber;
 use relaydesk_core::{
     capture::ScreenCapturer,
     codec::{BgraFrame, EncoderConfig},
     config::AppConfig,
-    host::{HostBackendFactory, HostConfig, HostEngine},
+    host::{HostBackendFactory, HostConfig, HostEngine, HostRuntime, HostStatus, InProcessHostRuntime},
     input::InputInjector,
     platform::PlatformHostBackendFactory,
     transport::ws_client::ServerEndpoint,
+    viewer::ViewerHandle,
 };
 use relaydesk_proto::{MouseButton as ProtoMouseButton, UnifiedKeyCode};
+use relaydesk_ui::bridge::{AutoConnectRequest, PlatformBridge, register_platform_bridge};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tracing::info;
 
 #[derive(Debug, Parser)]
-#[command(name = "relaydesk", about = "RelayDesk remote desktop client (GUI, --host-only, & Windows Service)")]
+#[command(
+    name = "relaydesk",
+    about = "RelayDesk remote desktop client (NSH GUI, --host-only, & Windows Service)"
+)]
 struct Cli {
     /// Run headless host agent without GUI.
     #[arg(long)]
@@ -76,18 +74,22 @@ struct Cli {
     #[arg(long, default_value = "")]
     pin: String,
 
-    /// Optional custom config file path (defaults to portable `config.json` next to the binary).
+    /// Optional custom config file path (default: portable `<exe_dir>/config.json` with OS fallback).
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Internal flag passed by Windows installers to remove toast notification registration.
+    #[arg(long = "nsh-unregister", hide = true)]
+    _nsh_unregister: bool,
 }
 
 fn default_effective_config_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Some(path) =
+        if let Some(svc_path) =
             relaydesk_core::platform::windows_service::running_service_config_path()
         {
-            return path;
+            return svc_path;
         }
     }
     AppConfig::default_path()
@@ -118,8 +120,7 @@ fn attach_parent_console_if_cli() {
 }
 
 /// Opt into Per-Monitor V2 DPI awareness on Windows before creating any windows or
-/// invoking GDI/Display APIs. Without this, Windows DPI-virtualizes both 2K/4K viewer
-/// windows (blurry bitmap scaling) and headless host GDI captures (shrunk virtual pixels).
+/// invoking GDI/Display APIs.
 #[cfg(target_os = "windows")]
 fn enable_per_monitor_dpi_awareness() {
     use windows::Win32::UI::HiDpi::{
@@ -129,6 +130,231 @@ fn enable_per_monitor_dpi_awareness() {
     unsafe {
         if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        }
+    }
+}
+
+/// Desktop platform bridge plugging native host capture, Windows Service, Windows VDD,
+/// and Windows `WH_KEYBOARD_LL` system key grabbing into the shared `relaydesk-ui` crate.
+struct DesktopPlatformBridge {
+    config_path: PathBuf,
+    auto_connect: Option<AutoConnectRequest>,
+    host_runtime: Mutex<Box<dyn HostRuntime + Send>>,
+    key_grabber: Mutex<Option<SystemKeyGrabber>>,
+}
+
+impl DesktopPlatformBridge {
+    fn new(
+        rt: Arc<tokio::runtime::Runtime>,
+        config_path: PathBuf,
+        auto_connect: Option<AutoConnectRequest>,
+    ) -> Self {
+        let save_path = config_path.clone();
+        let initial_cfg = AppConfig::load_or_default(&config_path);
+        let backend: Arc<dyn HostBackendFactory> = Arc::new(PlatformHostBackendFactory::new(
+            rt.handle().clone(),
+            initial_cfg.wayland_restore_token.clone(),
+            Some(Arc::new(move |new_tok| {
+                let mut updated = AppConfig::load_or_default(&save_path);
+                updated.wayland_restore_token = Some(new_tok);
+                let _ = updated.save(&save_path);
+            })),
+        ));
+
+        #[cfg(target_os = "windows")]
+        let runtime: Box<dyn HostRuntime + Send> =
+            if relaydesk_core::platform::windows_service::IpcHostRuntime::is_service_running() {
+                Box::new(relaydesk_core::platform::windows_service::IpcHostRuntime::new())
+            } else {
+                Box::new(InProcessHostRuntime::new(rt.handle().clone(), backend))
+            };
+        #[cfg(not(target_os = "windows"))]
+        let runtime: Box<dyn HostRuntime + Send> =
+            Box::new(InProcessHostRuntime::new(rt.handle().clone(), backend));
+
+        Self {
+            config_path,
+            auto_connect,
+            host_runtime: Mutex::new(runtime),
+            key_grabber: Mutex::new(None),
+        }
+    }
+}
+
+impl PlatformBridge for DesktopPlatformBridge {
+    fn is_host_capable(&self) -> bool {
+        true
+    }
+
+    fn initial_config_path(&self) -> PathBuf {
+        self.config_path.clone()
+    }
+
+    fn initial_auto_connect(&self) -> Option<AutoConnectRequest> {
+        self.auto_connect.clone()
+    }
+
+    fn start_host(&self, cfg: &AppConfig) -> Result<()> {
+        let server = (!cfg.server_host.is_empty()).then(|| ServerEndpoint {
+            host: cfg.server_host.clone(),
+            use_tls: cfg.use_tls,
+            http_proxy: cfg.http_proxy.clone(),
+        });
+        let host_cfg = HostConfig {
+            device_id: cfg.device_id.clone(),
+            device_name: cfg.device_name.clone(),
+            server,
+            auth_token: cfg.auth_token.clone(),
+            direct_port: cfg.direct_port,
+            direct_token: cfg.direct_token.clone(),
+            encoder_cfg: EncoderConfig {
+                bitrate_bps: cfg.bitrate_bps,
+                max_fps: cfg.max_fps as f32,
+                skip_identical_frames: true,
+                preference: cfg.codec_preference,
+            },
+            enable_lan_discovery: true,
+            advertise_lan: true,
+            privacy_blackout: cfg.privacy_blackout,
+            virtual_display: cfg.virtual_display,
+        };
+        let mut guard = self
+            .host_runtime
+            .lock()
+            .map_err(|_| anyhow::anyhow!("host runtime mutex poisoned"))?;
+        guard.start(host_cfg)
+    }
+
+    fn stop_host(&self) {
+        if let Ok(mut guard) = self.host_runtime.lock() {
+            guard.stop();
+        }
+    }
+
+    fn host_status(&self) -> HostStatus {
+        self.host_runtime
+            .lock()
+            .map(|g| g.status())
+            .unwrap_or(HostStatus::Stopped)
+    }
+
+    fn supports_key_grab(&self) -> bool {
+        key_grab::supports_os_key_grab()
+    }
+
+    fn set_key_grab(&self, handle: Option<ViewerHandle>) {
+        if let Ok(mut slot) = self.key_grabber.lock() {
+            if let Some(mut old) = slot.take() {
+                old.set_active(false);
+            }
+            if let Some(h) = handle {
+                let mut grabber = SystemKeyGrabber::new(h);
+                grabber.set_active(true);
+                *slot = Some(grabber);
+            }
+        }
+    }
+
+    fn supports_windows_service(&self) -> bool {
+        cfg!(target_os = "windows")
+    }
+
+    fn is_windows_service_running(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            relaydesk_core::platform::windows_service::IpcHostRuntime::is_service_running()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    fn running_windows_service_config_path(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            relaydesk_core::platform::windows_service::running_service_config_path()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    fn reload_windows_service(&self) -> Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            relaydesk_core::platform::windows_service::request_service_reload()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(())
+        }
+    }
+
+    fn launch_windows_service_uac(&self, flag: &str) -> Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            relaydesk_core::platform::windows_service::launch_elevated_service_command(flag)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = flag;
+            anyhow::bail!("Windows Service is only supported on Windows")
+        }
+    }
+
+    fn supports_windows_vdd(&self) -> bool {
+        cfg!(target_os = "windows")
+    }
+
+    fn is_windows_vdd_installed(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            relaydesk_core::platform::windows_vdd::is_vdd_driver_installed()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    fn active_windows_vdd_count(&self) -> usize {
+        #[cfg(target_os = "windows")]
+        {
+            relaydesk_core::platform::windows_vdd::active_virtual_monitor_count()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    }
+
+    fn launch_windows_vdd_uac(&self, flag: &str) -> Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            relaydesk_core::platform::windows_vdd::launch_elevated_vdd_action(flag)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = flag;
+            anyhow::bail!("Windows Virtual Display is only supported on Windows")
+        }
+    }
+
+    fn plug_windows_vdd(&self, plug_in: bool) -> Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            if plug_in {
+                relaydesk_core::platform::windows_vdd::plug_in_virtual_monitor()
+            } else {
+                relaydesk_core::platform::windows_vdd::plug_out_virtual_monitor()
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = plug_in;
+            anyhow::bail!("Windows Virtual Display is only supported on Windows")
         }
     }
 }
@@ -143,7 +369,7 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "relaydesk=info,relaydesk_core=info".into()),
+                .unwrap_or_else(|_| "relaydesk=info,relaydesk_core=info,relaydesk_ui=info".into()),
         )
         .init();
 
@@ -151,7 +377,12 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    if cli.install_service || cli.uninstall_service || cli.service || cli.install_vdd || cli.uninstall_vdd {
+    if cli.install_service
+        || cli.uninstall_service
+        || cli.service
+        || cli.install_vdd
+        || cli.uninstall_vdd
+    {
         #[cfg(target_os = "windows")]
         {
             if cli.install_service {
@@ -202,65 +433,102 @@ fn main() -> Result<()> {
             Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(21121)),
             None => (raw, 21121),
         };
-        Some(AutoConnect::Lan {
+        Some(AutoConnectRequest::Lan {
             ip,
             port,
             pin: cli.pin.clone(),
         })
     } else {
         cli.connect_relay
-            .map(|device_id| AutoConnect::Relay { device_id })
+            .map(|device_id| AutoConnectRequest::Relay { device_id })
     };
 
     let initial_cfg = AppConfig::load_or_default(&config_path);
     let initial_dark = initial_cfg.dark_mode;
 
-    gpui_kit::application()
-        .with_assets(assets::RelayDeskAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            gpui_kit::component::Theme::change(
-                if initial_dark {
-                    gpui_kit::component::ThemeMode::Dark
-                } else {
-                    gpui_kit::component::ThemeMode::Light
-                },
-                None,
-                cx,
-            );
-            let initial_size = cx
-                .primary_display()
-                .map(|display| {
-                    let b = display.visible_bounds();
-                    let dw: f32 = b.size.width.into();
-                    let dh: f32 = b.size.height.into();
-                    let w = (dw * 0.74).clamp(960.0, 1440.0).min((dw - 40.0).max(800.0));
-                    let h = (dh * 0.80).clamp(640.0, 920.0).min((dh - 40.0).max(560.0));
-                    size(px(w), px(h))
-                })
-                .unwrap_or_else(|| size(px(1080.0), px(700.0)));
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    initial_size,
-                    cx,
-                ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("RelayDesk".into()),
-                    ..Default::default()
-                }),
-                ..WindowOptions::default()
-            };
-            let rt_clone = Arc::clone(&rt);
-            let cfg_path = config_path.clone();
-            let auto_conn = auto_connect.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| RelayDeskApp::new(rt_clone, cfg_path, auto_conn, window, cx))
-            })
-            .detach_and_log_err(cx);
-        });
+    let bridge = Arc::new(DesktopPlatformBridge::new(
+        Arc::clone(&rt),
+        config_path,
+        auto_connect,
+    ));
+    register_platform_bridge(bridge);
 
-    Ok(())
+    run_desktop_gui(initial_dark)
+}
+
+fn run_desktop_gui(initial_dark: bool) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use nsh_platform_windows::{AppOptions, AppSource, Appearance, Limits, Root, run_app};
+        let _ = run_app(
+            AppSource::Rust(Root::of::<relaydesk_ui::RelayDeskApp>()),
+            AppOptions {
+                title: "RelayDesk".to_owned(),
+                app_id: "io.relaydesk.app".to_owned(),
+                size: (1160, 740),
+                appearance: if initial_dark {
+                    Appearance::Dark
+                } else {
+                    Appearance::Light
+                },
+                limits: Limits::standalone(),
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-gui"))]
+    {
+        use nsh_platform_linux::{AppOptions, AppSource, Appearance, Limits, Root, run_app};
+        let _ = run_app(
+            AppSource::Rust(Root::of::<relaydesk_ui::RelayDeskApp>()),
+            AppOptions {
+                title: "RelayDesk".to_owned(),
+                app_id: "io.relaydesk.app".to_owned(),
+                size: (1160, 740),
+                appearance: if initial_dark {
+                    Appearance::Dark
+                } else {
+                    Appearance::Light
+                },
+                limits: Limits::standalone(),
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+    #[cfg(all(target_os = "linux", not(feature = "linux-gui")))]
+    {
+        let _ = initial_dark;
+        anyhow::bail!(
+            "relaydesk-app was built without the `linux-gui` feature (GTK 4). Run with `--host-only` or rebuild with `--features linux-gui`."
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use nsh_platform_macos::{AppOptions, AppSource, Appearance, Limits, Root, run_app};
+        let _ = run_app(
+            AppSource::Rust(Root::of::<relaydesk_ui::RelayDeskApp>()),
+            AppOptions {
+                title: "RelayDesk".to_owned(),
+                app_id: "io.relaydesk.app".to_owned(),
+                size: (1160, 740),
+                appearance: if initial_dark {
+                    Appearance::Dark
+                } else {
+                    Appearance::Light
+                },
+                limits: Limits::standalone(),
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        let _ = initial_dark;
+        anyhow::bail!("desktop GUI runner is only for Windows, Linux, and macOS")
+    }
 }
 
 fn run_host_only(

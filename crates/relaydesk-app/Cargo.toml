@@ -5,31 +5,33 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
-# Enable live PipeWire screen capture on Linux Wayland hosts (requires pipewire-devel).
+default = ["linux-gui"]
+# Enable native GTK 4 desktop GUI on Linux via `nsh-platform-linux` (requires `libgtk-4-dev` >= 4.14).
+# Disable with `--no-default-features` to build a headless Linux `--host-only` binary without GTK 4.
+linux-gui = ["dep:nsh-platform-linux"]
+# Enable live PipeWire screen capture on Linux Wayland hosts (requires `libpipewire-0.3-dev`).
 wayland-pipewire = ["relaydesk-core/wayland-pipewire"]
 
 [dependencies]
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
-gpui-kit = { version = "1.1", default-features = false, features = ["gpui-pre", "component", "assets"] }
-image = { version = "0.25", default-features = false }
 relaydesk-core.workspace = true
 relaydesk-proto.workspace = true
+relaydesk-ui = { path = "../relaydesk-ui" }
 tokio.workspace = true
-tracing = { workspace = true }
+tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-vt100 = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ksni = { version = "0.3", features = ["blocking"] }
+nsh-platform-linux = { version = "0.11.0", default-features = false, features = ["shader", "term", "svg"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.11.0", default-features = false, features = ["shader", "term", "svg"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.11.0", default-features = false, features = ["shader", "term", "svg"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_System_LibraryLoader",
     "Win32_UI_HiDpi",
-    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

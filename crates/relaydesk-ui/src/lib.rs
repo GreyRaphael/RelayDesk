@@ -47,27 +47,37 @@ pub fn RelayDeskApp() -> impl IntoElement {
         }
     });
 
+    let mut win_attrs = nsh_core::desktop::WindowAttributes::default();
+    win_attrs.min_size = Some(Some(size(px(760.0), px(500.0))));
+    win_attrs.close_on_press = Some(false);
+
     app_window()
         .id("main")
         .title("RelayDesk")
+        .default_size(size(px(1160.0), px(740.0)))
+        .attributes(win_attrs)
         .content(move || root_shell(st_for_window.clone()))
 }
 
 fn root_shell(st: AppState) -> impl IntoElement {
     let win = current_window();
 
-    // Desktop-only close-to-tray + native system tray integration.
-    if !is_mobile() && st.is_host_capable() {
+    // Desktop close-to-tray handling (always intercepts close press since `close_on_press` is false).
+    if !is_mobile() {
         let st_close = st.clone();
         let win_close = win.clone();
         win.on_close_press(move |_reason: CloseReason| {
-            if st_close.get_config_untracked().minimize_to_tray {
+            if st_close.is_host_capable() && st_close.get_config_untracked().minimize_to_tray {
                 win_close.hide();
             } else {
                 st_close.shutdown_all();
                 quit();
             }
         });
+    }
+
+    // Desktop-only native system tray integration.
+    if !is_mobile() && st.is_host_capable() {
 
         let st_tray = st.clone();
         let win_tray = win.clone();
@@ -357,21 +367,23 @@ mod tests {
     use nsh_testing::Headless;
     use relaydesk_core::config::AppConfig;
 
-    fn ensure_isolated_test_config_dir() {
-        static INIT: std::sync::Once = std::sync::Once::new();
-        INIT.call_once(|| {
-            let dir = std::env::temp_dir().join(format!(
-                "relaydesk-ui-test-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::create_dir_all(&dir);
-            AppConfig::set_app_data_dir_override(dir);
-        });
+    static TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn reset_isolated_test_config_dir(name: &str) {
+        let dir = std::env::temp_dir().join(format!(
+            "relaydesk-ui-test-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        AppConfig::set_app_data_dir_override(dir);
     }
 
     #[test]
     fn headless_desktop_login_skip_settings_and_language_toggle() {
-        ensure_isolated_test_config_dir();
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        reset_isolated_test_config_dir("desktop");
         let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<RelayDeskApp>());
         cfg.environment.os = Os::Linux;
         let mut app = Headless::start(cfg).expect("headless NSH engine starts");
@@ -387,7 +399,8 @@ mod tests {
 
     #[test]
     fn headless_android_is_viewer_only_without_host_controls() {
-        ensure_isolated_test_config_dir();
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        reset_isolated_test_config_dir("android");
         let mut cfg = EngineConfig::new(Root::of::<RelayDeskApp>());
         cfg.environment.os = Os::Android;
         let mut app = Headless::start(cfg).expect("headless Android engine starts");

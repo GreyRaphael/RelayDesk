@@ -74,7 +74,7 @@ pub const DXGI_POINTER_COLOR: u32 = 2;
 pub const DXGI_POINTER_MASKED_COLOR: u32 = 4;
 
 /// Convert raw DXGI `GetFramePointerShape` pixel data into tightly-packed BGRA pixels
-/// ready for GPUI `RenderImage` overlay rendering.
+/// ready for software cursor texture overlay rendering.
 /// Returns `(out_width, out_height, bgra_bytes)`.
 pub fn convert_dxgi_pointer_to_bgra(
     shape_type: u32,

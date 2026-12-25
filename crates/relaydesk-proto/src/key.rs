@@ -459,102 +459,6 @@ impl UnifiedKeyCode {
             ContextMenu => 127,
         }
     }
-
-    /// Maps GPUI `Keystroke::key` string (lowercase key identifier) to `UnifiedKeyCode`.
-    pub fn from_gpui_key(key: &str) -> Option<Self> {
-        use UnifiedKeyCode::*;
-        match key.to_ascii_lowercase().as_str() {
-            "escape" | "esc" => Some(Escape),
-            "f1" => Some(F1),
-            "f2" => Some(F2),
-            "f3" => Some(F3),
-            "f4" => Some(F4),
-            "f5" => Some(F5),
-            "f6" => Some(F6),
-            "f7" => Some(F7),
-            "f8" => Some(F8),
-            "f9" => Some(F9),
-            "f10" => Some(F10),
-            "f11" => Some(F11),
-            "f12" => Some(F12),
-            "printscreen" | "snapshot" => Some(PrintScreen),
-            "scrolllock" => Some(ScrollLock),
-            "pause" => Some(Pause),
-            "numlock" => Some(NumLock),
-            "contextmenu" | "menu" => Some(ContextMenu),
-            "`" | "~" => Some(Backquote),
-            "1" | "!" => Some(Digit1),
-            "2" | "@" => Some(Digit2),
-            "3" | "#" => Some(Digit3),
-            "4" | "$" => Some(Digit4),
-            "5" | "%" => Some(Digit5),
-            "6" | "^" => Some(Digit6),
-            "7" | "&" => Some(Digit7),
-            "8" | "*" => Some(Digit8),
-            "9" | "(" => Some(Digit9),
-            "0" | ")" => Some(Digit0),
-            "-" | "_" => Some(Minus),
-            "=" | "+" => Some(Equal),
-            "backspace" => Some(Backspace),
-            "tab" => Some(Tab),
-            "a" => Some(KeyA),
-            "b" => Some(KeyB),
-            "c" => Some(KeyC),
-            "d" => Some(KeyD),
-            "e" => Some(KeyE),
-            "f" => Some(KeyF),
-            "g" => Some(KeyG),
-            "h" => Some(KeyH),
-            "i" => Some(KeyI),
-            "j" => Some(KeyJ),
-            "k" => Some(KeyK),
-            "l" => Some(KeyL),
-            "m" => Some(KeyM),
-            "n" => Some(KeyN),
-            "o" => Some(KeyO),
-            "p" => Some(KeyP),
-            "q" => Some(KeyQ),
-            "r" => Some(KeyR),
-            "s" => Some(KeyS),
-            "t" => Some(KeyT),
-            "u" => Some(KeyU),
-            "v" => Some(KeyV),
-            "w" => Some(KeyW),
-            "x" => Some(KeyX),
-            "y" => Some(KeyY),
-            "z" => Some(KeyZ),
-            "[" | "{" => Some(BracketLeft),
-            "]" | "}" => Some(BracketRight),
-            "\\" | "|" => Some(Backslash),
-            ";" | ":" => Some(Semicolon),
-            "'" | "\"" => Some(Quote),
-            "," | "<" => Some(Comma),
-            "." | ">" => Some(Period),
-            "/" | "?" => Some(Slash),
-            "enter" | "return" => Some(Enter),
-            "space" | " " => Some(Space),
-            "capslock" => Some(CapsLock),
-            "shift" | "shiftleft" => Some(ShiftLeft),
-            "shiftright" => Some(ShiftRight),
-            "control" | "ctrl" | "controlleft" => Some(ControlLeft),
-            "controlright" => Some(ControlRight),
-            "alt" | "altleft" => Some(AltLeft),
-            "altright" => Some(AltRight),
-            "platform" | "super" | "meta" | "metaleft" => Some(MetaLeft),
-            "metaright" => Some(MetaRight),
-            "insert" => Some(Insert),
-            "delete" => Some(Delete),
-            "home" => Some(Home),
-            "end" => Some(End),
-            "pageup" => Some(PageUp),
-            "pagedown" => Some(PageDown),
-            "up" | "arrowup" => Some(ArrowUp),
-            "down" | "arrowdown" => Some(ArrowDown),
-            "left" | "arrowleft" => Some(ArrowLeft),
-            "right" | "arrowright" => Some(ArrowRight),
-            _ => None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -569,8 +473,6 @@ mod tests {
         assert_eq!(UnifiedKeyCode::ArrowUp.to_linux_evdev(), 103);
         assert_eq!(UnifiedKeyCode::KeyA.to_windows_vk(), (0x41, false));
         assert_eq!(UnifiedKeyCode::KeyA.to_linux_evdev(), 30);
-        assert_eq!(UnifiedKeyCode::from_gpui_key("Enter"), Some(UnifiedKeyCode::Enter));
-        assert_eq!(UnifiedKeyCode::from_gpui_key("up"), Some(UnifiedKeyCode::ArrowUp));
     }
 
     #[test]

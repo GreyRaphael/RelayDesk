@@ -33,7 +33,7 @@ yuvutils-rs.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
-# Use `async-io` instead of `tokio` to match gpui_platform's ashpd feature unification.
+# Use `async-io` backend for XDG Desktop Portal communication on Linux Wayland.
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
 kodecs-vaapi = "0.7"
 pipewire = { version = "0.10", optional = true }

@@ -500,7 +500,7 @@ fn create_accessible_pipe_server() -> Result<tokio::net::windows::named_pipe::Na
 
 /// Send a synchronous JSON-line IPC request to `\\.\pipe\relaydesk-service`.
 /// Uses blocking OS file I/O rather than spawning a Tokio runtime so it is safe to call
-/// from GPUI UI threads, dedicated OS threads, or inside existing Tokio worker tasks.
+/// from UI threads, dedicated OS threads, or inside existing Tokio worker tasks.
 fn send_ipc_request_sync(req: &ServiceRequest) -> Result<ServiceResponse> {
     use std::io::{BufRead, Write};
 
