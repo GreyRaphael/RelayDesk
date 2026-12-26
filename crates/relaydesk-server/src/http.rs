@@ -1,9 +1,10 @@
 use crate::auth::{AuthUser, issue_token};
+use crate::db::VerifyOutcome;
 use crate::state::{PendingSession, ServerState};
 use axum::{
     Json,
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use relaydesk_proto::{
     CreateSessionRequest, CreateSessionResponse, DeviceListResponse, LoginRequest, LoginResponse,
@@ -17,34 +18,92 @@ pub async fn healthz() -> &'static str {
     "ok"
 }
 
+pub fn client_ip_from_headers(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return xff.to_string();
+    }
+    "direct".to_string()
+}
+
 pub async fn login(
     State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, (StatusCode, String)> {
+    let client_ip = client_ip_from_headers(&headers);
+    let username = req.username.trim().to_string();
+
+    {
+        let mut limiter = state
+            .login_limiter
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "limiter lock poisoned".into()))?;
+        if limiter.is_limited(&client_ip, &username) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed login attempts, please try again later".into(),
+            ));
+        }
+    }
+
     let db = Arc::clone(&state.db);
-    let username = req.username.clone();
+    let user_for_db = username.clone();
     let password = req.password;
 
-    let valid = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         let guard = db
             .lock()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
-        guard.verify_user(&username, &password)
+        guard.verify_user(&user_for_db, &password)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    if !valid {
-        return Err((StatusCode::UNAUTHORIZED, "invalid username or password".into()));
-    }
+    let user = match outcome {
+        VerifyOutcome::Ok(u) => {
+            if let Ok(mut limiter) = state.login_limiter.lock() {
+                limiter.record_success(&client_ip, &username);
+            }
+            u
+        }
+        VerifyOutcome::Disabled => {
+            if let Ok(mut limiter) = state.login_limiter.lock() {
+                limiter.record_failure(&client_ip, &username);
+            }
+            return Err((StatusCode::FORBIDDEN, "account is disabled".into()));
+        }
+        VerifyOutcome::InvalidCredentials => {
+            if let Ok(mut limiter) = state.login_limiter.lock() {
+                limiter.record_failure(&client_ip, &username);
+            }
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "invalid username or password".into(),
+            ));
+        }
+    };
 
-    let token = issue_token(&req.username, &state.jwt_secret)
+    let token = issue_token(&user.username, user.token_version, &state.jwt_secret)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(LoginResponse {
         token,
-        username: req.username,
+        username: user.username,
     }))
 }
 
@@ -82,7 +141,11 @@ pub async fn create_session(
     };
 
     let session_id = Uuid::new_v4().simple().to_string();
-    let session_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let session_token = format!(
+        "{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    );
 
     {
         let mut sessions = state.sessions.write().await;

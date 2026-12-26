@@ -10,7 +10,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use relaydesk_proto::{AgentToServer, DeviceInfo, ServerToAgent};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
 pub async fn ws_agent_handler(
@@ -23,6 +23,7 @@ pub async fn ws_agent_handler(
 
 async fn handle_agent_socket(socket: WebSocket, state: Arc<ServerState>, username: String) {
     let conn_id = state.next_conn_id();
+    let kick = Arc::new(Notify::new());
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<ServerToAgent>(32);
 
@@ -39,7 +40,17 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<ServerState>, usernam
 
     let mut registered_device_id: Option<String> = None;
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    loop {
+        let frame = tokio::select! {
+            _ = kick.notified() => {
+                info!(%username, device_id = ?registered_device_id, "agent kicked by server");
+                break;
+            }
+            next = ws_rx.next() => match next {
+                Some(Ok(frame)) => frame,
+                _ => break,
+            }
+        };
         match frame {
             Message::Text(text) => {
                 let parsed: Result<AgentToServer, _> = serde_json::from_str(&text);
@@ -60,7 +71,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<ServerState>, usernam
                             online: true,
                             last_seen_ms: now_millis(),
                         };
-                        {
+                        let displaced = {
                             let mut agents = state.agents.write().await;
                             agents.insert(
                                 (username.clone(), device_id.clone()),
@@ -68,8 +79,12 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<ServerState>, usernam
                                     conn_id,
                                     info,
                                     tx: outbound_tx.clone(),
+                                    kick: Arc::clone(&kick),
                                 },
-                            );
+                            )
+                        };
+                        if let Some(prev) = displaced {
+                            prev.kick.notify_one();
                         }
                         registered_device_id = Some(device_id.clone());
                         info!(%username, %device_id, %name, "agent registered");

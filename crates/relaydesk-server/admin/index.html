@@ -1,0 +1,1117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RelayDesk 管理控制台</title>
+<style>
+:root {
+  --bg: #f4f6fa;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --hover: #f1f5f9;
+  --border: #e2e8f0;
+  --fg: #0f172a;
+  --muted: #64748b;
+  --primary: #2563eb;
+  --primary-hover: #1d4ed8;
+  --badge-bg: #eff4fb;
+  --success: #16a34a;
+  --success-bg: rgba(22, 163, 74, 0.14);
+  --warning: #d97706;
+  --warning-bg: rgba(217, 119, 6, 0.14);
+  --danger: #dc2626;
+  --danger-bg: #fee2e2;
+  --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+}
+[data-theme="dark"] {
+  --bg: #0f172a;
+  --surface: #1e293b;
+  --surface-alt: #162033;
+  --hover: #283548;
+  --border: #334155;
+  --fg: #f8fafc;
+  --muted: #94a3b8;
+  --primary: #3b82f6;
+  --primary-hover: #2563eb;
+  --badge-bg: #273549;
+  --success: #22c55e;
+  --success-bg: rgba(34, 197, 94, 0.16);
+  --warning: #f59e0b;
+  --warning-bg: rgba(245, 158, 11, 0.18);
+  --danger: #ef4444;
+  --danger-bg: #3b1820;
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Microsoft YaHei UI", "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  font-weight: 400;
+  font-size: 14px;
+  line-height: 1.5;
+  background: var(--bg);
+  color: var(--fg);
+  min-height: 100vh;
+}
+h1, h2, h3, th, strong, .title { font-weight: 700; }
+.hidden { display: none !important; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 34px; padding: 0 13px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--fg); font-size: 13px; font-weight: 400;
+  cursor: pointer; transition: opacity .12s, background .12s, border-color .12s;
+  white-space: nowrap;
+}
+.btn:hover { background: var(--hover); }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn-sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
+.btn-primary { background: var(--primary); color: #fff; border-color: transparent; }
+.btn-primary:hover { background: var(--primary-hover); }
+.btn-danger { background: var(--danger-bg); color: var(--danger); border-color: transparent; }
+.btn-danger:hover { opacity: 0.85; background: var(--danger-bg); }
+.input {
+  width: 100%; height: 38px; padding: 0 12px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--surface-alt); color: var(--fg);
+  font-size: 13.5px; outline: none; transition: border-color .12s;
+}
+.input:hover { border-color: var(--muted); }
+.input:focus { border-color: var(--primary); }
+.label { display: block; font-size: 12.5px; color: var(--muted); margin-bottom: 6px; }
+.field { margin-bottom: 14px; }
+.badge {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  font-size: 11.5px; background: var(--badge-bg); color: var(--muted); white-space: nowrap;
+}
+.badge-primary { background: var(--badge-bg); color: var(--primary); }
+.badge-success { background: var(--success-bg); color: var(--success); }
+.badge-danger { background: var(--danger-bg); color: var(--danger); }
+.badge-warning { background: var(--warning-bg); color: var(--warning); }
+
+/* Auth / Bootstrap Card */
+.center-wrap {
+  min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;
+}
+.auth-card {
+  width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 16px; padding: 28px; box-shadow: var(--shadow);
+}
+.brand-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.brand-left { display: flex; align-items: center; gap: 10px; }
+.brand-logo {
+  width: 30px; height: 30px; border-radius: 8px; background: var(--primary); color: #fff;
+  display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 15px;
+}
+.brand-title { font-size: 20px; font-weight: 700; }
+.subtitle { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+.error-box {
+  background: var(--danger-bg); color: var(--danger); padding: 10px 12px;
+  border-radius: 8px; font-size: 12.5px; margin-bottom: 14px;
+}
+
+/* Main Console Shell */
+.topbar {
+  position: sticky; top: 0; z-index: 20; background: var(--surface);
+  border-bottom: 1px solid var(--border); padding: 0 20px; height: 54px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.topbar-left, .topbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.container { max-width: 1060px; margin: 0 auto; padding: 22px 18px 48px; }
+.stats-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px;
+}
+@media (max-width: 720px) { .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.stat-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  padding: 14px 16px;
+}
+.stat-label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.stat-val { font-size: 24px; font-weight: 700; }
+
+.toolbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: wrap; margin-bottom: 14px;
+}
+.tabs { display: flex; gap: 6px; }
+.tab-btn {
+  height: 34px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--muted); font-size: 13px; cursor: pointer;
+}
+.tab-btn.active { background: var(--badge-bg); color: var(--primary); border-color: var(--primary); }
+.toolbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.search-input { width: 220px; height: 34px; }
+
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  overflow: hidden;
+}
+.table-wrap { width: 100%; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; min-width: 640px; }
+th {
+  text-align: left; font-size: 12px; color: var(--muted); padding: 11px 14px;
+  background: var(--surface-alt); border-bottom: 1px solid var(--border);
+}
+td { padding: 12px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: var(--hover); }
+.actions-cell { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.empty-state { padding: 40px 16px; text-align: center; color: var(--muted); font-size: 13px; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+
+/* Modal */
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, 0.55);
+  display: flex; align-items: center; justify-content: center; padding: 18px;
+}
+.modal {
+  width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; padding: 22px; box-shadow: var(--shadow);
+}
+.modal-header {
+  display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;
+}
+.modal-title { font-size: 16px; font-weight: 700; }
+.modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.row-inline { display: flex; align-items: center; gap: 8px; }
+.check-row {
+  display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px;
+  user-select: none; margin-top: 4px;
+}
+.toast {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 60;
+  background: #0f172a; color: #f8fafc; border: 1px solid #334155;
+  padding: 9px 16px; border-radius: 999px; font-size: 13px; box-shadow: var(--shadow);
+}
+</style>
+</head>
+<body>
+
+<!-- 1. Bootstrap First Admin -->
+<div id="view-bootstrap" class="center-wrap hidden">
+  <div class="auth-card">
+    <div class="brand-row">
+      <div class="brand-left">
+        <div class="brand-logo">R</div>
+        <div class="brand-title">RelayDesk</div>
+      </div>
+      <div class="row-inline">
+        <button class="btn btn-sm" id="btn-lang-bs">EN</button>
+        <button class="btn btn-sm" id="btn-theme-bs">◐</button>
+      </div>
+    </div>
+    <p class="subtitle" data-i18n="bs_subtitle"></p>
+    <div id="bs-error" class="error-box hidden"></div>
+    <form id="form-bootstrap">
+      <div class="field">
+        <label class="label" data-i18n="admin_username"></label>
+        <input class="input" id="bs-user" autocomplete="username" required />
+      </div>
+      <div class="field">
+        <label class="label" data-i18n="password"></label>
+        <input class="input" id="bs-pass" type="password" autocomplete="new-password" minlength="4" required />
+      </div>
+      <div class="field">
+        <label class="label" data-i18n="confirm_password"></label>
+        <input class="input" id="bs-pass2" type="password" autocomplete="new-password" minlength="4" required />
+      </div>
+      <button class="btn btn-primary" style="width:100%;height:40px;" type="submit" data-i18n="bs_submit"></button>
+    </form>
+  </div>
+</div>
+
+<!-- 2. Sign In -->
+<div id="view-login" class="center-wrap hidden">
+  <div class="auth-card">
+    <div class="brand-row">
+      <div class="brand-left">
+        <div class="brand-logo">R</div>
+        <div class="brand-title">RelayDesk</div>
+      </div>
+      <div class="row-inline">
+        <button class="btn btn-sm" id="btn-lang-login">EN</button>
+        <button class="btn btn-sm" id="btn-theme-login">◐</button>
+      </div>
+    </div>
+    <p class="subtitle" data-i18n="login_subtitle"></p>
+    <div id="login-error" class="error-box hidden"></div>
+    <form id="form-login">
+      <div class="field">
+        <label class="label" data-i18n="username"></label>
+        <input class="input" id="login-user" autocomplete="username" required />
+      </div>
+      <div class="field">
+        <label class="label" data-i18n="password"></label>
+        <input class="input" id="login-pass" type="password" autocomplete="current-password" required />
+      </div>
+      <button class="btn btn-primary" style="width:100%;height:40px;" type="submit" data-i18n="login_submit"></button>
+    </form>
+  </div>
+</div>
+
+<!-- 3. Self-Service View for Non-Admin Users -->
+<div id="view-user" class="center-wrap hidden">
+  <div class="auth-card">
+    <div class="brand-row">
+      <div class="brand-left">
+        <div class="brand-logo">R</div>
+        <div class="brand-title" id="user-self-name"></div>
+      </div>
+      <div class="row-inline">
+        <button class="btn btn-sm" id="btn-lang-user">EN</button>
+        <button class="btn btn-sm" id="btn-theme-user">◐</button>
+        <button class="btn btn-sm btn-danger" id="btn-logout-user" data-i18n="logout"></button>
+      </div>
+    </div>
+    <p class="subtitle" data-i18n="self_subtitle"></p>
+    <div id="self-error" class="error-box hidden"></div>
+    <form id="form-self-pass">
+      <div class="field">
+        <label class="label" data-i18n="current_password"></label>
+        <input class="input" id="self-cur" type="password" required />
+      </div>
+      <div class="field">
+        <label class="label" data-i18n="new_password"></label>
+        <input class="input" id="self-new" type="password" minlength="4" required />
+      </div>
+      <div class="field">
+        <label class="label" data-i18n="confirm_password"></label>
+        <input class="input" id="self-new2" type="password" minlength="4" required />
+      </div>
+      <button class="btn btn-primary" style="width:100%;height:40px;" type="submit" data-i18n="update_password"></button>
+    </form>
+  </div>
+</div>
+
+<!-- 4. Admin Console -->
+<div id="view-admin" class="hidden">
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand-logo">R</div>
+      <span class="title" style="font-size:15px;">RelayDesk</span>
+      <span class="badge badge-primary" id="admin-version"></span>
+    </div>
+    <div class="topbar-right">
+      <span class="badge" id="admin-me-badge"></span>
+      <button class="btn btn-sm" id="btn-my-pass" data-i18n="change_my_pass"></button>
+      <button class="btn btn-sm" id="btn-lang-admin">EN</button>
+      <button class="btn btn-sm" id="btn-theme-admin">◐</button>
+      <button class="btn btn-sm btn-danger" id="btn-logout-admin" data-i18n="logout"></button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label" data-i18n="stat_users"></div>
+        <div class="stat-val" id="stat-users">-</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label" data-i18n="stat_online"></div>
+        <div class="stat-val" id="stat-online">-</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label" data-i18n="stat_channels"></div>
+        <div class="stat-val" id="stat-channels">-</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label" data-i18n="stat_disabled"></div>
+        <div class="stat-val" id="stat-disabled">-</div>
+      </div>
+    </section>
+
+    <div class="toolbar">
+      <div class="tabs">
+        <button class="tab-btn active" id="tab-users" data-i18n="tab_users"></button>
+        <button class="tab-btn" id="tab-devices" data-i18n="tab_devices"></button>
+      </div>
+      <div class="toolbar-right">
+        <input class="input search-input" id="search-box" />
+        <button class="btn" id="btn-refresh" data-i18n="refresh"></button>
+        <button class="btn btn-primary" id="btn-create-user" data-i18n="create_user"></button>
+      </div>
+    </div>
+
+    <section id="panel-users" class="card">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th data-i18n="col_user"></th>
+              <th data-i18n="col_role"></th>
+              <th data-i18n="col_status"></th>
+              <th data-i18n="col_devices"></th>
+              <th data-i18n="col_created"></th>
+              <th style="text-align:right;" data-i18n="col_actions"></th>
+            </tr>
+          </thead>
+          <tbody id="tbody-users"></tbody>
+        </table>
+      </div>
+      <div id="empty-users" class="empty-state hidden" data-i18n="empty_users"></div>
+    </section>
+
+    <section id="panel-devices" class="card hidden">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th data-i18n="col_owner"></th>
+              <th data-i18n="col_device_name"></th>
+              <th data-i18n="col_os"></th>
+              <th data-i18n="col_lan"></th>
+              <th data-i18n="col_seen"></th>
+              <th style="text-align:right;" data-i18n="col_actions"></th>
+            </tr>
+          </thead>
+          <tbody id="tbody-devices"></tbody>
+        </table>
+      </div>
+      <div id="empty-devices" class="empty-state hidden" data-i18n="empty_devices"></div>
+    </section>
+  </main>
+</div>
+
+<!-- Generic Modal -->
+<div id="modal-backdrop" class="modal-backdrop hidden">
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-header">
+      <div class="modal-title" id="modal-title"></div>
+      <button class="btn btn-sm" id="modal-close">✕</button>
+    </div>
+    <div id="modal-error" class="error-box hidden"></div>
+    <form id="modal-form">
+      <div id="modal-body"></div>
+      <div class="modal-footer">
+        <button class="btn" type="button" id="modal-cancel" data-i18n="cancel"></button>
+        <button class="btn btn-primary" type="submit" id="modal-submit"></button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+(() => {
+  const I18N = {
+    zh: {
+      bs_subtitle: "首次部署：请创建服务器首个管理员账号，完成后此页面将自动锁定。",
+      admin_username: "管理员用户名",
+      password: "密码（至少 4 位）",
+      confirm_password: "确认密码",
+      bs_submit: "创建管理员并进入控制台",
+      login_subtitle: "登录 RelayDesk 中继服务器管理控制台",
+      username: "用户名",
+      login_submit: "登录",
+      self_subtitle: "当前为普通用户账号，可在此修改您的登录密码。",
+      current_password: "当前密码",
+      new_password: "新密码（至少 4 位）",
+      update_password: "修改密码",
+      logout: "退出",
+      change_my_pass: "改密",
+      stat_users: "总用户数",
+      stat_online: "在线设备",
+      stat_channels: "活跃中继通道",
+      stat_disabled: "已禁用账号",
+      tab_users: "用户管理",
+      tab_devices: "在线设备",
+      refresh: "刷新",
+      create_user: "＋ 新建用户",
+      search_ph: "搜索用户名或设备...",
+      col_user: "用户名",
+      col_role: "角色",
+      col_status: "状态",
+      col_devices: "在线设备",
+      col_created: "创建时间",
+      col_actions: "操作",
+      col_owner: "所属用户",
+      col_device_name: "设备名称",
+      col_os: "系统",
+      col_lan: "局域网地址",
+      col_seen: "最近心跳",
+      empty_users: "没有匹配的用户",
+      empty_devices: "当前暂无在线设备",
+      role_admin: "管理员",
+      role_user: "普通用户",
+      status_active: "正常",
+      status_disabled: "已禁用",
+      act_passwd: "改密",
+      act_make_admin: "设管理员",
+      act_rm_admin: "取消管理",
+      act_disable: "禁用",
+      act_enable: "启用",
+      act_delete: "删除",
+      act_kick: "强制下线",
+      cancel: "取消",
+      confirm: "确认",
+      save: "保存",
+      create: "创建",
+      gen_pass: "随机密码",
+      grant_admin: "授予管理员权限",
+      pass_mismatch: "两次输入的密码不一致",
+      modal_create_title: "新建用户",
+      modal_passwd_title: "重置用户密码",
+      modal_mypass_title: "修改我的密码",
+      modal_delete_title: "确认删除用户",
+      modal_delete_desc: "确定永久删除该用户并立即断开其所有在线设备？此操作不可撤销。",
+      toast_created: "用户已创建",
+      toast_passwd: "密码已更新，旧登录凭证已失效",
+      toast_mypass: "密码已修改",
+      toast_disabled: "账号已禁用并踢下线",
+      toast_enabled: "账号已启用",
+      toast_role: "角色已更新",
+      toast_deleted: "用户已删除",
+      toast_kicked: "设备已强制下线",
+      toast_copied: "密码已复制到剪贴板"
+    },
+    en: {
+      bs_subtitle: "First-time setup: create the initial administrator account. This screen locks permanently afterward.",
+      admin_username: "Admin Username",
+      password: "Password (min 4 chars)",
+      confirm_password: "Confirm Password",
+      bs_submit: "Create Admin & Continue",
+      login_subtitle: "Sign in to RelayDesk Server Admin Console",
+      username: "Username",
+      login_submit: "Sign In",
+      self_subtitle: "Standard account — you can update your own password below.",
+      current_password: "Current Password",
+      new_password: "New Password (min 4 chars)",
+      update_password: "Update Password",
+      logout: "Sign Out",
+      change_my_pass: "Password",
+      stat_users: "Total Users",
+      stat_online: "Online Devices",
+      stat_channels: "Active Channels",
+      stat_disabled: "Disabled Accounts",
+      tab_users: "Users",
+      tab_devices: "Online Devices",
+      refresh: "Refresh",
+      create_user: "+ New User",
+      search_ph: "Search users or devices...",
+      col_user: "Username",
+      col_role: "Role",
+      col_status: "Status",
+      col_devices: "Online",
+      col_created: "Created",
+      col_actions: "Actions",
+      col_owner: "Owner",
+      col_device_name: "Device Name",
+      col_os: "OS",
+      col_lan: "LAN Addresses",
+      col_seen: "Last Heartbeat",
+      empty_users: "No matching users",
+      empty_devices: "No online devices right now",
+      role_admin: "Admin",
+      role_user: "User",
+      status_active: "Active",
+      status_disabled: "Disabled",
+      act_passwd: "Password",
+      act_make_admin: "Make Admin",
+      act_rm_admin: "Demote",
+      act_disable: "Disable",
+      act_enable: "Enable",
+      act_delete: "Delete",
+      act_kick: "Disconnect",
+      cancel: "Cancel",
+      confirm: "Confirm",
+      save: "Save",
+      create: "Create",
+      gen_pass: "Random",
+      grant_admin: "Grant administrator privileges",
+      pass_mismatch: "Passwords do not match",
+      modal_create_title: "Create User",
+      modal_passwd_title: "Reset Password",
+      modal_mypass_title: "Change My Password",
+      modal_delete_title: "Delete User",
+      modal_delete_desc: "Permanently delete this user and disconnect all their online devices?",
+      toast_created: "User created",
+      toast_passwd: "Password updated and previous tokens revoked",
+      toast_mypass: "Password updated",
+      toast_disabled: "User disabled and disconnected",
+      toast_enabled: "User enabled",
+      toast_role: "Role updated",
+      toast_deleted: "User deleted",
+      toast_kicked: "Device disconnected",
+      toast_copied: "Password copied to clipboard"
+    }
+  };
+
+  let lang = localStorage.getItem("rd_admin_lang") || (navigator.language.startsWith("zh") ? "zh" : "en");
+  let theme = localStorage.getItem("rd_admin_theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  let token = sessionStorage.getItem("rd_admin_token") || "";
+  let me = null;
+  let activeTab = "users";
+  let cachedUsers = [];
+  let cachedDevices = [];
+  let modalHandler = null;
+  let toastTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+  const t = (key) => (I18N[lang] && I18N[lang][key]) || key;
+
+  function applyTheme() {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("rd_admin_theme", theme);
+  }
+
+  function applyLang() {
+    localStorage.setItem("rd_admin_lang", lang);
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      el.textContent = t(el.getAttribute("data-i18n"));
+    });
+    const langBtnLabel = lang === "zh" ? "EN" : "中文";
+    ["btn-lang-bs", "btn-lang-login", "btn-lang-user", "btn-lang-admin"].forEach((id) => {
+      const b = $(id);
+      if (b) b.textContent = langBtnLabel;
+    });
+    $("search-box").placeholder = t("search_ph");
+    if (me && me.is_admin) {
+      renderUsers();
+      renderDevices();
+    }
+  }
+
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
+  }
+
+  function showOnly(viewId) {
+    ["view-bootstrap", "view-login", "view-user", "view-admin"].forEach((id) => {
+      $(id).classList.toggle("hidden", id !== viewId);
+    });
+  }
+
+  function setError(id, msg) {
+    const el = $(id);
+    if (!msg) {
+      el.textContent = "";
+      el.classList.add("hidden");
+    } else {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    }
+  }
+
+  async function api(method, path, body) {
+    const headers = {};
+    if (token) headers["Authorization"] = "Bearer " + token;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await fetch(path, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    if (res.status === 204) return null;
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (_) {}
+    if (!res.ok) {
+      const msg = (data && data.message) || text || ("HTTP " + res.status);
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function saveToken(next) {
+    token = next || "";
+    if (token) sessionStorage.setItem("rd_admin_token", token);
+    else sessionStorage.removeItem("rd_admin_token");
+  }
+
+  function logout() {
+    saveToken("");
+    me = null;
+    cachedUsers = [];
+    cachedDevices = [];
+    setError("login-error", "");
+    $("login-pass").value = "";
+    showOnly("view-login");
+  }
+
+  function genRandomPass(len = 12) {
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    const arr = new Uint8Array(len);
+    crypto.getRandomValues(arr);
+    let out = "";
+    for (const b of arr) out += chars[b % chars.length];
+    return out;
+  }
+
+  function formatTime(secs) {
+    if (!secs) return "-";
+    return new Date(secs * 1000).toLocaleString();
+  }
+
+  function formatMs(ms) {
+    if (!ms) return "-";
+    const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (diff < 60) return diff + "s";
+    if (diff < 3600) return Math.floor(diff / 60) + "m";
+    return new Date(ms).toLocaleTimeString();
+  }
+
+  function mk(tag, cls, txt) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (txt !== undefined) el.textContent = txt;
+    return el;
+  }
+
+  function openModal({ title, submitText, danger, buildBody, onSubmit }) {
+    $("modal-title").textContent = title;
+    const sub = $("modal-submit");
+    sub.textContent = submitText;
+    sub.className = danger ? "btn btn-danger" : "btn btn-primary";
+    setError("modal-error", "");
+    const body = $("modal-body");
+    body.replaceChildren();
+    buildBody(body);
+    modalHandler = onSubmit;
+    $("modal-backdrop").classList.remove("hidden");
+    const firstInput = body.querySelector("input");
+    if (firstInput) firstInput.focus();
+  }
+
+  function closeModal() {
+    $("modal-backdrop").classList.add("hidden");
+    modalHandler = null;
+  }
+
+  async function refreshAdminData() {
+    try {
+      const [ov, ul, dl] = await Promise.all([
+        api("GET", "/api/admin/overview"),
+        api("GET", "/api/admin/users"),
+        api("GET", "/api/admin/devices"),
+      ]);
+      $("admin-version").textContent = "v" + ov.version;
+      $("stat-users").textContent = String(ov.total_users);
+      $("stat-online").textContent = String(ov.online_devices);
+      $("stat-channels").textContent = String(ov.active_relay_channels);
+      $("stat-disabled").textContent = String(ov.disabled_users);
+      cachedUsers = ul.users || [];
+      cachedDevices = dl.devices || [];
+      renderUsers();
+      renderDevices();
+    } catch (e) {
+      if (e.status === 401 || e.status === 403) {
+        logout();
+      } else {
+        showToast(e.message);
+      }
+    }
+  }
+
+  function renderUsers() {
+    const q = $("search-box").value.trim().toLowerCase();
+    const list = cachedUsers.filter((u) => !q || u.username.toLowerCase().includes(q));
+    const tbody = $("tbody-users");
+    tbody.replaceChildren();
+    $("empty-users").classList.toggle("hidden", list.length > 0);
+
+    for (const u of list) {
+      const tr = document.createElement("tr");
+
+      const tdName = document.createElement("td");
+      tdName.appendChild(mk("strong", "", u.username));
+      if (me && u.username === me.username) {
+        const selfTag = mk("span", "badge badge-primary", "me");
+        selfTag.style.marginLeft = "6px";
+        tdName.appendChild(selfTag);
+      }
+      tr.appendChild(tdName);
+
+      const tdRole = document.createElement("td");
+      tdRole.appendChild(mk("span", u.is_admin ? "badge badge-primary" : "badge", u.is_admin ? t("role_admin") : t("role_user")));
+      tr.appendChild(tdRole);
+
+      const tdStatus = document.createElement("td");
+      tdStatus.appendChild(mk("span", u.disabled ? "badge badge-danger" : "badge badge-success", u.disabled ? t("status_disabled") : t("status_active")));
+      tr.appendChild(tdStatus);
+
+      const tdDev = document.createElement("td");
+      tdDev.textContent = String(u.online_devices);
+      tr.appendChild(tdDev);
+
+      const tdTime = document.createElement("td");
+      tdTime.className = "mono";
+      tdTime.style.color = "var(--muted)";
+      tdTime.textContent = formatTime(u.created_at);
+      tr.appendChild(tdTime);
+
+      const tdAct = document.createElement("td");
+      const wrap = mk("div", "actions-cell");
+
+      const btnPass = mk("button", "btn btn-sm", t("act_passwd"));
+      btnPass.onclick = () => openResetPasswordModal(u.username);
+      wrap.appendChild(btnPass);
+
+      const btnRole = mk("button", "btn btn-sm", u.is_admin ? t("act_rm_admin") : t("act_make_admin"));
+      btnRole.onclick = async () => {
+        try {
+          await api("PUT", "/api/admin/users/" + encodeURIComponent(u.username) + "/role", { is_admin: !u.is_admin });
+          showToast(t("toast_role"));
+          if (me && u.username === me.username && u.is_admin) {
+            logout();
+          } else {
+            await refreshAdminData();
+          }
+        } catch (e) { showToast(e.message); }
+      };
+      wrap.appendChild(btnRole);
+
+      const btnToggle = mk("button", "btn btn-sm", u.disabled ? t("act_enable") : t("act_disable"));
+      btnToggle.onclick = async () => {
+        try {
+          await api("PUT", "/api/admin/users/" + encodeURIComponent(u.username) + "/status", { disabled: !u.disabled });
+          showToast(u.disabled ? t("toast_enabled") : t("toast_disabled"));
+          await refreshAdminData();
+        } catch (e) { showToast(e.message); }
+      };
+      wrap.appendChild(btnToggle);
+
+      const btnDel = mk("button", "btn btn-sm btn-danger", t("act_delete"));
+      btnDel.onclick = () => openDeleteModal(u.username);
+      wrap.appendChild(btnDel);
+
+      tdAct.appendChild(wrap);
+      tr.appendChild(tdAct);
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderDevices() {
+    const q = $("search-box").value.trim().toLowerCase();
+    const list = cachedDevices.filter((d) =>
+      !q || d.owner.toLowerCase().includes(q) || d.name.toLowerCase().includes(q) || d.device_id.toLowerCase().includes(q)
+    );
+    const tbody = $("tbody-devices");
+    tbody.replaceChildren();
+    $("empty-devices").classList.toggle("hidden", list.length > 0);
+
+    for (const d of list) {
+      const tr = document.createElement("tr");
+      tr.appendChild(mk("td", "", d.owner));
+
+      const tdDev = document.createElement("td");
+      tdDev.appendChild(mk("strong", "", d.name || d.device_id));
+      const sub = mk("div", "mono", d.device_id);
+      sub.style.color = "var(--muted)";
+      sub.style.fontSize = "11px";
+      tdDev.appendChild(sub);
+      tr.appendChild(tdDev);
+
+      tr.appendChild(mk("td", "", d.os || "-"));
+
+      const lanText = (d.lan_addrs && d.lan_addrs.length)
+        ? d.lan_addrs.map((ip) => d.direct_port ? (ip + ":" + d.direct_port) : ip).join(", ")
+        : "-";
+      tr.appendChild(mk("td", "mono", lanText));
+      tr.appendChild(mk("td", "mono", formatMs(d.last_seen_ms)));
+
+      const tdAct = document.createElement("td");
+      const wrap = mk("div", "actions-cell");
+      const btnKick = mk("button", "btn btn-sm btn-danger", t("act_kick"));
+      btnKick.onclick = async () => {
+        try {
+          await api("DELETE", "/api/admin/devices/" + encodeURIComponent(d.owner) + "/" + encodeURIComponent(d.device_id));
+          showToast(t("toast_kicked"));
+          await refreshAdminData();
+        } catch (e) { showToast(e.message); }
+      };
+      wrap.appendChild(btnKick);
+      tdAct.appendChild(wrap);
+      tr.appendChild(tdAct);
+      tbody.appendChild(tr);
+    }
+  }
+
+  function openCreateUserModal() {
+    let inpUser, inpPass, chkAdmin;
+    openModal({
+      title: t("modal_create_title"),
+      submitText: t("create"),
+      danger: false,
+      buildBody(body) {
+        const f1 = mk("div", "field");
+        f1.appendChild(mk("label", "label", t("username")));
+        inpUser = mk("input", "input");
+        inpUser.required = true;
+        f1.appendChild(inpUser);
+
+        const f2 = mk("div", "field");
+        f2.appendChild(mk("label", "label", t("password")));
+        const row = mk("div", "row-inline");
+        inpPass = mk("input", "input");
+        inpPass.type = "text";
+        inpPass.minLength = 4;
+        inpPass.required = true;
+        const btnGen = mk("button", "btn", t("gen_pass"));
+        btnGen.type = "button";
+        btnGen.onclick = () => {
+          inpPass.value = genRandomPass(12);
+          if (navigator.clipboard) {
+            navigator.clipboard.writeText(inpPass.value).then(() => showToast(t("toast_copied"))).catch(() => {});
+          }
+        };
+        row.appendChild(inpPass);
+        row.appendChild(btnGen);
+        f2.appendChild(row);
+
+        const lbl = mk("label", "check-row");
+        chkAdmin = document.createElement("input");
+        chkAdmin.type = "checkbox";
+        lbl.appendChild(chkAdmin);
+        lbl.appendChild(document.createTextNode(t("grant_admin")));
+
+        body.appendChild(f1);
+        body.appendChild(f2);
+        body.appendChild(lbl);
+      },
+      async onSubmit() {
+        await api("POST", "/api/admin/users", {
+          username: inpUser.value.trim(),
+          password: inpPass.value,
+          is_admin: chkAdmin.checked,
+        });
+        closeModal();
+        showToast(t("toast_created"));
+        await refreshAdminData();
+      },
+    });
+  }
+
+  function openResetPasswordModal(username) {
+    let inpPass;
+    openModal({
+      title: t("modal_passwd_title") + " · " + username,
+      submitText: t("save"),
+      danger: false,
+      buildBody(body) {
+        const f = mk("div", "field");
+        f.appendChild(mk("label", "label", t("new_password")));
+        const row = mk("div", "row-inline");
+        inpPass = mk("input", "input");
+        inpPass.type = "text";
+        inpPass.minLength = 4;
+        inpPass.required = true;
+        const btnGen = mk("button", "btn", t("gen_pass"));
+        btnGen.type = "button";
+        btnGen.onclick = () => {
+          inpPass.value = genRandomPass(12);
+          if (navigator.clipboard) {
+            navigator.clipboard.writeText(inpPass.value).then(() => showToast(t("toast_copied"))).catch(() => {});
+          }
+        };
+        row.appendChild(inpPass);
+        row.appendChild(btnGen);
+        f.appendChild(row);
+        body.appendChild(f);
+      },
+      async onSubmit() {
+        const res = await api("PUT", "/api/admin/users/" + encodeURIComponent(username) + "/password", {
+          password: inpPass.value,
+        });
+        if (res && res.new_token) saveToken(res.new_token);
+        closeModal();
+        showToast(t("toast_passwd"));
+        await refreshAdminData();
+      },
+    });
+  }
+
+  function openMyPasswordModal() {
+    let cur, next1, next2;
+    openModal({
+      title: t("modal_mypass_title"),
+      submitText: t("save"),
+      danger: false,
+      buildBody(body) {
+        const addField = (labelKey) => {
+          const f = mk("div", "field");
+          f.appendChild(mk("label", "label", t(labelKey)));
+          const inp = mk("input", "input");
+          inp.type = "password";
+          inp.minLength = 4;
+          inp.required = true;
+          f.appendChild(inp);
+          body.appendChild(f);
+          return inp;
+        };
+        cur = addField("current_password");
+        next1 = addField("new_password");
+        next2 = addField("confirm_password");
+      },
+      async onSubmit() {
+        if (next1.value !== next2.value) throw new Error(t("pass_mismatch"));
+        const res = await api("POST", "/api/me/password", {
+          current_password: cur.value,
+          new_password: next1.value,
+        });
+        if (res && res.token) saveToken(res.token);
+        closeModal();
+        showToast(t("toast_mypass"));
+      },
+    });
+  }
+
+  function openDeleteModal(username) {
+    openModal({
+      title: t("modal_delete_title") + " · " + username,
+      submitText: t("act_delete"),
+      danger: true,
+      buildBody(body) {
+        const p = mk("p", "", t("modal_delete_desc"));
+        p.style.color = "var(--muted)";
+        p.style.fontSize = "13px";
+        body.appendChild(p);
+      },
+      async onSubmit() {
+        await api("DELETE", "/api/admin/users/" + encodeURIComponent(username));
+        closeModal();
+        showToast(t("toast_deleted"));
+        await refreshAdminData();
+      },
+    });
+  }
+
+  async function enterSession() {
+    me = await api("GET", "/api/me");
+    if (me.is_admin) {
+      $("admin-me-badge").textContent = me.username;
+      $("admin-version").textContent = "v" + me.version;
+      showOnly("view-admin");
+      await refreshAdminData();
+    } else {
+      $("user-self-name").textContent = me.username;
+      setError("self-error", "");
+      showOnly("view-user");
+    }
+  }
+
+  async function init() {
+    applyTheme();
+    applyLang();
+
+    const st = await api("GET", "/api/admin/status");
+    if (!st.initialized) {
+      showOnly("view-bootstrap");
+      return;
+    }
+    if (token) {
+      try {
+        await enterSession();
+        return;
+      } catch (_) {
+        saveToken("");
+      }
+    }
+    showOnly("view-login");
+  }
+
+  // Event bindings
+  const toggleLang = () => { lang = lang === "zh" ? "en" : "zh"; applyLang(); };
+  const toggleTheme = () => { theme = theme === "dark" ? "light" : "dark"; applyTheme(); };
+  ["btn-lang-bs", "btn-lang-login", "btn-lang-user", "btn-lang-admin"].forEach((id) => $(id).onclick = toggleLang);
+  ["btn-theme-bs", "btn-theme-login", "btn-theme-user", "btn-theme-admin"].forEach((id) => $(id).onclick = toggleTheme);
+  $("btn-logout-admin").onclick = logout;
+  $("btn-logout-user").onclick = logout;
+  $("btn-my-pass").onclick = openMyPasswordModal;
+  $("btn-refresh").onclick = refreshAdminData;
+  $("btn-create-user").onclick = openCreateUserModal;
+  $("modal-close").onclick = closeModal;
+  $("modal-cancel").onclick = closeModal;
+  $("modal-backdrop").onclick = (e) => { if (e.target === $("modal-backdrop")) closeModal(); };
+  $("search-box").oninput = () => { renderUsers(); renderDevices(); };
+
+  $("tab-users").onclick = () => {
+    activeTab = "users";
+    $("tab-users").classList.add("active");
+    $("tab-devices").classList.remove("active");
+    $("panel-users").classList.remove("hidden");
+    $("panel-devices").classList.add("hidden");
+  };
+  $("tab-devices").onclick = () => {
+    activeTab = "devices";
+    $("tab-devices").classList.add("active");
+    $("tab-users").classList.remove("active");
+    $("panel-devices").classList.remove("hidden");
+    $("panel-users").classList.add("hidden");
+  };
+
+  $("form-bootstrap").onsubmit = async (e) => {
+    e.preventDefault();
+    setError("bs-error", "");
+    const p1 = $("bs-pass").value;
+    const p2 = $("bs-pass2").value;
+    if (p1 !== p2) { setError("bs-error", t("pass_mismatch")); return; }
+    try {
+      const res = await api("POST", "/api/admin/bootstrap", {
+        username: $("bs-user").value.trim(),
+        password: p1,
+      });
+      saveToken(res.token);
+      await enterSession();
+    } catch (err) {
+      setError("bs-error", err.message);
+    }
+  };
+
+  $("form-login").onsubmit = async (e) => {
+    e.preventDefault();
+    setError("login-error", "");
+    try {
+      const res = await api("POST", "/api/login", {
+        username: $("login-user").value.trim(),
+        password: $("login-pass").value,
+      });
+      saveToken(res.token);
+      await enterSession();
+    } catch (err) {
+      setError("login-error", err.message);
+    }
+  };
+
+  $("form-self-pass").onsubmit = async (e) => {
+    e.preventDefault();
+    setError("self-error", "");
+    const n1 = $("self-new").value;
+    const n2 = $("self-new2").value;
+    if (n1 !== n2) { setError("self-error", t("pass_mismatch")); return; }
+    try {
+      const res = await api("POST", "/api/me/password", {
+        current_password: $("self-cur").value,
+        new_password: n1,
+      });
+      saveToken(res.token);
+      $("self-cur").value = "";
+      $("self-new").value = "";
+      $("self-new2").value = "";
+      showToast(t("toast_mypass"));
+    } catch (err) {
+      setError("self-error", err.message);
+    }
+  };
+
+  $("modal-form").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!modalHandler) return;
+    setError("modal-error", "");
+    try {
+      await modalHandler();
+    } catch (err) {
+      setError("modal-error", err.message);
+    }
+  };
+
+  init().catch((err) => showToast(err.message));
+})();
+</script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use relaydesk_server::{build_router, db::Db, state::ServerState};
+use relaydesk_server::{build_router_with_options, db::Db, state::ServerState};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,6 +27,10 @@ enum Commands {
         /// Optional JWT signing secret. If omitted, an auto-generated secret is persisted in SQLite.
         #[arg(long, env = "RELAYDESK_JWT_SECRET")]
         jwt_secret: Option<String>,
+
+        /// Disable the built-in `/admin` WebUI and `/api/admin/*` management routes.
+        #[arg(long, env = "RELAYDESK_NO_ADMIN_UI", default_value_t = false)]
+        no_admin_ui: bool,
     },
     /// Manage user accounts in the local SQLite database.
     User {
@@ -37,9 +41,24 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum UserAction {
-    Add { username: String, password: String },
+    /// Create a user account (pass `--admin` to grant administrator privileges).
+    Add {
+        username: String,
+        password: String,
+        #[arg(long, default_value_t = false)]
+        admin: bool,
+    },
+    /// Reset a user's password (immediately revokes existing tokens).
     Passwd { username: String, password: String },
+    /// Grant or revoke administrator privileges for an existing user.
+    SetAdmin { username: String, enabled: bool },
+    /// Enable a previously disabled user account.
+    Enable { username: String },
+    /// Disable a user account (immediately revokes existing tokens).
+    Disable { username: String },
+    /// Delete a user account.
     Delete { username: String },
+    /// List all user accounts with role and status.
     List,
 }
 
@@ -53,17 +72,37 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let db = Db::open(&cli.db)?;
+    let mut db = Db::open(&cli.db)?;
 
     match cli.command {
         Commands::User { action } => match action {
-            UserAction::Add { username, password } => {
-                db.create_user(&username, &password)?;
-                println!("User '{username}' created.");
+            UserAction::Add {
+                username,
+                password,
+                admin,
+            } => {
+                db.create_user_with_role(&username, &password, admin)?;
+                if admin {
+                    println!("Admin user '{username}' created.");
+                } else {
+                    println!("User '{username}' created.");
+                }
             }
             UserAction::Passwd { username, password } => {
                 db.update_password(&username, &password)?;
-                println!("Password updated for '{username}'.");
+                println!("Password updated for '{username}' (existing tokens revoked).");
+            }
+            UserAction::SetAdmin { username, enabled } => {
+                db.set_user_admin(&username, enabled)?;
+                println!("User '{username}' admin={enabled}.");
+            }
+            UserAction::Enable { username } => {
+                db.set_user_disabled(&username, false)?;
+                println!("User '{username}' enabled.");
+            }
+            UserAction::Disable { username } => {
+                db.set_user_disabled(&username, true)?;
+                println!("User '{username}' disabled.");
             }
             UserAction::Delete { username } => {
                 if db.delete_user(&username)? {
@@ -73,21 +112,32 @@ async fn main() -> Result<()> {
                 }
             }
             UserAction::List => {
-                for u in db.list_users()? {
-                    println!("{u}");
+                for u in db.list_user_records()? {
+                    let role = if u.is_admin { "admin" } else { "user" };
+                    let status = if u.disabled { "disabled" } else { "active" };
+                    println!("{}\t[{role}]\t[{status}]", u.username);
                 }
             }
         },
-        Commands::Serve { listen, jwt_secret } => {
+        Commands::Serve {
+            listen,
+            jwt_secret,
+            no_admin_ui,
+        } => {
             let secret = match jwt_secret {
                 Some(s) if !s.is_empty() => s.into_bytes(),
                 _ => db.load_or_create_jwt_secret()?,
             };
             let state = Arc::new(ServerState::new(db, secret));
-            let app = build_router(state);
+            let app = build_router_with_options(state, !no_admin_ui);
 
             let listener = tokio::net::TcpListener::bind(listen).await?;
-            info!(%listen, db = %cli.db.display(), "relaydesk-server listening");
+            info!(
+                %listen,
+                db = %cli.db.display(),
+                admin_ui = !no_admin_ui,
+                "relaydesk-server listening"
+            );
             axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown_signal())
                 .await?;

@@ -4,7 +4,8 @@ use relaydesk_proto::{
     AgentToServer, ControlMsg, CreateSessionRequest, CreateSessionResponse, DeviceListResponse,
     LoginRequest, LoginResponse, ServerToAgent, UnifiedKeyCode, VideoFrame, WireFrame,
 };
-use relaydesk_server::{build_router, db::Db, state::ServerState};
+use relaydesk_server::{build_router, build_router_with_options, db::Db, state::ServerState};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -298,6 +299,396 @@ async fn tenant_isolation_prevents_cross_user_device_access() {
         .unwrap()
     };
     assert_eq!(denied_status, 404);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn admin_webui_bootstrap_user_management_revocation_and_kick() {
+    let db = Db::open_in_memory().unwrap();
+    let secret = db.load_or_create_jwt_secret().unwrap();
+    let state = Arc::new(ServerState::new(db, secret));
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let base_http = format!("http://{addr}");
+    let base_ws = format!("ws://{addr}");
+    let http = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build(),
+    );
+
+    // 1. /admin serves embedded single-file HTML with security headers; status starts uninitialized.
+    let (admin_status_code, xfo, html) = {
+        let http = http.clone();
+        let url = format!("{base_http}/admin");
+        tokio::task::spawn_blocking(move || {
+            let mut resp = http.get(&url).call().unwrap();
+            let code = resp.status().as_u16();
+            let xfo = resp
+                .headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = resp.body_mut().read_to_string().unwrap();
+            (code, xfo, body)
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(admin_status_code, 200);
+    assert_eq!(xfo, "DENY");
+    assert!(html.contains("RelayDesk"));
+
+    let st0: Value = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/admin/status");
+        tokio::task::spawn_blocking(move || {
+            http.get(&url)
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(st0["initialized"], json!(false));
+
+    // 2. First bootstrap succeeds (201) and locks forever (second attempt -> 409).
+    let (bs_code, bs_json): (u16, Value) = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/admin/bootstrap");
+        tokio::task::spawn_blocking(move || {
+            let mut resp = http
+                .post(&url)
+                .send_json(json!({"username": "root", "password": "rootpass"}))
+                .unwrap();
+            let code = resp.status().as_u16();
+            let val = resp.body_mut().read_json().unwrap();
+            (code, val)
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(bs_code, 201);
+    assert_eq!(bs_json["is_admin"], json!(true));
+    let admin_token = bs_json["token"].as_str().unwrap().to_string();
+
+    let bs2_code = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/admin/bootstrap");
+        tokio::task::spawn_blocking(move || {
+            http.post(&url)
+                .send_json(json!({"username": "hacker", "password": "evilpass"}))
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(bs2_code, 409);
+
+    // 3. Last active admin cannot be disabled, demoted, or deleted (409).
+    for (method, path, payload) in [
+        ("PUT", "/api/admin/users/root/status", Some(json!({"disabled": true}))),
+        ("PUT", "/api/admin/users/root/role", Some(json!({"is_admin": false}))),
+        ("DELETE", "/api/admin/users/root", None),
+    ] {
+        let http = http.clone();
+        let url = format!("{base_http}{path}");
+        let auth = format!("Bearer {admin_token}");
+        let code = tokio::task::spawn_blocking(move || match method {
+            "PUT" => http
+                .put(&url)
+                .header("Authorization", &auth)
+                .send_json(payload.unwrap())
+                .unwrap()
+                .status()
+                .as_u16(),
+            "DELETE" => http
+                .delete(&url)
+                .header("Authorization", &auth)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            _ => unreachable!(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, 409, "last admin must be protected for {method} {path}");
+    }
+
+    // 4. Admin creates regular user `bob`; `bob` cannot access admin APIs (403).
+    let create_code = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/admin/users");
+        let auth = format!("Bearer {admin_token}");
+        tokio::task::spawn_blocking(move || {
+            http.post(&url)
+                .header("Authorization", &auth)
+                .send_json(json!({"username": "bob", "password": "bobpass1", "is_admin": false}))
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(create_code, 201);
+
+    let bob_login: LoginResponse = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/login");
+        tokio::task::spawn_blocking(move || {
+            let mut resp = http
+                .post(&url)
+                .send_json(&LoginRequest {
+                    username: "bob".into(),
+                    password: "bobpass1".into(),
+                })
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.body_mut().read_json().unwrap()
+        })
+        .await
+        .unwrap()
+    };
+
+    let bob_admin_code = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/admin/users");
+        let auth = format!("Bearer {}", bob_login.token);
+        tokio::task::spawn_blocking(move || {
+            http.get(&url)
+                .header("Authorization", &auth)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(bob_admin_code, 403);
+
+    // 5. Bob changes own password -> old token is immediately revoked (401), new token works.
+    let new_bob_token: String = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/me/password");
+        let auth = format!("Bearer {}", bob_login.token);
+        tokio::task::spawn_blocking(move || {
+            let mut resp = http
+                .post(&url)
+                .header("Authorization", &auth)
+                .send_json(json!({"current_password": "bobpass1", "new_password": "bobpass2"}))
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let val: Value = resp.body_mut().read_json().unwrap();
+            val["token"].as_str().unwrap().to_string()
+        })
+        .await
+        .unwrap()
+    };
+
+    let revoked_code = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/devices");
+        let auth = format!("Bearer {}", bob_login.token);
+        tokio::task::spawn_blocking(move || {
+            http.get(&url)
+                .header("Authorization", &auth)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(revoked_code, 401);
+
+    // 6. Bob connects an agent; Admin sees it in /api/admin/devices and kicks it cleanly.
+    let (mut bob_ws, _) = connect_async(format!("{base_ws}/ws/agent?token={new_bob_token}"))
+        .await
+        .unwrap();
+    let reg = serde_json::to_string(&AgentToServer::Register {
+        device_id: "bob-laptop".into(),
+        name: "Bob Laptop".into(),
+        os: "windows".into(),
+        lan_addrs: vec!["192.168.1.77".into()],
+        direct_port: Some(21121),
+    })
+    .unwrap();
+    bob_ws.send(Message::Text(reg.into())).await.unwrap();
+    let _ = bob_ws.next().await.unwrap().unwrap();
+
+    let devs: Value = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/admin/devices");
+        let auth = format!("Bearer {admin_token}");
+        tokio::task::spawn_blocking(move || {
+            http.get(&url)
+                .header("Authorization", &auth)
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(devs["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(devs["devices"][0]["owner"], json!("bob"));
+
+    let kick_code = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/admin/devices/bob/bob-laptop");
+        let auth = format!("Bearer {admin_token}");
+        tokio::task::spawn_blocking(move || {
+            http.delete(&url)
+                .header("Authorization", &auth)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(kick_code, 204);
+    // Agent socket closes immediately after kick.
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), bob_ws.next())
+        .await
+        .expect("kicked agent should close promptly");
+    assert!(
+        closed.is_none() || matches!(closed, Some(Ok(Message::Close(_))) | Some(Err(_))),
+        "expected agent stream closure after kick, got: {closed:?}"
+    );
+
+    // 7. Admin disables bob -> bob's active token returns 403 and login returns 403.
+    let dis_code = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/admin/users/bob/status");
+        let auth = format!("Bearer {admin_token}");
+        tokio::task::spawn_blocking(move || {
+            http.put(&url)
+                .header("Authorization", &auth)
+                .send_json(json!({"disabled": true}))
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(dis_code, 200);
+
+    let dis_api_code = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/devices");
+        let auth = format!("Bearer {new_bob_token}");
+        tokio::task::spawn_blocking(move || {
+            http.get(&url)
+                .header("Authorization", &auth)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(dis_api_code, 403);
+
+    // 8. Admin deletes bob cleanly.
+    let del_code = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/admin/users/bob");
+        let auth = format!("Bearer {admin_token}");
+        tokio::task::spawn_blocking(move || {
+            http.delete(&url)
+                .header("Authorization", &auth)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(del_code, 200);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn login_rate_limiter_and_disabled_admin_ui_flag() {
+    let db = Db::open_in_memory().unwrap();
+    db.create_user_with_role("gewei", "goodpass", true).unwrap();
+    let secret = db.load_or_create_jwt_secret().unwrap();
+    let state = Arc::new(ServerState::new(db, secret));
+    let app = build_router_with_options(state, false);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let base_http = format!("http://{addr}");
+    let http = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build(),
+    );
+
+    // --no-admin-ui disables /admin and /api/admin/status cleanly.
+    for path in ["/admin", "/api/admin/status"] {
+        let http = http.clone();
+        let url = format!("{base_http}{path}");
+        let code = tokio::task::spawn_blocking(move || {
+            http.get(&url).call().unwrap().status().as_u16()
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, 404);
+    }
+
+    // 10 consecutive wrong passwords from the same X-Real-IP trigger 429 on the 11th attempt.
+    for attempt in 0..11 {
+        let http = http.clone();
+        let url = format!("{base_http}/api/login");
+        let code = tokio::task::spawn_blocking(move || {
+            http.post(&url)
+                .header("X-Real-IP", "203.0.113.9")
+                .send_json(&LoginRequest {
+                    username: "gewei".into(),
+                    password: "wrong".into(),
+                })
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+        .await
+        .unwrap();
+        if attempt < 10 {
+            assert_eq!(code, 401);
+        } else {
+            assert_eq!(code, 429);
+        }
+    }
 
     server_handle.abort();
 }

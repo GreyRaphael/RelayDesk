@@ -11,13 +11,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const TOKEN_TTL_SECS: u64 = 30 * 24 * 3600; // 30 days
 
+fn default_token_version() -> u64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: String,
     pub exp: u64,
+    #[serde(default = "default_token_version")]
+    pub ver: u64,
 }
 
-pub fn issue_token(username: &str, secret: &[u8]) -> Result<String> {
+pub fn issue_token(username: &str, token_version: u64, secret: &[u8]) -> Result<String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -25,23 +31,26 @@ pub fn issue_token(username: &str, secret: &[u8]) -> Result<String> {
     let claims = Claims {
         sub: username.to_string(),
         exp: now + TOKEN_TTL_SECS,
+        ver: token_version,
     };
     let key = EncodingKey::from_secret(secret)?;
     let token = encode(&Header::new(Algorithm::HS256), &claims, &key)?;
     Ok(token)
 }
 
-pub fn verify_token(token: &str, secret: &[u8]) -> Result<String> {
+pub fn verify_token(token: &str, secret: &[u8]) -> Result<Claims> {
     let validation = Validation::new(Algorithm::HS256);
     let key = DecodingKey::from_secret(secret)?;
     let data = decode::<Claims>(token, &key, &validation)?;
-    Ok(data.claims.sub)
+    Ok(data.claims)
 }
 
-/// Authenticated user extracted from `Authorization: Bearer <jwt>` or `?token=<jwt>`.
+/// Authenticated active user verified against both JWT signature and live SQLite `token_version` / `disabled`.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub username: String,
+    pub is_admin: bool,
+    pub created_at: i64,
 }
 
 impl FromRequestParts<Arc<ServerState>> for AuthUser {
@@ -71,9 +80,55 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
             return Err((StatusCode::UNAUTHORIZED, "missing bearer token"));
         };
 
-        match verify_token(&token, &state.jwt_secret) {
-            Ok(username) => Ok(AuthUser { username }),
-            Err(_) => Err((StatusCode::UNAUTHORIZED, "invalid or expired token")),
+        let claims = verify_token(&token, &state.jwt_secret)
+            .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid or expired token"))?;
+
+        let user = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned"))?;
+            db.get_user(&claims.sub)
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
+        };
+
+        let Some(user) = user else {
+            return Err((StatusCode::UNAUTHORIZED, "user no longer exists"));
+        };
+        if user.disabled {
+            return Err((StatusCode::FORBIDDEN, "account is disabled"));
         }
+        if user.token_version != claims.ver {
+            return Err((StatusCode::UNAUTHORIZED, "token revoked"));
+        }
+
+        Ok(AuthUser {
+            username: user.username,
+            is_admin: user.is_admin,
+            created_at: user.created_at,
+        })
+    }
+}
+
+/// Authenticated administrator user required for all `/api/admin/*` management routes.
+#[derive(Debug, Clone)]
+pub struct AdminUser {
+    pub username: String,
+}
+
+impl FromRequestParts<Arc<ServerState>> for AdminUser {
+    type Rejection = (StatusCode, &'static str);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        let user = AuthUser::from_request_parts(parts, state).await?;
+        if !user.is_admin {
+            return Err((StatusCode::FORBIDDEN, "administrator privileges required"));
+        }
+        Ok(AdminUser {
+            username: user.username,
+        })
     }
 }

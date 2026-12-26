@@ -118,6 +118,20 @@ async fn handle_session_socket(
         PeerRole::Viewer => (partner_socket, socket),
     };
 
+    struct ActiveChannelGuard(Arc<ServerState>);
+    impl Drop for ActiveChannelGuard {
+        fn drop(&mut self) {
+            self.0
+                .active_relay_channels
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    state
+        .active_relay_channels
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _channel_guard = ActiveChannelGuard(Arc::clone(&state));
+
     info!(%session_id, ?ch, "relay channel paired");
     match ch {
         SessionChannel::Ctrl => bridge_reliable(host_ws, viewer_ws).await,

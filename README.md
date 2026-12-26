@@ -34,13 +34,20 @@ rustup target add x86_64-unknown-linux-musl
 CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release -p relaydesk-server --target x86_64-unknown-linux-musl
 ```
 
-### 创建账号并启动
+### 启动服务端与管理用户（内置 `/admin` WebUI + CLI）
 ```bash
-# 创建登录账号（数据存在 SQLite 中）
-./relaydesk-server --db /var/lib/relaydesk/relaydesk.db user add gewei '你的密码'
-
 # 直接启动（或使用 deploy/relaydesk-server.service 托管给 systemd）
 ./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 127.0.0.1:9000
+
+# 首次部署打开浏览器访问 https://你的域名/admin 即可通过引导页面创建首个管理员账号，
+# 之后可在 Web 控制台直接新建用户、重置密码、启用/禁用账号与强制下线在线设备。
+# 若需完全关闭 Web 管理入口，可加 --no-admin-ui（或环境变量 RELAYDESK_NO_ADMIN_UI=1）。
+
+# 也支持随时通过 CLI 管理账号（或找回管理员密码）：
+./relaydesk-server --db /var/lib/relaydesk/relaydesk.db user add admin '你的密码' --admin
+./relaydesk-server --db /var/lib/relaydesk/relaydesk.db user add gewei '用户密码'
+./relaydesk-server --db /var/lib/relaydesk/relaydesk.db user passwd admin '新密码'
+./relaydesk-server --db /var/lib/relaydesk/relaydesk.db user list
 ```
 
 > 服务端内置 `SIGTERM` / `SIGINT` 优雅退出，可直接拷贝 [deploy/relaydesk-server.service](deploy/relaydesk-server.service) 到 `/etc/systemd/system/` 并执行 `systemctl enable --now relaydesk-server`。
