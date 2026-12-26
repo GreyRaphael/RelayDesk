@@ -1,5 +1,52 @@
 # 更新日志 (Changelog)
 
+## v0.6.7
+
+发布 **RelayDesk v0.6.7**（2026-12-27）—— 全仓库深度缺陷审计与四批稳定性加固：覆盖 **核心数据安全与隧道/终端/剪贴板背压**、**Android 移动端 P0 触控/IME 交互**、**桌面端焦点/系统键钩子/全屏与滚轮**、以及 **Windows Service 运行时同步、配置不覆盖、设备列表竞态与地址解析收口**。
+
+### 核心数据安全、终端、隧道与剪贴板稳定性（`63caa91`）
+
+- **盘符根目录与符号链接安全防护**：阻止对 Windows 盘符根目录与虚拟路径 `__drives__` 执行删除、重命名、新建目录与下载；递归清除只读属性及收集待上传目录时均不再穿透符号链接，消除误删与越界风险。
+- **原子化 `Overwrite` 覆盖传输与队列槽位修复**：覆盖写入改用 sibling `.part` 临时文件并原子提交（含 `.bak` 回滚与 `Drop` 清理），避免取消/出错/断线损毁已有文件；修复发送端 `cancel()`、读取出错或意外 `Ok(0)` 泄漏并发槽导致队列卡死的问题。
+- **终端背压与 TCP 隧道泄漏修复**：`HostTerminalManager::write()` 队列满时不再静默杀掉 PTY shell，断开时补发 `TerminalClosed`；TCP 隧道消除满队列静默丢块（仅统计实际送达字节）并修复 `streams` / `active_conns` 泄漏。
+- **剪贴板限流与控制背压保护**：限制 `ClipboardText` 8 MiB 安全上限（规避超 16 MiB 帧长断线），剪贴板文件改走队列限流，高背压下保留松键事件并清理失败批次残留。
+
+### 移动端 P0 交互修复（`f69c494`）
+
+- **修复输入激活模式双倍 `Enter`**：Android 输入激活模式下统一由 `on_submit` 发送 `Enter`，避免 `on_key_press` 与 `on_submit` 重复触发及锁存修饰键丢失。
+- **独立多指触控路由与状态清理**：引入 `MobileTouchRouter` 重构悬浮 `L`/`R` 键与滚轮多指隔离，消除跨视图触控干扰并补齐内层 `when` 卸载清理；单指拖拽期间误触第二指不再误发右键。
+- **IME 哨兵竞态、锁存键与返回键补全**：修复 `IME_GRID` 哨兵重置竞态；收起键盘或切换终端时清除 `Ctrl` / `Alt` / `Shift` / `Win` 与 `Fn` 锁存；`handle_android_back` 补判 `show_login`；断线/切换时统一清理残余弹窗、重命名栏与软键盘。
+
+### 桌面输入、焦点、`key_grab` 与全屏修复（`41e7761`）
+
+- **拖出卡键兜底与伪右键过滤**：根视图新增 `on_mouse_up` 兜底与 `pressed_button` 校对，防止拖出工具栏/抽屉/边缘卡键；过滤外部按入与无指针 UIA `on_context_menu`。
+- **遮罩期间自动停用 `key_grab` 与焦点隔离**：打开设置抽屉、文件抽屉、隧道弹窗、全屏终端或断线遮罩时自动停用 `key_grab`、释放已按键并 blur 画布；设置抽屉支持 `Escape` 关闭与背景禁用/无障碍隐藏；异步自动聚焦前二次校验可见性与覆盖层状态。
+- **`WH_KEYBOARD_LL` 钩子、全屏退出与浮点滚轮累积**：修复 Windows 系统键钩子修饰键顺序、`stop()` 释放被吞键、`dispatch_hook_key` 失败不改掩码，并统一由 `root_shell` 单一管理 `set_key_grab`；关闭全屏标签时自动恢复 OS 正常窗口模式；X11/Wayland 注入端加入浮点滚轮累积器消除小步进丢失。
+
+### 应用壳层、状态同步与体验收口（`a6dbd33`、`8f4cea1`）
+
+- **Windows Service 动态运行时同步**：服务安装/卸载后动态在 `InProcessHostRuntime` ↔ `IpcHostRuntime` 间切换；`host_running` 改由 `bridge.host_status()` 初始化，2 秒轮询同步 `service_running` / `config_path`；设置与账号变更统一走 `reload_running_host()` 并弹出错误提示（不再静默忽略）；服务运行期间关闭远程控制开关会提示前往设置停止/卸载。
+- **配置保护、设备竞态与退出行为**：`save_config()` 合并保留 Wayland `restore_token` 防止覆盖；`refresh_devices()` 增加 `auth_gen` 代次防登出后旧响应回写，并自动处理 HTTP 401 登出提示；`on_close_press` 收到 `CloseReason::System` 时正常退出而非缩进托盘。
+- **文件、终端、重连与剪贴板细节**：零协议破坏静默抑制递归上传自动建目录的父目录刷新响应；新建/重命名校验非法段名（空 / `.` / `..` / `/` / `\` / `\0`）并支持 `Escape` 取消，画布与抽屉拖拽防护 `__drives__` 及空路径；修复 `term_history` 64 KiB 截断在 UTF-8 / CSI / OSC（含 `ESC` 与 `[` / `]` 边界）处的越界 panic（`8f4cea1`）；重连清空旧隧道并补发 `SetStreamPaused(true)`；避免桌面 `arboard` 双写剪贴板与 Android 假图片同步通知，剪贴板超 20 文件时提示截断数量。
+- **LAN 地址解析、登录校验与弹窗收口**：LAN PIN 被拒后同步清除 `saved_devices` 中已保存 PIN；统一严格 `parse_host_port`（支持 IPv6 `[::1]:port` 并校验 `1..=65535` 端口），防止 `--connect-*` 吞掉相邻参数；`sign_in()` 增加防重入与返回取消校验，设置保存校验空设备名与非法服务器地址（如 `https://`）并回写规范化域名；切换标签或自动连接时自动关闭残留 `pin_prompt_modal` 并隔离背景交互。
+- **其余体验打磨**：`upload_path` 返回入队状态配合 `SessionTab::closing` 清理暂存文件；为 toast 与复制提示定时器增加代次计数；`on_layout` 忽略 `<1×1` 隐藏帧并重 clamp 平移偏移，重置缩放按钮在存在偏移时也显示；隧道弹窗空地址默认 `127.0.0.1` 并提示无效端口；传输队列保留全部活跃任务并新增取消按钮；移动端文件抽屉适配 `keyboard_height()`。
+
+### 保留观察项（待上游或真机验收）
+
+- **Android 终端 `.send_composing(true)`**：为避免英文/拼音卡字暂保留开启，后续需在真机中文输入法（Gboard/搜狗等）上复测是否泄露预编辑字符。
+- **桌面端多按键同时拖拽**：需待 `nsh` 上游在鼠标移动事件中暴露完整按键位掩码后进一步支持。
+- **平台实机验证**：Windows `key_grab.rs` 低级钩子与 Linux `linux-gui` GTK 4 界面需通过 GitHub Actions 构建及实机回归确认。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.7-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.7-windows-x86_64.zip` | Windows 10/11 客户端（动态服务运行时切换、低级钩子修复、盘符/覆盖安全传输与完整图标/托盘，含 `usbmmidd_v2` 虚拟显示器驱动与 Windows 服务） |
+| `relaydesk-app-v0.6.7-linux-x86_64.tar.gz` | Linux 客户端（保留 Wayland `restore_token`、浮点滚轮累积、严格 IPv6/端口解析、遮罩焦点隔离与会话常驻挂载，支持 GTK 4.14+ / PipeWire / X11） |
+| `relaydesk-app-v0.6.7-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（修复双倍回车、悬浮键多指路由、IME 竞态、文件抽屉键盘避让与剪贴板假通知） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.6
 
 发布 **RelayDesk v0.6.6**（2026-12-26）—— 补齐 **PC 端应用图标与彩色系统托盘图标**，围绕 **NSH v0.11.1** 完成渲染零拷贝、跨平台 PIN 输入、失焦按键释放、异步上传暂存清理、Android 分层返回键、桌面单实例唤醒、窗口位置记忆、静态 `currentColor` 图标与会话常驻挂载等一系列稳定性与交互改进。
