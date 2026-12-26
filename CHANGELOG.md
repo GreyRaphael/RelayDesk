@@ -1,5 +1,32 @@
 # 更新日志 (Changelog)
 
+## v0.6.3
+
+发布 **RelayDesk v0.6.3** —— 为 VPS 中继服务端内置 **单文件零依赖 `/admin` Web 管理控制台**，补齐管理员在线建号、实时凭证吊销、在线设备强制下线与登录防爆破限流。
+
+### 服务端新增功能与安全加固
+
+- **内置 `/admin` Web 管理控制台（零前端构建链、单静态二进制）**：
+  - 通过 `include_str!` 直接内嵌原生 HTML/CSS/JS 管理界面（支持中文 / English 与深浅色自动切换，纯 `textContent` 防 XSS，附带 `Cache-Control: no-store` 与 `X-Frame-Options: DENY` 安全响应头）。
+  - **首次部署零门槛引导**：空数据库首次访问 `/admin` 时展示一次性「创建首个管理员账号」表单（SQLite `BEGIN IMMEDIATE` 原子写入，完成后永久锁定）。
+  - **用户与在线设备管理**：支持顶部状态概览（总用户数、在线设备、活跃中继通道、已禁用账号）、管理员直接新建用户（含随机密码生成）、重置密码、设/撤管理员、启用/禁用与删除账号，以及查看所有在线设备并一键强制下线；普通用户登录 `/admin` 仅可自助修改个人密码。
+- **即时凭证吊销与活体断开**：
+  - SQLite `users` 表新增 `is_admin`、`disabled`、`token_version` 字段，启动时自动无损迁移旧版 3 列数据库。
+  - 重置密码、禁用、降权或删除用户时立即递增 `token_version` 使旧 JWT 失效，并主动断开该用户全部在线 `/ws/agent` 连接；事务层严格禁止禁用、降权或删除最后一个活跃管理员。
+- **登录防爆破限流与完整 CLI 兜底**：
+  - `/api/login` 新增基于 `X-Real-IP` / `X-Forwarded-For` 的内存滑动窗口失败限流（触发返回 `429`）。
+  - 保留并扩展 CLI 管理命令（`user add --admin` / `passwd` / `set-admin` / `enable` / `disable` / `delete` / `list`），支持 `serve --no-admin-ui`（或环境变量 `RELAYDESK_NO_ADMIN_UI=1`）完全关闭 Web 管理入口。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.3-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、零 glibc 依赖、IDR 感知丢帧，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.3-windows-x86_64.zip` | Windows 10/11 客户端（NSH Win32/Direct2D + `wgpu`、便携 `config.json`、含 `usbmmidd_v2` 虚拟显示器驱动与 Windows 服务） |
+| `relaydesk-app-v0.6.3-linux-x86_64.tar.gz` | Linux 客户端（NSH GTK 4.14+ + `wgpu`、Wayland PipeWire / X11、便携 `config.json`、远程终端与 TCP 隧道） |
+| `relaydesk-app-v0.6.3-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（静态 C++ 运行时、16 KB 页对齐、鼠标模式、双态实时 IME、全屏终端快捷条） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.2
 
 发布 **RelayDesk v0.6.2** —— 深度重构 **Android 鼠标模式与双态输入体验**，并全面优化 **Windows / Linux 桌面端上手流程、远端工具栏与全端字体粗细一致性**。

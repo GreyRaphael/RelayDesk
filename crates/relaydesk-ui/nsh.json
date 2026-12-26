@@ -1,8 +1,8 @@
 {
   "name": "RelayDesk",
   "id": "io.relaydesk.app",
-  "version": "0.6.2",
-  "build": 602,
+  "version": "0.6.3",
+  "build": 603,
   "icon": "assets/icon.svg",
   "appearance": "system",
   "rust": ".",
