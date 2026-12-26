@@ -2,7 +2,13 @@ use crate::init_tls_provider;
 use crate::transport::{DualSessionTransport, FrameChannel, TransportKind};
 use anyhow::{Context, Result, anyhow, bail};
 use relaydesk_proto::SessionChannel;
-use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, Error as RustlsError, OtherError,
+    RootCertStore, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,18 +22,25 @@ use tokio_tungstenite::{
 };
 use url::Url;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ServerEndpoint {
-    /// Domain or `host:port`, e.g. `remote.gewei.fun` or `127.0.0.1:9000`.
+    /// Domain or `host:port`, e.g. `remote.gewei.fun`, `1.2.3.4:443`, or `127.0.0.1:9000`.
     pub host: String,
     pub use_tls: bool,
     /// Optional HTTP CONNECT proxy URL, e.g. `http://127.0.0.1:1080`.
     pub http_proxy: Option<String>,
+    /// Optional TLS ClientHello SNI override (e.g. `www.microsoft.com`), independent of TCP dial host.
+    pub tls_sni_override: Option<String>,
+    /// Optional server certificate SHA-256 fingerprint pin (64 hex chars, `:` / spaces allowed).
+    /// Takes precedence over `tls_insecure_skip_verify` and public CA roots.
+    pub tls_cert_sha256: Option<String>,
+    /// Skip TLS CA/hostname certificate verification (e.g. self-signed cert / SNI override).
+    pub tls_insecure_skip_verify: bool,
 }
 
 impl ServerEndpoint {
     /// Parse user-entered server address (e.g. `remote.gewei.fun`, `remote.gewei.fun:8443`,
-    /// `https://remote.gewei.fun:8443`, `wss://remote.gewei.fun:8443`, or `http://127.0.0.1:9000`)
+    /// `https://remote.gewei.fun:8443`, `wss://1.2.3.4:443`, or `http://127.0.0.1:9000`)
     /// into `(normalized_host, use_tls)`.
     pub fn parse_user_input(raw: &str) -> Option<(String, bool)> {
         let trimmed = raw.trim();
@@ -61,6 +74,119 @@ impl ServerEndpoint {
     pub fn ws_url(&self, path: &str) -> String {
         let scheme = if self.use_tls { "wss" } else { "ws" };
         format!("{scheme}://{}{path}", self.host.trim_end_matches('/'))
+    }
+}
+
+/// Parse a user-supplied SHA-256 certificate fingerprint into 32 raw bytes.
+/// Accepts optional `sha256:` prefix, colons, hyphens, spaces, and mixed hex case.
+pub fn parse_sha256_pin(raw: &str) -> Result<[u8; 32]> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    let hex: String = stripped
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | ' ' | '\t'))
+        .collect();
+    if hex.len() != 64 {
+        bail!(
+            "invalid SHA-256 certificate fingerprint: expected 64 hex characters, got {}",
+            hex.len()
+        );
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| anyhow!("invalid non-ASCII character in SHA-256 fingerprint"))?;
+        out[idx] = u8::from_str_radix(s, 16)
+            .with_context(|| format!("invalid hex byte '{s}' in SHA-256 fingerprint"))?;
+    }
+    Ok(out)
+}
+
+/// Format raw DER certificate SHA-256 digest as lowercase 64-char hex.
+pub fn cert_der_sha256_hex(der: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, der);
+    let mut out = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[derive(Debug)]
+struct PinnedOrInsecureVerifier {
+    expected_sha256: Option<[u8; 32]>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl PinnedOrInsecureVerifier {
+    fn pinned(expected_sha256: [u8; 32], algs: WebPkiSupportedAlgorithms) -> Self {
+        Self {
+            expected_sha256: Some(expected_sha256),
+            algs,
+        }
+    }
+
+    fn insecure(algs: WebPkiSupportedAlgorithms) -> Self {
+        Self {
+            expected_sha256: None,
+            algs,
+        }
+    }
+}
+
+impl ServerCertVerifier for PinnedOrInsecureVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, RustlsError> {
+        if let Some(expected) = &self.expected_sha256 {
+            let actual = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
+            let diff = actual
+                .as_ref()
+                .iter()
+                .zip(expected.iter())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+            if diff != 0 {
+                let got_hex = cert_der_sha256_hex(end_entity.as_ref());
+                return Err(RustlsError::InvalidCertificate(CertificateError::Other(
+                    OtherError(Arc::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("server TLS certificate SHA-256 mismatch (got {got_hex})"),
+                    ))),
+                )));
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
     }
 }
 
@@ -109,28 +235,33 @@ impl AsyncWrite for TransportStream {
     }
 }
 
-/// Connect a WebSocket (`ws://` or `wss://`), optionally tunneling through an HTTP `CONNECT` proxy.
-pub async fn connect_ws(
-    ws_url: &str,
-    bearer_token: Option<&str>,
-    http_proxy: Option<&str>,
-) -> Result<WebSocketStream<TransportStream>> {
+/// Establish a TCP (or HTTP CONNECT proxied) + optional TLS stream for `endpoint`.
+/// Shared by both REST API requests and WebSocket connections so SNI override,
+/// SHA-256 certificate pinning, and skip-verify behave identically across every request.
+pub(crate) async fn connect_transport(
+    endpoint: &ServerEndpoint,
+) -> Result<(TransportStream, String)> {
     init_tls_provider();
-    let parsed = Url::parse(ws_url).with_context(|| format!("invalid ws url: {ws_url}"))?;
+    let probe_url = endpoint.http_url("/");
+    let parsed = Url::parse(&probe_url)
+        .with_context(|| format!("invalid server endpoint: {}", endpoint.host))?;
     let host = parsed
         .host_str()
-        .ok_or_else(|| anyhow!("ws url missing host: {ws_url}"))?;
-    let is_tls = match parsed.scheme() {
-        "wss" => true,
-        "ws" => false,
-        other => bail!("unsupported ws scheme: {other}"),
-    };
-    let port = parsed
-        .port_or_known_default()
-        .unwrap_or(if is_tls { 443 } else { 80 });
+        .ok_or_else(|| anyhow!("server endpoint missing host: {}", endpoint.host))?;
+    let default_port = if endpoint.use_tls { 443 } else { 80 };
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
     let connect_host = host.trim_start_matches('[').trim_end_matches(']');
+    let host_header = if port == default_port {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
 
-    let tcp = if let Some(proxy_str) = http_proxy.filter(|s| !s.trim().is_empty()) {
+    let tcp = if let Some(proxy_str) = endpoint
+        .http_proxy
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         connect_via_http_proxy(proxy_str, host, port).await?
     } else {
         TcpStream::connect((connect_host, port))
@@ -139,29 +270,79 @@ pub async fn connect_ws(
     };
     let _ = tcp.set_nodelay(true);
 
-    let stream = if is_tls {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let stream = if endpoint.use_tls {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls_cfg = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .context("invalid TLS protocol versions")?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let algs = provider.signature_verification_algorithms;
+        let pin = endpoint
+            .tls_cert_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(parse_sha256_pin)
+            .transpose()?;
+
+        let mut tls_cfg = if let Some(expected_sha256) = pin {
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .context("invalid TLS protocol versions")?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedOrInsecureVerifier::pinned(
+                    expected_sha256,
+                    algs,
+                )))
+                .with_no_client_auth()
+        } else if endpoint.tls_insecure_skip_verify {
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .context("invalid TLS protocol versions")?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedOrInsecureVerifier::insecure(
+                    algs,
+                )))
+                .with_no_client_auth()
+        } else {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .context("invalid TLS protocol versions")?
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        };
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+        let sni_target = endpoint
+            .tls_sni_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(connect_host);
+        let server_name = ServerName::try_from(sni_target.to_owned())
+            .map_err(|_| anyhow!("invalid TLS SNI server name: '{sni_target}'"))?;
         let connector = TlsConnector::from(Arc::new(tls_cfg));
-        let server_name = ServerName::try_from(connect_host.to_owned())
-            .map_err(|_| anyhow!("invalid TLS server name: {host}"))?;
         let tls = connector
             .connect(server_name, tcp)
             .await
-            .with_context(|| format!("TLS handshake to {host}:{port} failed"))?;
+            .with_context(|| format!("TLS handshake to {host}:{port} (SNI={sni_target}) failed"))?;
         TransportStream::Tls(Box::new(tls))
     } else {
         TransportStream::Plain(tcp)
     };
 
-    let mut req = ws_url.into_client_request()?;
+    Ok((stream, host_header))
+}
+
+/// Connect a WebSocket to `endpoint` + `path`, applying all endpoint proxy/SNI/cert settings.
+pub async fn connect_ws_endpoint(
+    endpoint: &ServerEndpoint,
+    path: &str,
+    bearer_token: Option<&str>,
+) -> Result<WebSocketStream<TransportStream>> {
+    let ws_url = endpoint.ws_url(path);
+    let (stream, _host_header) = connect_transport(endpoint).await?;
+
+    let mut req = ws_url.as_str().into_client_request()?;
     if let Some(tok) = bearer_token {
         req.headers_mut().insert(
             "Authorization",
@@ -175,6 +356,41 @@ pub async fn connect_ws(
         .await
         .with_context(|| format!("websocket handshake failed for {ws_url}"))?;
     Ok(ws)
+}
+
+/// Connect a WebSocket (`ws://` or `wss://`) using default TLS settings and optional HTTP proxy.
+pub async fn connect_ws(
+    ws_url: &str,
+    bearer_token: Option<&str>,
+    http_proxy: Option<&str>,
+) -> Result<WebSocketStream<TransportStream>> {
+    let parsed = Url::parse(ws_url).with_context(|| format!("invalid ws url: {ws_url}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("ws url missing host: {ws_url}"))?;
+    let use_tls = match parsed.scheme() {
+        "wss" => true,
+        "ws" => false,
+        other => bail!("unsupported ws scheme: {other}"),
+    };
+    let host_port = match parsed.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    };
+    let mut path = parsed.path().to_string();
+    if let Some(q) = parsed.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+    let endpoint = ServerEndpoint {
+        host: host_port,
+        use_tls,
+        http_proxy: http_proxy.map(str::to_owned),
+        tls_sni_override: None,
+        tls_cert_sha256: None,
+        tls_insecure_skip_verify: false,
+    };
+    connect_ws_endpoint(&endpoint, &path, bearer_token).await
 }
 
 async fn connect_via_http_proxy(
@@ -235,12 +451,9 @@ pub async fn connect_relay_session(
         channel_str(SessionChannel::Ctrl)
     );
 
-    let video_url = endpoint.ws_url(&video_path);
-    let ctrl_url = endpoint.ws_url(&ctrl_path);
-
     let (video_ws, ctrl_ws) = tokio::try_join!(
-        connect_ws(&video_url, None, endpoint.http_proxy.as_deref()),
-        connect_ws(&ctrl_url, None, endpoint.http_proxy.as_deref())
+        connect_ws_endpoint(endpoint, &video_path, None),
+        connect_ws_endpoint(endpoint, &ctrl_path, None),
     )?;
 
     Ok(DualSessionTransport {
@@ -269,7 +482,7 @@ mod tests {
         let ep = ServerEndpoint {
             host,
             use_tls: tls,
-            http_proxy: None,
+            ..Default::default()
         };
         assert_eq!(ep.http_url("/api/login"), "https://remote.gewei.fun:8443/api/login");
         assert_eq!(ep.ws_url("/ws/agent"), "wss://remote.gewei.fun:8443/ws/agent");
@@ -297,5 +510,27 @@ mod tests {
             ServerEndpoint::parse_user_input("ws://127.0.0.1:9000"),
             Some(("127.0.0.1:9000".to_string(), false))
         );
+    }
+
+    #[test]
+    fn sha256_pin_parser_accepts_hex_colons_and_prefix() {
+        let sample = b"relaydesk-cert-der";
+        let hex = cert_der_sha256_hex(sample);
+        assert_eq!(hex.len(), 64);
+
+        let a = parse_sha256_pin(&hex).unwrap();
+        let colon_upper = format!(
+            "SHA256:{}",
+            hex.to_ascii_uppercase()
+                .as_bytes()
+                .chunks(2)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect::<Vec<_>>()
+                .join(":")
+        );
+        let b = parse_sha256_pin(&colon_upper).unwrap();
+        assert_eq!(a, b);
+        assert!(parse_sha256_pin("abcd").is_err());
+        assert!(parse_sha256_pin(&"z".repeat(64)).is_err());
     }
 }

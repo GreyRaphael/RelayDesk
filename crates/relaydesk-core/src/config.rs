@@ -108,6 +108,16 @@ pub struct AppConfig {
     pub auth_token: Option<String>,
     /// Optional corporate HTTP proxy URL, e.g. `http://127.0.0.1:1080`.
     pub http_proxy: Option<String>,
+    /// Optional TLS SNI hostname override (like `wstunnel --tls-sni-override www.microsoft.com`).
+    #[serde(default)]
+    pub tls_sni_override: Option<String>,
+    /// Optional server certificate SHA-256 fingerprint pin (64 hex chars, colons allowed).
+    /// When set, validates the exact server cert fingerprint instead of public CA roots.
+    #[serde(default)]
+    pub tls_cert_sha256: Option<String>,
+    /// Skip TLS CA/hostname verification (for self-signed certs or SNI override without pinning).
+    #[serde(default)]
+    pub tls_insecure_skip_verify: bool,
     /// Stable unique ID for this machine.
     pub device_id: String,
     /// Human-readable name shown in the device list.
@@ -154,6 +164,9 @@ impl Default for AppConfig {
             username: String::new(),
             auth_token: None,
             http_proxy: None,
+            tls_sni_override: None,
+            tls_cert_sha256: None,
+            tls_insecure_skip_verify: false,
             device_id: uuid::Uuid::new_v4().simple().to_string(),
             device_name: hostname,
             direct_port: 21121,
@@ -181,6 +194,9 @@ impl AppConfig {
             host: self.server_host.clone(),
             use_tls: self.use_tls,
             http_proxy: self.http_proxy.clone(),
+            tls_sni_override: self.tls_sni_override.clone(),
+            tls_cert_sha256: self.tls_cert_sha256.clone(),
+            tls_insecure_skip_verify: self.tls_insecure_skip_verify,
         })
     }
 

@@ -574,6 +574,7 @@ impl AppState {
             host: norm_host.clone(),
             use_tls,
             http_proxy: proxy_opt.clone(),
+            ..Default::default()
         };
 
         self.signing_in.set(true);

@@ -8,7 +8,7 @@ use crate::terminal::HostTerminalManager;
 use crate::transport::{
     DualSessionTransport,
     lan::{DirectTcpListener, local_lan_ipv4s, spawn_lan_discovery_responder},
-    ws_client::{ServerEndpoint, connect_relay_session, connect_ws},
+    ws_client::{ServerEndpoint, connect_relay_session, connect_ws_endpoint},
 };
 use crate::tunnel::HostTunnelManager;
 use anyhow::Result;
@@ -296,8 +296,7 @@ async fn run_agent_loop(
         if *shutdown.borrow() {
             break;
         }
-        let ws_url = endpoint.ws_url("/ws/agent");
-        match connect_ws(&ws_url, Some(&auth_token), endpoint.http_proxy.as_deref()).await {
+        match connect_ws_endpoint(&endpoint, "/ws/agent", Some(&auth_token)).await {
             Ok(mut ws) => {
                 backoff = Duration::from_secs(1);
                 let register = AgentToServer::Register {

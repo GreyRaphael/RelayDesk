@@ -220,7 +220,7 @@ async fn e2e_relay_wss_session_streams_h264_and_input() {
     let endpoint = ServerEndpoint {
         host: addr.to_string(),
         use_tls: false,
-        http_proxy: None,
+        ..Default::default()
     };
     let api = RelayApiClient::new(endpoint.clone()).unwrap();
     let login = api.login("gewei", "pass1234").await.unwrap();
