@@ -408,11 +408,22 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                         .flex_1()
                         .h_full()
                         .relative()
-                        // Video surface mounts ONCE per session (hidden only in Full terminal mode)
-                        .child(when(
-                            move || t_vid_cond.terminal_mode.get() != TerminalMode::Full,
-                            move || video_surface(st_vid.clone(), t_vid.clone(), mobile),
-                        ))
+                        // Video surface mounts ONCE per session (hidden via display:none in Full
+                        // terminal mode so wgpu pipeline/textures and mobile cursor stay alive!)
+                        .child(
+                            view()
+                                .flex_1()
+                                .w_full()
+                                .h_full()
+                                .style_when(
+                                    move || t_vid_cond.terminal_mode.get() == TerminalMode::Full,
+                                    |s| s.hidden(),
+                                )
+                                .accessibility_elements_hidden(move || {
+                                    t_vid_cond.terminal_mode.get() == TerminalMode::Full
+                                })
+                                .child(video_surface(st_vid.clone(), t_vid.clone(), mobile)),
+                        )
                         // Native Terminal mounts ONCE while open and preserves buffer across Split <-> Full!
                         .child(when(
                             move || t_term_cond.terminal_mode.get() != TerminalMode::Closed,
@@ -944,21 +955,48 @@ fn video_surface(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElemen
     let input_state = Rc::new(RefCell::new(DesktopInputState::default()));
     let mobile_gestures = Rc::new(RefCell::new(MobileMouseGestureState::default()));
 
-    // Auto-focus desktop canvas on mount so keyboard typing works immediately without clicking first.
-    // Also release held mouse buttons/keys on window focus loss or unmount (tab switch / close / Full term).
+    // Auto-focus desktop canvas on mount/reactivation so keyboard typing works immediately,
+    // and release held mouse buttons/keys whenever the tab becomes inactive, enters Full
+    // terminal mode, the window loses focus, or the session unmounts (close).
     if !mobile {
         let focus_ref = canvas_ref;
-        st.app_owner.run(|| {
-            spawn(async move {
-                next_frame().await;
-                focus_ref.focus();
+        let initially_active = st.active_tab.get_untracked() == Some(tab.id)
+            && tab.terminal_mode.get_untracked() != TerminalMode::Full;
+        if initially_active {
+            st.app_owner.run(|| {
+                spawn(async move {
+                    next_frame().await;
+                    focus_ref.focus();
+                });
             });
+        }
+
+        let was_active = Rc::new(Cell::new(initially_active));
+        let st_vis = st.clone();
+        let t_vis = tab.clone();
+        let is_vis = Rc::clone(&input_state);
+        effect(move || {
+            let active = st_vis.active_tab.get() == Some(t_vis.id)
+                && t_vis.terminal_mode.get() != TerminalMode::Full;
+            let prev = was_active.replace(active);
+            if prev && !active {
+                release_all_held_inputs(&t_vis, &is_vis);
+            } else if !prev && active && !t_vis.show_files.get_untracked() {
+                let fref = focus_ref;
+                st_vis.app_owner.run(|| {
+                    spawn(async move {
+                        next_frame().await;
+                        fref.focus();
+                    });
+                });
+            }
         });
 
+        let st_wfocus = st.clone();
         let t_wfocus = tab.clone();
         let is_wfocus = Rc::clone(&input_state);
         current_window().on_focus_change(move |focused| {
-            if !focused {
+            if !focused && st_wfocus.active_tab.get_untracked() == Some(t_wfocus.id) {
                 release_all_held_inputs(&t_wfocus, &is_wfocus);
             }
         });

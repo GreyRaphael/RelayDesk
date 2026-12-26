@@ -168,12 +168,31 @@ fn root_shell(st: AppState) -> impl IntoElement {
     let dark_sig = st.dark_mode;
     let st_top_cond = st.clone();
     let st_top_bar = st.clone();
-    let st_page = st.clone();
+    let st_dash = st.clone();
+    let st_dash_hide = st.clone();
+    let st_dash_a11y = st.clone();
+    let st_sessions = st.clone();
+    let st_each = st.clone();
     let st_toast = st.clone();
 
-    // Fine-grained root layout: top bar, active page, settings drawer, and toast overlay
-    // each update independently so toasts / tab badges / toolbar collapse never remount
-    // the active `gpu_view()` video surface or `nsh_base::terminal()`!
+    // Keep desktop OS key-grab strictly synchronized to the currently active tab.
+    let st_grab = st.clone();
+    effect(move || {
+        let active_id = st_grab.active_tab.get();
+        let grab_handle = active_id.and_then(|id| {
+            let tab = st_grab
+                .sessions
+                .get()
+                .into_iter()
+                .find(|s| s.id == id)?;
+            tab.key_grab_enabled.get().then_some(tab.handle)
+        });
+        st_grab.bridge.set_key_grab(grab_handle);
+    });
+
+    // Fine-grained root layout: Dashboard and every open session stay mounted (hidden via
+    // `display: none` when inactive) so switching tabs never tears down `gpu_view()` (`wgpu`
+    // pipeline/textures & mobile virtual cursor) or `nsh_base::terminal()` scrollback/alt-screen.
     view()
         .flex_1()
         .bg(move || Palette::for_dark(dark_sig.get()).bg)
@@ -200,33 +219,37 @@ fn root_shell(st: AppState) -> impl IntoElement {
                 })
             },
         ))
-        // 2. Active page: subscribes ONLY to `active_tab` so background tab updates or toasts
-        //    never tear down the mounted remote session or dashboard inputs.
-        //    Also keeps desktop OS key-grab strictly synchronized to the currently active tab.
-        .child(dynamic(move || {
-            let active_id = st_page.active_tab.get();
-            let active_session = active_id.and_then(|id| {
-                st_page
-                    .sessions
-                    .get_untracked()
-                    .into_iter()
-                    .find(|s| s.id == id)
-            });
-            match active_session {
-                Some(tab) => {
-                    if tab.key_grab_enabled.get_untracked() {
-                        st_page.bridge.set_key_grab(Some(tab.handle.clone()));
-                    } else {
-                        st_page.bridge.set_key_grab(None);
-                    }
-                    session_view::session_view(st_page.clone(), tab).into_element()
-                }
-                None => {
-                    st_page.bridge.set_key_grab(None);
-                    dashboard::dashboard_view(st_page.clone()).into_element()
-                }
-            }
-        }))
+        // 2a. Persistent Dashboard (hidden while any session tab is active)
+        .child(
+            view()
+                .flex_1()
+                .style_when(
+                    move || st_dash_hide.active_tab.get().is_some(),
+                    |s| s.hidden(),
+                )
+                .accessibility_elements_hidden(move || st_dash_a11y.active_tab.get().is_some())
+                .child(dashboard::dashboard_view(st_dash)),
+        )
+        // 2b. Keyed mounted sessions: added/removed strictly with `st.sessions`, hidden when inactive
+        .child(each(
+            move || st_sessions.sessions.get(),
+            |s| s.id,
+            move |tab_sig, _| {
+                let tab = tab_sig.get_untracked();
+                let tid = tab.id;
+                let st_tab = st_each.clone();
+                let st_hide = st_each.clone();
+                let st_a11y = st_each.clone();
+                view()
+                    .flex_1()
+                    .style_when(
+                        move || st_hide.active_tab.get() != Some(tid),
+                        |s| s.hidden(),
+                    )
+                    .accessibility_elements_hidden(move || st_a11y.active_tab.get() != Some(tid))
+                    .child(session_view::session_view(st_tab, tab))
+            },
+        ))
         // 3. Settings drawer overlay
         .child(settings::settings_drawer(st.clone()))
         // 4. Isolated toast banner (clears mobile bottom safe-area & floating glass pill dock)
@@ -819,6 +842,78 @@ mod tests {
         assert!(
             back_requested(&app),
             "Back on bare dashboard after unwinding must emit Command::Back"
+        );
+    }
+
+    #[test]
+    fn headless_tab_switch_and_terminal_toggle_keep_sessions_mounted() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        reset_isolated_test_config_dir("keep-alive-tabs");
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<RelayDeskApp>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("headless desktop engine starts");
+
+        // Open Session A (127.0.0.1:1) and open its Display popover ("画质模式").
+        app.wait_for("局域网直连").expect("dashboard rendered");
+        app.press("局域网直连").expect("opens direct connect form");
+        app.type_text("输入对方 IP:端口（如 192.168.1.50:21121）", "127.0.0.1:1")
+            .expect("types target A");
+        app.press("立即连接").expect("opens session A");
+        app.wait_for("显示").expect("session A toolbar visible");
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "局域网直连"),
+            "hidden dashboard text must not leak into active session screen"
+        );
+        app.press("显示").expect("opens Display popover in session A");
+        app.wait_for("画质模式").expect("Display popover visible in A");
+
+        // Switch to Dashboard: session A popover/toolbar hidden, dashboard visible.
+        app.press("设备列表").expect("switches to dashboard");
+        app.wait_for("局域网直连").expect("dashboard visible again");
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "画质模式"),
+            "inactive session A popover must be hidden on dashboard"
+        );
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "断开"),
+            "inactive session A toolbar must be hidden on dashboard"
+        );
+
+        // Open Session B (127.0.0.1:2): session A popover stays hidden.
+        app.press("局域网直连").expect("opens direct connect form for B");
+        app.wait_for("立即连接").expect("direct form visible for B");
+        app.clear("127.0.0.1:1").expect("clears previous target input");
+        app.type_text("输入对方 IP:端口（如 192.168.1.50:21121）", "127.0.0.1:2")
+            .expect("types target B");
+        app.press("立即连接").expect("opens session B");
+        app.wait_for("127.0.0.1:2").expect("session B visible");
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "画质模式"),
+            "inactive session A popover must not leak into session B"
+        );
+
+        // Switch back to Session A: Display popover is still open (view remained mounted!).
+        app.press("127.0.0.1:1").expect("switches back to session A");
+        app.wait_for("画质模式")
+            .expect("session A stayed mounted with Display popover preserved");
+        app.press("显示").expect("closes Display popover before toggling terminal");
+
+        // Toggle Split <-> Full terminal while keeping video wrapper mounted (hidden in Full).
+        app.press("终端").expect("opens Split terminal");
+        app.wait_for("远程终端 (PTY)").expect("terminal header visible");
+        app.press("全屏终端").expect("switches terminal to Full");
+        app.wait_for("分屏模式").expect("shows Split toggle in Full mode");
+        app.press("分屏模式").expect("returns terminal to Split");
+        app.wait_for("全屏终端").expect("shows Full toggle in Split mode");
+        app.wait_for("远程终端 (PTY)")
+            .expect("terminal stays mounted across Split <-> Full");
+
+        // Disconnect Session A: switches to Session B cleanly and removes A from screen.
+        app.press("断开").expect("disconnects session A");
+        app.wait_for("127.0.0.1:2").expect("switches to remaining session B");
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "127.0.0.1:1"),
+            "closed session A must be unmounted and removed from tab bar"
         );
     }
 }
