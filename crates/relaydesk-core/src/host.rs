@@ -797,17 +797,22 @@ async fn run_host_session_with_shutdown(
                     ClipboardChange::Files(paths) => {
                         let batch_id = now_ms();
                         let batch_total = paths.len() as u32;
+                        let purpose = FileTransferPurpose::ClipboardStage {
+                            batch_id,
+                            batch_total,
+                        };
                         let mut failed = false;
                         for path in paths {
-                            next_transfer_id += 1;
-                            let (msgs, _) = file_engine.start_outgoing(
-                                next_transfer_id,
+                            let mut alloc = || {
+                                next_transfer_id += 1;
+                                next_transfer_id
+                            };
+                            let (msgs, _) = file_engine.enqueue_outgoing_path(
+                                &mut alloc,
                                 &path,
                                 String::new(),
-                                FileTransferPurpose::ClipboardStage {
-                                    batch_id,
-                                    batch_total,
-                                },
+                                purpose,
+                                relaydesk_proto::FileConflictPolicy::Rename,
                                 false,
                             );
                             for m in msgs {

@@ -17,12 +17,19 @@ use std::time::Duration;
 use std::time::UNIX_EPOCH;
 use tokio::sync::mpsc;
 
+/// Maximum UTF-8 byte length of text synchronized over clipboard (8 MiB, safely under the 16 MiB frame limit).
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum compressed PNG image size synchronized over clipboard (8 MiB).
 pub const MAX_CLIPBOARD_IMAGE_PNG_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum total size of files auto-synchronized when copied via Ctrl+C / Ctrl+V (25 MiB).
 pub const MAX_CLIPBOARD_FILES_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
 /// Maximum file count auto-synchronized via clipboard.
 pub const MAX_CLIPBOARD_FILES_COUNT: usize = 20;
+
+/// Returns `true` when `text` is non-empty and fits safely within the wire-frame limit.
+pub fn is_clipboard_text_within_limit(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardChange {
@@ -177,7 +184,14 @@ impl ClipboardSync {
                 let h = hash_tagged(1, text.as_bytes());
                 if h != self.last_hash {
                     self.last_hash = h;
-                    return Some(ClipboardChange::Text(text));
+                    if is_clipboard_text_within_limit(&text) {
+                        return Some(ClipboardChange::Text(text));
+                    }
+                    tracing::warn!(
+                        bytes = text.len(),
+                        max = MAX_CLIPBOARD_TEXT_BYTES,
+                        "skipping clipboard text sync exceeding size limit"
+                    );
                 }
                 return None;
             }
@@ -386,5 +400,15 @@ mod tests {
         let (w, h, decoded) = decode_png_to_rgba(&png).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(decoded, rgba);
+    }
+
+    #[test]
+    fn clipboard_text_limit_rejects_empty_and_oversized_payloads() {
+        assert!(!is_clipboard_text_within_limit(""));
+        assert!(is_clipboard_text_within_limit("hello"));
+        let at_limit = "a".repeat(MAX_CLIPBOARD_TEXT_BYTES);
+        assert!(is_clipboard_text_within_limit(&at_limit));
+        let over_limit = "a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
+        assert!(!is_clipboard_text_within_limit(&over_limit));
     }
 }

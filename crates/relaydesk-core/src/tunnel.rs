@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use relaydesk_proto::ControlMsg;
 use std::collections::HashMap;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -13,20 +13,59 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 const TUNNEL_CHUNK_SIZE: usize = 32 * 1024;
+const TUNNEL_WRITE_QUEUE: usize = 128;
 const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn send_ctrl_reliable(out: &mpsc::Sender<ControlMsg>, msg: ControlMsg) {
+    match out.try_send(msg) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(msg)) => {
+            let out = out.clone();
+            tokio::spawn(async move {
+                let _ = out.send(msg).await;
+            });
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
+struct HostStreamEntry {
+    write_tx: mpsc::Sender<Vec<u8>>,
+    token: Arc<()>,
+}
+
+fn remove_host_stream_if_token(
+    streams: &Mutex<HashMap<u32, HostStreamEntry>>,
+    stream_id: u32,
+    token: &Arc<()>,
+) {
+    if let Ok(mut guard) = streams.lock() {
+        if guard
+            .get(&stream_id)
+            .is_some_and(|cur| Arc::ptr_eq(&cur.token, token))
+        {
+            guard.remove(&stream_id);
+        }
+    }
+}
 
 /// Host-side outbound TCP forwarder multiplexed over `ControlMsg::Tunnel*`.
 pub struct HostTunnelManager {
-    streams: HashMap<u32, mpsc::Sender<Vec<u8>>>,
+    streams: Arc<Mutex<HashMap<u32, HostStreamEntry>>>,
     ctrl_out: mpsc::Sender<ControlMsg>,
 }
 
 impl HostTunnelManager {
     pub fn new(ctrl_out: mpsc::Sender<ControlMsg>) -> Self {
         Self {
-            streams: HashMap::new(),
+            streams: Arc::new(Mutex::new(HashMap::new())),
             ctrl_out,
         }
+    }
+
+    #[cfg(test)]
+    fn active_stream_count(&self) -> usize {
+        self.streams.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     pub fn handle_message(&mut self, msg: ControlMsg) {
@@ -36,8 +75,18 @@ impl HostTunnelManager {
                 target_host,
                 target_port,
             } => {
-                let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(64);
-                self.streams.insert(stream_id, write_tx);
+                let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(TUNNEL_WRITE_QUEUE);
+                let token = Arc::new(());
+                if let Ok(mut guard) = self.streams.lock() {
+                    guard.insert(
+                        stream_id,
+                        HostStreamEntry {
+                            write_tx,
+                            token: Arc::clone(&token),
+                        },
+                    );
+                }
+                let streams = Arc::clone(&self.streams);
                 let out = self.ctrl_out.clone();
                 tokio::spawn(async move {
                     let addr = format!("{target_host}:{target_port}");
@@ -45,6 +94,16 @@ impl HostTunnelManager {
                         .await
                     {
                         Ok(Ok(stream)) => {
+                            let still_active = streams
+                                .lock()
+                                .ok()
+                                .is_some_and(|g| {
+                                    g.get(&stream_id)
+                                        .is_some_and(|cur| Arc::ptr_eq(&cur.token, &token))
+                                });
+                            if !still_active {
+                                return;
+                            }
                             let _ = stream.set_nodelay(true);
                             if out
                                 .send(ControlMsg::TunnelOpened {
@@ -55,10 +114,13 @@ impl HostTunnelManager {
                                 .await
                                 .is_err()
                             {
+                                remove_host_stream_if_token(&streams, stream_id, &token);
                                 return;
                             }
                             let (mut r, mut w) = stream.into_split();
                             let out_r = out.clone();
+                            let streams_r = Arc::clone(&streams);
+                            let token_r = Arc::clone(&token);
                             let reader = tokio::spawn(async move {
                                 let mut buf = vec![0u8; TUNNEL_CHUNK_SIZE];
                                 loop {
@@ -78,18 +140,26 @@ impl HostTunnelManager {
                                         }
                                     }
                                 }
-                                let _ = out_r.send(ControlMsg::TunnelClose { stream_id }).await;
+                                remove_host_stream_if_token(&streams_r, stream_id, &token_r);
+                                send_ctrl_reliable(&out_r, ControlMsg::TunnelClose { stream_id });
                             });
+                            let mut write_failed = false;
                             while let Some(chunk) = write_rx.recv().await {
                                 if w.write_all(&chunk).await.is_err() {
+                                    write_failed = true;
                                     break;
                                 }
                             }
+                            remove_host_stream_if_token(&streams, stream_id, &token);
                             let _ = w.shutdown().await;
                             reader.abort();
+                            if write_failed {
+                                send_ctrl_reliable(&out, ControlMsg::TunnelClose { stream_id });
+                            }
                         }
                         Ok(Err(e)) => {
                             debug!(stream_id, %addr, error = %e, "host tunnel connect failed");
+                            remove_host_stream_if_token(&streams, stream_id, &token);
                             let _ = out
                                 .send(ControlMsg::TunnelOpened {
                                     stream_id,
@@ -99,6 +169,7 @@ impl HostTunnelManager {
                                 .await;
                         }
                         Err(_) => {
+                            remove_host_stream_if_token(&streams, stream_id, &token);
                             let _ = out
                                 .send(ControlMsg::TunnelOpened {
                                     stream_id,
@@ -111,17 +182,58 @@ impl HostTunnelManager {
                 });
             }
             ControlMsg::TunnelData { stream_id, data } => {
-                if let Some(tx) = self.streams.get(&stream_id) {
-                    if tx.try_send(data).is_err() {
-                        // Backpressure or closed stream.
-                        debug!(stream_id, "host tunnel write queue full/closed");
+                enum DataAction {
+                    None,
+                    Overflow,
+                    Closed(Arc<()>),
+                }
+                let action = self
+                    .streams
+                    .lock()
+                    .ok()
+                    .and_then(|guard| {
+                        guard.get(&stream_id).map(|entry| {
+                            match entry.write_tx.try_send(data) {
+                                Ok(()) => DataAction::None,
+                                Err(mpsc::error::TrySendError::Full(_)) => DataAction::Overflow,
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    DataAction::Closed(Arc::clone(&entry.token))
+                                }
+                            }
+                        })
+                    })
+                    .unwrap_or(DataAction::None);
+                match action {
+                    DataAction::None => {}
+                    DataAction::Overflow => {
+                        warn!(
+                            stream_id,
+                            "host tunnel write queue full; closing stream to prevent data corruption"
+                        );
+                        if let Ok(mut guard) = self.streams.lock() {
+                            guard.remove(&stream_id);
+                        }
+                        send_ctrl_reliable(&self.ctrl_out, ControlMsg::TunnelClose { stream_id });
+                    }
+                    DataAction::Closed(token) => {
+                        remove_host_stream_if_token(&self.streams, stream_id, &token);
                     }
                 }
             }
             ControlMsg::TunnelClose { stream_id } => {
-                self.streams.remove(&stream_id);
+                if let Ok(mut guard) = self.streams.lock() {
+                    guard.remove(&stream_id);
+                }
             }
             _ => {}
+        }
+    }
+}
+
+impl Drop for HostTunnelManager {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.streams.lock() {
+            guard.clear();
         }
     }
 }
@@ -163,6 +275,7 @@ enum ViewerStreamState {
         rule_id: u32,
         write_tx: mpsc::Sender<Vec<u8>>,
         counters: Arc<RuleCounters>,
+        token: Arc<()>,
     },
 }
 
@@ -173,12 +286,28 @@ pub struct AcceptedLocalConn {
     pub stream: TcpStream,
 }
 
+fn remove_viewer_stream_if_token(
+    streams: &Mutex<HashMap<u32, ViewerStreamState>>,
+    stream_id: u32,
+    token: &Arc<()>,
+) {
+    if let Ok(mut guard) = streams.lock() {
+        let matches = matches!(
+            guard.get(&stream_id),
+            Some(ViewerStreamState::Active { token: cur, .. }) if Arc::ptr_eq(cur, token)
+        );
+        if matches {
+            guard.remove(&stream_id);
+        }
+    }
+}
+
 /// Viewer-side local TCP port forwarding manager.
 pub struct ViewerTunnelManager {
     next_rule_id: u32,
     next_stream_id: u32,
     rules: HashMap<u32, ActiveRule>,
-    streams: HashMap<u32, ViewerStreamState>,
+    streams: Arc<Mutex<HashMap<u32, ViewerStreamState>>>,
     ctrl_out: mpsc::Sender<ControlMsg>,
     accept_tx: mpsc::Sender<AcceptedLocalConn>,
 }
@@ -193,12 +322,17 @@ impl ViewerTunnelManager {
                 next_rule_id: 1,
                 next_stream_id: 1,
                 rules: HashMap::new(),
-                streams: HashMap::new(),
+                streams: Arc::new(Mutex::new(HashMap::new())),
                 ctrl_out,
                 accept_tx,
             },
             accept_rx,
         )
+    }
+
+    #[cfg(test)]
+    fn active_stream_count(&self) -> usize {
+        self.streams.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     /// Bind `127.0.0.1:<local_port>` and forward incoming TCP connections to
@@ -287,15 +421,20 @@ impl ViewerTunnelManager {
         }
         let to_close: Vec<u32> = self
             .streams
-            .iter()
-            .filter_map(|(&sid, st)| {
-                let rid = match st {
-                    ViewerStreamState::Pending { rule_id, .. }
-                    | ViewerStreamState::Active { rule_id, .. } => *rule_id,
-                };
-                (rid == rule_id).then_some(sid)
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter_map(|(&sid, st)| {
+                        let rid = match st {
+                            ViewerStreamState::Pending { rule_id, .. }
+                            | ViewerStreamState::Active { rule_id, .. } => *rule_id,
+                        };
+                        (rid == rule_id).then_some(sid)
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         for sid in to_close {
             self.close_stream(sid, true);
         }
@@ -308,19 +447,25 @@ impl ViewerTunnelManager {
         let stream_id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
         let counters = Arc::clone(&rule.counters);
-        self.streams.insert(
-            stream_id,
-            ViewerStreamState::Pending {
-                rule_id: conn.rule_id,
-                stream: conn.stream,
-                counters,
-            },
-        );
-        let _ = self.ctrl_out.try_send(ControlMsg::TunnelOpen {
+        let open_msg = ControlMsg::TunnelOpen {
             stream_id,
             target_host: conn.target_host,
             target_port: conn.target_port,
-        });
+        };
+        if let Err(err) = self.ctrl_out.try_send(open_msg) {
+            warn!(stream_id, error = %err, "control queue busy; rejecting local tunnel connection");
+            return;
+        }
+        if let Ok(mut guard) = self.streams.lock() {
+            guard.insert(
+                stream_id,
+                ViewerStreamState::Pending {
+                    rule_id: conn.rule_id,
+                    stream: conn.stream,
+                    counters,
+                },
+            );
+        }
     }
 
     pub fn handle_remote_msg(&mut self, msg: ControlMsg) -> Option<String> {
@@ -330,26 +475,46 @@ impl ViewerTunnelManager {
                 ok,
                 error,
             } => {
+                let pending = self
+                    .streams
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.remove(&stream_id));
                 let Some(ViewerStreamState::Pending {
                     rule_id,
                     stream,
                     counters,
-                }) = self.streams.remove(&stream_id)
+                }) = pending
                 else {
                     return None;
                 };
                 if !ok {
                     return error;
                 }
-                let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(64);
+                let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(TUNNEL_WRITE_QUEUE);
+                let token = Arc::new(());
+                if let Ok(mut guard) = self.streams.lock() {
+                    guard.insert(
+                        stream_id,
+                        ViewerStreamState::Active {
+                            rule_id,
+                            write_tx,
+                            counters: Arc::clone(&counters),
+                            token: Arc::clone(&token),
+                        },
+                    );
+                }
                 counters.active_conns.fetch_add(1, Ordering::Relaxed);
                 let c_read = Arc::clone(&counters);
                 let out = self.ctrl_out.clone();
+                let streams = Arc::clone(&self.streams);
                 let (mut r, mut w) = stream.into_split();
 
                 tokio::spawn(async move {
                     let out_r = out.clone();
                     let c_r = Arc::clone(&c_read);
+                    let streams_r = Arc::clone(&streams);
+                    let token_r = Arc::clone(&token);
                     let reader = tokio::spawn(async move {
                         let mut buf = vec![0u8; TUNNEL_CHUNK_SIZE];
                         loop {
@@ -370,37 +535,68 @@ impl ViewerTunnelManager {
                                 }
                             }
                         }
-                        let _ = out_r.send(ControlMsg::TunnelClose { stream_id }).await;
+                        remove_viewer_stream_if_token(&streams_r, stream_id, &token_r);
+                        send_ctrl_reliable(&out_r, ControlMsg::TunnelClose { stream_id });
                     });
+                    let mut write_failed = false;
                     while let Some(chunk) = write_rx.recv().await {
                         if w.write_all(&chunk).await.is_err() {
+                            write_failed = true;
                             break;
                         }
                     }
+                    remove_viewer_stream_if_token(&streams, stream_id, &token);
                     let _ = w.shutdown().await;
                     reader.abort();
+                    if write_failed {
+                        send_ctrl_reliable(&out, ControlMsg::TunnelClose { stream_id });
+                    }
                     c_read.active_conns.fetch_sub(1, Ordering::Relaxed);
                 });
-
-                self.streams.insert(
-                    stream_id,
-                    ViewerStreamState::Active {
-                        rule_id,
-                        write_tx,
-                        counters,
-                    },
-                );
                 None
             }
             ControlMsg::TunnelData { stream_id, data } => {
-                if let Some(ViewerStreamState::Active {
-                    write_tx, counters, ..
-                }) = self.streams.get(&stream_id)
-                {
-                    counters
-                        .bytes_down
-                        .fetch_add(data.len() as u64, Ordering::Relaxed);
-                    let _ = write_tx.try_send(data);
+                enum DataAction {
+                    None,
+                    Overflow,
+                    Closed(Arc<()>),
+                }
+                let data_len = data.len() as u64;
+                let action = self
+                    .streams
+                    .lock()
+                    .ok()
+                    .and_then(|guard| match guard.get(&stream_id) {
+                        Some(ViewerStreamState::Active {
+                            write_tx,
+                            counters,
+                            token,
+                            ..
+                        }) => match write_tx.try_send(data) {
+                            Ok(()) => {
+                                counters.bytes_down.fetch_add(data_len, Ordering::Relaxed);
+                                Some(DataAction::None)
+                            }
+                            Err(mpsc::error::TrySendError::Full(_)) => Some(DataAction::Overflow),
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                Some(DataAction::Closed(Arc::clone(token)))
+                            }
+                        },
+                        _ => None,
+                    })
+                    .unwrap_or(DataAction::None);
+                match action {
+                    DataAction::None => {}
+                    DataAction::Overflow => {
+                        warn!(
+                            stream_id,
+                            "viewer tunnel write queue full; closing stream to prevent data corruption"
+                        );
+                        self.close_stream(stream_id, true);
+                    }
+                    DataAction::Closed(token) => {
+                        remove_viewer_stream_if_token(&self.streams, stream_id, &token);
+                    }
                 }
                 None
             }
@@ -431,9 +627,11 @@ impl ViewerTunnelManager {
     }
 
     fn close_stream(&mut self, stream_id: u32, notify_remote: bool) {
-        self.streams.remove(&stream_id);
+        if let Ok(mut guard) = self.streams.lock() {
+            guard.remove(&stream_id);
+        }
         if notify_remote {
-            let _ = self.ctrl_out.try_send(ControlMsg::TunnelClose { stream_id });
+            send_ctrl_reliable(&self.ctrl_out, ControlMsg::TunnelClose { stream_id });
         }
     }
 }
@@ -443,7 +641,9 @@ impl Drop for ViewerTunnelManager {
         for (_, rule) in self.rules.drain() {
             rule.listener_task.abort();
         }
-        self.streams.clear();
+        if let Ok(mut guard) = self.streams.lock() {
+            guard.clear();
+        }
     }
 }
 
@@ -501,5 +701,102 @@ mod tests {
         assert!(snap[0].bytes_up >= 22);
         assert!(snap[0].bytes_down >= 22);
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tunnel_cleans_streams_on_fin_connect_fail_and_overflow() {
+        // 1. Local client FIN cleans both managers' `streams` and resets `active_conns` to 0.
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move {
+            let (mut sock, _) = echo_listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let (v2h_tx, mut v2h_rx) = mpsc::channel(256);
+        let (h2v_tx, mut h2v_rx) = mpsc::channel(256);
+        let mut host_mgr = HostTunnelManager::new(h2v_tx);
+        let (mut viewer_mgr, mut accept_rx) = ViewerTunnelManager::new(v2h_tx);
+        let rule = viewer_mgr
+            .add_rule(0, "127.0.0.1".into(), echo_port)
+            .await
+            .unwrap();
+
+        let client = TcpStream::connect(("127.0.0.1", rule.local_port))
+            .await
+            .unwrap();
+        let conn = accept_rx.recv().await.unwrap();
+        viewer_mgr.on_accepted(conn);
+        let open_msg = v2h_rx.recv().await.unwrap();
+        host_mgr.handle_message(open_msg);
+        let opened_msg = h2v_rx.recv().await.unwrap();
+        viewer_mgr.handle_remote_msg(opened_msg);
+        assert_eq!(viewer_mgr.active_stream_count(), 1);
+        assert_eq!(host_mgr.active_stream_count(), 1);
+        assert_eq!(viewer_mgr.snapshot()[0].active_conns, 1);
+
+        // Close client socket (FIN) and pump close notification.
+        drop(client);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                Some(m) = v2h_rx.recv() => host_mgr.handle_message(m),
+                Some(m) = h2v_rx.recv() => { viewer_mgr.handle_remote_msg(m); }
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                    if viewer_mgr.active_stream_count() == 0
+                        && host_mgr.active_stream_count() == 0
+                        && viewer_mgr.snapshot()[0].active_conns == 0
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(viewer_mgr.active_stream_count(), 0);
+        assert_eq!(host_mgr.active_stream_count(), 0);
+        assert_eq!(viewer_mgr.snapshot()[0].active_conns, 0);
+
+        // 2. Host connect failure removes `stream_id` from `host_mgr.streams`.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        host_mgr.handle_message(ControlMsg::TunnelOpen {
+            stream_id: 99,
+            target_host: "127.0.0.1".into(),
+            target_port: dead_port,
+        });
+        let fail_msg = tokio::time::timeout(Duration::from_secs(2), h2v_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(fail_msg, ControlMsg::TunnelOpened { stream_id: 99, ok: false, .. }));
+        assert_eq!(host_mgr.active_stream_count(), 0);
+
+        // 3. Overflow on `TunnelData` closes the stream instead of silently dropping / counting bytes.
+        let (full_tx, _hold_rx) = mpsc::channel::<Vec<u8>>(1);
+        full_tx.try_send(vec![1u8; 4]).unwrap();
+        let rule_counters = Arc::new(RuleCounters::default());
+        viewer_mgr.streams.lock().unwrap().insert(
+            77,
+            ViewerStreamState::Active {
+                rule_id: rule.rule_id,
+                write_tx: full_tx,
+                counters: Arc::clone(&rule_counters),
+                token: Arc::new(()),
+            },
+        );
+        viewer_mgr.handle_remote_msg(ControlMsg::TunnelData {
+            stream_id: 77,
+            data: vec![2u8; 1024],
+        });
+        assert_eq!(rule_counters.bytes_down.load(Ordering::Relaxed), 0);
+        assert_eq!(viewer_mgr.active_stream_count(), 0);
+        let close_msg = tokio::time::timeout(Duration::from_secs(1), v2h_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(close_msg, ControlMsg::TunnelClose { stream_id: 77 }));
     }
 }

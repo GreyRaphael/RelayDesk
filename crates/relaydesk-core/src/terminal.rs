@@ -11,6 +11,14 @@ const PTY_READ_CHUNK: usize = 4096;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const PTY_WRITE_QUEUE: usize = 256;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PtyWriteError {
+    /// Transient backpressure: input queue is temporarily full; keep the PTY alive.
+    Full,
+    /// Terminal input pipe is gone / writer thread exited.
+    Closed(String),
+}
+
 /// Host-side native PTY manager (direct Windows ConPTY on Windows, `portable-pty` openpty on Unix).
 pub struct HostTerminalManager {
     sessions: HashMap<u32, ActivePty>,
@@ -52,9 +60,21 @@ impl HostTerminalManager {
         let Some(pty) = self.sessions.get_mut(&id) else {
             return;
         };
-        if let Err(err) = pty.write(data.to_vec()) {
-            debug!(id, error = %err, "PTY write failed");
-            self.close(id);
+        match pty.write(data.to_vec()) {
+            Ok(()) => {}
+            Err(PtyWriteError::Full) => {
+                // Transient backpressure must never kill a live shell; keep the PTY open.
+                warn!(id, len = data.len(), "PTY input queue full; dropping chunk without closing shell");
+            }
+            Err(PtyWriteError::Closed(err)) => {
+                debug!(id, error = %err, "PTY input pipe closed");
+                self.close(id);
+                let _ = self.ctrl_out.try_send(ControlMsg::TerminalClosed {
+                    id,
+                    exit_code: None,
+                    error: Some(err),
+                });
+            }
         }
     }
 
@@ -435,13 +455,23 @@ mod platform {
     }
 
     impl ActivePty {
-        pub fn write(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
+        pub(crate) fn write(&mut self, data: Vec<u8>) -> Result<(), PtyWriteError> {
             let tx = self
                 .input_tx
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("PTY input writer is closed"))?;
-            tx.try_send(data)
-                .map_err(|e| anyhow::anyhow!("PTY input queue error: {e}"))
+                .ok_or_else(|| PtyWriteError::Closed("PTY input writer is closed".into()))?;
+            match tx.try_send(data) {
+                Ok(()) => Ok(()),
+                Err(std::sync::mpsc::TrySendError::Full(_)) => Err(PtyWriteError::Full),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    Err(PtyWriteError::Closed("PTY input pipe closed".into()))
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn replace_input_tx_for_test(&mut self, tx: SyncSender<Vec<u8>>) {
+            self.input_tx = Some(tx);
         }
 
         pub fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<()> {
@@ -768,13 +798,23 @@ mod platform {
     }
 
     impl ActivePty {
-        pub fn write(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
+        pub(crate) fn write(&mut self, data: Vec<u8>) -> Result<(), PtyWriteError> {
             let tx = self
                 .input_tx
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("PTY input writer is closed"))?;
-            tx.try_send(data)
-                .map_err(|e| anyhow::anyhow!("PTY input queue error: {e}"))
+                .ok_or_else(|| PtyWriteError::Closed("PTY input writer is closed".into()))?;
+            match tx.try_send(data) {
+                Ok(()) => Ok(()),
+                Err(std::sync::mpsc::TrySendError::Full(_)) => Err(PtyWriteError::Full),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    Err(PtyWriteError::Closed("PTY input pipe closed".into()))
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn replace_input_tx_for_test(&mut self, tx: SyncSender<Vec<u8>>) {
+            self.input_tx = Some(tx);
         }
 
         pub fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<()> {
@@ -908,8 +948,10 @@ mod platform {
     pub(super) struct ActivePty;
 
     impl ActivePty {
-        pub(super) fn write(&self, _data: Vec<u8>) -> anyhow::Result<()> {
-            anyhow::bail!("host PTY is not supported on mobile")
+        pub(super) fn write(&self, _data: Vec<u8>) -> Result<(), PtyWriteError> {
+            Err(PtyWriteError::Closed(
+                "host PTY is not supported on mobile".into(),
+            ))
         }
 
         pub(super) fn resize(&self, _cols: u16, _rows: u16) -> anyhow::Result<()> {
@@ -1085,5 +1127,38 @@ mod tests {
                 "TERM=xterm-256color",
             ]
         );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn pty_full_queue_keeps_shell_alive_and_disconnected_pipe_emits_closed() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut mgr = HostTerminalManager::new(tx);
+        mgr.open(7, 80, 24);
+        assert!(mgr.sessions.contains_key(&7));
+
+        // 1. A full input queue must NOT kill the shell or emit a spurious close.
+        let (full_tx, _hold_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        full_tx.send(b"fill".to_vec()).unwrap();
+        mgr.sessions.get_mut(&7).unwrap().replace_input_tx_for_test(full_tx);
+        mgr.write(7, b"overflow");
+        assert!(mgr.sessions.contains_key(&7), "full queue must not close live PTY");
+        while let Ok(msg) = rx.try_recv() {
+            assert!(!matches!(msg, ControlMsg::TerminalClosed { id: 7, .. }));
+        }
+
+        // 2. A disconnected input pipe closes the PTY and explicitly notifies TerminalClosed.
+        let (dead_tx, dead_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        drop(dead_rx);
+        mgr.sessions.get_mut(&7).unwrap().replace_input_tx_for_test(dead_tx);
+        mgr.write(7, b"after-disconnect");
+        assert!(!mgr.sessions.contains_key(&7));
+        let mut saw_closed = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, ControlMsg::TerminalClosed { id: 7, error: Some(_), .. }) {
+                saw_closed = true;
+            }
+        }
+        assert!(saw_closed, "forced PTY close must emit TerminalClosed");
     }
 }

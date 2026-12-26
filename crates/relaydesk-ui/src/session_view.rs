@@ -2069,6 +2069,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
     let t_ul_dir = tab.clone();
     let t_mkdir = tab.clone();
     let t_mkdir2 = tab.clone();
+    let t_mkdir_cond = tab.clone();
     let t_rn_cond = tab.clone();
     let t_rn_bar = tab.clone();
     let t_entries = tab.clone();
@@ -2176,6 +2177,8 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                         .child(
                             text(if cur_path.is_empty() {
                                 "/".to_string()
+                            } else if cur_path == relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH {
+                                tr.pick("驱动器列表", "Drives").to_string()
                             } else {
                                 cur_path
                             })
@@ -2327,32 +2330,41 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                             )
                         })),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .gap_1()
-                        .child(
-                            styled_input(
-                                tab.mkdir_text,
-                                move || {
-                                    crate::i18n::Tr(lang.get())
-                                        .new_folder_placeholder()
-                                        .to_string()
-                                },
-                                false,
-                                dark,
+                .child(when(
+                    move || {
+                        t_mkdir_cond.remote_path.get()
+                            != relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH
+                    },
+                    move || {
+                        let t_mk1 = t_mkdir.clone();
+                        let t_mk2 = t_mkdir2.clone();
+                        let mk_sig = tab.mkdir_text;
+                        view()
+                            .flex_row()
+                            .gap_1()
+                            .child(
+                                styled_input(
+                                    mk_sig,
+                                    move || {
+                                        crate::i18n::Tr(lang.get())
+                                            .new_folder_placeholder()
+                                            .to_string()
+                                    },
+                                    false,
+                                    dark,
+                                )
+                                .flex_1()
+                                .on_submit(move |_: &str| do_mkdir(&t_mk1)),
                             )
-                            .flex_1()
-                            .on_submit(move |_: &str| do_mkdir(&t_mkdir)),
-                        )
-                        .child(action_btn(
-                            move || crate::i18n::Tr(lang.get()).create_folder(),
-                            move || Palette::for_dark(dark.get()).surface_alt,
-                            move || Palette::for_dark(dark.get()).fg,
-                            None,
-                            move || do_mkdir(&t_mkdir2),
-                        )),
-                )
+                            .child(action_btn(
+                                move || crate::i18n::Tr(lang.get()).create_folder(),
+                                move || Palette::for_dark(dark.get()).surface_alt,
+                                move || Palette::for_dark(dark.get()).fg,
+                                None,
+                                move || do_mkdir(&t_mk2),
+                            ))
+                    },
+                ))
                 // Cross-platform inline rename bar (works identically on Linux GTK, Windows, and
                 // Android — avoids `alert_dialog().input()` which Linux GTK does not render!).
                 .child(when(
@@ -2419,6 +2431,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
             scroll().flex_1().child(dynamic(move || {
                 let pal = Palette::for_dark(dark.get());
                 let tr = crate::i18n::Tr(lang.get());
+                let cur_path_for_entries = t_entries.remote_path.get();
                 let entries = t_entries.remote_entries.get();
                 let loading = t_entries.files_loading.get();
                 let err = t_entries.files_error.get();
@@ -2443,6 +2456,11 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                         let t_dl = t_entries.clone();
                         let t_rn = t_entries.clone();
                         let t_del = t_entries.clone();
+                        let is_drive_entry = cur_path_for_entries
+                            == relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH
+                            || relaydesk_core::file_transfer::is_windows_drive_root_or_virtual(
+                                &entry.path,
+                            );
 
                         let ep = entry.path.clone();
                         let ep_dl = entry.path.clone();
@@ -2554,7 +2572,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                 v.flex_row().items_center().justify_between().gap_2()
                             })
                             .child(name_row)
-                            .child(actions_row)
+                            .children((!is_drive_entry).then_some(actions_row))
                     }))
             })),
         )
@@ -2650,6 +2668,11 @@ fn do_mkdir(tab: &SessionTab) {
         return;
     }
     let cur = tab.remote_path.get_untracked();
+    if cur.trim().is_empty()
+        || relaydesk_core::file_transfer::is_windows_drive_root_or_virtual(&cur)
+    {
+        return;
+    }
     let full = join_remote_child(&cur, &name);
     tab.files_loading.set(true);
     tab.handle.mkdir(full);
@@ -2663,7 +2686,9 @@ fn do_rename(tab: &SessionTab) {
     let new_name = tab.rename_text.get_untracked().trim().to_string();
     tab.renaming_path.set(None);
     tab.rename_text.set(String::new());
-    if new_name.is_empty() {
+    if new_name.is_empty()
+        || relaydesk_core::file_transfer::is_windows_drive_root_or_virtual(&old_path)
+    {
         return;
     }
     let new_path = join_remote_sibling(&old_path, &new_name);

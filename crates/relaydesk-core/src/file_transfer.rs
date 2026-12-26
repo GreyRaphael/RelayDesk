@@ -4,7 +4,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
+
+static PART_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Paced 64 KiB chunk size so file transfers never starve interactive mouse/keyboard input.
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
@@ -58,16 +61,61 @@ struct PendingOutgoing {
 
 struct IncomingTransfer {
     file: File,
+    part_path: PathBuf,
     final_path: PathBuf,
     name: String,
     total_bytes: u64,
     received_bytes: u64,
     purpose: FileTransferPurpose,
+    conflict: FileConflictPolicy,
 }
 
 struct ClipboardBatch {
     expected: u32,
+    received: u32,
+    aborted: bool,
     staged_paths: Vec<PathBuf>,
+}
+
+/// Returns `true` for the synthetic Windows drives listing path (`"__drives__"`) or a Windows
+/// drive root such as `"C:"`, `"C:\\"`, or `"D:/"`.
+pub fn is_windows_drive_root_or_virtual(raw: &str) -> bool {
+    let t = raw.trim();
+    if t == WINDOWS_DRIVES_VIRTUAL_PATH {
+        return true;
+    }
+    let no_sep = t.trim_end_matches(['\\', '/']);
+    if no_sep.len() == 2 {
+        let b = no_sep.as_bytes();
+        if b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_under_virtual_drives(raw: &str) -> bool {
+    let t = raw.trim();
+    t == WINDOWS_DRIVES_VIRTUAL_PATH
+        || t.starts_with("__drives__/")
+        || t.starts_with("__drives__\\")
+}
+
+fn protected_drives_error_response(message: impl Into<String>) -> ControlMsg {
+    let mut resp = if cfg!(target_os = "windows") {
+        list_directory(WINDOWS_DRIVES_VIRTUAL_PATH)
+    } else {
+        ControlMsg::FileListResponse {
+            path: WINDOWS_DRIVES_VIRTUAL_PATH.to_string(),
+            parent: None,
+            entries: Vec::new(),
+            error: None,
+        }
+    };
+    if let ControlMsg::FileListResponse { error, .. } = &mut resp {
+        *error = Some(message.into());
+    }
+    resp
 }
 
 /// Bidirectional stop-and-wait chunked file transfer & directory browser engine.
@@ -400,7 +448,20 @@ impl FileTransferEngine {
                     },
                 );
             }
-            Ok(_) => {}
+            Ok(_) => {
+                let err = "unexpected EOF: file truncated during transfer".to_string();
+                out_msgs.push(ControlMsg::FileTransferFinish {
+                    id,
+                    ok: false,
+                    error: Some(err.clone()),
+                });
+                events.push(TransferEvent::Failed {
+                    id,
+                    name,
+                    error: err,
+                    is_upload,
+                });
+            }
             Err(e) => {
                 let err = format!("read failed: {e}");
                 out_msgs.push(ControlMsg::FileTransferFinish {
@@ -420,15 +481,31 @@ impl FileTransferEngine {
     }
 
     /// Cancel an active upload or download locally and return a cancel frame for the peer.
+    /// Callers managing queued transfers should prefer [`Self::cancel_and_pump`].
     pub fn cancel(&mut self, id: u64) -> ControlMsg {
+        self.cancel_inner(id);
+        ControlMsg::FileTransferCancel { id }
+    }
+
+    /// Cancel an active or queued transfer locally, clean up any `.part` temp file (never
+    /// touching a pre-existing destination file), and immediately pump `pending_outgoing`.
+    pub fn cancel_and_pump(&mut self, id: u64) -> (Vec<ControlMsg>, Vec<TransferEvent>) {
+        self.cancel_inner(id);
+        let mut msgs = vec![ControlMsg::FileTransferCancel { id }];
+        let (pumped_msgs, pumped_evs) = self.pump_pending_outgoing();
+        msgs.extend(pumped_msgs);
+        (msgs, pumped_evs)
+    }
+
+    fn cancel_inner(&mut self, id: u64) {
         self.outgoing.remove(&id);
         self.pending_outgoing.retain(|p| p.id != id);
         self.download_dest_overrides.remove(&id);
         if let Some(inc) = self.incoming.remove(&id) {
             drop(inc.file);
-            let _ = fs::remove_file(&inc.final_path);
+            let _ = fs::remove_file(&inc.part_path);
+            self.abort_clipboard_stage(inc.purpose);
         }
-        ControlMsg::FileTransferCancel { id }
     }
 
     /// Process any file-browser or file-transfer `ControlMsg`, returning messages to send
@@ -437,6 +514,17 @@ impl FileTransferEngine {
         match msg {
             ControlMsg::FileListRequest { path } => (vec![list_directory(&path)], Vec::new()),
             ControlMsg::FileMkdirRequest { path } => {
+                if path.trim().is_empty()
+                    || is_windows_drive_root_or_virtual(&path)
+                    || is_under_virtual_drives(&path)
+                {
+                    return (
+                        vec![protected_drives_error_response(
+                            "mkdir refused: cannot create directory at drive root or virtual path",
+                        )],
+                        Vec::new(),
+                    );
+                }
                 let target = PathBuf::from(&path);
                 let parent = target
                     .parent()
@@ -453,12 +541,36 @@ impl FileTransferEngine {
                 (vec![resp], Vec::new())
             }
             ControlMsg::FileRenameRequest { old_path, new_path } => {
+                if old_path.trim().is_empty()
+                    || is_windows_drive_root_or_virtual(&old_path)
+                    || is_under_virtual_drives(&old_path)
+                {
+                    return (
+                        vec![protected_drives_error_response(
+                            "rename refused: cannot rename drive root or virtual path",
+                        )],
+                        Vec::new(),
+                    );
+                }
                 let src = PathBuf::from(&old_path);
                 let dst = PathBuf::from(&new_path);
                 let parent = src
                     .parent()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
+                if new_path.trim().is_empty()
+                    || is_windows_drive_root_or_virtual(&new_path)
+                    || is_under_virtual_drives(&new_path)
+                {
+                    let mut resp = list_directory(&parent);
+                    if let ControlMsg::FileListResponse { error, .. } = &mut resp {
+                        *error = Some(
+                            "rename refused: destination cannot be a drive root or virtual path"
+                                .into(),
+                        );
+                    }
+                    return (vec![resp], Vec::new());
+                }
                 let res = fs::rename(&src, &dst);
                 let mut resp = list_directory(&parent);
                 if let Err(e) = res {
@@ -469,6 +581,17 @@ impl FileTransferEngine {
                 (vec![resp], Vec::new())
             }
             ControlMsg::FileDeleteRequest { path } => {
+                if path.trim().is_empty()
+                    || is_windows_drive_root_or_virtual(&path)
+                    || is_under_virtual_drives(&path)
+                {
+                    return (
+                        vec![protected_drives_error_response(
+                            "delete refused: cannot delete drive root or virtual path",
+                        )],
+                        Vec::new(),
+                    );
+                }
                 let target = PathBuf::from(&path);
                 let parent = target
                     .parent()
@@ -487,6 +610,26 @@ impl FileTransferEngine {
                 remote_path,
                 transfer_id,
             } => {
+                if remote_path.trim().is_empty()
+                    || is_windows_drive_root_or_virtual(&remote_path)
+                    || is_under_virtual_drives(&remote_path)
+                {
+                    let err = "download refused: cannot download drive root or virtual path"
+                        .to_string();
+                    return (
+                        vec![ControlMsg::FileTransferFinish {
+                            id: transfer_id,
+                            ok: false,
+                            error: Some(err.clone()),
+                        }],
+                        vec![TransferEvent::Failed {
+                            id: transfer_id,
+                            name: remote_path,
+                            error: err,
+                            is_upload: false,
+                        }],
+                    );
+                }
                 let path = Path::new(&remote_path);
                 let conflict = self.download_conflict;
                 if path.is_dir() {
@@ -559,7 +702,8 @@ impl FileTransferEngine {
                 if let Some(inc) = self.incoming.remove(&id) {
                     drop(inc.file);
                     if !ok {
-                        let _ = fs::remove_file(&inc.final_path);
+                        let _ = fs::remove_file(&inc.part_path);
+                        self.abort_clipboard_stage(inc.purpose);
                         events.push(TransferEvent::Failed {
                             id,
                             name: inc.name,
@@ -585,7 +729,8 @@ impl FileTransferEngine {
                 }
                 if let Some(inc) = self.incoming.remove(&id) {
                     drop(inc.file);
-                    let _ = fs::remove_file(&inc.final_path);
+                    let _ = fs::remove_file(&inc.part_path);
+                    self.abort_clipboard_stage(inc.purpose);
                     events.push(TransferEvent::Failed {
                         id,
                         name: inc.name,
@@ -648,7 +793,32 @@ impl FileTransferEngine {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "file.bin".to_string());
 
+        if let FileTransferPurpose::ClipboardStage { batch_id, .. } = purpose {
+            if self
+                .clipboard_batches
+                .get(&batch_id)
+                .is_some_and(|b| b.aborted)
+            {
+                self.abort_clipboard_stage(purpose);
+                let err = "clipboard batch aborted".to_string();
+                return (
+                    vec![ControlMsg::FileTransferFinish {
+                        id,
+                        ok: false,
+                        error: Some(err.clone()),
+                    }],
+                    vec![TransferEvent::Failed {
+                        id,
+                        name: display_name,
+                        error: err,
+                        is_upload: false,
+                    }],
+                );
+            }
+        }
+
         if let Err(e) = fs::create_dir_all(&parent_dir) {
+            self.abort_clipboard_stage(purpose);
             let err = format!("cannot create {}: {e}", parent_dir.display());
             return (
                 vec![ControlMsg::FileTransferFinish {
@@ -689,10 +859,14 @@ impl FileTransferEngine {
             candidate_path
         };
 
-        let file = match File::create(&final_path) {
+        // Always write incoming bytes to a sibling `.part` temp file and atomically rename on
+        // completion so canceling, errors, or disconnects never truncate or delete existing files.
+        let part_path = make_part_path(&parent_dir, id);
+        let file = match File::create(&part_path) {
             Ok(f) => f,
             Err(e) => {
-                let err = format!("cannot create {}: {e}", final_path.display());
+                self.abort_clipboard_stage(purpose);
+                let err = format!("cannot create temp file {}: {e}", part_path.display());
                 return (
                     vec![ControlMsg::FileTransferFinish {
                         id,
@@ -711,13 +885,34 @@ impl FileTransferEngine {
 
         if total_bytes == 0 {
             drop(file);
+            let committed_path = match commit_part_file(&part_path, &final_path, conflict) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = fs::remove_file(&part_path);
+                    self.abort_clipboard_stage(purpose);
+                    let err = format!("cannot finalize {}: {e}", final_path.display());
+                    return (
+                        vec![ControlMsg::FileTransferFinish {
+                            id,
+                            ok: false,
+                            error: Some(err.clone()),
+                        }],
+                        vec![TransferEvent::Failed {
+                            id,
+                            name: display_name,
+                            error: err,
+                            is_upload: false,
+                        }],
+                    );
+                }
+            };
             let mut events = vec![TransferEvent::Completed {
                 id,
                 name: display_name,
-                saved_path: Some(final_path.clone()),
+                saved_path: Some(committed_path.clone()),
                 is_upload: false,
             }];
-            if let Some(ready) = self.record_clipboard_stage(purpose, final_path) {
+            if let Some(ready) = self.record_clipboard_stage(purpose, committed_path) {
                 events.push(TransferEvent::ClipboardFilesReady(ready));
             }
             return (
@@ -730,17 +925,23 @@ impl FileTransferEngine {
             );
         }
 
-        self.incoming.insert(
+        if let Some(prev) = self.incoming.insert(
             id,
             IncomingTransfer {
                 file,
+                part_path,
                 final_path,
                 name: display_name.clone(),
                 total_bytes,
                 received_bytes: 0,
                 purpose,
+                conflict,
             },
-        );
+        ) {
+            drop(prev.file);
+            let _ = fs::remove_file(&prev.part_path);
+            self.abort_clipboard_stage(prev.purpose);
+        }
         (
             Vec::new(),
             vec![TransferEvent::Progress {
@@ -769,7 +970,8 @@ impl FileTransferEngine {
             );
             let removed = self.incoming.remove(&id).unwrap();
             drop(removed.file);
-            let _ = fs::remove_file(&removed.final_path);
+            let _ = fs::remove_file(&removed.part_path);
+            self.abort_clipboard_stage(removed.purpose);
             return (
                 vec![ControlMsg::FileTransferFinish {
                     id,
@@ -789,7 +991,8 @@ impl FileTransferEngine {
             let err = format!("disk write failed: {e}");
             let removed = self.incoming.remove(&id).unwrap();
             drop(removed.file);
-            let _ = fs::remove_file(&removed.final_path);
+            let _ = fs::remove_file(&removed.part_path);
+            self.abort_clipboard_stage(removed.purpose);
             return (
                 vec![ControlMsg::FileTransferFinish {
                     id,
@@ -812,8 +1015,51 @@ impl FileTransferEngine {
 
         if done >= total {
             let mut finished = self.incoming.remove(&id).unwrap();
-            let _ = finished.file.flush();
+            if let Err(e) = finished.file.flush() {
+                drop(finished.file);
+                let _ = fs::remove_file(&finished.part_path);
+                self.abort_clipboard_stage(finished.purpose);
+                let err = format!("disk flush failed: {e}");
+                return (
+                    vec![ControlMsg::FileTransferFinish {
+                        id,
+                        ok: false,
+                        error: Some(err.clone()),
+                    }],
+                    vec![TransferEvent::Failed {
+                        id,
+                        name,
+                        error: err,
+                        is_upload: false,
+                    }],
+                );
+            }
             drop(finished.file);
+            let committed_path = match commit_part_file(
+                &finished.part_path,
+                &finished.final_path,
+                finished.conflict,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = fs::remove_file(&finished.part_path);
+                    self.abort_clipboard_stage(finished.purpose);
+                    let err = format!("cannot finalize {}: {e}", finished.final_path.display());
+                    return (
+                        vec![ControlMsg::FileTransferFinish {
+                            id,
+                            ok: false,
+                            error: Some(err.clone()),
+                        }],
+                        vec![TransferEvent::Failed {
+                            id,
+                            name,
+                            error: err,
+                            is_upload: false,
+                        }],
+                    );
+                }
+            };
             let mut events = vec![
                 TransferEvent::Progress {
                     id,
@@ -825,11 +1071,11 @@ impl FileTransferEngine {
                 TransferEvent::Completed {
                     id,
                     name,
-                    saved_path: Some(finished.final_path.clone()),
+                    saved_path: Some(committed_path.clone()),
                     is_upload: false,
                 },
             ];
-            if let Some(ready) = self.record_clipboard_stage(finished.purpose, finished.final_path) {
+            if let Some(ready) = self.record_clipboard_stage(finished.purpose, committed_path) {
                 events.push(TransferEvent::ClipboardFilesReady(ready));
             }
             (
@@ -883,23 +1129,46 @@ impl FileTransferEngine {
                     vec![progress],
                 )
             }
-            Ok(_) => (Vec::new(), vec![progress]),
-            Err(e) => {
+            Ok(_) => {
                 let removed = self.outgoing.remove(&id).unwrap();
-                let err = format!("read failed: {e}");
-                (
-                    vec![ControlMsg::FileTransferFinish {
-                        id,
-                        ok: false,
-                        error: Some(err.clone()),
-                    }],
-                    vec![TransferEvent::Failed {
+                let err = "unexpected EOF: file truncated during transfer".to_string();
+                let mut msgs = vec![ControlMsg::FileTransferFinish {
+                    id,
+                    ok: false,
+                    error: Some(err.clone()),
+                }];
+                let mut evs = vec![
+                    progress,
+                    TransferEvent::Failed {
                         id,
                         name: removed.name,
                         error: err,
                         is_upload: removed.is_upload,
-                    }],
-                )
+                    },
+                ];
+                let (pumped_msgs, pumped_evs) = self.pump_pending_outgoing();
+                msgs.extend(pumped_msgs);
+                evs.extend(pumped_evs);
+                (msgs, evs)
+            }
+            Err(e) => {
+                let removed = self.outgoing.remove(&id).unwrap();
+                let err = format!("read failed: {e}");
+                let mut msgs = vec![ControlMsg::FileTransferFinish {
+                    id,
+                    ok: false,
+                    error: Some(err.clone()),
+                }];
+                let mut evs = vec![TransferEvent::Failed {
+                    id,
+                    name: removed.name,
+                    error: err,
+                    is_upload: removed.is_upload,
+                }];
+                let (pumped_msgs, pumped_evs) = self.pump_pending_outgoing();
+                msgs.extend(pumped_msgs);
+                evs.extend(pumped_evs);
+                (msgs, evs)
             }
         }
     }
@@ -921,10 +1190,23 @@ impl FileTransferEngine {
             .entry(batch_id)
             .or_insert_with(|| ClipboardBatch {
                 expected: batch_total.max(1),
+                received: 0,
+                aborted: false,
                 staged_paths: Vec::new(),
             });
+        entry.received = entry.received.saturating_add(1);
+        if entry.aborted {
+            let _ = fs::remove_file(&path);
+            if let Some(parent) = path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+            if entry.received >= entry.expected {
+                self.clipboard_batches.remove(&batch_id);
+            }
+            return None;
+        }
         entry.staged_paths.push(path);
-        if entry.staged_paths.len() >= entry.expected as usize {
+        if entry.received >= entry.expected {
             self.clipboard_batches
                 .remove(&batch_id)
                 .map(|b| b.staged_paths)
@@ -932,11 +1214,111 @@ impl FileTransferEngine {
             None
         }
     }
+
+    fn abort_clipboard_stage(&mut self, purpose: FileTransferPurpose) {
+        let FileTransferPurpose::ClipboardStage {
+            batch_id,
+            batch_total,
+        } = purpose
+        else {
+            return;
+        };
+        let expected = batch_total.max(1);
+        let entry = self
+            .clipboard_batches
+            .entry(batch_id)
+            .or_insert_with(|| ClipboardBatch {
+                expected,
+                received: 0,
+                aborted: true,
+                staged_paths: Vec::new(),
+            });
+        entry.aborted = true;
+        entry.received = entry.received.saturating_add(1);
+        for staged in entry.staged_paths.drain(..) {
+            let _ = fs::remove_file(&staged);
+            if let Some(parent) = staged.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        if entry.received >= entry.expected {
+            self.clipboard_batches.remove(&batch_id);
+        }
+    }
 }
 
-/// Remove a file or directory, clearing any read-only permissions (common on Windows) on retry.
+impl Drop for FileTransferEngine {
+    fn drop(&mut self) {
+        for (_, inc) in self.incoming.drain() {
+            drop(inc.file);
+            let _ = fs::remove_file(&inc.part_path);
+        }
+    }
+}
+
+fn make_part_path(parent_dir: &Path, id: u64) -> PathBuf {
+    let seq = PART_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent_dir.join(format!(".rd-{}-{id}-{seq}.part", std::process::id()))
+}
+
+fn commit_part_file(
+    part_path: &Path,
+    final_path: &Path,
+    conflict: FileConflictPolicy,
+) -> std::io::Result<PathBuf> {
+    let dest = if conflict == FileConflictPolicy::Rename && final_path.exists() {
+        let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+        let leaf = final_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file.bin".to_string());
+        unique_dest_path(parent, &leaf)
+    } else {
+        final_path.to_path_buf()
+    };
+
+    match fs::rename(part_path, &dest) {
+        Ok(()) => Ok(dest),
+        Err(first_err) if conflict == FileConflictPolicy::Overwrite && dest.exists() => {
+            // Fallback for platforms/filesystems (notably Windows with read-only targets) where
+            // direct rename over an existing file fails: park the original in a sibling backup,
+            // rename `.part` into place, and restore the backup if commit still fails.
+            let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+            let seq = PART_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let backup = parent.join(format!(".rd-{}-{seq}.bak", std::process::id()));
+            if fs::rename(&dest, &backup).is_err() {
+                clear_readonly_file(&dest);
+                fs::rename(&dest, &backup).map_err(|_| first_err)?;
+            }
+            match fs::rename(part_path, &dest) {
+                Ok(()) => {
+                    if fs::remove_file(&backup).is_err() {
+                        clear_readonly_file(&backup);
+                        let _ = fs::remove_file(&backup);
+                    }
+                    Ok(dest)
+                }
+                Err(commit_err) => {
+                    let _ = fs::rename(&backup, &dest);
+                    Err(commit_err)
+                }
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove a file, symlink, or directory without ever following symlinks across trees,
+/// clearing any read-only permissions (common on Windows) on retry.
 fn remove_path_clearing_readonly(target: &Path) -> std::io::Result<()> {
-    if target.is_dir() {
+    let meta = fs::symlink_metadata(target)?;
+    if meta.file_type().is_symlink() {
+        return match fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(e) => fs::remove_dir(target).map_err(|_| e),
+        };
+    }
+    if meta.is_dir() {
         match fs::remove_dir_all(target) {
             Ok(()) => Ok(()),
             Err(_) => {
@@ -956,7 +1338,10 @@ fn remove_path_clearing_readonly(target: &Path) -> std::io::Result<()> {
 }
 
 fn clear_readonly_file(path: &Path) {
-    if let Ok(meta) = fs::metadata(path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
         let mut perms = meta.permissions();
         if perms.readonly() {
             perms.set_readonly(false);
@@ -966,11 +1351,23 @@ fn clear_readonly_file(path: &Path) {
 }
 
 fn clear_readonly_recursive(dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
     clear_readonly_file(dir);
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 clear_readonly_recursive(&p);
             } else {
                 clear_readonly_file(&p);
@@ -1208,13 +1605,16 @@ fn collect_dir_recursive(
         let path = item.path();
         let name = item.file_name().to_string_lossy().to_string();
         let child_rel = format!("{rel_prefix}/{name}");
-        let Ok(meta) = item.metadata() else {
+        let Ok(ft) = item.file_type() else {
             continue;
         };
+        if ft.is_symlink() {
+            continue;
+        }
         has_child = true;
-        if meta.is_dir() {
+        if ft.is_dir() {
             collect_dir_recursive(&path, &child_rel, files, empty_dirs);
-        } else if meta.is_file() {
+        } else if ft.is_file() {
             files.push((path, child_rel));
         }
     }
@@ -1484,5 +1884,321 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_windows_drive_roots_and_virtual_paths() {
+        assert!(is_windows_drive_root_or_virtual("__drives__"));
+        assert!(is_windows_drive_root_or_virtual("C:\\"));
+        assert!(is_windows_drive_root_or_virtual("d:/"));
+        assert!(is_windows_drive_root_or_virtual("E:"));
+        assert!(!is_windows_drive_root_or_virtual(r"C:\Users\alice"));
+        assert!(!is_windows_drive_root_or_virtual("/tmp"));
+
+        let mut engine = FileTransferEngine::new();
+        for bad in ["__drives__", "C:\\", "D:/", ""] {
+            let (del_msgs, _) = engine.handle_message(ControlMsg::FileDeleteRequest {
+                path: bad.into(),
+            });
+            assert!(
+                matches!(del_msgs.first(), Some(ControlMsg::FileListResponse { error: Some(_), .. })),
+                "delete must reject {bad:?}"
+            );
+            let (rn_msgs, _) = engine.handle_message(ControlMsg::FileRenameRequest {
+                old_path: bad.into(),
+                new_path: r"C:\renamed".into(),
+            });
+            assert!(
+                matches!(rn_msgs.first(), Some(ControlMsg::FileListResponse { error: Some(_), .. })),
+                "rename must reject {bad:?}"
+            );
+            let (dl_msgs, dl_evs) = engine.handle_message(ControlMsg::FileDownloadRequest {
+                remote_path: bad.into(),
+                transfer_id: 99,
+            });
+            assert!(matches!(
+                dl_msgs.first(),
+                Some(ControlMsg::FileTransferFinish { id: 99, ok: false, .. })
+            ));
+            assert!(matches!(dl_evs.first(), Some(TransferEvent::Failed { id: 99, .. })));
+        }
+        for bad_mk in ["__drives__", "__drives__/foo", r"__drives__\bar", "C:\\", ""] {
+            let (mk_msgs, _) = engine.handle_message(ControlMsg::FileMkdirRequest {
+                path: bad_mk.into(),
+            });
+            assert!(
+                matches!(mk_msgs.first(), Some(ControlMsg::FileListResponse { error: Some(_), .. })),
+                "mkdir must reject {bad_mk:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_and_collect_never_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("relaydesk-ft-symlink-{}", uuid::Uuid::new_v4()));
+        let ext_dir = root.join("external");
+        let work_dir = root.join("work");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let ext_file = ext_dir.join("keep.txt");
+        fs::write(&ext_file, b"secret").unwrap();
+        let mut perms = fs::metadata(&ext_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ext_file, perms).unwrap();
+
+        // Symlink inside `work_dir` pointing to `ext_dir` + self-referencing symlink cycle.
+        let link_to_ext = work_dir.join("ext_link");
+        symlink(&ext_dir, &link_to_ext).unwrap();
+        let cycle_link = work_dir.join("self_loop");
+        symlink(&work_dir, &cycle_link).unwrap();
+
+        // Recursive collect must skip symlinks instead of looping / exfiltrating external files.
+        let mut files = Vec::new();
+        let mut empty_dirs = Vec::new();
+        collect_dir_recursive(&work_dir, "work", &mut files, &mut empty_dirs);
+        assert!(files.is_empty(), "symlinks must not be collected: {files:?}");
+
+        // Deleting `link_to_ext` removes only the symlink and preserves `ext_dir/keep.txt` + perms.
+        remove_path_clearing_readonly(&link_to_ext).unwrap();
+        assert!(!link_to_ext.exists());
+        assert!(ext_file.exists());
+        assert!(fs::metadata(&ext_file).unwrap().permissions().readonly());
+
+        // Restore write permission so cleanup succeeds.
+        let mut wperms = fs::metadata(&ext_file).unwrap().permissions();
+        wperms.set_readonly(false);
+        fs::set_permissions(&ext_file, wperms).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overwrite_preserves_original_file_on_cancel_error_and_drop() {
+        let root = std::env::temp_dir().join(format!("relaydesk-ft-ow-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let dest_file = root.join("important.bin");
+        fs::write(&dest_file, b"ORIGINAL-DATA").unwrap();
+
+        let dest_dir = root.to_string_lossy().to_string();
+
+        // 1. Cancel mid-transfer preserves original file and deletes `.part`.
+        let mut recv = FileTransferEngine::new();
+        let _ = recv.handle_message(ControlMsg::FileTransferStart {
+            id: 1,
+            name: "important.bin".into(),
+            total_bytes: 100,
+            dest_dir: dest_dir.clone(),
+            purpose: FileTransferPurpose::DirectSave,
+            conflict: FileConflictPolicy::Overwrite,
+        });
+        let _ = recv.handle_message(ControlMsg::FileTransferChunk {
+            id: 1,
+            offset: 0,
+            data: b"partial".to_vec(),
+        });
+        assert_eq!(fs::read(&dest_file).unwrap(), b"ORIGINAL-DATA");
+        let _ = recv.cancel_and_pump(1);
+        assert_eq!(fs::read(&dest_file).unwrap(), b"ORIGINAL-DATA");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        // 2. Out-of-order chunk error preserves original file and deletes `.part`.
+        let _ = recv.handle_message(ControlMsg::FileTransferStart {
+            id: 2,
+            name: "important.bin".into(),
+            total_bytes: 100,
+            dest_dir: dest_dir.clone(),
+            purpose: FileTransferPurpose::DirectSave,
+            conflict: FileConflictPolicy::Overwrite,
+        });
+        let (replies, _) = recv.handle_message(ControlMsg::FileTransferChunk {
+            id: 2,
+            offset: 10,
+            data: b"bad".to_vec(),
+        });
+        assert!(matches!(
+            replies.first(),
+            Some(ControlMsg::FileTransferFinish { id: 2, ok: false, .. })
+        ));
+        assert_eq!(fs::read(&dest_file).unwrap(), b"ORIGINAL-DATA");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        // 3. Drop (disconnect mid-transfer) preserves original file and deletes `.part`.
+        let _ = recv.handle_message(ControlMsg::FileTransferStart {
+            id: 3,
+            name: "important.bin".into(),
+            total_bytes: 100,
+            dest_dir: dest_dir.clone(),
+            purpose: FileTransferPurpose::DirectSave,
+            conflict: FileConflictPolicy::Overwrite,
+        });
+        let _ = recv.handle_message(ControlMsg::FileTransferChunk {
+            id: 3,
+            offset: 0,
+            data: b"halfway".to_vec(),
+        });
+        drop(recv);
+        assert_eq!(fs::read(&dest_file).unwrap(), b"ORIGINAL-DATA");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        // 4. Successful completion atomically replaces original file.
+        let mut recv2 = FileTransferEngine::new();
+        let _ = recv2.handle_message(ControlMsg::FileTransferStart {
+            id: 4,
+            name: "important.bin".into(),
+            total_bytes: 8,
+            dest_dir,
+            purpose: FileTransferPurpose::DirectSave,
+            conflict: FileConflictPolicy::Overwrite,
+        });
+        let (replies, _) = recv2.handle_message(ControlMsg::FileTransferChunk {
+            id: 4,
+            offset: 0,
+            data: b"NEW-DATA".to_vec(),
+        });
+        assert!(matches!(
+            replies.first(),
+            Some(ControlMsg::FileTransferFinish { id: 4, ok: true, .. })
+        ));
+        assert_eq!(fs::read(&dest_file).unwrap(), b"NEW-DATA");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn outgoing_cancel_and_truncation_pump_pending_queue() {
+        let root = std::env::temp_dir().join(format!("relaydesk-ft-pump-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let f1 = root.join("f1.bin");
+        let f2 = root.join("f2.bin");
+        let f3 = root.join("f3.bin");
+        let big = vec![7u8; FILE_CHUNK_SIZE * 2];
+        fs::write(&f1, &big).unwrap();
+        fs::write(&f2, &big).unwrap();
+        fs::write(&f3, b"third-file").unwrap();
+
+        let mut sender = FileTransferEngine::new();
+        let mut next_id = 1u64;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+        for p in [&f1, &f2, &f3] {
+            let _ = sender.enqueue_outgoing_path(
+                &mut alloc,
+                p,
+                root.to_string_lossy().to_string(),
+                FileTransferPurpose::DirectSave,
+                FileConflictPolicy::Rename,
+                true,
+            );
+        }
+        assert_eq!(sender.outgoing.len(), 2);
+        assert_eq!(sender.pending_outgoing.len(), 1);
+
+        // Canceling transfer 1 must immediately pump queued transfer 3.
+        let (msgs, _) = sender.cancel_and_pump(1);
+        assert!(msgs.iter().any(|m| matches!(m, ControlMsg::FileTransferCancel { id: 1 })));
+        assert!(msgs.iter().any(|m| matches!(m, ControlMsg::FileTransferStart { id: 3, .. })));
+        assert!(sender.pending_outgoing.is_empty());
+
+        // Truncating active transfer 2 mid-read must emit Finish(ok:false), remove it, and not hang.
+        fs::write(&f2, b"tiny").unwrap();
+        // Force EOF on the already-open handle's next chunk by shrinking file past current offset.
+        let (ack_msgs, ack_evs) = sender.handle_message(ControlMsg::FileTransferAck {
+            id: 2,
+            next_offset: FILE_CHUNK_SIZE as u64,
+        });
+        assert!(ack_msgs.iter().any(|m| matches!(
+            m,
+            ControlMsg::FileTransferFinish { id: 2, ok: false, .. }
+        )));
+        assert!(ack_evs.iter().any(|e| matches!(e, TransferEvent::Failed { id: 2, .. })));
+        assert!(!sender.outgoing.contains_key(&2));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_clipboard_batch_cleans_up_staged_files_and_map() {
+        let mut recv = FileTransferEngine::new();
+        let batch_id = 77_8899u64;
+        let purpose = FileTransferPurpose::ClipboardStage {
+            batch_id,
+            batch_total: 2,
+        };
+        let batch_dir = std::env::temp_dir()
+            .join("relaydesk-clip")
+            .join(format!("batch-{batch_id}"));
+        let _ = fs::remove_dir_all(&batch_dir);
+
+        // File 1 succeeds, file 2 cancels -> staged file 1 and batch entry must be cleaned up.
+        let _ = recv.handle_message(ControlMsg::FileTransferStart {
+            id: 10,
+            name: "first.txt".into(),
+            total_bytes: 5,
+            dest_dir: String::new(),
+            purpose,
+            conflict: FileConflictPolicy::Rename,
+        });
+        let _ = recv.handle_message(ControlMsg::FileTransferChunk {
+            id: 10,
+            offset: 0,
+            data: b"hello".to_vec(),
+        });
+        assert!(batch_dir.join("first.txt").exists());
+        assert_eq!(recv.clipboard_batches.len(), 1);
+
+        let _ = recv.handle_message(ControlMsg::FileTransferStart {
+            id: 11,
+            name: "second.txt".into(),
+            total_bytes: 10,
+            dest_dir: String::new(),
+            purpose,
+            conflict: FileConflictPolicy::Rename,
+        });
+        let _ = recv.handle_message(ControlMsg::FileTransferCancel { id: 11 });
+        assert!(!batch_dir.join("first.txt").exists());
+        assert!(recv.clipboard_batches.is_empty());
+
+        // Reverse order: file 1 fails first, file 2 arrives later -> no leaked entry or file.
+        let batch_id2 = 77_9900u64;
+        let purpose2 = FileTransferPurpose::ClipboardStage {
+            batch_id: batch_id2,
+            batch_total: 2,
+        };
+        let _ = recv.handle_message(ControlMsg::FileTransferStart {
+            id: 20,
+            name: "a.txt".into(),
+            total_bytes: 10,
+            dest_dir: String::new(),
+            purpose: purpose2,
+            conflict: FileConflictPolicy::Rename,
+        });
+        let _ = recv.handle_message(ControlMsg::FileTransferFinish {
+            id: 20,
+            ok: false,
+            error: Some("aborted".into()),
+        });
+        let (late_msgs, late_evs) = recv.handle_message(ControlMsg::FileTransferStart {
+            id: 21,
+            name: "b.txt".into(),
+            total_bytes: 0,
+            dest_dir: String::new(),
+            purpose: purpose2,
+            conflict: FileConflictPolicy::Rename,
+        });
+        assert!(matches!(
+            late_msgs.first(),
+            Some(ControlMsg::FileTransferFinish { id: 21, ok: false, .. })
+        ));
+        assert!(late_evs.iter().all(|e| !matches!(e, TransferEvent::ClipboardFilesReady(_))));
+        assert!(recv.clipboard_batches.is_empty());
+        let _ = fs::remove_dir_all(&batch_dir);
     }
 }

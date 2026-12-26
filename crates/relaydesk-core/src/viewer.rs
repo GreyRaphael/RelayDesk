@@ -1,4 +1,4 @@
-use crate::clipboard::{ClipboardChange, ClipboardWorker};
+use crate::clipboard::{ClipboardChange, ClipboardWorker, is_clipboard_text_within_limit};
 use crate::codec::{BgraFrame, CodecBackend, CodecPreference, OpenH264Decoder, create_decoder};
 use crate::file_transfer::{FileTransferEngine, TransferEvent};
 use crate::transport::{
@@ -13,6 +13,7 @@ use relaydesk_proto::{
     ControlMsg, DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry, FileTransferPurpose,
     WireFrame,
 };
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -241,15 +242,33 @@ pub struct ViewerHandle {
     cmd_tx: mpsc::Sender<ViewerCommand>,
     latest_mouse: Arc<Mutex<Option<(f32, f32)>>>,
     mouse_wake: Arc<Notify>,
+    pending_releases: Arc<Mutex<VecDeque<ControlMsg>>>,
+    release_wake: Arc<Notify>,
     closed: Arc<AtomicBool>,
     auto_reconnect: Arc<AtomicBool>,
     reconnect_wake: Arc<Notify>,
+}
+
+fn is_release_event(msg: &ControlMsg) -> bool {
+    matches!(
+        msg,
+        ControlMsg::KeyEvent { down: false, .. } | ControlMsg::MouseButton { down: false, .. }
+    )
 }
 
 impl ViewerHandle {
     pub fn send_control(&self, msg: ControlMsg) {
         if self.closed.load(Ordering::Relaxed) {
             return;
+        }
+        if let ControlMsg::ClipboardText { ref text } = msg {
+            if !is_clipboard_text_within_limit(text) {
+                warn!(
+                    bytes = text.len(),
+                    "skipping oversized or empty ClipboardText frame"
+                );
+                return;
+            }
         }
         // Coalesce high-frequency pointer moves (e.g. 500–1000 Hz mice) into a single
         // latest-coordinate slot so the control channel never backs up with stale moves.
@@ -260,7 +279,22 @@ impl ViewerHandle {
             self.mouse_wake.notify_one();
             return;
         }
-        let _ = self.cmd_tx.try_send(ViewerCommand::SendControl(msg));
+        match self.cmd_tx.try_send(ViewerCommand::SendControl(msg)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(ViewerCommand::SendControl(msg)))
+                if is_release_event(&msg) =>
+            {
+                // Never drop key-up / mouse-button-up events under transient backpressure; queue
+                // deduplicated fallback releases and drain once `cmd_rx` catches up (preserving order).
+                if let Ok(mut q) = self.pending_releases.lock() {
+                    if !q.contains(&msg) {
+                        q.push_back(msg);
+                    }
+                }
+                self.release_wake.notify_one();
+            }
+            Err(_) => {}
+        }
     }
 
     pub fn send_key_combo(&self, keys: Vec<relaydesk_proto::UnifiedKeyCode>) {
@@ -437,6 +471,8 @@ impl ViewerSession {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ViewerCommand>(256);
         let latest_mouse = Arc::new(Mutex::new(None));
         let mouse_wake = Arc::new(Notify::new());
+        let pending_releases = Arc::new(Mutex::new(VecDeque::new()));
+        let release_wake = Arc::new(Notify::new());
         let closed = Arc::new(AtomicBool::new(false));
         let auto_reconnect = Arc::new(AtomicBool::new(true));
         let reconnect_wake = Arc::new(Notify::new());
@@ -444,6 +480,8 @@ impl ViewerSession {
             cmd_tx: cmd_tx.clone(),
             latest_mouse: Arc::clone(&latest_mouse),
             mouse_wake: Arc::clone(&mouse_wake),
+            pending_releases: Arc::clone(&pending_releases),
+            release_wake: Arc::clone(&release_wake),
             closed: Arc::clone(&closed),
             auto_reconnect: Arc::clone(&auto_reconnect),
             reconnect_wake: Arc::clone(&reconnect_wake),
@@ -473,6 +511,8 @@ impl ViewerSession {
                             &mut cmd_rx,
                             &latest_mouse,
                             &mouse_wake,
+                            &pending_releases,
+                            &release_wake,
                             &closed,
                             &mut quality_preset,
                         )
@@ -608,6 +648,8 @@ impl ViewerSession {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ViewerCommand>(256);
         let latest_mouse = Arc::new(Mutex::new(None));
         let mouse_wake = Arc::new(Notify::new());
+        let pending_releases = Arc::new(Mutex::new(VecDeque::new()));
+        let release_wake = Arc::new(Notify::new());
         let closed = Arc::new(AtomicBool::new(false));
         let auto_reconnect = Arc::new(AtomicBool::new(false));
         let reconnect_wake = Arc::new(Notify::new());
@@ -615,6 +657,8 @@ impl ViewerSession {
             cmd_tx: cmd_tx.clone(),
             latest_mouse: Arc::clone(&latest_mouse),
             mouse_wake: Arc::clone(&mouse_wake),
+            pending_releases: Arc::clone(&pending_releases),
+            release_wake: Arc::clone(&release_wake),
             closed: Arc::clone(&closed),
             auto_reconnect,
             reconnect_wake,
@@ -630,6 +674,8 @@ impl ViewerSession {
                 &mut cmd_rx,
                 &latest_mouse,
                 &mouse_wake,
+                &pending_releases,
+                &release_wake,
                 &closed,
                 &mut preset,
             )
@@ -721,6 +767,8 @@ async fn run_viewer_transport(
     cmd_rx: &mut mpsc::Receiver<ViewerCommand>,
     latest_mouse: &Arc<Mutex<Option<(f32, f32)>>>,
     mouse_wake: &Arc<Notify>,
+    pending_releases: &Arc<Mutex<VecDeque<ControlMsg>>>,
+    release_wake: &Arc<Notify>,
     closed: &Arc<AtomicBool>,
     quality_preset: &mut QualityPreset,
 ) -> String {
@@ -947,6 +995,7 @@ async fn run_viewer_transport(
             break "disconnected by user".to_string();
         }
         tokio::select! {
+            _ = release_wake.notified() => {}
             _ = mouse_wake.notified() => {
                 let elapsed = last_mouse_sent.elapsed();
                 if elapsed < MOUSE_MOVE_MIN_INTERVAL {
@@ -1032,17 +1081,22 @@ async fn run_viewer_transport(
                     ClipboardChange::Files(paths) => {
                         let batch_id = now_ms();
                         let batch_total = paths.len() as u32;
+                        let purpose = FileTransferPurpose::ClipboardStage {
+                            batch_id,
+                            batch_total,
+                        };
                         let mut send_failed = false;
                         for path in paths {
-                            next_transfer_id += 1;
-                            let (msgs, evs) = file_engine.start_outgoing(
-                                next_transfer_id,
+                            let mut alloc = || {
+                                next_transfer_id += 1;
+                                next_transfer_id
+                            };
+                            let (msgs, evs) = file_engine.enqueue_outgoing_path(
+                                &mut alloc,
                                 &path,
                                 String::new(),
-                                FileTransferPurpose::ClipboardStage {
-                                    batch_id,
-                                    batch_total,
-                                },
+                                purpose,
+                                FileConflictPolicy::Rename,
                                 true,
                             );
                             dispatch_transfer_events(event_tx, &clipboard, evs).await;
@@ -1156,8 +1210,18 @@ async fn run_viewer_transport(
                         }
                     }
                     ViewerCommand::CancelTransfer(id) => {
-                        let cancel_msg = file_engine.cancel(id);
-                        let _ = ctrl_tx.send(&WireFrame::Control(cancel_msg)).await;
+                        let (msgs, evs) = file_engine.cancel_and_pump(id);
+                        dispatch_transfer_events(event_tx, &clipboard, evs).await;
+                        let mut failed = false;
+                        for m in msgs {
+                            if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
+                            break "control send failed".to_string();
+                        }
                     }
                     ViewerCommand::AddTunnel {
                         local_port,
@@ -1348,8 +1412,30 @@ async fn run_viewer_transport(
                 }
             }
         }
+        // Drain fallback release events strictly after `cmd_rx` empties so releases never
+        // overtake an earlier key-down / mouse-down already queued in `cmd_rx`.
+        if cmd_rx.is_empty() {
+            let releases: Vec<ControlMsg> = pending_releases
+                .lock()
+                .ok()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            let mut failed = false;
+            for msg in releases {
+                if ctrl_tx.send(&WireFrame::Control(msg)).await.is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
+                break "control send failed".to_string();
+            }
+        }
     };
 
+    if let Ok(mut q) = pending_releases.lock() {
+        q.clear();
+    }
     ctrl_tx.close().await;
     video_task.abort();
     let _ = tokio::task::spawn_blocking(move || {
@@ -1451,5 +1537,50 @@ mod tests {
         assert!(abr.on_sample(20, 0).is_none());
         let raised = abr.on_sample(20, 0).expect("should ramp up after 3 clean intervals");
         assert!(raised > lowered);
+    }
+
+    #[test]
+    fn viewer_handle_preserves_release_events_when_cmd_queue_is_full() {
+        use relaydesk_proto::UnifiedKeyCode;
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<ViewerCommand>(1);
+        let pending_releases = Arc::new(Mutex::new(VecDeque::new()));
+        let handle = ViewerHandle {
+            cmd_tx: cmd_tx.clone(),
+            latest_mouse: Arc::new(Mutex::new(None)),
+            mouse_wake: Arc::new(Notify::new()),
+            pending_releases: Arc::clone(&pending_releases),
+            release_wake: Arc::new(Notify::new()),
+            closed: Arc::new(AtomicBool::new(false)),
+            auto_reconnect: Arc::new(AtomicBool::new(false)),
+            reconnect_wake: Arc::new(Notify::new()),
+        };
+        // Fill cmd_tx so subsequent sends hit TrySendError::Full.
+        handle.send_control(ControlMsg::RequestKeyframe);
+        // Oversized ClipboardText is dropped safely before enqueueing.
+        handle.send_control(ControlMsg::ClipboardText {
+            text: "x".repeat(crate::clipboard::MAX_CLIPBOARD_TEXT_BYTES + 1),
+        });
+        // Key down is dropped while full; key up is preserved once (deduplicated).
+        handle.send_control(ControlMsg::KeyEvent {
+            code: UnifiedKeyCode::ShiftLeft,
+            down: true,
+        });
+        handle.send_control(ControlMsg::KeyEvent {
+            code: UnifiedKeyCode::ShiftLeft,
+            down: false,
+        });
+        handle.send_control(ControlMsg::KeyEvent {
+            code: UnifiedKeyCode::ShiftLeft,
+            down: false,
+        });
+        let q = pending_releases.lock().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(
+            q[0],
+            ControlMsg::KeyEvent {
+                code: UnifiedKeyCode::ShiftLeft,
+                down: false,
+            }
+        );
     }
 }
