@@ -13,7 +13,7 @@ use relaydesk_proto::{
     ControlMsg, DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry, FileTransferPurpose,
     WireFrame,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -368,8 +368,8 @@ impl ViewerHandle {
         self.send_control(ControlMsg::FileDeleteRequest { path });
     }
 
-    pub fn upload_file(&self, local_path: PathBuf, remote_dest_dir: String) {
-        self.upload_path(local_path, remote_dest_dir, FileConflictPolicy::Rename);
+    pub fn upload_file(&self, local_path: PathBuf, remote_dest_dir: String) -> bool {
+        self.upload_path(local_path, remote_dest_dir, FileConflictPolicy::Rename)
     }
 
     pub fn upload_path(
@@ -377,14 +377,17 @@ impl ViewerHandle {
         local_path: PathBuf,
         remote_dest_dir: String,
         conflict: FileConflictPolicy,
-    ) {
-        if !self.closed.load(Ordering::Relaxed) {
-            let _ = self.cmd_tx.try_send(ViewerCommand::UploadPath {
+    ) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.cmd_tx
+            .try_send(ViewerCommand::UploadPath {
                 local_path,
                 remote_dest_dir,
                 conflict,
-            });
-        }
+            })
+            .is_ok()
     }
 
     pub fn download_file(&self, remote_path: String, local_dest_dir: PathBuf) {
@@ -986,6 +989,7 @@ async fn run_viewer_transport(
     let mut clip_open = true;
     let mut file_engine = FileTransferEngine::new();
     let mut next_transfer_id: u64 = 1;
+    let mut silent_mkdir_parents: HashMap<String, usize> = HashMap::new();
     let (tunnel_ctrl_tx, mut tunnel_ctrl_rx) = mpsc::channel::<ControlMsg>(128);
     let (mut tunnel_mgr, mut tunnel_accept_rx) = ViewerTunnelManager::new(tunnel_ctrl_tx);
     let mut tunnel_ctrl_open = true;
@@ -1071,14 +1075,18 @@ async fn run_viewer_transport(
                         ));
                     }
                     ClipboardChange::ImagePng(png) => {
-                        let _ = cmd_tx.try_send(ViewerCommand::SendControl(
-                            ControlMsg::ClipboardImage { png },
-                        ));
-                        let _ = event_tx.try_send(ViewerEvent::Notice(
-                            "Clipboard image synced to remote".into(),
-                        ));
+                        if cmd_tx
+                            .try_send(ViewerCommand::SendControl(ControlMsg::ClipboardImage {
+                                png,
+                            }))
+                            .is_ok()
+                        {
+                            let _ = event_tx.try_send(ViewerEvent::Notice(
+                                "Clipboard image synced to remote".into(),
+                            ));
+                        }
                     }
-                    ClipboardChange::Files(paths) => {
+                    ClipboardChange::Files { paths, truncated } => {
                         let batch_id = now_ms();
                         let batch_total = paths.len() as u32;
                         let purpose = FileTransferPurpose::ClipboardStage {
@@ -1113,9 +1121,14 @@ async fn run_viewer_transport(
                         if send_failed {
                             break "control send failed".to_string();
                         }
-                        let _ = event_tx.try_send(ViewerEvent::Notice(format!(
-                            "Syncing {batch_total} clipboard file(s) to remote..."
-                        )));
+                        let notice = if truncated > 0 {
+                            format!(
+                                "Syncing {batch_total} clipboard file(s) to remote ({truncated} skipped, max 20)..."
+                            )
+                        } else {
+                            format!("Syncing {batch_total} clipboard file(s) to remote...")
+                        };
+                        let _ = event_tx.try_send(ViewerEvent::Notice(notice));
                     }
                 }
             }
@@ -1183,6 +1196,9 @@ async fn run_viewer_transport(
                         dispatch_transfer_events(event_tx, &clipboard, evs).await;
                         let mut failed = false;
                         for m in msgs {
+                            if let ControlMsg::FileMkdirRequest { path } = &m {
+                                record_silent_mkdir(&mut silent_mkdir_parents, path);
+                            }
                             if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
                                 failed = true;
                                 break;
@@ -1331,14 +1347,18 @@ async fn run_viewer_transport(
                             });
                         }
                         ControlMsg::ClipboardText { text } => {
+                            let handled_by_worker = clipboard.is_available();
                             clipboard.apply_text(text.clone());
-                            let _ = event_tx.try_send(ViewerEvent::Clipboard(text));
+                            if !handled_by_worker {
+                                let _ = event_tx.try_send(ViewerEvent::Clipboard(text));
+                            }
                         }
                         ControlMsg::ClipboardImage { png } => {
-                            clipboard.apply_image_png(png);
-                            let _ = event_tx.try_send(ViewerEvent::Notice(
-                                "Clipboard image received from remote".into(),
-                            ));
+                            if clipboard.apply_image_png(png) {
+                                let _ = event_tx.try_send(ViewerEvent::Notice(
+                                    "Clipboard image received from remote".into(),
+                                ));
+                            }
                         }
                         ControlMsg::FileListResponse {
                             path,
@@ -1346,6 +1366,11 @@ async fn run_viewer_transport(
                             entries,
                             error,
                         } => {
+                            if consume_silent_mkdir(&mut silent_mkdir_parents, &path)
+                                && error.is_none()
+                            {
+                                continue;
+                            }
                             let _ = event_tx
                                 .send(ViewerEvent::FileList {
                                     path,
@@ -1521,6 +1546,46 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn normalize_remote_parent_key(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "\\" {
+        return "/".to_string();
+    }
+    trimmed.trim_end_matches(['/', '\\']).to_string()
+}
+
+fn remote_parent_of(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    if let Some((parent, _)) = trimmed.rsplit_once(['/', '\\']) {
+        if parent.is_empty() {
+            "/".to_string()
+        } else {
+            parent.to_string()
+        }
+    } else {
+        "/".to_string()
+    }
+}
+
+fn record_silent_mkdir(pending: &mut HashMap<String, usize>, dir_path: &str) {
+    let key = normalize_remote_parent_key(&remote_parent_of(dir_path));
+    *pending.entry(key).or_insert(0) += 1;
+}
+
+fn consume_silent_mkdir(pending: &mut HashMap<String, usize>, response_path: &str) -> bool {
+    let key = normalize_remote_parent_key(response_path);
+    if let Some(count) = pending.get_mut(&key) {
+        if *count > 0 {
+            *count -= 1;
+            if *count == 0 {
+                pending.remove(&key);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1582,5 +1647,21 @@ mod tests {
                 down: false,
             }
         );
+    }
+
+    #[test]
+    fn silent_mkdir_suppresses_only_matching_parent_responses() {
+        let mut pending = HashMap::new();
+        record_silent_mkdir(&mut pending, "/home/u/proj/empty");
+        record_silent_mkdir(&mut pending, "/home/u/proj/empty2");
+        assert!(!consume_silent_mkdir(&mut pending, "/home/u"));
+        assert!(consume_silent_mkdir(&mut pending, "/home/u/proj/"));
+        assert!(consume_silent_mkdir(&mut pending, "/home/u/proj"));
+        assert!(!consume_silent_mkdir(&mut pending, "/home/u/proj"));
+        assert!(pending.is_empty());
+
+        record_silent_mkdir(&mut pending, r"C:\work\proj\sub");
+        assert!(consume_silent_mkdir(&mut pending, r"C:\work\proj"));
+        assert!(!consume_silent_mkdir(&mut pending, r"C:\work\proj"));
     }
 }

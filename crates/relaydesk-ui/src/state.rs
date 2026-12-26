@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -125,6 +125,7 @@ pub struct SessionTab {
     pub renaming_path: Signal<Option<String>>,
     pub rename_text: Signal<String>,
     pub staged_temp_uploads: Rc<RefCell<HashMap<String, VecDeque<PathBuf>>>>,
+    pub closing: Arc<AtomicBool>,
 
     // Remote Terminal (PTY) state
     pub term_id: Signal<u32>,
@@ -233,13 +234,7 @@ impl SessionTab {
         {
             let mut hist = self.term_history.borrow_mut();
             hist.extend_from_slice(&data);
-            if hist.len() > MAX_TERM_HISTORY {
-                let mut drop_n = hist.len() - MAX_TERM_HISTORY;
-                if let Some(rel_nl) = hist[drop_n..].iter().take(512).position(|&b| b == b'\n') {
-                    drop_n += rel_nl + 1;
-                }
-                hist.drain(..drop_n);
-            }
+            truncate_terminal_history(&mut hist, MAX_TERM_HISTORY);
         }
         if let Some(api) = self.term_ref.api::<TerminalApi>() {
             let pending: Vec<Vec<u8>> = self.term_pending.borrow_mut().drain(..).collect();
@@ -258,6 +253,10 @@ impl SessionTab {
     }
 
     pub fn register_temp_upload(&self, remote_name: String, path: PathBuf) {
+        if self.closing.load(Ordering::Acquire) {
+            remove_temp_upload_async(path);
+            return;
+        }
         self.staged_temp_uploads
             .borrow_mut()
             .entry(remote_name)
@@ -296,6 +295,7 @@ impl SessionTab {
     }
 
     pub fn close_and_disconnect(&self) {
+        self.closing.store(true, Ordering::Release);
         if self.term_open_sent.get_untracked() {
             let tid = self.term_id.get_untracked();
             if tid > 0 {
@@ -384,10 +384,13 @@ pub struct AppState {
     // Navigation & overlays
     pub show_login: Signal<bool>,
     pub settings_open: Signal<bool>,
+    pub pin_prompt_open: Signal<bool>,
     pub pin_prompt_dismisser: Rc<RefCell<Option<Rc<dyn Fn() -> bool>>>>,
     pub active_tab: Signal<Option<u64>>, // None = Devices dashboard
     pub sessions: Signal<Vec<SessionTab>>,
     pub toast: Signal<Option<String>>,
+    toast_gen: Rc<Cell<u64>>,
+    auth_gen: Rc<Cell<u64>>,
 
     // Login form
     pub server_input: Signal<String>,
@@ -424,6 +427,8 @@ pub struct AppState {
     pub local_lan_addrs: Signal<Vec<String>>,
     pub copied_lan: Signal<bool>,
     pub copied_pin: Signal<bool>,
+    pub copied_lan_gen: Rc<Cell<u64>>,
+    pub copied_pin_gen: Rc<Cell<u64>>,
     pub pin_revealed: Signal<bool>,
     pub service_running: Signal<bool>,
     pub vdd_installed: Signal<bool>,
@@ -443,10 +448,13 @@ impl AppState {
         }
 
         let bridge = platform_bridge();
-        let cfg_path = bridge
-            .running_windows_service_config_path()
-            .unwrap_or_else(|| bridge.initial_config_path());
+        let svc_cfg_path = bridge.running_windows_service_config_path();
+        let initial_service_running =
+            svc_cfg_path.is_some() || bridge.is_windows_service_running();
+        let cfg_path = svc_cfg_path.unwrap_or_else(|| bridge.initial_config_path());
         let cfg = AppConfig::load_or_default(&cfg_path);
+        let initial_host_status = bridge.host_status();
+        let initial_host_running = matches!(initial_host_status, HostStatus::Running { .. });
 
         let app_owner = Owner::current();
         let dark_mode = signal(cfg.dark_mode);
@@ -475,10 +483,13 @@ impl AppState {
             lan_pin_input: signal(cfg.direct_token.clone().unwrap_or_default()),
             show_login: signal(false),
             settings_open: signal(false),
+            pin_prompt_open: signal(false),
             pin_prompt_dismisser: Rc::new(RefCell::new(None)),
             active_tab: signal(None),
             sessions: signal(Vec::new()),
             toast: signal(None),
+            toast_gen: Rc::new(Cell::new(0)),
+            auth_gen: Rc::new(Cell::new(0)),
             search_query: signal(String::new()),
             devices: signal(Vec::new()),
             devices_loading: signal(false),
@@ -488,8 +499,8 @@ impl AppState {
             direct_open: signal(false),
             direct_ip: signal(String::new()),
             direct_pin: signal(String::new()),
-            host_running: signal(false),
-            host_status: signal(bridge.host_status()),
+            host_running: signal(initial_host_running),
+            host_status: signal(initial_host_status),
             local_lan_addrs: signal(if bridge.is_host_capable() {
                 local_lan_ipv4s()
             } else {
@@ -497,8 +508,10 @@ impl AppState {
             }),
             copied_lan: signal(false),
             copied_pin: signal(false),
+            copied_lan_gen: Rc::new(Cell::new(0)),
+            copied_pin_gen: Rc::new(Cell::new(0)),
             pin_revealed: signal(false),
-            service_running: signal(bridge.is_windows_service_running()),
+            service_running: signal(initial_service_running),
             vdd_installed: signal(bridge.is_windows_vdd_installed()),
             vdd_count: signal(bridge.active_windows_vdd_count()),
             config_data: Rc::new(RefCell::new(cfg)),
@@ -513,12 +526,19 @@ impl AppState {
         }
         state.scan_lan();
 
-        // Desktop-only periodic host status poll
+        // Desktop-only periodic host & Windows Service status poll
         if state.bridge.is_host_capable() {
             let st = state.clone();
             set_interval(Duration::from_secs(2), move || {
-                let status = st.bridge.host_status();
+                let (status, svc_running, svc_cfg) = st.bridge.poll_host_state();
+                if let Some(path) = svc_cfg {
+                    if path != st.config_path.get_untracked() {
+                        st.config_path.set(path.clone());
+                        st.set_config(AppConfig::load_or_default(&path));
+                    }
+                }
                 let running = matches!(status, HostStatus::Running { .. });
+                st.service_running.set(svc_running);
                 st.host_status.set(status);
                 st.host_running.set(running);
             });
@@ -572,6 +592,7 @@ impl AppState {
     pub fn apply_auto_connect(&self, auto: AutoConnectRequest) {
         self.show_login.set(false);
         self.settings_open.set(false);
+        self.dismiss_pin_prompt();
         match auto {
             AutoConnectRequest::Lan { ip, port, pin } => {
                 self.connect_lan(ip, port, pin, None);
@@ -583,6 +604,11 @@ impl AppState {
     }
 
     pub fn save_config(&self) {
+        let latest_tok = self.bridge.latest_wayland_restore_token();
+        {
+            let mut cfg_mut = self.config_data.borrow_mut();
+            merge_wayland_restore_token(&mut cfg_mut, latest_tok);
+        }
         let cfg = self.get_config_untracked();
         let path = self.config_path.get_untracked();
         if let Err(e) = cfg.save(&path) {
@@ -593,16 +619,48 @@ impl AppState {
 
     pub fn show_toast(&self, msg: impl Into<String>) {
         let text = msg.into();
-        self.toast.set(Some(text.clone()));
+        let seq = self.toast_gen.get().wrapping_add(1);
+        self.toast_gen.set(seq);
+        self.toast.set(Some(text));
         let toast = self.toast;
+        let toast_gen = Rc::clone(&self.toast_gen);
         self.app_owner.run(|| {
             spawn(async move {
                 timer(Duration::from_secs(4)).await;
-                if toast.get_untracked().as_deref() == Some(text.as_str()) {
+                if toast_gen.get() == seq {
                     toast.set(None);
                 }
             });
         });
+    }
+
+    /// Reload the active desktop host (Windows Service IPC or in-process host) after a config
+    /// change, surfacing errors via toast instead of silently swallowing them.
+    pub fn reload_running_host(&self) -> bool {
+        if !self.is_host_capable() || !self.host_running.get_untracked() {
+            return true;
+        }
+        let res = if self.service_running.get_untracked() {
+            self.bridge.reload_windows_service()
+        } else {
+            let cfg = self.get_config_untracked();
+            self.bridge.start_host(&cfg)
+        };
+        match res {
+            Ok(()) => {
+                self.host_status.set(self.bridge.host_status());
+                true
+            }
+            Err(e) => {
+                let tr = Tr(self.language.get_untracked());
+                self.show_toast(if tr.is_zh() {
+                    format!("重载被控端失败：{e}")
+                } else {
+                    format!("Failed to reload host: {e}")
+                });
+                false
+            }
+        }
     }
 
     pub fn toggle_dark_mode(&self) {
@@ -661,12 +719,7 @@ impl AppState {
         });
         self.save_config();
         if self.is_host_capable() && self.host_running.get_untracked() {
-            if self.service_running.get_untracked() {
-                let _ = self.bridge.reload_windows_service();
-            } else {
-                let cfg = self.get_config_untracked();
-                let _ = self.bridge.start_host(&cfg);
-            }
+            self.reload_running_host();
         }
     }
 
@@ -685,6 +738,21 @@ impl AppState {
         let sni = self.tls_sni_input.get_untracked().trim().to_string();
         let cert_pin = self.tls_pin_input.get_untracked().trim().to_string();
         let insecure = self.tls_insecure_input.get_untracked();
+        let tr = Tr(self.language.get_untracked());
+
+        if self.is_host_capable() && name.is_empty() {
+            self.show_toast(tr.pick("设备名称不能为空", "Device name cannot be empty"));
+            return;
+        }
+        let parsed_server = if server.is_empty() {
+            self.show_toast(tr.pick("服务器地址不能为空", "Server address cannot be empty"));
+            return;
+        } else if let Some(pair) = ServerEndpoint::parse_user_input(&server) {
+            pair
+        } else {
+            self.show_toast(tr.pick("无效的服务器地址", "Invalid server address"));
+            return;
+        };
 
         if !cert_pin.is_empty() {
             if let Err(e) = relaydesk_core::transport::ws_client::parse_sha256_pin(&cert_pin) {
@@ -693,19 +761,15 @@ impl AppState {
             }
         }
 
+        let (norm_host, tls) = parsed_server;
+        self.server_input.set(norm_host.clone());
         self.update_config(|c| {
             if !name.is_empty() {
                 c.device_name = name;
             }
             c.direct_token = if pin.is_empty() { None } else { Some(pin) };
-            if !server.is_empty() {
-                if let Some((norm_host, tls)) = ServerEndpoint::parse_user_input(&server) {
-                    c.server_host = norm_host;
-                    c.use_tls = tls;
-                } else {
-                    c.server_host = server;
-                }
-            }
+            c.server_host = norm_host;
+            c.use_tls = tls;
             c.http_proxy = if proxy.is_empty() { None } else { Some(proxy) };
             c.tls_sni_override = if sni.is_empty() { None } else { Some(sni) };
             c.tls_cert_sha256 = if cert_pin.is_empty() {
@@ -717,19 +781,15 @@ impl AppState {
         });
         self.save_config();
 
-        if self.is_host_capable() && self.host_running.get_untracked() {
-            if self.service_running.get_untracked() {
-                let _ = self.bridge.reload_windows_service();
-            } else {
-                let cfg = self.get_config_untracked();
-                let _ = self.bridge.start_host(&cfg);
-            }
+        if self.reload_running_host() {
+            self.show_toast(tr.pick("设置已保存", "Settings saved"));
         }
-        let tr = Tr(self.language.get_untracked());
-        self.show_toast(tr.pick("设置已保存", "Settings saved"));
     }
 
     pub fn sign_in(&self) {
+        if self.signing_in.get_untracked() {
+            return;
+        }
         let server = self.server_input.get_untracked().trim().to_string();
         let user = self.username_input.get_untracked().trim().to_string();
         let pass = self.password_input.get_untracked();
@@ -761,7 +821,7 @@ impl AppState {
             Some(cert_pin)
         };
         let Some((norm_host, use_tls)) = ServerEndpoint::parse_user_input(&server) else {
-            self.login_error.set(Some("无效的服务器地址".to_string()));
+            self.login_error.set(Some(tr.pick("无效的服务器地址", "Invalid server address").to_string()));
             return;
         };
         let endpoint = ServerEndpoint {
@@ -773,6 +833,7 @@ impl AppState {
             tls_insecure_skip_verify: insecure,
         };
 
+        let start_gen = self.auth_gen.get();
         self.signing_in.set(true);
         self.login_error.set(None);
         let st = self.clone();
@@ -787,8 +848,14 @@ impl AppState {
                 .await;
 
                 st.signing_in.set(false);
+                // Ignore completion if the user backed out to LAN or changed auth state meanwhile.
+                if !st.show_login.get_untracked() || st.auth_gen.get() != start_gen {
+                    return;
+                }
                 match res {
                     Ok(token) => {
+                        st.auth_gen.set(st.auth_gen.get().wrapping_add(1));
+                        st.server_input.set(norm_host.clone());
                         st.update_config(|c| {
                             c.server_host = norm_host;
                             c.use_tls = use_tls;
@@ -803,10 +870,7 @@ impl AppState {
                         st.show_login.set(false);
                         st.save_config();
                         st.refresh_devices();
-                        if st.is_host_capable() && st.host_running.get_untracked() {
-                            let cfg = st.get_config_untracked();
-                            let _ = st.bridge.start_host(&cfg);
-                        }
+                        st.reload_running_host();
                     }
                     Err(e) => {
                         st.login_error.set(Some(e.to_string()));
@@ -817,14 +881,13 @@ impl AppState {
     }
 
     pub fn sign_out(&self) {
+        self.auth_gen.set(self.auth_gen.get().wrapping_add(1));
+        self.devices_loading.set(false);
         self.update_config(|c| c.auth_token = None);
         self.devices.set(Vec::new());
         self.show_login.set(false);
         self.save_config();
-        if self.is_host_capable() && self.host_running.get_untracked() {
-            let cfg = self.get_config_untracked();
-            let _ = self.bridge.start_host(&cfg);
-        }
+        self.reload_running_host();
         let tr = Tr(self.language.get_untracked());
         self.show_toast(tr.pick("已退出中继账号", "Signed out of relay server"));
     }
@@ -834,6 +897,7 @@ impl AppState {
         let (Some(token), Some(endpoint)) = (cfg.auth_token.clone(), cfg.server_endpoint()) else {
             return;
         };
+        let req_gen = self.auth_gen.get();
         self.devices_loading.set(true);
         let st = self.clone();
         self.app_owner.run(|| {
@@ -843,9 +907,24 @@ impl AppState {
                     api.list_devices(&token).await
                 }
                 .await;
+                if st.auth_gen.get() != req_gen {
+                    return;
+                }
                 st.devices_loading.set(false);
                 match res {
                     Ok(list) => st.devices.set(list),
+                    Err(e) if is_http_unauthorized_error(&e) => {
+                        st.auth_gen.set(st.auth_gen.get().wrapping_add(1));
+                        st.update_config(|c| c.auth_token = None);
+                        st.devices.set(Vec::new());
+                        st.save_config();
+                        st.reload_running_host();
+                        let tr = Tr(st.language.get_untracked());
+                        st.show_toast(tr.pick(
+                            "登录已过期，请重新登录中继服务器",
+                            "Session expired, please sign in again",
+                        ));
+                    }
                     Err(e) => {
                         warn!(error = %e, "failed to refresh devices");
                         st.show_toast(format!("刷新设备失败：{e}"));
@@ -911,6 +990,14 @@ impl AppState {
                 }
             }
         } else {
+            if self.service_running.get_untracked() {
+                let tr = Tr(self.language.get_untracked());
+                self.show_toast(tr.pick(
+                    "Windows 系统服务需在「设置 → 系统服务」中停止或卸载",
+                    "Stop or uninstall the Windows Service in Settings",
+                ));
+                return;
+            }
             self.bridge.stop_host();
             self.host_running.set(false);
             self.host_status.set(HostStatus::Stopped);
@@ -1021,9 +1108,16 @@ impl AppState {
         if raw.is_empty() {
             return;
         }
-        let (ip, port) = match raw.rsplit_once(':') {
-            Some((h, p)) => (h.trim().to_string(), p.trim().parse::<u16>().unwrap_or(21121)),
-            None => (raw, 21121),
+        let (ip, port) = match crate::bridge::parse_host_port(&raw, 21121) {
+            Ok(pair) => pair,
+            Err(_) => {
+                let tr = Tr(self.language.get_untracked());
+                self.show_toast(tr.pick(
+                    "无效的地址或端口（IPv6 请使用 [::1]:21121）",
+                    "Invalid host or port (use [::1]:21121 for IPv6)",
+                ));
+                return;
+            }
         };
         self.direct_open.set(false);
         self.connect_lan(ip, port, pin, None);
@@ -1112,6 +1206,7 @@ impl AppState {
             renaming_path: signal(None),
             rename_text: signal(String::new()),
             staged_temp_uploads: Rc::new(RefCell::new(HashMap::new())),
+            closing: Arc::new(AtomicBool::new(false)),
             term_id: signal(0),
             term_ref: component_ref(),
             term_open_sent: signal(false),
@@ -1162,6 +1257,9 @@ impl AppState {
                         }
                         tab_ev.reconnecting.set(None);
                         tab_ev.disconnected.set(None);
+                        if tab_ev.terminal_mode.get_untracked() == TerminalMode::Full {
+                            tab_ev.handle.set_stream_paused(true);
+                        }
                         if tab_ev.terminal_mode.get_untracked() != TerminalMode::Closed
                             && !tab_ev.term_open_sent.get_untracked()
                         {
@@ -1297,7 +1395,7 @@ impl AppState {
                                         finished: None,
                                     },
                                 );
-                                list.truncate(20);
+                                prune_transfers(list, 20);
                             }
                         });
                     }
@@ -1326,7 +1424,7 @@ impl AppState {
                                         finished: Some((ok, detail.clone())),
                                     },
                                 );
-                                list.truncate(20);
+                                prune_transfers(list, 20);
                             }
                         });
                         if is_upload {
@@ -1386,11 +1484,20 @@ impl AppState {
                     } => {
                         tab_ev.connected.set(false);
                         tab_ev.has_remote_cursor.set(false);
+                        if !crate::theme::is_mobile() {
+                            tab_ev.video_hub.set_cursor_pos(0.5, 0.5, false);
+                        }
+                        tab_ev.tunnels.set(Vec::new());
                         tab_ev.term_open_sent.set(false);
                         tab_ev.reconnecting.set(Some((attempt, delay_secs, reason)));
                     }
                     ViewerEvent::Disconnected(reason) => {
                         tab_ev.connected.set(false);
+                        tab_ev.has_remote_cursor.set(false);
+                        if !crate::theme::is_mobile() {
+                            tab_ev.video_hub.set_cursor_pos(0.5, 0.5, false);
+                        }
+                        tab_ev.tunnels.set(Vec::new());
                         tab_ev.reconnecting.set(None);
                         tab_ev.disconnected.set(Some(reason.clone()));
                         if crate::theme::is_mobile() {
@@ -1400,6 +1507,13 @@ impl AppState {
                         if let Some(pk) = &lan_pin_key {
                             if reason.contains("PIN") {
                                 st.remembered_lan_pins.borrow_mut().remove(pk);
+                                let mut cleared = false;
+                                st.update_config(|c| {
+                                    cleared = clear_saved_lan_pin(c, pk);
+                                });
+                                if cleared {
+                                    st.save_config();
+                                }
                             }
                         }
                         break;
@@ -1487,6 +1601,122 @@ pub(crate) fn random_6_digit_pin() -> String {
     }
 }
 
+/// Merge the latest persisted Wayland Portal `restore_token` from the host backend into `cfg`
+/// so GUI saves never clobber a freshly obtained token on disk.
+pub(crate) fn merge_wayland_restore_token(cfg: &mut AppConfig, latest: Option<String>) {
+    if let Some(tok) = latest.filter(|t| !t.is_empty()) {
+        cfg.wayland_restore_token = Some(tok);
+    }
+}
+
+/// Returns `true` when an API error chain indicates HTTP 401 Unauthorized (expired/revoked JWT).
+pub(crate) fn is_http_unauthorized_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let s = cause.to_string();
+        s == "HTTP 401" || s.starts_with("HTTP 401:")
+    })
+}
+
+/// Clear the stored plaintext LAN PIN for `key` in `saved_devices` after host PIN rejection.
+pub(crate) fn clear_saved_lan_pin(cfg: &mut AppConfig, key: &str) -> bool {
+    let mut changed = false;
+    for dev in &mut cfg.saved_devices {
+        if dev.key == key {
+            if let SavedDeviceKind::DirectLan { pin, .. } = &mut dev.kind {
+                if !pin.is_empty() {
+                    pin.clear();
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Cap transfer history to `max_len` by dropping the oldest finished items first, never evicting
+/// active (`finished.is_none()`) transfers.
+pub(crate) fn prune_transfers(list: &mut Vec<TransferItem>, max_len: usize) {
+    while list.len() > max_len {
+        if let Some(pos) = list.iter().rposition(|t| t.finished.is_some()) {
+            list.remove(pos);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Truncate buffered terminal output to at most `max_bytes` without slicing mid-UTF-8 character
+/// or leaving an incomplete CSI (`ESC [`) / OSC (`ESC ]`) escape sequence at the front boundary.
+pub(crate) fn truncate_terminal_history(hist: &mut Vec<u8>, max_bytes: usize) {
+    if hist.len() <= max_bytes {
+        return;
+    }
+    let mut drop_n = hist.len() - max_bytes;
+    if let Some(rel_nl) = hist[drop_n..].iter().take(512).position(|&b| b == b'\n') {
+        drop_n += rel_nl + 1;
+    } else {
+        while drop_n < hist.len() && (hist[drop_n] & 0xC0) == 0x80 {
+            drop_n += 1;
+        }
+    }
+
+    // If `drop_n` landed inside an ANSI CSI/OSC escape sequence started shortly before it,
+    // advance past that sequence's terminator so replay never injects half an escape code.
+    let lookback_start = drop_n.saturating_sub(64);
+    if let Some(rel_esc) = hist[lookback_start..drop_n].iter().rposition(|&b| b == 0x1B) {
+        let esc_idx = lookback_start + rel_esc;
+        if let Some(&intro) = hist.get(esc_idx + 1) {
+            if intro == b'[' {
+                // CSI ends on first final byte 0x40..=0x7E.
+                let already_closed = hist[esc_idx + 2..drop_n]
+                    .iter()
+                    .any(|&b| (0x40..=0x7E).contains(&b));
+                if !already_closed {
+                    if let Some(rel_end) = hist[drop_n..]
+                        .iter()
+                        .position(|&b| (0x40..=0x7E).contains(&b))
+                    {
+                        drop_n += rel_end + 1;
+                    } else {
+                        drop_n = hist.len();
+                    }
+                }
+            } else if intro == b']' {
+                // OSC ends on BEL (0x07) or ST (`ESC \`).
+                let mut closed = false;
+                let mut i = esc_idx + 2;
+                while i < drop_n {
+                    if hist[i] == 0x07
+                        || (hist[i] == 0x1B && hist.get(i + 1) == Some(&b'\\'))
+                    {
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    let mut j = drop_n;
+                    let mut found_end = None;
+                    while j < hist.len() {
+                        if hist[j] == 0x07 {
+                            found_end = Some(j + 1);
+                            break;
+                        }
+                        if hist[j] == 0x1B && hist.get(j + 1) == Some(&b'\\') {
+                            found_end = Some(j + 2);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    drop_n = found_end.unwrap_or(hist.len());
+                }
+            }
+        }
+    }
+
+    hist.drain(..drop_n.min(hist.len()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1503,5 +1733,285 @@ mod tests {
             seen.insert(pin);
         }
         assert!(seen.len() > 25, "CSPRNG PINs should be well distributed");
+    }
+
+    #[test]
+    fn merge_wayland_restore_token_preserves_backend_token() {
+        let mut cfg = AppConfig::default();
+        cfg.wayland_restore_token = None;
+        merge_wayland_restore_token(&mut cfg, Some("tok-fresh".into()));
+        assert_eq!(cfg.wayland_restore_token.as_deref(), Some("tok-fresh"));
+        merge_wayland_restore_token(&mut cfg, None);
+        assert_eq!(cfg.wayland_restore_token.as_deref(), Some("tok-fresh"));
+    }
+
+    #[test]
+    fn detects_http_unauthorized_errors_in_chain() {
+        let e1 = anyhow::anyhow!("HTTP 401").context("list_devices request failed");
+        let e2 = anyhow::anyhow!("HTTP 401: token expired").context("list_devices request failed");
+        let e3 = anyhow::anyhow!("HTTP 500: boom").context("list_devices request failed");
+        assert!(is_http_unauthorized_error(&e1));
+        assert!(is_http_unauthorized_error(&e2));
+        assert!(!is_http_unauthorized_error(&e3));
+    }
+
+    #[test]
+    fn clear_saved_lan_pin_clears_matching_entry_only() {
+        let mut cfg = AppConfig::default();
+        cfg.record_connection(
+            "lan:1.2.3.4:21121".into(),
+            "Host A".into(),
+            "linux".into(),
+            SavedDeviceKind::DirectLan {
+                ip: "1.2.3.4".into(),
+                port: 21121,
+                pin: "123456".into(),
+            },
+        );
+        cfg.record_connection(
+            "lan:5.6.7.8:21121".into(),
+            "Host B".into(),
+            "linux".into(),
+            SavedDeviceKind::DirectLan {
+                ip: "5.6.7.8".into(),
+                port: 21121,
+                pin: "654321".into(),
+            },
+        );
+        assert!(clear_saved_lan_pin(&mut cfg, "lan:1.2.3.4:21121"));
+        assert!(!clear_saved_lan_pin(&mut cfg, "lan:1.2.3.4:21121"));
+        let pin_a = match &cfg.saved_devices.iter().find(|d| d.key == "lan:1.2.3.4:21121").unwrap().kind {
+            SavedDeviceKind::DirectLan { pin, .. } => pin.as_str(),
+            _ => panic!("wrong kind"),
+        };
+        let pin_b = match &cfg.saved_devices.iter().find(|d| d.key == "lan:5.6.7.8:21121").unwrap().kind {
+            SavedDeviceKind::DirectLan { pin, .. } => pin.as_str(),
+            _ => panic!("wrong kind"),
+        };
+        assert_eq!(pin_a, "");
+        assert_eq!(pin_b, "654321");
+    }
+
+    #[test]
+    fn prune_transfers_keeps_all_active_items() {
+        let mut list = Vec::new();
+        for i in 0..2 {
+            list.push(TransferItem {
+                id: i,
+                name: format!("active-{i}"),
+                done_bytes: 5,
+                total_bytes: 10,
+                is_upload: true,
+                finished: None,
+            });
+        }
+        for i in 2..24 {
+            list.push(TransferItem {
+                id: i,
+                name: format!("done-{i}"),
+                done_bytes: 10,
+                total_bytes: 10,
+                is_upload: true,
+                finished: Some((true, "ok".into())),
+            });
+        }
+        prune_transfers(&mut list, 20);
+        assert_eq!(list.len(), 20);
+        assert!(list.iter().any(|t| t.id == 0));
+        assert!(list.iter().any(|t| t.id == 1));
+        assert!(!list.iter().any(|t| t.id == 23));
+    }
+
+    #[test]
+    fn truncate_terminal_history_preserves_utf8_and_ansi_boundaries() {
+        let s = "中".repeat(40);
+        let mut buf = s.as_bytes().to_vec();
+        truncate_terminal_history(&mut buf, 10);
+        assert!(std::str::from_utf8(&buf).is_ok());
+
+        let mut csi = b"AAAAAA\x1b[38;5;196mOK".to_vec();
+        truncate_terminal_history(&mut csi, 7);
+        assert_eq!(csi, b"OK");
+
+        let mut osc = b"AAAA\x1b]0;title\x07OK".to_vec();
+        truncate_terminal_history(&mut osc, 6);
+        assert_eq!(osc, b"OK");
+    }
+
+    #[test]
+    fn refresh_devices_discards_stale_response_after_sign_out_and_handles_401() {
+        use nsh_core::element::Os;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("relaydesk-auth-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        AppConfig::set_app_data_dir_override(dir.clone());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mode = Arc::new(Mutex::new(0u8));
+        let mode_srv = Arc::clone(&mode);
+
+        let srv_handle = std::thread::spawn(move || {
+            rt.block_on(async move {
+                for _ in 0..2 {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let m = *mode_srv.lock().unwrap();
+                    if m == 0 {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let body = r#"{"devices":[{"device_id":"d1","name":"GhostPC","os":"linux","online":true,"lan_addrs":[],"direct_port":21121}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = "expired";
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                }
+            });
+        });
+
+        let cfg_path = dir.join("config.json");
+        let mut init_cfg = AppConfig::default();
+        init_cfg.server_host = addr.to_string();
+        init_cfg.use_tls = false;
+        init_cfg.auth_token = Some("tok-1".into());
+        init_cfg.save(&cfg_path).unwrap();
+
+        static OBS: Mutex<Option<(bool, usize, Option<String>)>> = Mutex::new(None);
+        static TEST_STATE: Mutex<Option<String>> = Mutex::new(None);
+
+        #[component]
+        fn AuthHarness() -> impl IntoElement {
+            let st = AppState::init();
+            let p = std::path::PathBuf::from(TEST_STATE.lock().unwrap().clone().unwrap());
+            st.config_path.set(p.clone());
+            st.set_config(AppConfig::load_or_default(&p));
+            st.refresh_devices();
+            st.sign_out();
+            let st_obs = st.clone();
+            effect(move || {
+                let signed_in = st_obs.is_signed_in();
+                let dev_len = st_obs.devices.get().len();
+                let toast = st_obs.toast.get();
+                *OBS.lock().unwrap() = Some((signed_in, dev_len, toast));
+            });
+            view().flex_1().child(
+                view()
+                    .role(AccessibilityRole::Button)
+                    .on_press(move |_: &PressEvent| {
+                        st.update_config(|c| c.auth_token = Some("expired".into()));
+                        st.refresh_devices();
+                    })
+                    .child(text("reauth-401")),
+            )
+        }
+
+        *TEST_STATE.lock().unwrap() = Some(cfg_path.display().to_string());
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<AuthHarness>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("headless starts");
+        std::thread::sleep(Duration::from_millis(250));
+        app.wait_for("reauth-401").unwrap();
+        let (signed_in, dev_len, _) = OBS.lock().unwrap().clone().unwrap();
+        assert!(!signed_in);
+        assert_eq!(dev_len, 0, "stale refresh_devices must not repopulate after sign_out");
+
+        *mode.lock().unwrap() = 1;
+        app.press("reauth-401").unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        app.wait_for("reauth-401").unwrap();
+        let (signed_in2, dev_len2, _) = OBS.lock().unwrap().clone().unwrap();
+        assert!(!signed_in2, "HTTP 401 must clear auth_token");
+        assert_eq!(dev_len2, 0);
+
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_settings_rejects_invalid_server_syncs_normalized_host_and_toast_seq_advances() {
+        use nsh_core::element::Os;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!("relaydesk-settings-val-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        AppConfig::set_app_data_dir_override(dir.clone());
+        let cfg_path = dir.join("config.json");
+
+        static PATH_SLOT: Mutex<Option<String>> = Mutex::new(None);
+        static CHECK_OBS: Mutex<Option<(String, String, bool, u64, Option<String>)>> = Mutex::new(None);
+
+        #[component]
+        fn SettingsValHarness() -> impl IntoElement {
+            let st = AppState::init();
+            let p = std::path::PathBuf::from(PATH_SLOT.lock().unwrap().clone().unwrap());
+            st.config_path.set(p);
+            st.set_config(AppConfig::default());
+
+            // 1. Invalid `https://` is rejected and does NOT overwrite saved `server_host`.
+            let orig_host = st.get_config_untracked().server_host;
+            st.server_input.set("https://".to_string());
+            st.save_settings_inputs();
+            assert_eq!(st.get_config_untracked().server_host, orig_host);
+            assert_eq!(st.toast.get_untracked().as_deref(), Some("无效的服务器地址"));
+
+            // 2. Normalized URL syncs `server_input` back so `has_unsaved_settings()` clears cleanly.
+            st.server_input.set("https://relay.example.com/".to_string());
+            st.save_settings_inputs();
+            assert_eq!(st.get_config_untracked().server_host, "relay.example.com");
+            assert_eq!(st.server_input.get_untracked(), "relay.example.com");
+            assert!(!st.has_unsaved_settings());
+
+            // 3. Repeated identical toasts increment generation counter monotonically.
+            let g0 = st.toast_gen.get();
+            st.show_toast("same");
+            let g1 = st.toast_gen.get();
+            st.show_toast("other");
+            st.show_toast("same");
+            let g3 = st.toast_gen.get();
+            assert_eq!(g1, g0 + 1);
+            assert_eq!(g3, g0 + 3);
+
+            *CHECK_OBS.lock().unwrap() = Some((
+                st.get_config_untracked().server_host,
+                st.server_input.get_untracked(),
+                st.has_unsaved_settings(),
+                g3 - g0,
+                st.toast.get_untracked(),
+            ));
+            view().flex_1().child(text("settings-val-done"))
+        }
+
+        *PATH_SLOT.lock().unwrap() = Some(cfg_path.display().to_string());
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<SettingsValHarness>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("headless starts");
+        app.wait_for("settings-val-done").expect("component mounted");
+        let obs = CHECK_OBS.lock().unwrap().clone().expect("assertions ran");
+        assert_eq!(obs.0, "relay.example.com");
+        assert_eq!(obs.1, "relay.example.com");
+        assert!(!obs.2);
+        assert_eq!(obs.3, 3);
+        assert_eq!(obs.4.as_deref(), Some("same"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

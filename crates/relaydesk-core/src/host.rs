@@ -794,7 +794,14 @@ async fn run_host_session_with_shutdown(
                             break;
                         }
                     }
-                    ClipboardChange::Files(paths) => {
+                    ClipboardChange::Files { paths, truncated } => {
+                        if truncated > 0 {
+                            warn!(
+                                kept = paths.len(),
+                                skipped = truncated,
+                                "host clipboard file selection truncated at 20 files"
+                            );
+                        }
                         let batch_id = now_ms();
                         let batch_total = paths.len() as u32;
                         let purpose = FileTransferPurpose::ClipboardStage {

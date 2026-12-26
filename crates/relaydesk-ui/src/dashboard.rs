@@ -22,14 +22,16 @@ enum PinPrompt {
 #[derive(Clone)]
 struct PinPromptState {
     prompt: Signal<Option<PinPrompt>>,
+    open_sig: Signal<bool>,
     input: Signal<String>,
     error: Signal<Option<String>>,
 }
 
 impl PinPromptState {
-    fn new() -> Self {
+    fn new(open_sig: Signal<bool>) -> Self {
         Self {
             prompt: signal(None),
+            open_sig,
             input: signal(String::new()),
             error: signal(None),
         }
@@ -39,16 +41,19 @@ impl PinPromptState {
         self.input.set(String::new());
         self.error.set(None);
         self.prompt.set(Some(PinPrompt::ConnectLan { ip, port, name }));
+        self.open_sig.set(true);
     }
 
     fn open_edit_local(&self, current: String) {
         self.input.set(current);
         self.error.set(None);
         self.prompt.set(Some(PinPrompt::EditLocal));
+        self.open_sig.set(true);
     }
 
     fn close(&self) {
         self.prompt.set(None);
+        self.open_sig.set(false);
         self.error.set(None);
         self.input.set(String::new());
     }
@@ -359,7 +364,7 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
     let mobile = is_mobile();
     let dark = st.dark_mode;
     let lang = st.language;
-    let pin_prompt = PinPromptState::new();
+    let pin_prompt = PinPromptState::new(st.pin_prompt_open);
 
     let ps_clear = pin_prompt.clone();
     effect(move || {
@@ -379,8 +384,10 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
         }
     }));
     let dismisser_cleanup = std::rc::Rc::clone(&st.pin_prompt_dismisser);
+    let open_cleanup = st.pin_prompt_open;
     cleanup(move || {
         *dismisser_cleanup.borrow_mut() = None;
+        open_cleanup.set(false);
     });
 
     let st_host = st.clone();
@@ -392,6 +399,8 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
     let ps_lists = pin_prompt.clone();
     let st_modal = st.clone();
     let ps_modal = pin_prompt.clone();
+    let pin_open_dis = st.pin_prompt_open;
+    let pin_open_a11y = st.pin_prompt_open;
 
     view()
         .flex_1()
@@ -399,6 +408,8 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
         .child(
             scroll()
                 .flex_1()
+                .disabled(move || pin_open_dis.get())
+                .accessibility_elements_hidden(move || pin_open_a11y.get())
                 .bg(move || Palette::for_dark(dark.get()).bg)
                 .child(
                     view()
@@ -1185,12 +1196,17 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                             Some(pal.border),
                             move || {
                                 let _ = set_clipboard_text(copy_addr.clone());
+                                let seq = st_copy.copied_lan_gen.get().wrapping_add(1);
+                                st_copy.copied_lan_gen.set(seq);
                                 st_copy.copied_lan.set(true);
                                 let sig = st_copy.copied_lan;
+                                let gen_cell = std::rc::Rc::clone(&st_copy.copied_lan_gen);
                                 st_copy.app_owner.run(|| {
                                     spawn(async move {
                                         timer(std::time::Duration::from_secs(2)).await;
-                                        sig.set(false);
+                                        if gen_cell.get() == seq {
+                                            sig.set(false);
+                                        }
                                     });
                                 });
                             },
@@ -1239,12 +1255,17 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                                 Some(pal.border),
                                 move || {
                                     let _ = set_clipboard_text(pin_copy.clone());
+                                    let seq = st_cpin.copied_pin_gen.get().wrapping_add(1);
+                                    st_cpin.copied_pin_gen.set(seq);
                                     st_cpin.copied_pin.set(true);
                                     let sig = st_cpin.copied_pin;
+                                    let gen_cell = std::rc::Rc::clone(&st_cpin.copied_pin_gen);
                                     st_cpin.app_owner.run(|| {
                                         spawn(async move {
                                             timer(std::time::Duration::from_secs(2)).await;
-                                            sig.set(false);
+                                            if gen_cell.get() == seq {
+                                                sig.set(false);
+                                            }
                                         });
                                     });
                                 },
@@ -1515,7 +1536,7 @@ mod tests {
                 *g = pin;
             }
         });
-        let pin_prompt = PinPromptState::new();
+        let pin_prompt = PinPromptState::new(st.pin_prompt_open);
         let ps_card = pin_prompt.clone();
         let st_card = st.clone();
         let st_modal = st.clone();
@@ -1626,5 +1647,62 @@ mod tests {
             .expect("clears local PIN input");
         app.press("保存设置").expect("saves cleared local PIN");
         assert_eq!(*EDIT_OBS.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn headless_pin_prompt_dismisses_on_tab_switch_and_auto_connect() {
+        static DISMISS_OBS: Mutex<Option<bool>> = Mutex::new(None);
+
+        #[component]
+        fn PinDismissHarness() -> impl IntoElement {
+            let st = AppState::init();
+            st.config_path.set(isolated_config_path("pin_dismiss"));
+            st.set_config(AppConfig::default());
+            st.lan_peers.set(vec![DiscoveredLanPeer {
+                device_id: "peer-d".to_string(),
+                name: "Lab PC".to_string(),
+                os: "linux".to_string(),
+                ip: "127.0.0.1".to_string(),
+                direct_port: 1,
+                pin_configured: true,
+            }]);
+            let st_obs = st.clone();
+            effect(move || {
+                *DISMISS_OBS.lock().unwrap() = Some(st_obs.pin_prompt_open.get());
+            });
+            let st_tab = st.clone();
+            effect(move || {
+                if st_tab.active_tab.get().is_some() {
+                    st_tab.dismiss_pin_prompt();
+                }
+            });
+            let st_auto = st.clone();
+            view()
+                .flex_1()
+                .child(devices_dashboard(st))
+                .child(
+                    view()
+                        .role(AccessibilityRole::Button)
+                        .on_press(move |_: &PressEvent| {
+                            st_auto.apply_auto_connect(crate::bridge::AutoConnectRequest::Lan {
+                                ip: "127.0.0.1".into(),
+                                port: 2,
+                                pin: "111".into(),
+                            });
+                        })
+                        .child(text("trigger-auto")),
+                )
+        }
+
+        *DISMISS_OBS.lock().unwrap() = None;
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<PinDismissHarness>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("headless starts");
+        app.wait_for("Lab PC").expect("peer visible");
+        app.press("连接").expect("opens PIN prompt");
+        app.wait_for("输入 Lab PC 的访问 PIN").expect("modal open");
+        assert_eq!(*DISMISS_OBS.lock().unwrap(), Some(true));
+        app.press("trigger-auto").expect("triggers auto-connect");
+        assert_eq!(*DISMISS_OBS.lock().unwrap(), Some(false));
     }
 }

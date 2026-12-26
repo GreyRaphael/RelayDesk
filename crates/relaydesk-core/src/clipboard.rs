@@ -31,11 +31,29 @@ pub fn is_clipboard_text_within_limit(text: &str) -> bool {
     !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES
 }
 
+/// Filter to existing regular files and cap at [`MAX_CLIPBOARD_FILES_COUNT`],
+/// returning `(kept_files, skipped_count)`.
+pub fn take_clipboard_files(paths: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
+    let mut kept = Vec::new();
+    let mut skipped = 0usize;
+    for p in paths {
+        if !p.is_file() {
+            continue;
+        }
+        if kept.len() < MAX_CLIPBOARD_FILES_COUNT {
+            kept.push(p);
+        } else {
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    (kept, skipped)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardChange {
     Text(String),
     ImagePng(Vec<u8>),
-    Files(Vec<PathBuf>),
+    Files { paths: Vec<PathBuf>, truncated: usize },
 }
 
 /// Text, PNG image, and file-list clipboard synchronizer with loop prevention.
@@ -157,12 +175,16 @@ impl ClipboardSync {
 
         // 1. Check file list first (OS file copies often also place file paths as plain text).
         if let Ok(paths) = cb.get().file_list() {
-            let regular_files: Vec<PathBuf> = paths
-                .into_iter()
-                .filter(|p| p.is_file())
-                .take(MAX_CLIPBOARD_FILES_COUNT)
-                .collect();
+            let (regular_files, truncated) = take_clipboard_files(paths);
             if !regular_files.is_empty() {
+                if truncated > 0 {
+                    tracing::warn!(
+                        kept = regular_files.len(),
+                        skipped = truncated,
+                        max = MAX_CLIPBOARD_FILES_COUNT,
+                        "clipboard file selection exceeded limit; truncating"
+                    );
+                }
                 let total_bytes: u64 = regular_files
                     .iter()
                     .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
@@ -171,7 +193,10 @@ impl ClipboardSync {
                 if h != self.last_hash {
                     self.last_hash = h;
                     if total_bytes <= MAX_CLIPBOARD_FILES_TOTAL_BYTES {
-                        return Some(ClipboardChange::Files(regular_files));
+                        return Some(ClipboardChange::Files {
+                            paths: regular_files,
+                            truncated,
+                        });
                     }
                 }
                 return None;
@@ -266,59 +291,85 @@ enum RemoteClipboardApply {
 /// on a dedicated background thread so the async control loop (mouse/keyboard/ping) never stalls.
 pub struct ClipboardWorker {
     apply_tx: Option<std::sync::mpsc::SyncSender<RemoteClipboardApply>>,
+    available: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
 impl ClipboardWorker {
     pub fn spawn() -> (Self, mpsc::Receiver<ClipboardChange>) {
         let (local_tx, local_rx) = mpsc::channel::<ClipboardChange>(4);
-        let (apply_tx, apply_rx) = std::sync::mpsc::sync_channel::<RemoteClipboardApply>(8);
+        let available = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
 
-        let _ = std::thread::Builder::new()
-            .name("relaydesk-clipboard".into())
-            .spawn(move || {
-                if stop_bg.load(Ordering::Acquire) {
-                    return;
-                }
-                let mut sync = ClipboardSync::new();
-                if !sync.is_available() {
-                    return;
-                }
-                while !stop_bg.load(Ordering::Acquire) {
-                    match apply_rx.recv_timeout(Duration::from_millis(750)) {
-                        Ok(RemoteClipboardApply::Text(t)) => sync.set_from_remote(&t),
-                        Ok(RemoteClipboardApply::ImagePng(png)) => {
-                            let _ = sync.set_image_png_from_remote(&png);
-                        }
-                        Ok(RemoteClipboardApply::Files(paths)) => {
-                            let _ = sync.set_files_from_remote(&paths);
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            if stop_bg.load(Ordering::Acquire) {
-                                break;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = local_tx;
+            return (
+                Self {
+                    apply_tx: None,
+                    available,
+                    stop,
+                },
+                local_rx,
+            );
+        }
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let (apply_tx, apply_rx) = std::sync::mpsc::sync_channel::<RemoteClipboardApply>(8);
+            let avail_bg = Arc::clone(&available);
+            let stop_bg = Arc::clone(&stop);
+
+            let _ = std::thread::Builder::new()
+                .name("relaydesk-clipboard".into())
+                .spawn(move || {
+                    if stop_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let mut sync = ClipboardSync::new();
+                    if !sync.is_available() {
+                        return;
+                    }
+                    avail_bg.store(true, Ordering::Release);
+                    while !stop_bg.load(Ordering::Acquire) {
+                        match apply_rx.recv_timeout(Duration::from_millis(750)) {
+                            Ok(RemoteClipboardApply::Text(t)) => sync.set_from_remote(&t),
+                            Ok(RemoteClipboardApply::ImagePng(png)) => {
+                                let _ = sync.set_image_png_from_remote(&png);
                             }
-                            if let Some(change) = sync.poll_local_change() {
-                                if stop_bg.load(Ordering::Acquire)
-                                    || local_tx.blocking_send(change).is_err()
-                                {
+                            Ok(RemoteClipboardApply::Files(paths)) => {
+                                let _ = sync.set_files_from_remote(&paths);
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if stop_bg.load(Ordering::Acquire) {
                                     break;
                                 }
+                                if let Some(change) = sync.poll_local_change() {
+                                    if stop_bg.load(Ordering::Acquire)
+                                        || local_tx.blocking_send(change).is_err()
+                                    {
+                                        break;
+                                    }
+                                }
                             }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                }
-            });
+                });
 
-        (
-            Self {
-                apply_tx: Some(apply_tx),
-                stop,
-            },
-            local_rx,
-        )
+            (
+                Self {
+                    apply_tx: Some(apply_tx),
+                    available,
+                    stop,
+                },
+                local_rx,
+            )
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.available.load(Ordering::Acquire)
     }
 
     pub fn apply_text(&self, text: String) {
@@ -327,10 +378,13 @@ impl ClipboardWorker {
         }
     }
 
-    pub fn apply_image_png(&self, png: Vec<u8>) {
-        if let Some(tx) = &self.apply_tx {
-            let _ = tx.try_send(RemoteClipboardApply::ImagePng(png));
+    pub fn apply_image_png(&self, png: Vec<u8>) -> bool {
+        if !self.is_available() {
+            return false;
         }
+        self.apply_tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(RemoteClipboardApply::ImagePng(png)).is_ok())
     }
 
     pub fn apply_files(&self, paths: Vec<PathBuf>) {
@@ -410,5 +464,22 @@ mod tests {
         assert!(is_clipboard_text_within_limit(&at_limit));
         let over_limit = "a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
         assert!(!is_clipboard_text_within_limit(&over_limit));
+    }
+
+    #[test]
+    fn take_clipboard_files_caps_count_and_reports_truncated() {
+        let dir = std::env::temp_dir().join(format!("relaydesk-cb-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut inputs = Vec::new();
+        for i in 0..(MAX_CLIPBOARD_FILES_COUNT + 3) {
+            let p = dir.join(format!("f{i}.txt"));
+            std::fs::write(&p, b"x").unwrap();
+            inputs.push(p);
+        }
+        inputs.push(dir.join("missing.txt"));
+        let (kept, skipped) = take_clipboard_files(inputs);
+        assert_eq!(kept.len(), MAX_CLIPBOARD_FILES_COUNT);
+        assert_eq!(skipped, 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

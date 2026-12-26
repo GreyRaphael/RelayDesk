@@ -188,10 +188,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                         c.privacy_blackout = next;
                                                     });
                                                     st_p.save_config();
-                                                    if st_p.host_running.get_untracked() {
-                                                        let c = st_p.get_config_untracked();
-                                                        let _ = st_p.bridge.start_host(&c);
-                                                    }
+                                                    st_p.reload_running_host();
                                                 },
                                             )
                                         })),
@@ -612,10 +609,7 @@ fn windows_vdd_group(st: AppState, pal: Palette) -> impl IntoElement {
                 move |next| {
                     st_auto.update_config(|c| c.virtual_display = next);
                     st_auto.save_config();
-                    if st_auto.host_running.get_untracked() {
-                        let c = st_auto.get_config_untracked();
-                        let _ = st_auto.bridge.start_host(&c);
-                    }
+                    st_auto.reload_running_host();
                 },
             ))
             .child(

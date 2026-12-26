@@ -2110,6 +2110,9 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
     let show_vm = tab.mobile_show_virtual_mouse.get();
     let show_lr = tab.mobile_show_lr_buttons.get();
     let zoom = tab.zoom.get();
+    let pan_x = tab.pan_x.get();
+    let pan_y = tab.pan_y.get();
+    let can_reset_view = zoom > 1.02 || pan_x.abs() > 1.0 || pan_y.abs() > 1.0;
     let t_vm = tab.clone();
     let t_lr = tab.clone();
     let t_reset = tab.clone();
@@ -2220,9 +2223,14 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .children((zoom > 1.02).then(|| {
+                        .children(can_reset_view.then(|| {
+                            let label = if zoom > 1.02 {
+                                format!("{} ({:.1}x)", tr.mobile_reset_zoom(), zoom)
+                            } else {
+                                tr.mobile_reset_zoom().to_string()
+                            };
                             action_btn(
-                                format!("{} ({:.1}x)", tr.mobile_reset_zoom(), zoom),
+                                label,
                                 rgb(0x334155),
                                 rgb(0xf8fafc),
                                 None,

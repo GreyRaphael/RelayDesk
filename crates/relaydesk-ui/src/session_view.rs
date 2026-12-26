@@ -1194,6 +1194,7 @@ fn video_surface(
     let is_kup = Rc::clone(&input_state);
     let t_blur = tab.clone();
     let is_blur = Rc::clone(&input_state);
+    let st_drop = st.clone();
     let t_drop = tab.clone();
     let t_touch = tab.clone();
     let mt_touch = mobile_touch.clone();
@@ -1218,10 +1219,35 @@ fn video_surface(
         })
         .when(!mobile, |v| v.focusable(true).capture_keys(KeyCapture::All))
         .on_layout(move |b: &Bounds<Points>| {
-            t_layout
-                .canvas_bounds
-                .set((b.size.width.0.max(1.0), b.size.height.0.max(1.0)));
-            t_layout.video_hub.request_redraw();
+            let w = b.size.width.0;
+            let h = b.size.height.0;
+            if w < 1.0 || h < 1.0 {
+                return;
+            }
+            t_layout.canvas_bounds.set((w, h));
+            let (rw, rh) = t_layout.video_hub.remote_dimensions();
+            let mode = t_layout.scale_mode.get_untracked();
+            let zoom = t_layout.zoom.get_untracked();
+            let px_cur = t_layout.pan_x.get_untracked();
+            let py_cur = t_layout.pan_y.get_untracked();
+            let (cx, cy) = VideoViewportRect::clamp_pan(
+                w,
+                h,
+                pixel_ratio().max(1.0),
+                rw,
+                rh,
+                mode,
+                zoom,
+                px_cur,
+                py_cur,
+            );
+            if (cx - px_cur).abs() > 0.5 || (cy - py_cur).abs() > 0.5 {
+                t_layout.pan_x.set(cx);
+                t_layout.pan_y.set(cy);
+                t_layout.sync_video_transform();
+            } else {
+                t_layout.video_hub.request_redraw();
+            }
         })
         // Desktop pointer events: full per-button down / drag / up for Left, Right, Middle, Back, Forward
         .on_mouse_enter(move |ev: &MouseEvent| {
@@ -1370,12 +1396,31 @@ fn video_surface(
         // Desktop external drag-and-drop file upload onto canvas
         .on_file_drop(move |ev: &FileDropEvent| {
             let dest = t_drop.remote_path.get_untracked();
+            let tr = crate::i18n::Tr(st_drop.language.get_untracked());
+            if dest == relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH {
+                st_drop.show_toast(tr.pick(
+                    "不能直接上传到驱动器列表，请先进入某个磁盘目录",
+                    "Cannot upload to Drives list; open a drive folder first",
+                ));
+                return;
+            }
+            if dest.trim().is_empty() {
+                t_drop.show_files.set(true);
+                t_drop.files_loading.set(true);
+                t_drop.handle.list_files(String::new());
+                st_drop.show_toast(tr.pick(
+                    "请先在远端文件面板选择目标目录后再上传",
+                    "Please choose a remote folder in Files before uploading",
+                ));
+                return;
+            }
             let conflict = t_drop.conflict_policy.get_untracked();
             let mut uploaded = 0usize;
             for uri in &ev.uris {
                 if let Some(path) = file_uri_to_path(uri) {
-                    t_drop.handle.upload_path(path, dest.clone(), conflict);
-                    uploaded += 1;
+                    if t_drop.handle.upload_path(path, dest.clone(), conflict) {
+                        uploaded += 1;
+                    }
                 }
             }
             if uploaded > 0 {
@@ -2009,6 +2054,7 @@ fn resolution_popover(
 fn tunnels_popover(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
     let dark = st.dark_mode;
     let lang = st.language;
+    let st_add = st.clone();
     let t_close = tab.clone();
     let t_add = tab.clone();
     let t_rules = tab.clone();
@@ -2046,21 +2092,27 @@ fn tunnels_popover(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElem
             rgb(0xffffff),
             None,
             move || {
-                let lp = t_add
-                    .tunnel_local_port
-                    .get_untracked()
-                    .trim()
-                    .parse::<u16>()
-                    .unwrap_or(0);
-                let host = t_add.tunnel_target_host.get_untracked().trim().to_string();
-                let tp = t_add
-                    .tunnel_target_port
-                    .get_untracked()
-                    .trim()
-                    .parse::<u16>()
-                    .unwrap_or(0);
-                if lp > 0 && tp > 0 && !host.is_empty() {
-                    t_add.handle.add_tunnel(lp, host, tp);
+                let tr = crate::i18n::Tr(st_add.language.get_untracked());
+                let lp_raw = t_add.tunnel_local_port.get_untracked();
+                let lp = lp_raw.trim().parse::<u16>().ok().filter(|&p| p > 0);
+                let host_raw = t_add.tunnel_target_host.get_untracked();
+                let host = if host_raw.trim().is_empty() {
+                    "127.0.0.1".to_string()
+                } else {
+                    host_raw.trim().to_string()
+                };
+                let tp_raw = t_add.tunnel_target_port.get_untracked();
+                let tp = tp_raw.trim().parse::<u16>().ok().filter(|&p| p > 0);
+                match (lp, tp) {
+                    (Some(lp), Some(tp)) => {
+                        t_add.handle.add_tunnel(lp, host, tp);
+                    }
+                    _ => {
+                        st_add.show_toast(tr.pick(
+                            "请输入有效的本地端口与目标端口（1-65535）",
+                            "Enter valid local and target ports (1-65535)",
+                        ));
+                    }
                 }
             },
         ))
@@ -2139,16 +2191,20 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
     let dark = st.dark_mode;
     let lang = st.language;
 
+    let st_drop = st.clone();
     let t_drop = tab.clone();
     let t_hdr = tab.clone();
     let t_path = tab.clone();
     let t_ul_file = tab.clone();
     let st_ul_file = st.clone();
     let t_ul_dir = tab.clone();
+    let st_mkdir = st.clone();
+    let st_mkdir2 = st.clone();
     let t_mkdir = tab.clone();
     let t_mkdir2 = tab.clone();
     let t_mkdir_cond = tab.clone();
     let t_rn_cond = tab.clone();
+    let st_rn_bar = st.clone();
     let t_rn_bar = tab.clone();
     let t_entries = tab.clone();
     let t_xfers = tab.clone();
@@ -2160,16 +2216,40 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
             px(380.0).into()
         })
         .h_full()
+        .pb(move || {
+            if mobile {
+                keyboard_height()
+            } else {
+                px(0.0)
+            }
+        })
         .bg(move || Palette::for_dark(dark.get()).surface)
         .border_l_1()
         .border_color(move || Palette::for_dark(dark.get()).border)
         .shadow_xl()
         .on_file_drop(move |ev: &FileDropEvent| {
             let dest = t_drop.remote_path.get_untracked();
+            let tr = crate::i18n::Tr(st_drop.language.get_untracked());
+            if dest == relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH {
+                st_drop.show_toast(tr.pick(
+                    "不能直接上传到驱动器列表，请先进入某个磁盘目录",
+                    "Cannot upload to Drives list; open a drive folder first",
+                ));
+                return;
+            }
+            if dest.trim().is_empty() {
+                t_drop.files_loading.set(true);
+                t_drop.handle.list_files(String::new());
+                st_drop.show_toast(tr.pick(
+                    "请先选择目标目录后再上传",
+                    "Please choose a remote folder before uploading",
+                ));
+                return;
+            }
             let pol = t_drop.conflict_policy.get_untracked();
             for uri in &ev.uris {
                 if let Some(p) = file_uri_to_path(uri) {
-                    t_drop.handle.upload_path(p, dest.clone(), pol);
+                    let _ = t_drop.handle.upload_path(p, dest.clone(), pol);
                 }
             }
         })
@@ -2341,7 +2421,8 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                                 .await;
                                                 match write_res {
                                                     Ok(Ok((safe_name, path))) => {
-                                                        if t.disconnected.get_untracked().is_some()
+                                                        if t.closing.load(std::sync::atomic::Ordering::Acquire)
+                                                            || t.disconnected.get_untracked().is_some()
                                                         {
                                                             crate::state::remove_temp_upload_async(
                                                                 path,
@@ -2349,14 +2430,27 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                                             continue;
                                                         }
                                                         t.register_temp_upload(
-                                                            safe_name,
+                                                            safe_name.clone(),
                                                             path.clone(),
                                                         );
-                                                        t.handle.upload_path(
+                                                        if !t.handle.upload_path(
                                                             path,
                                                             dest.clone(),
                                                             pol,
-                                                        );
+                                                        ) {
+                                                            t.take_and_remove_temp_upload(
+                                                                &safe_name,
+                                                            );
+                                                            st_u.show_toast(if tr.is_zh() {
+                                                                format!(
+                                                                    "上传队列已满或连接已断开：{safe_name}"
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "Upload queue full or disconnected: {safe_name}"
+                                                                )
+                                                            });
+                                                        }
                                                     }
                                                     Ok(Err(e)) => {
                                                         st_u.show_toast(if tr.is_zh() {
@@ -2414,9 +2508,12 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                             != relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH
                     },
                     move || {
+                        let s_mk1 = st_mkdir.clone();
+                        let s_mk2 = st_mkdir2.clone();
                         let t_mk1 = t_mkdir.clone();
                         let t_mk2 = t_mkdir2.clone();
                         let mk_sig = tab.mkdir_text;
+                        let mk_esc = tab.mkdir_text;
                         view()
                             .flex_row()
                             .gap_1()
@@ -2432,14 +2529,19 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                     dark,
                                 )
                                 .flex_1()
-                                .on_submit(move |_: &str| do_mkdir(&t_mk1)),
+                                .on_key_press(move |k: &str| {
+                                    if k == "Escape" {
+                                        mk_esc.set(String::new());
+                                    }
+                                })
+                                .on_submit(move |_: &str| do_mkdir(&s_mk1, &t_mk1)),
                             )
                             .child(action_btn(
                                 move || crate::i18n::Tr(lang.get()).create_folder(),
                                 move || Palette::for_dark(dark.get()).surface_alt,
                                 move || Palette::for_dark(dark.get()).fg,
                                 None,
-                                move || do_mkdir(&t_mk2),
+                                move || do_mkdir(&s_mk2, &t_mk2),
                             ))
                     },
                 ))
@@ -2448,9 +2550,12 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                 .child(when(
                     move || t_rn_cond.renaming_path.get().is_some(),
                     move || {
+                        let s_sub = st_rn_bar.clone();
+                        let s_ok = st_rn_bar.clone();
                         let t_sub = t_rn_bar.clone();
                         let t_ok = t_rn_bar.clone();
                         let t_cancel = t_rn_bar.clone();
+                        let t_esc = t_rn_bar.clone();
                         let rn_sig = t_rn_bar.rename_text;
                         view()
                             .p(px(8.0))
@@ -2481,14 +2586,20 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                         .auto_focus(true)
                                         .select_text_on_focus(true)
                                         .flex_1()
-                                        .on_submit(move |_: &str| do_rename(&t_sub)),
+                                        .on_key_press(move |k: &str| {
+                                            if k == "Escape" {
+                                                t_esc.renaming_path.set(None);
+                                                t_esc.rename_text.set(String::new());
+                                            }
+                                        })
+                                        .on_submit(move |_: &str| do_rename(&s_sub, &t_sub)),
                                     )
                                     .child(action_btn(
                                         move || crate::i18n::Tr(lang.get()).pick("确定", "OK"),
                                         move || Palette::for_dark(dark.get()).primary,
                                         rgb(0xffffff),
                                         None,
-                                        move || do_rename(&t_ok),
+                                        move || do_rename(&s_ok, &t_ok),
                                     ))
                                     .child(action_btn(
                                         move || crate::i18n::Tr(lang.get()).cancel(),
@@ -2688,6 +2799,9 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                     None => format!("{pct_val}%"),
                                 };
                                 let arrow = if xf.is_upload { "↑" } else { "↓" };
+                                let is_active = xf.finished.is_none();
+                                let xf_id = xf.id;
+                                let t_cancel_xf = t_xfers.clone();
                                 view()
                                     .flex_row()
                                     .items_center()
@@ -2708,6 +2822,17 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                                 None => pal.primary,
                                             }),
                                     )
+                                    .children(is_active.then(|| {
+                                        icon_btn(
+                                            Icon::Close,
+                                            11.0,
+                                            pal.muted,
+                                            pal.danger_bg,
+                                            Some(tr.cancel()),
+                                            move || t_cancel_xf.handle.cancel_transfer(xf_id),
+                                        )
+                                        .size(px(20.0))
+                                    }))
                             })),
                         ),
                     )
@@ -2740,11 +2865,34 @@ fn popover_header(
         ))
 }
 
-fn do_mkdir(tab: &SessionTab) {
-    let name = tab.mkdir_text.get_untracked().trim().to_string();
-    if name.is_empty() {
+/// Validate a single remote file/folder name segment for mkdir and rename operations.
+fn validate_remote_entry_name(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty");
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains(['/', '\\', '\0']) {
+        return Err("invalid");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn do_mkdir(st: &AppState, tab: &SessionTab) {
+    let raw = tab.mkdir_text.get_untracked();
+    if raw.trim().is_empty() {
         return;
     }
+    let tr = crate::i18n::Tr(st.language.get_untracked());
+    let name = match validate_remote_entry_name(&raw) {
+        Ok(n) => n,
+        Err(_) => {
+            st.show_toast(tr.pick(
+                "文件夹名称无效（不能包含 / \\ 或为 . / ..）",
+                "Invalid folder name (cannot contain / \\ or be . / ..)",
+            ));
+            return;
+        }
+    };
     let cur = tab.remote_path.get_untracked();
     if cur.trim().is_empty()
         || relaydesk_core::file_transfer::is_windows_drive_root_or_virtual(&cur)
@@ -2757,16 +2905,25 @@ fn do_mkdir(tab: &SessionTab) {
     tab.mkdir_text.set(String::new());
 }
 
-fn do_rename(tab: &SessionTab) {
+fn do_rename(st: &AppState, tab: &SessionTab) {
     let Some(old_path) = tab.renaming_path.get_untracked() else {
         return;
     };
-    let new_name = tab.rename_text.get_untracked().trim().to_string();
+    let raw = tab.rename_text.get_untracked();
+    let tr = crate::i18n::Tr(st.language.get_untracked());
+    let new_name = match validate_remote_entry_name(&raw) {
+        Ok(n) => n,
+        Err(_) => {
+            st.show_toast(tr.pick(
+                "名称无效（不能为空、不能包含 / \\ 或为 . / ..）",
+                "Invalid name (cannot be empty, contain / \\, or be . / ..)",
+            ));
+            return;
+        }
+    };
     tab.renaming_path.set(None);
     tab.rename_text.set(String::new());
-    if new_name.is_empty()
-        || relaydesk_core::file_transfer::is_windows_drive_root_or_virtual(&old_path)
-    {
+    if relaydesk_core::file_transfer::is_windows_drive_root_or_virtual(&old_path) {
         return;
     }
     let new_path = join_remote_sibling(&old_path, &new_name);
@@ -3258,5 +3415,16 @@ mod tests {
             compute_desktop_1to1_pan(1240.0, 700.0, 1280.0, 720.0, 1.0, 2560, 1440);
         assert!((px_r - (-640.0)).abs() < 0.01);
         assert!((py_b - (-360.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn validate_remote_entry_name_rejects_traversal_and_separators() {
+        assert_eq!(validate_remote_entry_name("  report.pdf  "), Ok("report.pdf".into()));
+        for bad in ["", "   ", ".", "..", "a/b", r"a\b", "a\0b"] {
+            assert!(
+                validate_remote_entry_name(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

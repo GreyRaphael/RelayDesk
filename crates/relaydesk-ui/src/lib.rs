@@ -78,8 +78,11 @@ fn root_shell(st: AppState) -> impl IntoElement {
     if !is_mobile() {
         let st_close = st.clone();
         let win_close = win.clone();
-        win.on_close_press(move |_reason: CloseReason| {
-            if st_close.is_host_capable() && st_close.get_config_untracked().minimize_to_tray {
+        win.on_close_press(move |reason: CloseReason| {
+            if reason != CloseReason::System
+                && st_close.is_host_capable()
+                && st_close.get_config_untracked().minimize_to_tray
+            {
                 win_close.hide();
             } else {
                 st_close.shutdown_all();
@@ -235,7 +238,18 @@ fn root_shell(st: AppState) -> impl IntoElement {
 
     let st_bg_dis = st.clone();
     let st_bg_a11y = st.clone();
+    let st_top_dis = st.clone();
+    let st_top_a11y = st.clone();
     let st_root_up = st.clone();
+
+    // Automatically dismiss any open dashboard PIN modal when switching to a session tab so a
+    // stale modal never pops back up upon returning to Devices.
+    let st_pin_tab = st.clone();
+    effect(move || {
+        if st_pin_tab.active_tab.get().is_some() {
+            st_pin_tab.dismiss_pin_prompt();
+        }
+    });
 
     // Fine-grained root layout: Dashboard and every open session stay mounted (hidden via
     // `display: none` when inactive) so switching tabs never tears down `gpu_view()` (`wgpu`
@@ -273,27 +287,37 @@ fn root_shell(st: AppState) -> impl IntoElement {
                 .disabled(move || st_bg_dis.settings_open.get())
                 .accessibility_elements_hidden(move || st_bg_a11y.settings_open.get())
                 // 1. Top chrome bar (hidden during mobile remote session or desktop fullscreen/collapsed)
-                .child(when(
-                    move || {
-                        let mobile = is_mobile();
-                        let active_id = st_top_cond.active_tab.get();
-                        let Some(id) = active_id else {
-                            return true;
-                        };
-                        let sessions = st_top_cond.sessions.get();
-                        !sessions
-                            .iter()
-                            .find(|s| s.id == id)
-                            .is_some_and(|s| mobile || s.fullscreen.get() || s.toolbar_collapsed.get())
-                    },
-                    move || {
-                        let st_b = st_top_bar.clone();
-                        dynamic(move || {
-                            let pal = Palette::for_dark(st_b.dark_mode.get());
-                            top_chrome_bar(st_b.clone(), pal)
+                .child(
+                    view()
+                        .disabled(move || {
+                            st_top_dis.active_tab.get().is_none()
+                                && st_top_dis.pin_prompt_open.get()
                         })
-                    },
-                ))
+                        .accessibility_elements_hidden(move || {
+                            st_top_a11y.active_tab.get().is_none()
+                                && st_top_a11y.pin_prompt_open.get()
+                        })
+                        .child(when(
+                            move || {
+                                let mobile = is_mobile();
+                                let active_id = st_top_cond.active_tab.get();
+                                let Some(id) = active_id else {
+                                    return true;
+                                };
+                                let sessions = st_top_cond.sessions.get();
+                                !sessions.iter().find(|s| s.id == id).is_some_and(|s| {
+                                    mobile || s.fullscreen.get() || s.toolbar_collapsed.get()
+                                })
+                            },
+                            move || {
+                                let st_b = st_top_bar.clone();
+                                dynamic(move || {
+                                    let pal = Palette::for_dark(st_b.dark_mode.get());
+                                    top_chrome_bar(st_b.clone(), pal)
+                                })
+                            },
+                        )),
+                )
                 // 2a. Persistent Dashboard (hidden while any session tab is active)
                 .child(
                     view()
