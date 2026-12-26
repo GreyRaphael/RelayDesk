@@ -114,6 +114,7 @@ pub fn open_x11_host_session() -> Result<(X11Capturer, X11Injector)> {
         conn: inj_conn,
         root: inj_root,
         active_monitor: shared_monitor,
+        wheel_accum: crate::platform::DiscreteWheelAccumulator::default(),
     };
     Ok((capturer, injector))
 }
@@ -544,6 +545,7 @@ pub struct X11Injector {
     conn: RustConnection,
     root: Window,
     active_monitor: ActiveMonitorShared,
+    wheel_accum: crate::platform::DiscreteWheelAccumulator,
 }
 
 impl X11Injector {
@@ -611,23 +613,24 @@ impl InputInjector for X11Injector {
     }
 
     fn mouse_wheel(&mut self, dx: f32, dy: f32) -> Result<()> {
-        if dy.abs() > f32::EPSILON {
-            let steps = (dy.abs().round() as usize).clamp(1, 10);
+        let (sx, sy) = self.wheel_accum.push(dx, dy);
+        if sy != 0 {
             // X11 button 4 = scroll up (+dy), button 5 = scroll down (-dy).
-            let btn = if dy > 0.0 { 4 } else { 5 };
-            for _ in 0..steps {
+            let btn = if sy > 0 { 4 } else { 5 };
+            for _ in 0..sy.unsigned_abs() {
                 self.send_button_click(btn);
             }
         }
-        if dx.abs() > f32::EPSILON {
-            let steps = (dx.abs().round() as usize).clamp(1, 10);
+        if sx != 0 {
             // X11 button 6 = scroll left (-dx), button 7 = scroll right (+dx).
-            let btn = if dx > 0.0 { 7 } else { 6 };
-            for _ in 0..steps {
+            let btn = if sx > 0 { 7 } else { 6 };
+            for _ in 0..sx.unsigned_abs() {
                 self.send_button_click(btn);
             }
         }
-        self.conn.flush()?;
+        if sx != 0 || sy != 0 {
+            self.conn.flush()?;
+        }
         Ok(())
     }
 

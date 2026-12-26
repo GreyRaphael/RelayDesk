@@ -32,6 +32,37 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
     let st_win_vdd = st.clone();
     let st_footer = st.clone();
     let cfg_path_sig = st.config_path;
+    let close_ref = element_ref();
+
+    // On desktop, bind Escape globally while the sheet is mounted, handle Escape from inputs
+    // (after IME cancellation), and focus the Close button on open so keyboard focus leaves any
+    // underlying canvas immediately (even on Linux GTK where clicking buttons skips canvas blur).
+    if !mobile {
+        let st_esc_key = st.clone();
+        nsh_core::element::on_key("escape", move |_| {
+            st_esc_key.settings_open.set(false);
+        });
+        let st_focus = st.clone();
+        st.app_owner.run(|| {
+            spawn(async move {
+                next_frame().await;
+                if st_focus.settings_open.get_untracked() {
+                    close_ref.focus();
+                }
+            });
+        });
+    }
+
+    let st_esc_down = st.clone();
+    let st_esc_inp = st.clone();
+    let esc_input = move |inp: Input| {
+        let s = st_esc_inp.clone();
+        inp.on_key_press(move |k: &str| {
+            if k == "Escape" {
+                s.settings_open.set(false);
+            }
+        })
+    };
 
     // Full-screen dimmed backdrop + right-aligned scrollable sheet
     view()
@@ -40,6 +71,11 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
         .flex_row()
         .justify_end()
         .bg(rgba(0x00000077))
+        .on_key_down(move |ev: &KeyEvent| {
+            if ev.key.as_ref() == "Escape" && !ev.is_composing {
+                st_esc_down.settings_open.set(false);
+            }
+        })
         .child(
             view()
                 .flex_1()
@@ -76,6 +112,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                         )
                         .child(
                             view()
+                                .element_ref(&close_ref)
                                 .size(px(30.0))
                                 .rounded(px(8.0))
                                 .items_center()
@@ -110,7 +147,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                         .gap_3()
                                         .child(labeled_field(
                                             move || crate::i18n::Tr(lang.get()).device_name_label(),
-                                            styled_input(
+                                            esc_input(styled_input(
                                                 st.device_name_input,
                                                 move || {
                                                     crate::i18n::Tr(lang.get())
@@ -119,12 +156,12 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                 },
                                                 false,
                                                 dark,
-                                            ),
+                                            )),
                                             dark,
                                         ))
                                         .child(labeled_field(
                                             move || crate::i18n::Tr(lang.get()).lan_pin_label(),
-                                            styled_input(
+                                            esc_input(styled_input(
                                                 st.lan_pin_input,
                                                 move || {
                                                     crate::i18n::Tr(lang.get())
@@ -133,7 +170,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                 },
                                                 true,
                                                 dark,
-                                            ),
+                                            )),
                                             dark,
                                         ))
                                         .child(dynamic(move || {
@@ -181,7 +218,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                     )
                                     .child(labeled_field(
                                         move || crate::i18n::Tr(lang.get()).server_address(),
-                                        styled_input(
+                                        esc_input(styled_input(
                                             st.server_input,
                                             move || {
                                                 crate::i18n::Tr(lang.get())
@@ -190,7 +227,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                             },
                                             false,
                                             dark,
-                                        ),
+                                        )),
                                         dark,
                                     ))
                                     .child(
@@ -220,7 +257,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                 .gap_3()
                                                 .child(labeled_field(
                                                     move || crate::i18n::Tr(lang.get()).http_proxy(),
-                                                    styled_input(
+                                                    esc_input(styled_input(
                                                         st.proxy_input,
                                                         move || {
                                                             crate::i18n::Tr(lang.get())
@@ -229,14 +266,14 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                         },
                                                         false,
                                                         dark,
-                                                    ),
+                                                    )),
                                                     dark,
                                                 ))
                                                 .child(labeled_field(
                                                     move || {
                                                         crate::i18n::Tr(lang.get()).tls_sni_label()
                                                     },
-                                                    styled_input(
+                                                    esc_input(styled_input(
                                                         st.tls_sni_input,
                                                         move || {
                                                             crate::i18n::Tr(lang.get())
@@ -245,14 +282,14 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                         },
                                                         false,
                                                         dark,
-                                                    ),
+                                                    )),
                                                     dark,
                                                 ))
                                                 .child(labeled_field(
                                                     move || {
                                                         crate::i18n::Tr(lang.get()).tls_pin_label()
                                                     },
-                                                    styled_input(
+                                                    esc_input(styled_input(
                                                         st.tls_pin_input,
                                                         move || {
                                                             crate::i18n::Tr(lang.get())
@@ -261,7 +298,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                         },
                                                         false,
                                                         dark,
-                                                    ),
+                                                    )),
                                                     dark,
                                                 ))
                                                 .child(dynamic(move || {

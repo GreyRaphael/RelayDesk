@@ -110,6 +110,7 @@ pub struct SessionTab {
     pub canvas_bounds: Signal<(f32, f32)>,
     pub has_remote_cursor: Signal<bool>,
     pub last_local_mouse_at: Rc<Cell<Option<Instant>>>,
+    pub desktop_mouse_up_hook: Rc<RefCell<Option<Rc<dyn Fn(MouseButton)>>>>,
 
     // Files drawer state
     pub remote_path: Signal<String>,
@@ -321,6 +322,49 @@ impl SessionTab {
             .iter()
             .filter(|t| t.finished.is_none())
             .count()
+    }
+
+    /// True when any desktop overlay/drawer/popover or terminal Full/disconnect state covers the canvas.
+    pub fn has_desktop_blocking_overlay(&self, settings_open: bool) -> bool {
+        settings_open
+            || self.show_files.get()
+            || self.show_tunnels.get()
+            || self.show_res_menu.get()
+            || self.show_conn_info.get()
+            || self.terminal_mode.get() == TerminalMode::Full
+            || self.disconnected.get().is_some()
+    }
+
+    pub fn has_desktop_blocking_overlay_untracked(&self, settings_open: bool) -> bool {
+        settings_open
+            || self.show_files.get_untracked()
+            || self.show_tunnels.get_untracked()
+            || self.show_res_menu.get_untracked()
+            || self.show_conn_info.get_untracked()
+            || self.terminal_mode.get_untracked() == TerminalMode::Full
+            || self.disconnected.get_untracked().is_some()
+    }
+
+    /// True when the OS low-level `key_grab` hook should stay armed for this tab.
+    pub fn is_desktop_key_grab_eligible(&self, settings_open: bool, window_focused: bool) -> bool {
+        window_focused
+            && self.key_grab_enabled.get()
+            && !self.has_desktop_blocking_overlay(settings_open)
+    }
+
+    /// True when the desktop video canvas may automatically grab keyboard focus (also excludes Split terminal).
+    pub fn is_desktop_canvas_focus_eligible_untracked(&self, settings_open: bool) -> bool {
+        !self.has_desktop_blocking_overlay_untracked(settings_open)
+            && self.terminal_mode.get_untracked() == TerminalMode::Closed
+    }
+
+    /// Forward an in-window mouse-up event to this tab's `DesktopInputState` so drags released
+    /// over toolbars, popovers, drawers, or tabs never stick down remotely.
+    pub fn release_desktop_mouse_button(&self, btn: MouseButton) {
+        let cb = self.desktop_mouse_up_hook.borrow().clone();
+        if let Some(f) = cb {
+            f(btn);
+        }
     }
 }
 
@@ -1055,6 +1099,7 @@ impl AppState {
             canvas_bounds: signal((1280.0, 720.0)),
             has_remote_cursor: signal(false),
             last_local_mouse_at: Rc::new(Cell::new(None)),
+            desktop_mouse_up_hook: Rc::new(RefCell::new(None)),
             remote_path: signal(String::new()),
             remote_parent: signal(None),
             remote_entries: signal(Vec::new()),
@@ -1366,7 +1411,6 @@ impl AppState {
     }
 
     pub fn close_session(&self, id: u64) {
-        self.bridge.set_key_grab(None);
         let mut to_close = None;
         self.sessions.update(|list| {
             if let Some(pos) = list.iter().position(|s| s.id == id) {

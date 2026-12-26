@@ -210,6 +210,35 @@ pub const fn mouse_button_to_linux_evdev(button: MouseButton) -> i32 {
     }
 }
 
+/// Accumulates fractional scroll deltas per axis (e.g. smooth touchpad events where
+/// `|delta| < 1.0`) until crossing a full discrete notch (`±1.0`), avoiding over-scrolling
+/// on X11/Wayland discrete-step APIs.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DiscreteWheelAccumulator {
+    rem_x: f32,
+    rem_y: f32,
+}
+
+impl DiscreteWheelAccumulator {
+    /// Push `(dx, dy)` protocol notches and return `(steps_x, steps_y)` clamped to `[-10, 10]`.
+    /// Sign reversals discard the opposite-direction remainder immediately.
+    pub fn push(&mut self, dx: f32, dy: f32) -> (i32, i32) {
+        let take = |rem: &mut f32, delta: f32| -> i32 {
+            if !delta.is_finite() || delta.abs() <= f32::EPSILON {
+                return 0;
+            }
+            if *rem != 0.0 && rem.signum() != delta.signum() {
+                *rem = 0.0;
+            }
+            let total = *rem + delta;
+            let steps = total.trunc() as i32;
+            *rem = (total - steps as f32).clamp(-0.999, 0.999);
+            steps.clamp(-10, 10)
+        };
+        (take(&mut self.rem_x, dx), take(&mut self.rem_y, dy))
+    }
+}
+
 /// Callback invoked when Wayland Portal returns a fresh `restore_token` to persist.
 pub type RestoreTokenCallback = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -411,5 +440,23 @@ mod tests {
         assert_eq!((mw, mh), (2, 1));
         assert_eq!(&mbgra[0..4], &[10, 20, 30, 255]);
         assert_eq!(&mbgra[4..8], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn discrete_wheel_accumulator_aggregates_smooth_deltas_and_resets_on_reversal() {
+        let mut acc = DiscreteWheelAccumulator::default();
+        // Smooth downward touchpad deltas accumulate cleanly until crossing -1.0.
+        assert_eq!(acc.push(0.0, -0.3), (0, 0));
+        assert_eq!(acc.push(0.0, -0.3), (0, 0));
+        assert_eq!(acc.push(0.0, -0.45), (0, -1));
+        // Residual (-0.05) carries into the next tick, then resets immediately on sign reversal.
+        assert_eq!(acc.push(0.0, -0.2), (0, 0));
+        assert_eq!(acc.push(0.25, 0.3), (0, 0));
+        assert_eq!(acc.push(0.8, 0.75), (1, 1));
+        // Whole notches pass through verbatim and clamp at ±10.
+        assert_eq!(acc.push(0.0, -1.0), (0, -1));
+        assert_eq!(acc.push(25.0, -25.0), (10, -10));
+        // Non-finite inputs are ignored.
+        assert_eq!(acc.push(f32::NAN, f32::INFINITY), (0, 0));
     }
 }

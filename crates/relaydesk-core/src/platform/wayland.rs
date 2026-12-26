@@ -190,6 +190,7 @@ impl WaylandPortalInjector {
             }
         };
         rt.spawn(async move {
+            let mut wheel_accum = crate::platform::DiscreteWheelAccumulator::default();
             while let Some(cmd) = rx.recv().await {
                 match cmd {
                     WaylandInputCmd::MouseMove { x_norm, y_norm } => {
@@ -231,49 +232,36 @@ impl WaylandPortalInjector {
                         }
                     }
                     WaylandInputCmd::MouseWheel { dx, dy } => {
-                        if dy.abs() > f32::EPSILON {
+                        let (sx, sy) = wheel_accum.push(dx, dy);
+                        if sy != 0 {
                             // Wayland discrete axis: positive steps = scroll down, opposite of +dy=up.
-                            let raw = if dy.abs() < 0.5 {
-                                dy.signum() as i32
-                            } else {
-                                dy.round() as i32
-                            };
-                            let steps = (-raw).clamp(-10, 10);
-                            if steps != 0 {
-                                if let Err(e) = guard
-                                    .remote_desktop
-                                    .notify_pointer_axis_discrete(
-                                        &guard.session,
-                                        Axis::Vertical,
-                                        steps,
-                                        Default::default(),
-                                    )
-                                    .await
-                                {
-                                    record_err("pointer_wheel_v", &e);
-                                }
+                            let steps = (-sy).clamp(-10, 10);
+                            if let Err(e) = guard
+                                .remote_desktop
+                                .notify_pointer_axis_discrete(
+                                    &guard.session,
+                                    Axis::Vertical,
+                                    steps,
+                                    Default::default(),
+                                )
+                                .await
+                            {
+                                record_err("pointer_wheel_v", &e);
                             }
                         }
-                        if dx.abs() > f32::EPSILON {
-                            let raw = if dx.abs() < 0.5 {
-                                dx.signum() as i32
-                            } else {
-                                dx.round() as i32
-                            };
-                            let steps = raw.clamp(-10, 10);
-                            if steps != 0 {
-                                if let Err(e) = guard
-                                    .remote_desktop
-                                    .notify_pointer_axis_discrete(
-                                        &guard.session,
-                                        Axis::Horizontal,
-                                        steps,
-                                        Default::default(),
-                                    )
-                                    .await
-                                {
-                                    record_err("pointer_wheel_h", &e);
-                                }
+                        if sx != 0 {
+                            let steps = sx.clamp(-10, 10);
+                            if let Err(e) = guard
+                                .remote_desktop
+                                .notify_pointer_axis_discrete(
+                                    &guard.session,
+                                    Axis::Horizontal,
+                                    steps,
+                                    Default::default(),
+                                )
+                                .await
+                            {
+                                record_err("pointer_wheel_h", &e);
                             }
                         }
                     }

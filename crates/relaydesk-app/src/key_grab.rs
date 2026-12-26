@@ -1,5 +1,61 @@
 use relaydesk_core::viewer::ViewerHandle;
-use relaydesk_proto::UnifiedKeyCode;
+use relaydesk_proto::{ControlMsg, UnifiedKeyCode};
+
+/// Snapshot of physical left/right modifier states queried on the hook thread via `GetAsyncKeyState`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhysicalModifiers {
+    pub ctrl_left: bool,
+    pub ctrl_right: bool,
+    pub alt_left: bool,
+    pub alt_right: bool,
+    pub shift_left: bool,
+    pub shift_right: bool,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl PhysicalModifiers {
+    pub const fn any_ctrl(self) -> bool {
+        self.ctrl_left || self.ctrl_right
+    }
+
+    pub const fn any_alt(self) -> bool {
+        self.alt_left || self.alt_right
+    }
+}
+
+/// Ordered modifier `down: true` messages to emit immediately ahead of a grabbed non-modifier
+/// shortcut key (`Tab` / `Escape`) on the hook thread so it never races ahead of delayed
+/// UI-thread `WM_KEYDOWN`/`WM_SYSKEYDOWN` modifier events.
+///
+/// Repeating an already-down modifier is idempotent on Windows/Linux hosts; the matching
+/// key-up still flows cleanly from the UI thread (or `release_all` on blur).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn modifier_sync_prefix(vk: u32, down: bool, mods: PhysicalModifiers) -> Vec<UnifiedKeyCode> {
+    if !down || !matches!(vk, 0x09 | 0x1B) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(4);
+    if mods.ctrl_left {
+        out.push(UnifiedKeyCode::ControlLeft);
+    }
+    if mods.ctrl_right {
+        out.push(UnifiedKeyCode::ControlRight);
+    }
+    if mods.alt_left {
+        out.push(UnifiedKeyCode::AltLeft);
+    }
+    if mods.alt_right {
+        out.push(UnifiedKeyCode::AltRight);
+    }
+    if mods.shift_left {
+        out.push(UnifiedKeyCode::ShiftLeft);
+    }
+    if mods.shift_right {
+        out.push(UnifiedKeyCode::ShiftRight);
+    }
+    out
+}
 
 /// Map Windows virtual-key codes that belong to OS-level system shortcuts to `UnifiedKeyCode`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -73,13 +129,17 @@ impl GrabbedKeyTracker {
         self.decide_with_focus(vk, down, alt_down, ctrl_down, true)
     }
 
-    /// Evaluate a low-level hook key event taking into account whether RelayDesk currently holds
-    /// the OS foreground window:
-    /// - Key-downs are ONLY intercepted while `window_focused == true` so switching to another
-    ///   local app (Chrome, VS Code, Taskbar) never hijacks local `Win` / `Alt+Tab` / `PrintScreen`.
-    /// - Matching key-ups for any key whose down WAS already swallowed are ALWAYS forwarded so
-    ///   the remote host never ends up with a stuck system key.
-    pub fn decide_with_focus(
+    const ALL_TRACKED: [(u32, UnifiedKeyCode); 6] = [
+        (0x5B, UnifiedKeyCode::MetaLeft),
+        (0x5C, UnifiedKeyCode::MetaRight),
+        (0x09, UnifiedKeyCode::Tab),
+        (0x1B, UnifiedKeyCode::Escape),
+        (0x2C, UnifiedKeyCode::PrintScreen),
+        (0x5D, UnifiedKeyCode::ContextMenu),
+    ];
+
+    /// Inspect whether `(vk, down)` should be intercepted without mutating `swallowed_mask`.
+    pub fn peek_with_focus(
         &self,
         vk: u32,
         down: bool,
@@ -87,17 +147,15 @@ impl GrabbedKeyTracker {
         ctrl_down: bool,
         window_focused: bool,
     ) -> Option<UnifiedKeyCode> {
-        use std::sync::atomic::Ordering;
         let code = vk_to_system_unified_key(vk)?;
         let bit = Self::vk_bit(vk);
         if down {
             if window_focused && should_grab_windows_key(vk, alt_down, ctrl_down) {
-                self.swallowed_mask.fetch_or(bit, Ordering::AcqRel);
                 return Some(code);
             }
             None
         } else {
-            let prev = self.swallowed_mask.fetch_and(!bit, Ordering::AcqRel);
+            let prev = self.swallowed_mask.load(std::sync::atomic::Ordering::Acquire);
             if (prev & bit) != 0
                 || (window_focused && should_grab_windows_key(vk, alt_down, ctrl_down))
             {
@@ -107,9 +165,100 @@ impl GrabbedKeyTracker {
         }
     }
 
+    /// Record a successfully dispatched swallowed key transition in `swallowed_mask`.
+    pub fn commit(&self, vk: u32, down: bool) {
+        use std::sync::atomic::Ordering;
+        let bit = Self::vk_bit(vk);
+        if bit == 0 {
+            return;
+        }
+        if down {
+            self.swallowed_mask.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            self.swallowed_mask.fetch_and(!bit, Ordering::AcqRel);
+        }
+    }
+
+    /// Atomically drain every currently swallowed key so callers can emit `down: false`
+    /// releases before tearing down or switching the grab target.
+    pub fn drain_swallowed(&self) -> Vec<UnifiedKeyCode> {
+        let mask = self
+            .swallowed_mask
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        if mask == 0 {
+            return Vec::new();
+        }
+        Self::ALL_TRACKED
+            .into_iter()
+            .filter_map(|(vk, code)| ((mask & Self::vk_bit(vk)) != 0).then_some(code))
+            .collect()
+    }
+
+    /// Evaluate a low-level hook key event taking into account whether RelayDesk currently holds
+    /// the OS foreground window:
+    /// - Key-downs are ONLY intercepted while `window_focused == true` so switching to another
+    ///   local app (Chrome, VS Code, Taskbar) never hijacks local `Win` / `Alt+Tab` / `PrintScreen`.
+    /// - Matching key-ups for any key whose down WAS already swallowed are ALWAYS forwarded so
+    ///   the remote host never ends up with a stuck system key.
+    #[cfg(test)]
+    pub fn decide_with_focus(
+        &self,
+        vk: u32,
+        down: bool,
+        alt_down: bool,
+        ctrl_down: bool,
+        window_focused: bool,
+    ) -> Option<UnifiedKeyCode> {
+        let code = self.peek_with_focus(vk, down, alt_down, ctrl_down, window_focused)?;
+        self.commit(vk, down);
+        Some(code)
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn clear(&self) {
         self.swallowed_mask
             .store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Dispatch a low-level hook event through `send`, committing `tracker` ONLY when `send`
+/// actually succeeds (returns `true`). Returns `true` if the event should be swallowed.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn dispatch_hook_key(
+    tracker: &GrabbedKeyTracker,
+    vk: u32,
+    down: bool,
+    mods: PhysicalModifiers,
+    alt_flag: bool,
+    window_focused: bool,
+    send: impl FnOnce(&[ControlMsg]) -> bool,
+) -> bool {
+    let alt_down = alt_flag || mods.any_alt();
+    let ctrl_down = mods.any_ctrl();
+    let Some(code) = tracker.peek_with_focus(vk, down, alt_down, ctrl_down, window_focused) else {
+        return false;
+    };
+    let mut batch = Vec::with_capacity(5);
+    for m in modifier_sync_prefix(vk, down, mods) {
+        batch.push(ControlMsg::KeyEvent {
+            code: m,
+            down: true,
+        });
+    }
+    batch.push(ControlMsg::KeyEvent { code, down });
+    if send(&batch) {
+        tracker.commit(vk, down);
+        true
+    } else {
+        false
+    }
+}
+
+/// Release every key still marked swallowed in `tracker` in one idempotent drain.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn release_swallowed_keys(tracker: &GrabbedKeyTracker, mut send: impl FnMut(ControlMsg)) {
+    for code in tracker.drain_swallowed() {
+        send(ControlMsg::KeyEvent { code, down: false });
     }
 }
 
@@ -134,6 +283,12 @@ mod imp {
     const LLKHF_ALTDOWN: u32 = 0x20;
     const VK_MENU: i32 = 0x12;
     const VK_CONTROL: i32 = 0x11;
+    const VK_LSHIFT: i32 = 0xA0;
+    const VK_RSHIFT: i32 = 0xA1;
+    const VK_LCONTROL: i32 = 0xA2;
+    const VK_RCONTROL: i32 = 0xA3;
+    const VK_LMENU: i32 = 0xA4;
+    const VK_RMENU: i32 = 0xA5;
 
     #[repr(C)]
     struct KbdLlHookStruct {
@@ -219,19 +374,44 @@ mod imp {
                 let down = matches!(w_param, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let up = matches!(w_param, WM_KEYUP | WM_SYSKEYUP);
                 if down || up {
-                    let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0
-                        || unsafe { (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0 };
-                    let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0 };
+                    let is_down = |v: i32| unsafe { (GetAsyncKeyState(v) as u16 & 0x8000) != 0 };
+                    let mut mods = PhysicalModifiers {
+                        ctrl_left: is_down(VK_LCONTROL),
+                        ctrl_right: is_down(VK_RCONTROL),
+                        alt_left: is_down(VK_LMENU),
+                        alt_right: is_down(VK_RMENU),
+                        shift_left: is_down(VK_LSHIFT),
+                        shift_right: is_down(VK_RSHIFT),
+                    };
+                    if !mods.any_ctrl() && is_down(VK_CONTROL) {
+                        mods.ctrl_left = true;
+                    }
+                    let alt_flag = (kb.flags & LLKHF_ALTDOWN) != 0;
+                    if !mods.any_alt() && (alt_flag || is_down(VK_MENU)) {
+                        mods.alt_left = true;
+                    }
                     let focused = unsafe { is_current_process_foreground() };
-                    if let Some(code) = SWALLOWED_TRACKER
-                        .decide_with_focus(kb.vk_code, down, alt_down, ctrl_down, focused)
-                    {
-                        if let Ok(guard) = active_target().try_lock() {
-                            if let Some(handle) = guard.as_ref() {
-                                handle.send_control(ControlMsg::KeyEvent { code, down });
-                                return 1;
+                    let swallowed = dispatch_hook_key(
+                        &SWALLOWED_TRACKER,
+                        kb.vk_code,
+                        down,
+                        mods,
+                        alt_flag,
+                        focused,
+                        |msgs| {
+                            if let Ok(guard) = active_target().try_lock() {
+                                if let Some(handle) = guard.as_ref() {
+                                    for msg in msgs {
+                                        handle.send_control(msg.clone());
+                                    }
+                                    return true;
+                                }
                             }
-                        }
+                            false
+                        },
+                    );
+                    if swallowed {
+                        return 1;
                     }
                 }
             }
@@ -283,15 +463,17 @@ mod imp {
         }
 
         fn stop(&mut self) {
-            SWALLOWED_TRACKER.clear();
-            if let Ok(mut g) = active_target().lock() {
-                *g = None;
-            }
+            let prev_handle = active_target().lock().ok().and_then(|mut g| g.take());
             if let Some((tid, join)) = self.hook_thread.take() {
                 unsafe {
                     let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
                 }
                 let _ = join.join();
+            }
+            if let Some(handle) = prev_handle {
+                release_swallowed_keys(&SWALLOWED_TRACKER, |msg| handle.send_control(msg));
+            } else {
+                SWALLOWED_TRACKER.clear();
             }
         }
     }
@@ -391,6 +573,96 @@ mod tests {
             Some(UnifiedKeyCode::MetaLeft)
         );
         assert_eq!(tracker.decide_with_focus(0x5B, false, false, false, false), None);
+    }
+
+    #[test]
+    fn hook_dispatch_orders_modifiers_preserves_mask_on_failure_and_drains_on_stop() {
+        let tracker = GrabbedKeyTracker::new();
+        let right_ctrl_shift = PhysicalModifiers {
+            ctrl_right: true,
+            shift_right: true,
+            ..Default::default()
+        };
+
+        // Failed dispatch (e.g. try_lock contention / target None) MUST NOT mutate swallowed_mask.
+        let swallowed =
+            dispatch_hook_key(&tracker, 0x1B, true, right_ctrl_shift, false, true, |_| false);
+        assert!(!swallowed);
+        assert!(tracker.drain_swallowed().is_empty());
+
+        // Successful CtrlRight+ShiftRight+Esc emits modifiers ahead of Escape using exact side keys.
+        let mut sent = Vec::new();
+        let swallowed = dispatch_hook_key(
+            &tracker,
+            0x1B,
+            true,
+            right_ctrl_shift,
+            false,
+            true,
+            |msgs| {
+                sent.extend_from_slice(msgs);
+                true
+            },
+        );
+        assert!(swallowed);
+        assert_eq!(
+            sent,
+            vec![
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::ControlRight,
+                    down: true,
+                },
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::ShiftRight,
+                    down: true,
+                },
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::Escape,
+                    down: true,
+                },
+            ]
+        );
+
+        // Failed key-up keeps the swallowed bit set so stop() can still release it.
+        let up_swallowed = dispatch_hook_key(
+            &tracker,
+            0x1B,
+            false,
+            PhysicalModifiers::default(),
+            false,
+            false,
+            |_| false,
+        );
+        assert!(!up_swallowed);
+
+        // Win down + stop() drains both Escape and MetaLeft and emits down: false idempotently.
+        assert!(dispatch_hook_key(
+            &tracker,
+            0x5B,
+            true,
+            PhysicalModifiers::default(),
+            false,
+            true,
+            |_| true,
+        ));
+        let mut released = Vec::new();
+        release_swallowed_keys(&tracker, |msg| released.push(msg));
+        assert_eq!(
+            released,
+            vec![
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::MetaLeft,
+                    down: false,
+                },
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::Escape,
+                    down: false,
+                },
+            ]
+        );
+        released.clear();
+        release_swallowed_keys(&tracker, |msg| released.push(msg));
+        assert!(released.is_empty());
     }
 
     #[test]

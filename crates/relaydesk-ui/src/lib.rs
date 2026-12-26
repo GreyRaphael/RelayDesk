@@ -14,13 +14,15 @@ use crate::icons::{Icon, icon_view, tray_icon};
 use crate::state::AppState;
 use crate::theme::{Palette, WEIGHT_REGULAR, is_mobile, tip};
 use nsh_core::{
-    desktop::{CloseReason, MenuRole},
+    desktop::{CloseReason, MenuRole, WindowMode},
     element::desktop::{
         MenuItem, current_window, on_app_quit, quit, set_tray, tray,
         window as app_window,
     },
     prelude::*,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 
 /// NSH native module declaration (`nsh.json` `"rust"`).
 #[native_module("relaydesk/native")]
@@ -175,20 +177,65 @@ fn root_shell(st: AppState) -> impl IntoElement {
     let st_each = st.clone();
     let st_toast = st.clone();
 
-    // Keep desktop OS key-grab strictly synchronized to the currently active tab.
-    let st_grab = st.clone();
-    effect(move || {
-        let active_id = st_grab.active_tab.get();
-        let grab_handle = active_id.and_then(|id| {
-            let tab = st_grab
-                .sessions
-                .get()
-                .into_iter()
-                .find(|s| s.id == id)?;
-            tab.key_grab_enabled.get().then_some(tab.handle)
+    // Keep desktop OS key-grab strictly synchronized to the active, focused, uncovered tab.
+    // `root_shell` is the single owner of `set_key_grab` and only invokes the bridge when the
+    // effective target tab ID changes, so opening/closing an inactive tab never churns the hook.
+    if !is_mobile() {
+        let window_focused = signal(win.state().map_or(true, |s| s.focused));
+        win.on_focus_change(move |focused| {
+            window_focused.set(focused);
         });
-        st_grab.bridge.set_key_grab(grab_handle);
-    });
+
+        let st_grab = st.clone();
+        let last_grab_id = Rc::new(Cell::new(None::<u64>));
+        effect(move || {
+            let focused = window_focused.get();
+            let settings_open = st_grab.settings_open.get();
+            let active_id = st_grab.active_tab.get();
+            let next_target = active_id.and_then(|id| {
+                let tab = st_grab
+                    .sessions
+                    .get()
+                    .into_iter()
+                    .find(|s| s.id == id)?;
+                tab.is_desktop_key_grab_eligible(settings_open, focused)
+                    .then_some((tab.id, tab.handle))
+            });
+            let next_id = next_target.as_ref().map(|(id, _)| *id);
+            if last_grab_id.replace(next_id) != next_id {
+                st_grab
+                    .bridge
+                    .set_key_grab(next_target.map(|(_, handle)| handle));
+            }
+        });
+
+        // Drive desktop OS fullscreen from the active tab's `fullscreen` signal (edge-triggered
+        // so normal OS maximize/resize is untouched). Closing a fullscreen tab resets Normal mode.
+        let st_fs = st.clone();
+        let win_fs = win.clone();
+        let last_fullscreen = Rc::new(Cell::new(false));
+        effect(move || {
+            let desired = st_fs.active_tab.get().is_some_and(|id| {
+                st_fs
+                    .sessions
+                    .get()
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .is_some_and(|s| s.fullscreen.get())
+            });
+            if last_fullscreen.replace(desired) != desired {
+                win_fs.set_mode(if desired {
+                    WindowMode::FullScreen
+                } else {
+                    WindowMode::Normal
+                });
+            }
+        });
+    }
+
+    let st_bg_dis = st.clone();
+    let st_bg_a11y = st.clone();
+    let st_root_up = st.clone();
 
     // Fine-grained root layout: Dashboard and every open session stay mounted (hidden via
     // `display: none` when inactive) so switching tabs never tears down `gpu_view()` (`wgpu`
@@ -197,59 +244,88 @@ fn root_shell(st: AppState) -> impl IntoElement {
         .flex_1()
         .bg(move || Palette::for_dark(dark_sig.get()).bg)
         .relative()
-        // 1. Top chrome bar (hidden during mobile remote session or desktop fullscreen/collapsed)
-        .child(when(
-            move || {
-                let mobile = is_mobile();
-                let active_id = st_top_cond.active_tab.get();
-                let Some(id) = active_id else {
-                    return true;
-                };
-                let sessions = st_top_cond.sessions.get();
-                !sessions
-                    .iter()
-                    .find(|s| s.id == id)
-                    .is_some_and(|s| mobile || s.fullscreen.get() || s.toolbar_collapsed.get())
-            },
-            move || {
-                let st_b = st_top_bar.clone();
-                dynamic(move || {
-                    let pal = Palette::for_dark(st_b.dark_mode.get());
-                    top_chrome_bar(st_b.clone(), pal)
-                })
-            },
-        ))
-        // 2a. Persistent Dashboard (hidden while any session tab is active)
+        // Window-wide mouse-up fallback so releasing a drag over toolbars/popovers/drawers/tabs
+        // always releases the held remote mouse button cleanly.
+        .on_mouse_up(move |ev: &MouseEvent| {
+            if is_mobile() {
+                return;
+            }
+            let Some(btn) = ev.button else {
+                return;
+            };
+            let Some(active_id) = st_root_up.active_tab.get_untracked() else {
+                return;
+            };
+            if let Some(tab) = st_root_up
+                .sessions
+                .get_untracked()
+                .into_iter()
+                .find(|s| s.id == active_id)
+            {
+                tab.release_desktop_mouse_button(btn);
+            }
+        })
+        // Background shell disabled + hidden from accessibility while Settings drawer is open so
+        // Tab traversal never escapes behind the dimmed backdrop onto `video_surface`.
         .child(
             view()
                 .flex_1()
-                .style_when(
-                    move || st_dash_hide.active_tab.get().is_some(),
-                    |s| s.hidden(),
+                .disabled(move || st_bg_dis.settings_open.get())
+                .accessibility_elements_hidden(move || st_bg_a11y.settings_open.get())
+                // 1. Top chrome bar (hidden during mobile remote session or desktop fullscreen/collapsed)
+                .child(when(
+                    move || {
+                        let mobile = is_mobile();
+                        let active_id = st_top_cond.active_tab.get();
+                        let Some(id) = active_id else {
+                            return true;
+                        };
+                        let sessions = st_top_cond.sessions.get();
+                        !sessions
+                            .iter()
+                            .find(|s| s.id == id)
+                            .is_some_and(|s| mobile || s.fullscreen.get() || s.toolbar_collapsed.get())
+                    },
+                    move || {
+                        let st_b = st_top_bar.clone();
+                        dynamic(move || {
+                            let pal = Palette::for_dark(st_b.dark_mode.get());
+                            top_chrome_bar(st_b.clone(), pal)
+                        })
+                    },
+                ))
+                // 2a. Persistent Dashboard (hidden while any session tab is active)
+                .child(
+                    view()
+                        .flex_1()
+                        .style_when(
+                            move || st_dash_hide.active_tab.get().is_some(),
+                            |s| s.hidden(),
+                        )
+                        .accessibility_elements_hidden(move || st_dash_a11y.active_tab.get().is_some())
+                        .child(dashboard::dashboard_view(st_dash)),
                 )
-                .accessibility_elements_hidden(move || st_dash_a11y.active_tab.get().is_some())
-                .child(dashboard::dashboard_view(st_dash)),
+                // 2b. Keyed mounted sessions: added/removed strictly with `st.sessions`, hidden when inactive
+                .child(each(
+                    move || st_sessions.sessions.get(),
+                    |s| s.id,
+                    move |tab_sig, _| {
+                        let tab = tab_sig.get_untracked();
+                        let tid = tab.id;
+                        let st_tab = st_each.clone();
+                        let st_hide = st_each.clone();
+                        let st_a11y = st_each.clone();
+                        view()
+                            .flex_1()
+                            .style_when(
+                                move || st_hide.active_tab.get() != Some(tid),
+                                |s| s.hidden(),
+                            )
+                            .accessibility_elements_hidden(move || st_a11y.active_tab.get() != Some(tid))
+                            .child(session_view::session_view(st_tab, tab))
+                    },
+                )),
         )
-        // 2b. Keyed mounted sessions: added/removed strictly with `st.sessions`, hidden when inactive
-        .child(each(
-            move || st_sessions.sessions.get(),
-            |s| s.id,
-            move |tab_sig, _| {
-                let tab = tab_sig.get_untracked();
-                let tid = tab.id;
-                let st_tab = st_each.clone();
-                let st_hide = st_each.clone();
-                let st_a11y = st_each.clone();
-                view()
-                    .flex_1()
-                    .style_when(
-                        move || st_hide.active_tab.get() != Some(tid),
-                        |s| s.hidden(),
-                    )
-                    .accessibility_elements_hidden(move || st_a11y.active_tab.get() != Some(tid))
-                    .child(session_view::session_view(st_tab, tab))
-            },
-        ))
         // 3. Settings drawer overlay
         .child(settings::settings_drawer(st.clone()))
         // 4. Isolated toast banner (clears mobile bottom safe-area & floating glass pill dock)
@@ -583,7 +659,9 @@ mod tests {
     fn headless_desktop_login_skip_settings_and_language_toggle() {
         let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         reset_isolated_test_config_dir("desktop");
-        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<RelayDeskApp>());
+        // Use `Root::of` directly because `RelayDeskApp` declares its own `app_window().id("main")`
+        // (`windowed_root` wraps a second outer `"main"` window that shadows `window_state("main")`).
+        let mut cfg = EngineConfig::new(Root::of::<RelayDeskApp>());
         cfg.environment.os = Os::Linux;
         let mut app = Headless::start(cfg).expect("headless NSH engine starts");
         // Opens straight to the clean Devices Dashboard (no first-launch login wall!).
@@ -936,7 +1014,9 @@ mod tests {
     fn headless_tab_switch_and_terminal_toggle_keep_sessions_mounted() {
         let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         reset_isolated_test_config_dir("keep-alive-tabs");
-        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<RelayDeskApp>());
+        // Use `Root::of` directly because `RelayDeskApp` declares its own `app_window().id("main")`
+        // (`windowed_root` wraps a second outer `"main"` window that shadows `window_state("main")`).
+        let mut cfg = EngineConfig::new(Root::of::<RelayDeskApp>());
         cfg.environment.os = Os::Linux;
         let mut app = Headless::start(cfg).expect("headless desktop engine starts");
 
@@ -1002,5 +1082,95 @@ mod tests {
             !app.screen().texts().iter().any(|t| *t == "127.0.0.1:1"),
             "closed session A must be unmounted and removed from tab bar"
         );
+    }
+
+    #[test]
+    fn headless_desktop_key_grab_gating_fullscreen_reset_and_settings_overlay() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        reset_isolated_test_config_dir("desktop-batch-b");
+
+        // Use `Root::of` directly because `RelayDeskApp` declares its own `app_window().id("main")`
+        // (`windowed_root` wraps a second outer `"main"` window that shadows `window_state("main")`).
+        let mut cfg = EngineConfig::new(Root::of::<RelayDeskApp>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("headless desktop engine starts");
+
+        // Open Session A (127.0.0.1:1).
+        app.wait_for("局域网直连").expect("dashboard rendered");
+        app.press("局域网直连").expect("opens direct connect form");
+        app.type_text("输入对方 IP:端口（如 192.168.1.50:21121）", "127.0.0.1:1")
+            .expect("types target A");
+        app.press("立即连接").expect("opens session A");
+        app.wait_for("显示").expect("session A visible");
+
+        // Verify fullscreen enters FullScreen and disconnecting resets OS window to Normal.
+        app.press("全屏").expect("enters fullscreen in session A");
+        app.wait_for("退出全屏").expect("fullscreen icon toggled");
+        let fs_state = app
+            .window_state("main")
+            .expect("reads main window state in fullscreen");
+        assert_eq!(fs_state.map(|s| s.mode), Some(WindowMode::FullScreen));
+
+        app.press("断开").expect("disconnects fullscreen session A");
+        app.wait_for("局域网直连").expect("returns to dashboard");
+        let normal_state = app
+            .window_state("main")
+            .expect("reads main window state after close");
+        assert_eq!(normal_state.map(|s| s.mode), Some(WindowMode::Normal));
+
+        // Opening Settings drawer hides/disables background controls and closes cleanly.
+        app.press("设置").expect("opens settings drawer");
+        app.wait_for("应用设置").expect("settings drawer visible");
+        app.press("关闭").expect("closes settings drawer");
+        app.wait_for("局域网直连").expect("returned to dashboard");
+
+        // Verify overlay gating helper + inactive-tab close keeps active tab intact.
+        let mut cfg2 = EngineConfig::new(nsh_testing::windowed_root::<OverlayEligibilityHarness>());
+        cfg2.environment.os = Os::Linux;
+        let mut app2 = Headless::start(cfg2).expect("overlay eligibility harness starts");
+        app2.wait_for("ok").expect("eligibility assertions passed");
+
+        #[component]
+        fn OverlayEligibilityHarness() -> impl IntoElement {
+            let st = AppState::init();
+            st.connect_lan("127.0.0.1".to_string(), 10, "1".to_string(), None);
+            st.connect_lan("127.0.0.1".to_string(), 20, "2".to_string(), None);
+            let tabs = st.sessions.get_untracked();
+            let a = tabs[0].clone();
+            let b = tabs[1].clone();
+            assert_eq!(st.active_tab.get_untracked(), Some(b.id));
+
+            b.key_grab_enabled.set(true);
+            assert!(b.is_desktop_key_grab_eligible(false, true));
+            assert!(!b.is_desktop_key_grab_eligible(false, false));
+            assert!(!b.is_desktop_key_grab_eligible(true, true));
+            assert!(b.is_desktop_canvas_focus_eligible_untracked(false));
+            assert!(!b.is_desktop_canvas_focus_eligible_untracked(true));
+
+            // Each blocking overlay/drawer/popover/Full/disconnect disables grab & focus eligibility.
+            for toggle in [b.show_files, b.show_tunnels, b.show_res_menu, b.show_conn_info] {
+                toggle.set(true);
+                assert!(!b.is_desktop_key_grab_eligible(false, true));
+                assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
+                toggle.set(false);
+            }
+            b.terminal_mode.set(crate::state::TerminalMode::Split);
+            assert!(b.is_desktop_key_grab_eligible(false, true));
+            assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
+            b.terminal_mode.set(crate::state::TerminalMode::Full);
+            assert!(!b.is_desktop_key_grab_eligible(false, true));
+            assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
+            b.terminal_mode.set(crate::state::TerminalMode::Closed);
+            b.disconnected.set(Some("lost".to_string()));
+            assert!(!b.is_desktop_key_grab_eligible(false, true));
+            assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
+            b.disconnected.set(None);
+
+            // Closing inactive tab A keeps active tab B intact.
+            st.close_session(a.id);
+            assert_eq!(st.active_tab.get_untracked(), Some(b.id));
+            assert!(b.is_desktop_key_grab_eligible(false, true));
+            text("ok")
+        }
     }
 }

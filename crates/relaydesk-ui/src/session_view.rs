@@ -16,7 +16,6 @@ use crate::video_renderer::{
 use nsh_base::{TerminalEvent, alert_dialog};
 use nsh_core::{
     KeyboardDismissMode, KeyboardTaps, TouchEvent,
-    desktop::WindowMode,
     element::desktop::current_window,
     geometry::Percentage,
     prelude::*,
@@ -37,11 +36,18 @@ use std::sync::Arc;
 ///   - Middle/Back/Forward: first `on_mouse_move` with `pressed_button` emits `down: true`;
 ///     stationary click emits `down: true` + `down: false` on `on_mouse_up`.
 /// - Held mouse buttons and keys are released cleanly on canvas blur, window focus loss,
-///   or unmount (tab switch / close / Full terminal), preventing stuck inputs remotely.
+///   in-window root mouse-up, off-window release reconciliation, or unmount (tab switch / close /
+///   Full terminal), preventing stuck inputs remotely.
 #[derive(Default)]
 struct DesktopInputState {
     held_mask: u8,
     held_keys: Vec<UnifiedKeyCode>,
+    /// Buttons that were already pressed when the pointer entered `video_surface` externally
+    /// (e.g. from the toolbar/popover/outside the window) so we never synthesize phantom holds/clicks.
+    ignored_external_mask: u8,
+    /// Set on `on_mouse_leave` so if a backend delivers `on_move` without `on_mouse_enter`,
+    /// an already-pressed foreign button is still ignored.
+    left_canvas: bool,
 }
 
 impl DesktopInputState {
@@ -100,6 +106,7 @@ impl DesktopInputState {
     /// fires immediately on right-button press-down; keeping `Right` held until `on_mouse_up`
     /// enables both instant right-click and right-button hold-and-drag.
     fn on_right_down(&mut self, nx: f32, ny: f32, out: &mut Vec<ControlMsg>) {
+        self.ignored_external_mask &= !Self::bit(ProtoMouseButton::Right);
         out.push(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
         if !self.is_down(ProtoMouseButton::Right) {
             self.set_down(ProtoMouseButton::Right, true);
@@ -110,6 +117,59 @@ impl DesktopInputState {
         }
     }
 
+    fn on_mouse_enter(&mut self, pressed: Option<MouseButton>) {
+        self.left_canvas = false;
+        if let Some(btn) = pressed.map(Self::to_proto) {
+            if !self.is_down(btn) {
+                self.ignored_external_mask |= Self::bit(btn);
+            }
+        }
+    }
+
+    fn on_mouse_leave(&mut self) {
+        self.left_canvas = true;
+    }
+
+    fn reconcile_pressed_buttons(
+        &mut self,
+        pressed: Option<ProtoMouseButton>,
+        out: &mut Vec<ControlMsg>,
+    ) {
+        match pressed {
+            None => {
+                // No button is physically held anymore (e.g. released outside the window).
+                for btn in Self::ALL_BUTTONS {
+                    if self.is_down(btn) {
+                        self.set_down(btn, false);
+                        out.push(ControlMsg::MouseButton {
+                            button: btn,
+                            down: false,
+                        });
+                    }
+                }
+                self.ignored_external_mask = 0;
+            }
+            Some(p) => {
+                // NSH reports the lowest-numbered held button, so any lower bit still marked down
+                // must have been released outside the canvas.
+                let p_bit = Self::bit(p);
+                for btn in Self::ALL_BUTTONS {
+                    let b = Self::bit(btn);
+                    if b < p_bit {
+                        if self.is_down(btn) {
+                            self.set_down(btn, false);
+                            out.push(ControlMsg::MouseButton {
+                                button: btn,
+                                down: false,
+                            });
+                        }
+                        self.ignored_external_mask &= !b;
+                    }
+                }
+            }
+        }
+    }
+
     fn on_move(
         &mut self,
         nx: f32,
@@ -117,11 +177,25 @@ impl DesktopInputState {
         pressed: Option<MouseButton>,
         out: &mut Vec<ControlMsg>,
     ) {
+        let proto = pressed.map(Self::to_proto);
+        if self.left_canvas {
+            self.left_canvas = false;
+            if let Some(btn) = proto {
+                if !self.is_down(btn) {
+                    self.ignored_external_mask |= Self::bit(btn);
+                }
+            }
+        }
+        self.reconcile_pressed_buttons(proto, out);
         out.push(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
-        if let Some(btn) = pressed.map(Self::to_proto) {
-            // Middle/Back/Forward (and Right fallback when no context_menu fired) start dragging
-            // on the very first move pixel while held down.
-            if btn != ProtoMouseButton::Left && !self.is_down(btn) {
+        if let Some(btn) = proto {
+            let bit = Self::bit(btn);
+            // Middle/Back/Forward start dragging on the first in-canvas move pixel while held down;
+            // skip buttons that entered externally already pressed.
+            if !matches!(btn, ProtoMouseButton::Left | ProtoMouseButton::Right)
+                && !self.is_down(btn)
+                && (self.ignored_external_mask & bit) == 0
+            {
                 self.set_down(btn, true);
                 out.push(ControlMsg::MouseButton {
                     button: btn,
@@ -135,6 +209,9 @@ impl DesktopInputState {
         let Some(btn) = button.map(Self::to_proto) else {
             return;
         };
+        let bit = Self::bit(btn);
+        let was_ignored = (self.ignored_external_mask & bit) != 0;
+        self.ignored_external_mask &= !bit;
         out.push(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
         if self.is_down(btn) {
             self.set_down(btn, false);
@@ -142,12 +219,26 @@ impl DesktopInputState {
                 button: btn,
                 down: false,
             });
-        } else if btn != ProtoMouseButton::Left {
-            // Stationary Middle / Back / Forward click (released without moving 1px).
+        } else if !was_ignored && !matches!(btn, ProtoMouseButton::Left | ProtoMouseButton::Right) {
+            // Stationary in-canvas Middle / Back / Forward click (released without moving 1px).
+            // Right clicks always arrive via `on_context_menu`; never synthesize phantom Right clicks.
             out.push(ControlMsg::MouseButton {
                 button: btn,
                 down: true,
             });
+            out.push(ControlMsg::MouseButton {
+                button: btn,
+                down: false,
+            });
+        }
+    }
+
+    /// Release a button that was released elsewhere inside the window (toolbars/popovers/drawers).
+    fn on_external_mouse_up(&mut self, button: MouseButton, out: &mut Vec<ControlMsg>) {
+        let btn = Self::to_proto(button);
+        self.ignored_external_mask &= !Self::bit(btn);
+        if self.is_down(btn) {
+            self.set_down(btn, false);
             out.push(ControlMsg::MouseButton {
                 button: btn,
                 down: false,
@@ -197,7 +288,6 @@ fn release_all_held_inputs(tab: &SessionTab, input_state: &Rc<RefCell<DesktopInp
 /// Uses fine-grained NSH reactivity so `gpu_view()` (`RemoteVideoRenderer`) and
 /// `nsh_base::terminal()` stay mounted across 1s FPS/RTT ticks, toasts, drawers, and popovers.
 pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
-    let win = current_window();
     let mobile = is_mobile();
     let dark = st.dark_mode;
     let mobile_touch = MobileTouchUiState::new(st.app_owner);
@@ -224,7 +314,6 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let st_tb = st.clone();
     let t_tb = tab.clone();
     let t_tb_cond = tab.clone();
-    let win_tb = win.clone();
 
     let st_sc = st.clone();
     let t_sc = tab.clone();
@@ -302,10 +391,9 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
             move || {
                 let s = st_tb.clone();
                 let t = t_tb.clone();
-                let w = win_tb.clone();
                 dynamic(move || {
                     let pal = Palette::for_dark(s.dark_mode.get());
-                    desktop_toolbar(s.clone(), t.clone(), w.clone(), pal)
+                    desktop_toolbar(s.clone(), t.clone(), pal)
                 })
             },
         ))
@@ -676,12 +764,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
         )
 }
 
-fn desktop_toolbar(
-    st: AppState,
-    tab: SessionTab,
-    win: nsh_core::element::desktop::WindowRef,
-    pal: Palette,
-) -> impl IntoElement {
+fn desktop_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> impl IntoElement {
     let tr = st.tr();
     let title = tab.title.get();
     let rtt = tab.rtt_ms.get();
@@ -870,11 +953,6 @@ fn desktop_toolbar(
                     move || {
                         let next = !t_full.fullscreen.get_untracked();
                         t_full.fullscreen.set(next);
-                        win.set_mode(if next {
-                            WindowMode::FullScreen
-                        } else {
-                            WindowMode::Normal
-                        });
                     },
                 ))
                 .child(toolbar_square_icon_btn(
@@ -895,7 +973,6 @@ fn desktop_shortcuts_bar(st: AppState, tab: SessionTab, pal: Palette) -> impl In
     let tr = st.tr();
     let grab_on = tab.key_grab_enabled.get();
     let supports_grab = st.bridge.supports_key_grab();
-    let st_grab = st.clone();
     let t_grab = tab.clone();
 
     let send_combo = |keys: Vec<UnifiedKeyCode>| {
@@ -970,13 +1047,7 @@ fn desktop_shortcuts_bar(st: AppState, tab: SessionTab, pal: Palette) -> impl In
         ))
         .children(supports_grab.then(|| {
             toolbar_btn(tr.grab_system_keys(), grab_on, false, move || {
-                let next = !t_grab.key_grab_enabled.get_untracked();
-                t_grab.key_grab_enabled.set(next);
-                if next {
-                    st_grab.bridge.set_key_grab(Some(t_grab.handle.clone()));
-                } else {
-                    st_grab.bridge.set_key_grab(None);
-                }
+                t_grab.key_grab_enabled.update(|v| *v = !*v);
             })
         }))
 }
@@ -991,40 +1062,75 @@ fn video_surface(
     let canvas_ref = element_ref();
     let input_state = Rc::new(RefCell::new(DesktopInputState::default()));
 
-    // Auto-focus desktop canvas on mount/reactivation so keyboard typing works immediately,
-    // and release held mouse buttons/keys whenever the tab becomes inactive, enters Full
-    // terminal mode, the window loses focus, or the session unmounts (close).
+    // Auto-focus desktop canvas when active & uncovered, blur + release held inputs whenever
+    // covered by overlays/drawers/popovers/Settings/Full terminal/disconnect or deactivated,
+    // and refocus cleanly after closing Split terminal or the last blocking overlay.
     if !mobile {
         let focus_ref = canvas_ref;
-        let initially_active = st.active_tab.get_untracked() == Some(tab.id)
-            && tab.terminal_mode.get_untracked() != TerminalMode::Full;
-        if initially_active {
-            st.app_owner.run(|| {
-                spawn(async move {
-                    next_frame().await;
-                    focus_ref.focus();
+        let t_hook = tab.clone();
+        let is_hook = Rc::clone(&input_state);
+        *tab.desktop_mouse_up_hook.borrow_mut() = Some(Rc::new(move |btn: MouseButton| {
+            let mut msgs = Vec::with_capacity(1);
+            is_hook.borrow_mut().on_external_mouse_up(btn, &mut msgs);
+            for msg in msgs {
+                t_hook.handle.send_control(msg);
+            }
+        }));
+
+        let schedule_focus_if_eligible = {
+            let st_f = st.clone();
+            let t_f = tab.clone();
+            move || {
+                let st_c = st_f.clone();
+                let t_c = t_f.clone();
+                let fref = focus_ref;
+                st_f.app_owner.run(|| {
+                    spawn(async move {
+                        next_frame().await;
+                        if st_c.active_tab.get_untracked() == Some(t_c.id)
+                            && t_c.is_desktop_canvas_focus_eligible_untracked(
+                                st_c.settings_open.get_untracked(),
+                            )
+                        {
+                            fref.focus();
+                        }
+                    });
                 });
-            });
+            }
+        };
+
+        let initially_uncovered = st.active_tab.get_untracked() == Some(tab.id)
+            && !tab.has_desktop_blocking_overlay_untracked(st.settings_open.get_untracked());
+        let initially_focus_eligible = st.active_tab.get_untracked() == Some(tab.id)
+            && tab.is_desktop_canvas_focus_eligible_untracked(st.settings_open.get_untracked());
+        if initially_focus_eligible {
+            schedule_focus_if_eligible();
         }
 
-        let was_active = Rc::new(Cell::new(initially_active));
+        let was_uncovered = Rc::new(Cell::new(initially_uncovered));
+        let was_term_open = Rc::new(Cell::new(
+            tab.terminal_mode.get_untracked() != TerminalMode::Closed,
+        ));
         let st_vis = st.clone();
         let t_vis = tab.clone();
         let is_vis = Rc::clone(&input_state);
         effect(move || {
-            let active = st_vis.active_tab.get() == Some(t_vis.id)
-                && t_vis.terminal_mode.get() != TerminalMode::Full;
-            let prev = was_active.replace(active);
-            if prev && !active {
+            let settings_open = st_vis.settings_open.get();
+            let is_active = st_vis.active_tab.get() == Some(t_vis.id);
+            let blocked = t_vis.has_desktop_blocking_overlay(settings_open);
+            let term_open = t_vis.terminal_mode.get() != TerminalMode::Closed;
+            let uncovered = is_active && !blocked;
+
+            let prev_uncovered = was_uncovered.replace(uncovered);
+            let prev_term_open = was_term_open.replace(term_open);
+
+            if prev_uncovered && !uncovered {
                 release_all_held_inputs(&t_vis, &is_vis);
-            } else if !prev && active && !t_vis.show_files.get_untracked() {
-                let fref = focus_ref;
-                st_vis.app_owner.run(|| {
-                    spawn(async move {
-                        next_frame().await;
-                        fref.focus();
-                    });
-                });
+                focus_ref.blur();
+            } else if (!prev_uncovered && uncovered && !term_open)
+                || (is_active && uncovered && prev_term_open && !term_open)
+            {
+                schedule_focus_if_eligible();
             }
         });
 
@@ -1040,6 +1146,7 @@ fn video_surface(
         let t_cleanup = tab.clone();
         let is_cleanup = Rc::clone(&input_state);
         cleanup(move || {
+            *t_cleanup.desktop_mouse_up_hook.borrow_mut() = None;
             release_all_held_inputs(&t_cleanup, &is_cleanup);
         });
     }
@@ -1066,6 +1173,8 @@ fn video_surface(
     };
 
     let t_layout = tab.clone();
+    let ms_enter = Rc::clone(&input_state);
+    let ms_leave = Rc::clone(&input_state);
     let t_mmove = tab.clone();
     let mp_mmove = map_point.clone();
     let ms_mmove = Rc::clone(&input_state);
@@ -1115,6 +1224,18 @@ fn video_surface(
             t_layout.video_hub.request_redraw();
         })
         // Desktop pointer events: full per-button down / drag / up for Left, Right, Middle, Back, Forward
+        .on_mouse_enter(move |ev: &MouseEvent| {
+            if mobile {
+                return;
+            }
+            ms_enter.borrow_mut().on_mouse_enter(ev.pressed_button);
+        })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            if mobile {
+                return;
+            }
+            ms_leave.borrow_mut().on_mouse_leave();
+        })
         .on_mouse_move(move |ev: &MouseEvent| {
             if mobile {
                 return;
@@ -1170,7 +1291,7 @@ fn video_surface(
             }
         })
         .on_context_menu(move |ev: &ContextMenuEvent| {
-            if mobile {
+            if mobile || ev.pointer_type.is_none() {
                 return;
             }
             canvas_ref.focus();
@@ -2661,8 +2782,9 @@ fn do_rename(tab: &SessionTab) {
 fn normalize_desktop_wheel_delta(delta: WheelDelta, is_windows_viewer: bool) -> (f32, f32) {
     match delta {
         WheelDelta::Lines(p) => {
-            // On Windows NSH, 1 mouse notch emits 3.0 lines (`48pt / 16pt`), whereas on Linux GTK
-            // 1 discrete notch emits ~1.0 line. Normalize both to ~1.0 protocol notch per click.
+            // On Windows NSH, 1 mouse notch multiplies by `SPI_GETWHEELSCROLLLINES` /
+            // `SPI_GETWHEELSCROLLCHARS` (default 3.0 lines; NSH does not expose the OS setting to
+            // Rust), whereas Linux GTK emits ~1.0 line per click. Normalize both to ~1.0 notch.
             let div = if is_windows_viewer { 3.0 } else { 1.0 };
             (
                 (p.x / div).clamp(-10.0, 10.0),
@@ -2902,6 +3024,104 @@ mod tests {
         out.clear();
         st.on_up(0.3, 0.3, Some(MouseButton::Left), &mut out);
         assert_eq!(out, vec![ControlMsg::MouseMove { x_norm: 0.3, y_norm: 0.3 }]);
+
+        // 5. Stray Right release without prior on_right_down never emits a phantom Right click.
+        out.clear();
+        st.on_up(0.3, 0.3, Some(MouseButton::Right), &mut out);
+        assert_eq!(out, vec![ControlMsg::MouseMove { x_norm: 0.3, y_norm: 0.3 }]);
+    }
+
+    #[test]
+    fn desktop_mouse_releases_off_canvas_and_ignores_external_presses() {
+        let mut st = DesktopInputState::default();
+        let mut out = Vec::new();
+
+        // Drag Left off canvas and release over toolbar/popover via root mouse-up hook.
+        st.on_press_down(0.2, 0.2, &mut out);
+        st.on_mouse_leave();
+        out.clear();
+        st.on_external_mouse_up(MouseButton::Left, &mut out);
+        assert_eq!(
+            out,
+            vec![ControlMsg::MouseButton {
+                button: ProtoMouseButton::Left,
+                down: false,
+            }]
+        );
+
+        // Drag Right outside window, release outside, then re-enter with pressed=None.
+        st.on_mouse_enter(None);
+        st.on_right_down(0.3, 0.3, &mut out);
+        st.on_mouse_leave();
+        out.clear();
+        st.on_mouse_enter(None);
+        st.on_move(0.4, 0.4, None, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                ControlMsg::MouseButton {
+                    button: ProtoMouseButton::Right,
+                    down: false,
+                },
+                ControlMsg::MouseMove {
+                    x_norm: 0.4,
+                    y_norm: 0.4,
+                },
+            ]
+        );
+
+        // External Middle press dragged into canvas and released never emits phantom hold/click.
+        st.on_mouse_leave();
+        out.clear();
+        st.on_mouse_enter(Some(MouseButton::Middle));
+        st.on_move(0.5, 0.5, Some(MouseButton::Middle), &mut out);
+        st.on_up(0.5, 0.5, Some(MouseButton::Middle), &mut out);
+        assert_eq!(
+            out,
+            vec![
+                ControlMsg::MouseMove {
+                    x_norm: 0.5,
+                    y_norm: 0.5,
+                },
+                ControlMsg::MouseMove {
+                    x_norm: 0.5,
+                    y_norm: 0.5,
+                },
+            ]
+        );
+
+        // Chorded release outside window: if Left dropped while Middle stayed held, reconciling
+        // on_move(Some(Middle)) releases Left and starts Middle drag cleanly.
+        st.on_mouse_enter(None);
+        st.on_press_down(0.1, 0.1, &mut out);
+        out.clear();
+        st.on_move(0.2, 0.2, Some(MouseButton::Middle), &mut out);
+        assert_eq!(
+            out,
+            vec![
+                ControlMsg::MouseButton {
+                    button: ProtoMouseButton::Left,
+                    down: false,
+                },
+                ControlMsg::MouseMove {
+                    x_norm: 0.2,
+                    y_norm: 0.2,
+                },
+                ControlMsg::MouseButton {
+                    button: ProtoMouseButton::Middle,
+                    down: true,
+                },
+            ]
+        );
+        out.clear();
+        st.on_external_mouse_up(MouseButton::Middle, &mut out);
+        assert_eq!(
+            out,
+            vec![ControlMsg::MouseButton {
+                button: ProtoMouseButton::Middle,
+                down: false,
+            }]
+        );
     }
 
     #[test]
