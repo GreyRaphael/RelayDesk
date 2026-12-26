@@ -385,7 +385,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                             .cursor(Cursor::Pointer)
                             .hover(|s| s.bg(rgba(0xffffff22)))
                             .on_press(move |_: &PressEvent| t.notice.set(None))
-                            .child(icon_view(Icon::Close, 13.0, "#e0f2fe")),
+                            .child(icon_view(Icon::Close, 13.0, rgb(0xe0f2fe))),
                     )
             })
         }))
@@ -472,7 +472,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                                             .on_press(move |_: &PressEvent| {
                                                 t.toolbar_collapsed.set(false)
                                             })
-                                            .child(icon_view(Icon::ChevronDown, 13.0, "#e2e8f0"))
+                                            .child(icon_view(Icon::ChevronDown, 13.0, rgb(0xe2e8f0)))
                                             .child(
                                                 text(move || {
                                                     crate::i18n::Tr(lang.get())
@@ -700,7 +700,7 @@ fn desktop_toolbar(
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(icon_view(Icon::Monitor, 15.0, "#93c5fd"))
+                .child(icon_view(Icon::Monitor, 15.0, rgb(0x93c5fd)))
                 .child(
                     text(title)
                         .text_size(px(13.0))
@@ -1375,7 +1375,7 @@ fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(icon_view(Icon::Terminal, 14.0, "#60a5fa"))
+                        .child(icon_view(Icon::Terminal, 14.0, rgb(0x60a5fa)))
                         .child(
                             text(tr.terminal_title())
                                 .text_size(px(12.0))
@@ -1507,7 +1507,7 @@ fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
                                     .on_press(move |_: &PressEvent| {
                                         t_kb.focus_terminal();
                                     })
-                                    .child(icon_view(Icon::Keyboard, 13.5, "#ffffff"))
+                                    .child(icon_view(Icon::Keyboard, 13.5, rgb(0xffffff)))
                                     .child(
                                         text(move || {
                                             crate::i18n::Tr(lang.get()).pick("键盘", "Keys")
@@ -1995,7 +1995,7 @@ fn tunnels_popover(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElem
                             .child(icon_btn(
                                 Icon::Trash,
                                 14.0,
-                                pal.muted_hex,
+                                pal.muted,
                                 pal.danger_bg,
                                 Some(tr.tip_stop_tunnel()),
                                 move || t_rm.handle.remove_tunnel(rid),
@@ -2103,7 +2103,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                         .child(icon_btn(
                             Icon::Close,
                             15.0,
-                            pal.fg_hex,
+                            pal.fg,
                             pal.hover_surface,
                             Some(tr.close()),
                             move || t_close.show_files.set(false),
@@ -2432,7 +2432,11 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                             .child(icon_view(
                                 if is_dir { Icon::Folder } else { Icon::File },
                                 15.0,
-                                if is_dir { "#f59e0b" } else { pal.muted_hex },
+                                if is_dir {
+                                    rgb(0xf59e0b)
+                                } else {
+                                    pal.muted
+                                },
                             ))
                             .child(
                                 text(ename)
@@ -2594,7 +2598,7 @@ fn popover_header(
         .child(icon_btn(
             Icon::Close,
             14.0,
-            pal.muted_hex,
+            pal.muted,
             pal.hover_surface,
             None,
             on_close,

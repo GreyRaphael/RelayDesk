@@ -139,7 +139,11 @@ fn login_card(st: AppState) -> impl IntoElement {
                                         .flex_row()
                                         .items_center()
                                         .gap_2()
-                                        .child(icon_view(Icon::Monitor, 22.0, "#2563eb"))
+                                        .child(icon_view(
+                                            Icon::Monitor,
+                                            22.0,
+                                            move || Palette::for_dark(dark.get()).primary,
+                                        ))
                                         .child(
                                             text("RelayDesk")
                                                 .text_size(px(22.0))
@@ -849,7 +853,7 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                 .border_color(pal.border)
                 .items_center()
                 .gap_2()
-                .child(icon_view(Icon::Wifi, 28.0, pal.muted_hex))
+                .child(icon_view(Icon::Wifi, 28.0, pal.muted))
                 .child(
                     text(if query.is_empty() {
                         tr.empty_devices_title()
@@ -1374,7 +1378,7 @@ fn device_row(
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(icon_view(Icon::Monitor, 16.0, pal.muted_hex))
+                        .child(icon_view(Icon::Monitor, 16.0, pal.muted))
                         .child(
                             text(name)
                                 .text_size(px(14.0))
@@ -1394,7 +1398,11 @@ fn device_row(
                     icon_btn(
                         if favorite { Icon::StarFilled } else { Icon::Star },
                         15.0,
-                        if favorite { "#f59e0b" } else { pal.muted_hex },
+                        if favorite {
+                            rgb(0xf59e0b)
+                        } else {
+                            pal.muted
+                        },
                         pal.surface_alt,
                         Some(tr.tip_favorite()),
                         move || cb(),
@@ -1404,7 +1412,7 @@ fn device_row(
                     icon_btn(
                         Icon::Trash,
                         14.0,
-                        pal.muted_hex,
+                        pal.muted,
                         pal.danger_bg,
                         Some(tr.tip_remove_history()),
                         move || cb(),

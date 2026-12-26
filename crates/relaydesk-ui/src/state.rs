@@ -482,15 +482,7 @@ impl AppState {
 
         // Handle desktop CLI startup auto-connect (`--connect-lan` / `--connect-relay`)
         if let Some(auto) = state.bridge.initial_auto_connect() {
-            state.show_login.set(false);
-            match auto {
-                AutoConnectRequest::Lan { ip, port, pin } => {
-                    state.connect_lan(ip, port, pin, None);
-                }
-                AutoConnectRequest::Relay { device_id } => {
-                    state.connect_relay(device_id.clone(), device_id, String::new());
-                }
-            }
+            state.apply_auto_connect(auto);
         }
 
         state
@@ -531,6 +523,19 @@ impl AppState {
     pub fn dismiss_pin_prompt(&self) -> bool {
         let cb = self.pin_prompt_dismisser.borrow().clone();
         cb.is_some_and(|f| f())
+    }
+
+    pub fn apply_auto_connect(&self, auto: AutoConnectRequest) {
+        self.show_login.set(false);
+        self.settings_open.set(false);
+        match auto {
+            AutoConnectRequest::Lan { ip, port, pin } => {
+                self.connect_lan(ip, port, pin, None);
+            }
+            AutoConnectRequest::Relay { device_id } => {
+                self.connect_relay(device_id.clone(), device_id, String::new());
+            }
+        }
     }
 
     pub fn save_config(&self) {

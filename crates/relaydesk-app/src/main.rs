@@ -465,6 +465,8 @@ fn run_desktop_gui(initial_dark: bool) -> Result<()> {
                 app_id: "io.relaydesk.app".to_owned(),
                 #[cfg(target_os = "windows")]
                 icon: windows_runtime_icon_path(),
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                single_instance: true,
                 size: (1160, 740),
                 appearance: if initial_dark {
                     desktop_platform::Appearance::Dark

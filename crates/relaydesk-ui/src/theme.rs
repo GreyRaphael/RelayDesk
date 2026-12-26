@@ -24,9 +24,7 @@ pub struct Palette {
     pub hover_surface: Rgba,
     pub border: Rgba,
     pub fg: Rgba,
-    pub fg_hex: &'static str,
     pub muted: Rgba,
-    pub muted_hex: &'static str,
     pub primary: Rgba,
     pub primary_hover: Rgba,
     pub primary_fg: Rgba,
@@ -50,9 +48,7 @@ impl Palette {
                 hover_surface: rgb(0x283548),
                 border: rgb(0x334155),
                 fg: rgb(0xf8fafc),
-                fg_hex: "#f8fafc",
                 muted: rgb(0x94a3b8),
-                muted_hex: "#94a3b8",
                 primary: rgb(0x3b82f6),
                 primary_hover: rgb(0x2563eb),
                 primary_fg: rgb(0xffffff),
@@ -73,9 +69,7 @@ impl Palette {
                 hover_surface: rgb(0xf1f5f9),
                 border: rgb(0xe2e8f0),
                 fg: rgb(0x0f172a),
-                fg_hex: "#0f172a",
                 muted: rgb(0x64748b),
-                muted_hex: "#64748b",
                 primary: rgb(0x2563eb),
                 primary_hover: rgb(0x1d4ed8),
                 primary_fg: rgb(0xffffff),
@@ -216,7 +210,7 @@ pub fn toolbar_icon_btn(
         .active(|s| s.opacity(0.75))
         .role(AccessibilityRole::Button)
         .on_press(move |_: &PressEvent| on_press())
-        .child(icon_view(icon, 13.5, "#f8fafc"))
+        .child(icon_view(icon, 13.5, rgb(0xf8fafc)))
         .child(
             text(label)
                 .text_size(px(12.0))
@@ -251,14 +245,14 @@ pub fn toolbar_square_icon_btn(
         .role(AccessibilityRole::Button)
         .label(tooltip_text)
         .on_press(move |_: &PressEvent| on_press())
-        .child(icon_view(icon, 14.0, "#f8fafc"))
+        .child(icon_view(icon, 14.0, rgb(0xf8fafc)))
 }
 
 /// Square icon button with pointer cursor, subtle hover surface, and optional tooltip.
 pub fn icon_btn(
     icon: Icon,
     icon_size: f32,
-    color_hex: &'static str,
+    color: impl IntoReactive<AdaptiveColor>,
     hover_bg: Rgba,
     tooltip_text: Option<&'static str>,
     on_press: impl Fn() + 'static,
@@ -273,7 +267,7 @@ pub fn icon_btn(
         .active(|s| s.opacity(0.65))
         .role(AccessibilityRole::Button)
         .on_press(move |_: &PressEvent| on_press())
-        .child(icon_view(icon, icon_size, color_hex));
+        .child(icon_view(icon, icon_size, color));
     if let Some(t) = tooltip_text {
         btn = btn.tooltip(tip(t)).label(t);
     }

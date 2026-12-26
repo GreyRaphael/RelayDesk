@@ -63,6 +63,7 @@ pub fn RelayDeskApp() -> impl IntoElement {
         .id("main")
         .title("RelayDesk")
         .default_size(size(px(1160.0), px(740.0)))
+        .restore_bounds(true)
         .attributes(win_attrs)
         .content(move || root_shell(st_for_window.clone()))
 }
@@ -70,7 +71,8 @@ pub fn RelayDeskApp() -> impl IntoElement {
 fn root_shell(st: AppState) -> impl IntoElement {
     let win = current_window();
 
-    // Desktop close-to-tray handling (always intercepts close press since `close_on_press` is false).
+    // Desktop close-to-tray handling (always intercepts close press since `close_on_press` is false),
+    // reopen wake, and second-instance forwarded CLI auto-connect.
     if !is_mobile() {
         let st_close = st.clone();
         let win_close = win.clone();
@@ -80,6 +82,25 @@ fn root_shell(st: AppState) -> impl IntoElement {
             } else {
                 st_close.shutdown_all();
                 quit();
+            }
+        });
+
+        let win_reopen = win.clone();
+        nsh_core::element::desktop::on_reopen(move || {
+            win_reopen.show();
+            win_reopen.focus();
+        });
+
+        let win_second = win.clone();
+        let st_second = st.clone();
+        spawn(async move {
+            loop {
+                let launch = next_second_instance().await;
+                win_second.show();
+                win_second.focus();
+                if let Some(req) = crate::bridge::parse_auto_connect_args(&launch.args) {
+                    st_second.apply_auto_connect(req);
+                }
             }
         });
     }
@@ -360,9 +381,9 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                                 Icon::Monitor,
                                 14.0,
                                 if active_id.is_none() {
-                                    "#2563eb"
+                                    pal.primary
                                 } else {
-                                    pal.muted_hex
+                                    pal.muted
                                 },
                             ))
                             .child(
@@ -426,7 +447,7 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                                     .tooltip(tip(tr.tip_close_tab()))
                                     .role(AccessibilityRole::Button)
                                     .on_press(move |_: &PressEvent| st_cls.close_session(sid))
-                                    .child(icon_view(Icon::Close, 12.0, "#ef4444")),
+                                    .child(icon_view(Icon::Close, 12.0, rgb(0xef4444))),
                             )
                     })),
             ),
@@ -478,7 +499,7 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                         .child(icon_view(
                             if dark { Icon::Sun } else { Icon::Moon },
                             15.0,
-                            pal.fg_hex,
+                            pal.fg,
                         )),
                 )
                 .child(
@@ -499,7 +520,7 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                         .role(AccessibilityRole::Button)
                         .label(tr.settings())
                         .on_press(move |_: &PressEvent| st_set.settings_open.update(|v| *v = !*v))
-                        .child(icon_view(Icon::Settings, 14.0, pal.fg_hex))
+                        .child(icon_view(Icon::Settings, 14.0, pal.fg))
                         .children((!mobile).then(|| {
                             text(tr.settings())
                                 .text_size(px(12.5))

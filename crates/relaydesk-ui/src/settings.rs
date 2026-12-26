@@ -91,7 +91,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                 })
                                 .child(dynamic(move || {
                                     let pal = Palette::for_dark(dark.get());
-                                    icon_view(Icon::Close, 16.0, pal.fg_hex)
+                                    icon_view(Icon::Close, 16.0, pal.fg)
                                 })),
                         ),
                 )

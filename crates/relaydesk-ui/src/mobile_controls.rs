@@ -1055,7 +1055,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                                 .border_1()
                                 .border_color(rgba(0x3b82f688))
                                 .on_press(move |_: &PressEvent| ref_reopen.focus())
-                                .child(icon_view(Icon::Keyboard, 13.0, "#93c5fd"))
+                                .child(icon_view(Icon::Keyboard, 13.0, rgb(0x93c5fd)))
                                 .child(
                                     text(tr.mobile_input_active_badge())
                                         .text_size(px(11.5))
@@ -1089,7 +1089,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                                                 });
                                             });
                                         })
-                                        .child(icon_view(Icon::Clipboard, 13.0, "#e2e8f0"))
+                                        .child(icon_view(Icon::Clipboard, 13.0, rgb(0xe2e8f0)))
                                         .child(
                                             text(tr.send_clipboard())
                                                 .text_size(px(11.5))
@@ -1337,7 +1337,7 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
                                 }
                                 TouchPhase::Move => {}
                             })
-                            .child(icon_view(Icon::ChevronUp, 20.0, "#f1f5f9")),
+                            .child(icon_view(Icon::ChevronUp, 20.0, rgb(0xf1f5f9))),
                     )
                     // Middle grip (`≡`): quick tap = middle click, vertical drag = reposition pill
                     .child(
@@ -1395,7 +1395,7 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
                                     }
                                 }
                             })
-                            .child(icon_view(Icon::Grip, 18.0, "#cbd5e1")),
+                            .child(icon_view(Icon::Grip, 18.0, rgb(0xcbd5e1))),
                     )
                     // Scroll Down (`∨`, tap or hold for continuous scroll)
                     .child(
@@ -1436,7 +1436,7 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
                                 }
                                 TouchPhase::Move => {}
                             })
-                            .child(icon_view(Icon::ChevronDown, 20.0, "#f1f5f9")),
+                            .child(icon_view(Icon::ChevronDown, 20.0, rgb(0xf1f5f9))),
                     )
             },
         ))
@@ -1594,7 +1594,7 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                     })
                     .items_center()
                     .justify_center()
-                    .children(checked.then(|| icon_view(Icon::Check, 13.0, "#ffffff"))),
+                    .children(checked.then(|| icon_view(Icon::Check, 13.0, rgb(0xffffff)))),
             )
             .child(
                 text(label)
@@ -1653,7 +1653,7 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                         .h(px(32.0))
                         .rounded(px(999.0))
                         .bg(rgb(0x2563eb))
-                        .child(icon_view(Icon::Mouse, 15.0, "#ffffff"))
+                        .child(icon_view(Icon::Mouse, 15.0, rgb(0xffffff)))
                         .child(
                             text(tr.mobile_mouse_mode())
                                 .text_size(px(13.0))
@@ -1690,7 +1690,7 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                                 .on_press(move |_: &PressEvent| {
                                     t_close.mobile_gesture_help.set(false);
                                 })
-                                .child(icon_view(Icon::Close, 15.0, "#e2e8f0")),
+                                .child(icon_view(Icon::Close, 15.0, rgb(0xe2e8f0))),
                         ),
                 ),
         )
@@ -1804,7 +1804,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                         .items_center()
                         .justify_center()
                         .on_press(move |_: &PressEvent| t_close.mobile_more_menu.set(false))
-                        .child(icon_view(Icon::Close, 15.0, pal.muted_hex)),
+                        .child(icon_view(Icon::Close, 15.0, pal.muted)),
                 ),
         )
         .child(
@@ -1931,7 +1931,15 @@ pub fn mobile_bottom_bar(_st: AppState, tab: SessionTab) -> impl IntoElement {
             .role(AccessibilityRole::Button)
             .label(a11y)
             .on_press(move |_: &PressEvent| on_tap())
-            .child(icon_view(icon, 19.0, if active { "#ffffff" } else { "#e2e8f0" }))
+            .child(icon_view(
+                icon,
+                19.0,
+                if active {
+                    rgb(0xffffff)
+                } else {
+                    rgb(0xe2e8f0)
+                },
+            ))
     };
 
     view()
@@ -2070,7 +2078,7 @@ pub fn mobile_floating_expand_button(tab: SessionTab) -> impl IntoElement {
                 .on_press(move |_: &PressEvent| {
                     t_exp.mobile_toolbar_expanded.set(true);
                 })
-                .child(icon_view(Icon::ChevronUp, 19.0, "#f8fafc")),
+                .child(icon_view(Icon::ChevronUp, 19.0, rgb(0xf8fafc))),
         )
 }
 
