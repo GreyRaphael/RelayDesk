@@ -1,7 +1,8 @@
 use crate::icons::{Icon, icon_view};
 use crate::state::AppState;
 use crate::theme::{
-    Palette, action_btn, badge, icon_btn, is_mobile, labeled_field, styled_input, toggle_row,
+    ADAPTIVE_HOVER_SURFACE, Palette, WEIGHT_HEADING, action_btn, badge, icon_btn, is_mobile,
+    labeled_field, styled_input, toggle_row,
 };
 use nsh_core::prelude::*;
 use relaydesk_core::{HostStatus, config::SavedDeviceKind};
@@ -64,7 +65,7 @@ fn login_card(st: AppState) -> impl IntoElement {
                                         .child(
                                             text("RelayDesk")
                                                 .text_size(px(22.0))
-                                                .font_weight(FontWeight::BOLD)
+                                                .font_weight(WEIGHT_HEADING)
                                                 .text_color(move || Palette::for_dark(dark.get()).fg),
                                         ),
                                 )
@@ -192,7 +193,7 @@ fn login_card(st: AppState) -> impl IntoElement {
                                                 }
                                             })
                                             .text_size(px(14.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_weight(WEIGHT_HEADING)
                                             .text_color(rgb(0xffffff)),
                                         ),
                                 )
@@ -205,9 +206,7 @@ fn login_card(st: AppState) -> impl IntoElement {
                                         .items_center()
                                         .justify_center()
                                         .cursor(Cursor::Pointer)
-                                        .hover(move |s| {
-                                            s.bg(Palette::for_dark(dark.get_untracked()).hover_surface)
-                                        })
+                                        .hover(|s| s.bg(ADAPTIVE_HOVER_SURFACE))
                                         .active(|s| s.opacity(0.75))
                                         .role(AccessibilityRole::Button)
                                         .on_press(move |_: &PressEvent| {
@@ -444,9 +443,12 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
         .gap_4()
         // Section 1: Favorites & Recent
         .children((!saved_filtered.is_empty()).then(|| {
+            let total = saved_filtered.len();
             let rows: Vec<_> = saved_filtered
                 .into_iter()
-                .map(|dev| {
+                .enumerate()
+                .map(|(idx, dev)| {
+                    let is_last = idx + 1 == total;
                     let existing_id = open_sessions
                         .iter()
                         .find(|s| s.target_key == dev.key)
@@ -480,6 +482,7 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
                         }],
                         dev.favorite,
                         existing_id,
+                        is_last,
                         tr,
                         pal,
                         Some(Box::new(move || {
@@ -538,9 +541,12 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
         }))
         // Section 2: My Online Relay Devices
         .children((!devices_filtered.is_empty()).then(|| {
+            let total = devices_filtered.len();
             let rows: Vec<_> = devices_filtered
                 .into_iter()
-                .map(|dev| {
+                .enumerate()
+                .map(|(idx, dev)| {
+                    let is_last = idx + 1 == total;
                     let is_self = dev.device_id == cfg.device_id;
                     let key = format!("relay:{}", dev.device_id);
                     let existing_id = open_sessions
@@ -571,6 +577,7 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
                         badges,
                         false,
                         existing_id,
+                        is_last,
                         tr,
                         pal,
                         None,
@@ -593,9 +600,12 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
         }))
         // Section 3: LAN Discovered Peers
         .children((!lan_filtered.is_empty()).then(|| {
+            let total = lan_filtered.len();
             let rows: Vec<_> = lan_filtered
                 .into_iter()
-                .map(|peer| {
+                .enumerate()
+                .map(|(idx, peer)| {
+                    let is_last = idx + 1 == total;
                     let key = format!("lan:{}:{}", peer.ip, peer.direct_port);
                     let existing_id = open_sessions
                         .iter()
@@ -641,6 +651,7 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
                         ],
                         false,
                         existing_id,
+                        is_last,
                         tr,
                         pal,
                         None,
@@ -687,7 +698,7 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
                         tr.no_search_matches()
                     })
                     .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(WEIGHT_HEADING)
                     .text_color(pal.fg),
                 )
                 .child(
@@ -770,7 +781,7 @@ fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
                                 .child(
                                     text(cfg.device_name.clone())
                                         .text_size(px(16.0))
-                                        .font_weight(FontWeight::BOLD)
+                                        .font_weight(WEIGHT_HEADING)
                                         .text_color(pal.fg),
                                 )
                                 .children((active_n > 0).then(|| {
@@ -853,7 +864,7 @@ fn section_block(
         .child(
             text(title)
                 .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(WEIGHT_HEADING)
                 .text_color(pal.muted),
         )
         .child(
@@ -875,6 +886,7 @@ fn device_row(
     badges: Vec<(String, Rgba, Rgba)>,
     favorite: bool,
     existing_tab_id: Option<u64>,
+    is_last: bool,
     tr: crate::i18n::Tr,
     pal: Palette,
     on_fav: Option<Box<dyn Fn()>>,
@@ -888,8 +900,7 @@ fn device_row(
         .gap_3()
         .px(px(14.0))
         .py(px(11.0))
-        .border_b_1()
-        .border_color(pal.border)
+        .when(!is_last, |v| v.border_b_1().border_color(pal.border))
         .hover(move |s| s.bg(pal.hover_surface))
         .child(
             view()
@@ -905,7 +916,7 @@ fn device_row(
                         .child(
                             text(name)
                                 .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(WEIGHT_HEADING)
                                 .text_color(pal.fg),
                         )
                         .children(badges.into_iter().map(|(l, bg, fg)| badge(l, bg, fg))),

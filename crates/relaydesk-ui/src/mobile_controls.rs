@@ -4,7 +4,7 @@
 
 use crate::icons::{Icon, icon_view};
 use crate::state::{AppState, SessionTab, TerminalMode};
-use crate::theme::{Palette, action_btn};
+use crate::theme::{Palette, WEIGHT_HEADING, WEIGHT_REGULAR, action_btn};
 use nsh_core::{TouchEvent, TouchPhase, prelude::*};
 use relaydesk_proto::{ControlMsg, MouseButton as ProtoMouseButton, UnifiedKeyCode};
 use std::cell::RefCell;
@@ -746,7 +746,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                     .child(
                         text(label)
                             .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(WEIGHT_REGULAR)
                             .text_color(rgb(0xf8fafc)),
                     )
             };
@@ -789,7 +789,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                                 .child(
                                     text(tr.mobile_input_active_badge())
                                         .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_weight(WEIGHT_REGULAR)
                                         .text_color(rgb(0xdbeafe)),
                                 ),
                         )
@@ -839,7 +839,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                                         .child(
                                             text(tr.mobile_exit_input())
                                                 .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .font_weight(WEIGHT_HEADING)
                                                 .text_color(rgb(0xffffff)),
                                         ),
                                 ),
@@ -1355,7 +1355,7 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
                                     .child(
                                         text("L")
                                             .text_size(px(12.5))
-                                            .font_weight(FontWeight::BOLD)
+                                            .font_weight(WEIGHT_HEADING)
                                             .text_color(rgb(0xf8fafc)),
                                     ),
                             )
@@ -1398,7 +1398,7 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
                                     .child(
                                         text("R")
                                             .text_size(px(12.5))
-                                            .font_weight(FontWeight::BOLD)
+                                            .font_weight(WEIGHT_HEADING)
                                             .text_color(rgb(0xf8fafc)),
                                     ),
                             ),
@@ -1450,7 +1450,7 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
             .child(
                 text(label)
                     .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(WEIGHT_REGULAR)
                     .text_color(rgb(0xf8fafc)),
             )
     };
@@ -1473,7 +1473,7 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
             .child(
                 text(act)
                     .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(WEIGHT_HEADING)
                     .text_color(rgb(0xf8fafc)),
             )
     };
@@ -1508,7 +1508,7 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                         .child(
                             text(tr.mobile_mouse_mode())
                                 .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(WEIGHT_HEADING)
                                 .text_color(rgb(0xffffff)),
                         ),
                 )
@@ -1646,7 +1646,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                 .child(
                     text(format!("{title} · {rtt}ms · {:.0}fps ({rw}×{rh})", fps))
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(WEIGHT_HEADING)
                         .text_color(pal.fg),
                 )
                 .child(

@@ -6,7 +6,10 @@ use crate::mobile_controls::{
     mobile_more_sheet, mobile_shortcut_and_ime_bar,
 };
 use crate::state::{AppState, SessionTab, TerminalMode};
-use crate::theme::{Palette, action_btn, icon_btn, is_mobile, styled_input, tip, toolbar_btn};
+use crate::theme::{
+    Palette, WEIGHT_HEADING, WEIGHT_REGULAR, action_btn, icon_btn, is_mobile, styled_input, tip,
+    toolbar_btn,
+};
 use crate::video_renderer::{
     RemoteVideoRenderer, ScaleMode, VideoViewportRect, choose_best_resolution,
 };
@@ -625,7 +628,7 @@ fn desktop_toolbar(
                 .child(
                     text(title)
                         .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(WEIGHT_HEADING)
                         .text_color(rgb(0xf8fafc)),
                 )
                 .child(
@@ -1181,7 +1184,7 @@ fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
                         .child(
                             text(tr.terminal_title())
                                 .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(WEIGHT_HEADING)
                                 .text_color(rgb(0xf8fafc)),
                         )
                         .children(exit_msg.map(|m| {
@@ -1298,7 +1301,7 @@ fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
                                     .child(
                                         text(label)
                                             .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_weight(WEIGHT_REGULAR)
                                             .text_color(rgb(0xf8fafc)),
                                     )
                             }))
@@ -1334,7 +1337,7 @@ fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
                                             crate::i18n::Tr(lang.get()).pick("粘贴", "Paste")
                                         })
                                         .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_weight(WEIGHT_REGULAR)
                                         .text_color(rgb(0xffffff)),
                                     ),
                             ),
@@ -1583,7 +1586,7 @@ fn tunnels_popover(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElem
                                             r.local_port, r.target_host, r.target_port
                                         ))
                                         .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_weight(WEIGHT_REGULAR)
                                         .text_color(pal.fg),
                                     )
                                     .child(
@@ -1679,7 +1682,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                 .child(
                     text(tr.remote_files_title())
                         .text_size(px(14.0))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(WEIGHT_HEADING)
                         .text_color(pal.fg),
                 )
                 .child(
@@ -2020,7 +2023,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                     .child(
                         text(tr.transfers_title())
                             .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(WEIGHT_HEADING)
                             .text_color(pal.muted),
                     )
                     .child(
@@ -2077,7 +2080,7 @@ fn popover_header(
         .child(
             text(title)
                 .text_size(px(13.5))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(WEIGHT_HEADING)
                 .text_color(pal.fg),
         )
         .child(icon_btn(
@@ -2164,7 +2167,7 @@ fn kv_row(label: &'static str, val: String, pal: Palette) -> impl IntoElement {
         .child(
             text(val)
                 .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(WEIGHT_REGULAR)
                 .text_color(pal.fg),
         )
 }

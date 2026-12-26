@@ -1,7 +1,8 @@
 use crate::icons::{Icon, icon_view};
 use crate::state::AppState;
 use crate::theme::{
-    Palette, action_btn, badge, is_mobile, labeled_field, styled_input, tip, toggle_row,
+    ADAPTIVE_HOVER_SURFACE, Palette, WEIGHT_HEADING, action_btn, badge, is_mobile, labeled_field,
+    styled_input, tip, toggle_row,
 };
 use nsh_core::{geometry::Percentage, prelude::*};
 
@@ -66,7 +67,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                         .child(
                             text(move || crate::i18n::Tr(lang.get()).settings_title())
                                 .text_size(px(16.0))
-                                .font_weight(FontWeight::BOLD)
+                                .font_weight(WEIGHT_HEADING)
                                 .text_color(move || Palette::for_dark(dark.get()).fg),
                         )
                         .child(
@@ -76,9 +77,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                 .items_center()
                                 .justify_center()
                                 .cursor(Cursor::Pointer)
-                                .hover(move |s| {
-                                    s.bg(Palette::for_dark(dark.get_untracked()).hover_surface)
-                                })
+                                .hover(|s| s.bg(ADAPTIVE_HOVER_SURFACE))
                                 .active(|s| s.opacity(0.6))
                                 .tooltip(tip(crate::i18n::Tr(lang.get_untracked()).close()))
                                 .role(AccessibilityRole::Button)
@@ -557,7 +556,7 @@ fn settings_group(
         .child(
             text(title)
                 .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(WEIGHT_HEADING)
                 .text_color(move || Palette::for_dark(dark.get()).muted),
         )
         .child(
@@ -581,7 +580,7 @@ fn settings_group_static(
         .child(
             text(title)
                 .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(WEIGHT_HEADING)
                 .text_color(pal.muted),
         )
         .child(

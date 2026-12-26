@@ -12,7 +12,7 @@ pub mod video_renderer;
 
 use crate::icons::{Icon, TRAY_ICON_SVG, icon_view};
 use crate::state::AppState;
-use crate::theme::{Palette, is_mobile, tip};
+use crate::theme::{Palette, WEIGHT_REGULAR, is_mobile, tip};
 use nsh_core::{
     desktop::{CloseReason, MenuRole},
     element::{
@@ -290,7 +290,7 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                             .child(
                                 text(tr.tab_devices())
                                     .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(WEIGHT_REGULAR)
                                     .text_color(if active_id.is_none() {
                                         pal.primary
                                     } else {
@@ -333,7 +333,7 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                             .child(
                                 text(title)
                                     .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(WEIGHT_REGULAR)
                                     .text_color(pal.fg),
                             )
                             .child(
@@ -377,8 +377,8 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                         .on_press(move |_: &PressEvent| st_lang.toggle_language())
                         .child(
                             text(if tr.is_zh() { "中文" } else { "EN" })
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(12.5))
+                                .font_weight(WEIGHT_REGULAR)
                                 .text_color(pal.fg),
                         ),
                 )
@@ -424,6 +424,7 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                         .children((!mobile).then(|| {
                             text(tr.settings())
                                 .text_size(px(12.5))
+                                .font_weight(WEIGHT_REGULAR)
                                 .text_color(pal.fg)
                         })),
                 ),

@@ -1,6 +1,20 @@
 use crate::icons::{Icon, icon_view};
 use nsh_core::{element::Os, prelude::*};
 
+/// Strict 2-weight cross-platform typography scale:
+/// Windows 10 `Microsoft YaHei UI` and many Linux CJK fonts only ship native
+/// Regular (400) and Bold (700) cuts. Avoiding 500 (Medium) / 600 (Semibold)
+/// prevents DirectWrite and Pango from snapping Latin vs CJK glyphs to different
+/// weights on the same line.
+pub const WEIGHT_REGULAR: FontWeight = FontWeight::NORMAL;
+pub const WEIGHT_HEADING: FontWeight = FontWeight::BOLD;
+
+/// Adaptive colors for static hover/focus style rules so runtime Light <-> Dark
+/// switches immediately update without stale `get_untracked()` captures.
+pub const ADAPTIVE_HOVER_SURFACE: AdaptiveColor = AdaptiveColor::rgb(0xf1f5f9, 0x283548);
+pub const ADAPTIVE_INPUT_HOVER_BORDER: AdaptiveColor = AdaptiveColor::rgb(0x64748b, 0x94a3b8);
+pub const ADAPTIVE_INPUT_FOCUS_BORDER: AdaptiveColor = AdaptiveColor::rgb(0x2563eb, 0x3b82f6);
+
 /// Semantic color palette supporting Light and Dark modes across Desktop & Android.
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -125,7 +139,7 @@ pub fn action_btn(
         .child(
             text(label)
                 .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(WEIGHT_REGULAR)
                 .text_color(fg),
         );
     if let Some(b) = border {
@@ -166,7 +180,7 @@ pub fn toolbar_btn(
         .child(
             text(label)
                 .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(WEIGHT_REGULAR)
                 .text_color(rgb(0xf8fafc)),
         )
 }
@@ -207,7 +221,7 @@ pub fn badge(label: impl Into<SharedString>, bg: Rgba, fg: Rgba) -> impl IntoEle
         .child(
             text(label.into())
                 .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(WEIGHT_REGULAR)
                 .text_color(fg),
         )
 }
@@ -231,8 +245,8 @@ pub fn styled_input(
         .bg(move || Palette::for_dark(dark.get()).surface_alt)
         .border_1()
         .border_color(move || Palette::for_dark(dark.get()).border)
-        .hover(move |s| s.border_color(Palette::for_dark(dark.get_untracked()).muted))
-        .focus(move |s| s.border_color(Palette::for_dark(dark.get_untracked()).primary))
+        .hover(|s| s.border_color(ADAPTIVE_INPUT_HOVER_BORDER))
+        .focus(|s| s.border_color(ADAPTIVE_INPUT_FOCUS_BORDER))
         .text_size(px(13.0))
         .text_color(move || Palette::for_dark(dark.get()).fg)
         .on_change(move |s: &str| value.set(s.to_owned()))
@@ -249,7 +263,7 @@ pub fn labeled_field(
         .child(
             text(label)
                 .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(WEIGHT_REGULAR)
                 .text_color(move || Palette::for_dark(dark.get()).muted),
         )
         .child(field)
@@ -277,7 +291,7 @@ pub fn toggle_row(
                 .child(
                     text(title.into())
                         .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(WEIGHT_REGULAR)
                         .text_color(pal.fg),
                 )
                 .children(subtitle.map(|sub| {
