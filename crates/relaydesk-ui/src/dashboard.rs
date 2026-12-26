@@ -40,6 +40,7 @@ fn login_card(st: AppState) -> impl IntoElement {
                 .items_center()
                 .justify_center()
                 .p(px(if mobile { 16.0 } else { 32.0 }))
+                .when(mobile, |v| v.pb_safe_area_plus(px(20.0)))
                 .child(
                     view()
                         .w_full()
@@ -248,6 +249,7 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                 .max_w(px(980.0))
                 .self_center()
                 .p(px(if mobile { 12.0 } else { 20.0 }))
+                .when(mobile, |v| v.pb_safe_area_plus(px(20.0)))
                 .gap_4()
                 // Desktop-only Host Hero Card (never rendered on Android!)
                 .children(st.is_host_capable().then(|| {

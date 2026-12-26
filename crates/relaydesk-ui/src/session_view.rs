@@ -275,10 +275,12 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
             },
             move || mobile_shortcut_and_ime_bar(st_mtop.clone(), t_mtop.clone()),
         ))
-        // 4. Reconnecting banner
+        // 4. Reconnecting banner (adds top safe-area on mobile when top shortcut bar is hidden)
         .child(dynamic(move || {
             let tr = st_rec.tr();
             let t = t_rec.clone();
+            let top_bar_shown =
+                t.mobile_input_active.get() || t.mobile_keys_pinned.get();
             t_rec.reconnecting.get().map(|(attempt, delay_secs, reason)| {
                 view()
                     .flex_row()
@@ -286,7 +288,10 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                     .justify_between()
                     .gap_2()
                     .px(px(12.0))
-                    .py(px(7.0))
+                    .when(mobile && !top_bar_shown, |v| {
+                        v.pt_safe_area_plus(px(7.0)).pb(px(7.0))
+                    })
+                    .when(!mobile || top_bar_shown, |v| v.py(px(7.0)))
                     .bg(rgb(0x92400e))
                     .child(
                         text(tr.reconnecting_banner(attempt, delay_secs, &reason))
@@ -302,6 +307,9 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
         // 5. Session notice bar
         .child(dynamic(move || {
             let t = t_notice.clone();
+            let top_occupied = t.mobile_input_active.get()
+                || t.mobile_keys_pinned.get()
+                || t.reconnecting.get().is_some();
             t_notice.notice.get().map(|msg| {
                 view()
                     .flex_row()
@@ -309,7 +317,10 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                     .justify_between()
                     .gap_2()
                     .px(px(12.0))
-                    .py(px(6.0))
+                    .when(mobile && !top_occupied, |v| {
+                        v.pt_safe_area_plus(px(6.0)).pb(px(6.0))
+                    })
+                    .when(!mobile || top_occupied, |v| v.py(px(6.0)))
                     .bg(rgb(0x1e3a5f))
                     .child(
                         text(msg)
@@ -356,25 +367,27 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                         // Native Terminal mounts ONCE while open and preserves buffer across Split <-> Full!
                         .child(when(
                             move || t_term_cond.terminal_mode.get() != TerminalMode::Closed,
-                            move || terminal_panel(st_term.clone(), t_term.clone()),
+                            move || terminal_panel(st_term.clone(), t_term.clone(), mobile),
                         ))
-                        // Mobile RustDesk-style floating virtual mouse wheel (`^ / ≡ / v`) & L/R buttons
+                        // Mobile floating virtual mouse wheel (`^ / ≡ / v`) & optional L/R buttons
                         .child(when(
                             move || {
                                 mobile
-                                    && t_mvm_cond.mobile_show_virtual_mouse.get()
+                                    && (t_mvm_cond.mobile_show_virtual_mouse.get()
+                                        || t_mvm_cond.mobile_show_lr_buttons.get())
                                     && t_mvm_cond.terminal_mode.get() != TerminalMode::Full
                                     && !t_mvm_cond.show_files.get()
                             },
                             move || mobile_floating_virtual_mouse(st_mvm.clone(), t_mvm.clone()),
                         ))
-                        // Mobile floating blue circular expand button when bottom bar is collapsed
+                        // Mobile floating dark-glass expand pill when dock is collapsed
                         .child(when(
                             move || {
                                 mobile
                                     && !t_mexp_cond.mobile_toolbar_expanded.get()
                                     && !t_mexp_cond.mobile_input_active.get()
                                     && t_mexp_cond.terminal_mode.get() != TerminalMode::Full
+                                    && !t_mexp_cond.show_files.get()
                             },
                             move || mobile_floating_expand_button(t_mexp.clone()),
                         ))
@@ -437,6 +450,76 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                             })
                         })),
                 )
+                // Mobile Mouse Mode & Gesture Guide floating card (above glass pill dock, no video bounce)
+                .child(when(
+                    move || {
+                        mobile
+                            && t_mhelp_cond.mobile_gesture_help.get()
+                            && t_mhelp_cond.terminal_mode.get() != TerminalMode::Full
+                            && !t_mhelp_cond.show_files.get()
+                    },
+                    move || {
+                        let s = st_mhelp.clone();
+                        let t = t_mhelp.clone();
+                        view()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .px(px(10.0))
+                            .pb_safe_area_plus(px(66.0))
+                            .pointer_events(PointerEvents::BoxNone)
+                            .child(dynamic(move || {
+                                mobile_gesture_help_sheet(s.clone(), t.clone())
+                            }))
+                    },
+                ))
+                // Mobile More Actions floating card (`⋮`)
+                .child(when(
+                    move || {
+                        mobile
+                            && t_mmore_cond.mobile_more_menu.get()
+                            && t_mmore_cond.terminal_mode.get() != TerminalMode::Full
+                            && !t_mmore_cond.show_files.get()
+                    },
+                    move || {
+                        let s = st_mmore.clone();
+                        let t = t_mmore.clone();
+                        view()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .px(px(10.0))
+                            .pb_safe_area_plus(px(66.0))
+                            .pointer_events(PointerEvents::BoxNone)
+                            .child(dynamic(move || {
+                                let pal = Palette::for_dark(s.dark_mode.get());
+                                mobile_more_sheet(s.clone(), t.clone(), pal)
+                            }))
+                    },
+                ))
+                // Mobile RelayDesk floating dark-glass pill dock (full-bleed video canvas behind it)
+                .child(when(
+                    move || {
+                        mobile
+                            && t_mbot_cond.mobile_toolbar_expanded.get()
+                            && !t_mbot_cond.mobile_input_active.get()
+                            && t_mbot_cond.terminal_mode.get() != TerminalMode::Full
+                            && !t_mbot_cond.show_files.get()
+                    },
+                    move || {
+                        let s = st_mbot.clone();
+                        let t = t_mbot.clone();
+                        view()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .pointer_events(PointerEvents::BoxNone)
+                            .child(dynamic(move || mobile_bottom_bar(s.clone(), t.clone())))
+                    },
+                ))
                 // Connection details popover
                 .child(when(
                     move || t_info_cond.show_conn_info.get(),
@@ -445,7 +528,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                         let t = t_info.clone();
                         dynamic(move || {
                             let pal = Palette::for_dark(s.dark_mode.get());
-                            connection_info_popover(t.clone(), s.tr(), pal)
+                            connection_info_popover(t.clone(), s.tr(), pal, mobile)
                         })
                     },
                 ))
@@ -457,14 +540,14 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                         let t = t_res.clone();
                         dynamic(move || {
                             let pal = Palette::for_dark(s.dark_mode.get());
-                            resolution_popover(t.clone(), s.tr(), pal)
+                            resolution_popover(t.clone(), s.tr(), pal, mobile)
                         })
                     },
                 ))
                 // TCP Tunnels popover (inputs mounted ONCE; rules list updates locally)
                 .child(when(
                     move || t_tun_cond.show_tunnels.get(),
-                    move || tunnels_popover(st_tun.clone(), t_tun.clone()),
+                    move || tunnels_popover(st_tun.clone(), t_tun.clone(), mobile),
                 ))
                 // Remote Files Drawer (mkdir input mounted ONCE; entries & transfers update locally)
                 .child(when(
@@ -472,40 +555,6 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                     move || files_drawer(st_files.clone(), t_files.clone(), mobile),
                 )),
         )
-        // 7. Mobile Mouse Mode & Gesture Guide sheet (img02.jpg bottom)
-        .child(when(
-            move || mobile && t_mhelp_cond.mobile_gesture_help.get(),
-            move || {
-                let s = st_mhelp.clone();
-                let t = t_mhelp.clone();
-                dynamic(move || mobile_gesture_help_sheet(s.clone(), t.clone()))
-            },
-        ))
-        // 8. Mobile More Actions sheet (`⋮`)
-        .child(when(
-            move || mobile && t_mmore_cond.mobile_more_menu.get(),
-            move || {
-                let s = st_mmore.clone();
-                let t = t_mmore.clone();
-                dynamic(move || {
-                    let pal = Palette::for_dark(s.dark_mode.get());
-                    mobile_more_sheet(s.clone(), t.clone(), pal)
-                })
-            },
-        ))
-        // 9. Mobile bottom blue bar (img01.jpg bottom — hidden while Input Active or collapsed)
-        .child(when(
-            move || {
-                mobile
-                    && t_mbot_cond.mobile_toolbar_expanded.get()
-                    && !t_mbot_cond.mobile_input_active.get()
-            },
-            move || {
-                let s = st_mbot.clone();
-                let t = t_mbot.clone();
-                dynamic(move || mobile_bottom_bar(s.clone(), t.clone()))
-            },
-        ))
 }
 
 fn desktop_toolbar(
@@ -1070,13 +1119,15 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
         )
 }
 
-fn terminal_panel(st: AppState, tab: SessionTab) -> impl IntoElement {
+fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
     let lang = st.language;
+    let app_owner = st.app_owner;
     let mode_sig = tab.terminal_mode;
     let t_hdr = tab.clone();
     let t_data = tab.clone();
     let t_resize = tab.clone();
     let t_flush = tab.clone();
+    let t_quick = tab.clone();
 
     // Flush any bytes that arrived before the native Terminal widget mounted.
     spawn(async move {
@@ -1116,7 +1167,8 @@ fn terminal_panel(st: AppState, tab: SessionTab) -> impl IntoElement {
                 .items_center()
                 .justify_between()
                 .px(px(10.0))
-                .py(px(5.0))
+                .when(mobile, |v| v.pt_safe_area_plus(px(6.0)).pb(px(6.0)))
+                .when(!mobile, |v| v.py(px(5.0)))
                 .bg(rgb(0x111827))
                 .border_b_1()
                 .border_color(rgb(0x263244))
@@ -1144,13 +1196,15 @@ fn terminal_panel(st: AppState, tab: SessionTab) -> impl IntoElement {
                         .child(toolbar_btn(tr.terminal_restart(), false, false, move || {
                             t_restart.open_or_restart_terminal(100, 24);
                         }))
-                        .child(toolbar_btn(tr.terminal_full(full), full, false, move || {
-                            let next = if full {
-                                TerminalMode::Split
-                            } else {
-                                TerminalMode::Full
-                            };
-                            t_full.set_terminal_mode(next);
+                        .children((!mobile).then(|| {
+                            toolbar_btn(tr.terminal_full(full), full, false, move || {
+                                let next = if full {
+                                    TerminalMode::Split
+                                } else {
+                                    TerminalMode::Full
+                                };
+                                t_full.set_terminal_mode(next);
+                            })
                         }))
                         .child(toolbar_btn(tr.close(), false, false, move || {
                             t_close.set_terminal_mode(TerminalMode::Closed);
@@ -1185,20 +1239,121 @@ fn terminal_panel(st: AppState, tab: SessionTab) -> impl IntoElement {
                     }
                 }),
         )
+        // Mobile-only Terminal Quick-Key Strip (sits right above Android soft keyboard or bottom safe area)
+        .children(mobile.then(move || {
+            let keys: [(&'static str, &'static [u8]); 12] = [
+                ("Esc", b"\x1b"),
+                ("Tab", b"\t"),
+                ("Ctrl+C", b"\x03"),
+                ("Ctrl+D", b"\x04"),
+                ("Ctrl+L", b"\x0c"),
+                ("↑", b"\x1b[A"),
+                ("↓", b"\x1b[B"),
+                ("←", b"\x1b[D"),
+                ("→", b"\x1b[C"),
+                ("|", b"|"),
+                ("/", b"/"),
+                ("~", b"~"),
+            ];
+            let t_paste = t_quick.clone();
+            view()
+                .w_full()
+                .bg(rgb(0x0f172a))
+                .border_t_1()
+                .border_color(rgb(0x263244))
+                .pb(move || {
+                    let kh = keyboard_height().0;
+                    if kh > 1.0 {
+                        px(kh)
+                    } else {
+                        safe_area().bottom
+                    }
+                })
+                .child(
+                    scroll().horizontal().px(px(8.0)).py(px(6.0)).child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .children(keys.into_iter().map(move |(label, bytes)| {
+                                let t_k = t_quick.clone();
+                                view()
+                                    .h(px(30.0))
+                                    .min_w(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xffffff18))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff18))
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|s| s.bg(rgb(0x2563eb)))
+                                    .role(AccessibilityRole::Button)
+                                    .on_press(move |_: &PressEvent| {
+                                        let tid = t_k.term_id.get_untracked();
+                                        if tid > 0 {
+                                            t_k.handle.terminal_input(tid, bytes.to_vec());
+                                        }
+                                    })
+                                    .child(
+                                        text(label)
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xf8fafc)),
+                                    )
+                            }))
+                            .child(
+                                view()
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0x2563ebcc))
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|s| s.opacity(0.7))
+                                    .role(AccessibilityRole::Button)
+                                    .on_press(move |_: &PressEvent| {
+                                        let t = t_paste.clone();
+                                        app_owner.run(|| {
+                                            spawn(async move {
+                                                let tid = t.term_id.get_untracked();
+                                                if tid > 0 {
+                                                    let txt = clipboard_text().await;
+                                                    if !txt.is_empty() {
+                                                        t.handle.terminal_input(
+                                                            tid,
+                                                            txt.into_bytes(),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    })
+                                    .child(
+                                        text(move || {
+                                            crate::i18n::Tr(lang.get()).pick("粘贴", "Paste")
+                                        })
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xffffff)),
+                                    ),
+                            ),
+                    ),
+                )
+        }))
 }
 
 fn connection_info_popover(
     tab: SessionTab,
     tr: crate::i18n::Tr,
     pal: Palette,
+    mobile: bool,
 ) -> impl IntoElement {
     let (rw, rh) = tab.remote_size.get();
     let t_close = tab.clone();
-    view()
-        .absolute()
-        .top(px(8.0))
-        .left(px(12.0))
-        .w(px(280.0))
+    let card = view()
+        .when(!mobile, |v| v.w(px(280.0)))
+        .when(mobile, |v| v.w_full())
         .p(px(14.0))
         .rounded(px(12.0))
         .bg(pal.surface)
@@ -1225,10 +1380,27 @@ fn connection_info_popover(
             tr.conn_bitrate(),
             format!("{} kbps", tab.kbps.get()),
             pal,
-        ))
+        ));
+
+    view()
+        .absolute()
+        .when(mobile, |v| {
+            v.top_0()
+                .left(px(12.0))
+                .right(px(12.0))
+                .pt_safe_area_plus(px(8.0))
+                .pointer_events(PointerEvents::BoxNone)
+        })
+        .when(!mobile, |v| v.top(px(8.0)).left(px(12.0)))
+        .child(card)
 }
 
-fn resolution_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> impl IntoElement {
+fn resolution_popover(
+    tab: SessionTab,
+    tr: crate::i18n::Tr,
+    pal: Palette,
+    mobile: bool,
+) -> impl IntoElement {
     let modes = tab.modes.get();
     let (cur_w, cur_h) = tab.remote_size.get();
     let is_headless = tab.is_headless.get();
@@ -1243,11 +1415,9 @@ fn resolution_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> imp
     let t_match = tab.clone();
     let t_restore = tab.clone();
 
-    view()
-        .absolute()
-        .top(px(8.0))
-        .left(px(160.0))
-        .w(px(270.0))
+    let card = view()
+        .when(!mobile, |v| v.w(px(270.0)))
+        .when(mobile, |v| v.w_full())
         .max_h(px(380.0))
         .p(px(12.0))
         .rounded(px(12.0))
@@ -1307,21 +1477,31 @@ fn resolution_popover(tab: SessionTab, tr: crate::i18n::Tr, pal: Palette) -> imp
             text(tr.resolution_headless_hint())
                 .text_size(px(11.5))
                 .text_color(pal.warning)
-        }))
+        }));
+
+    view()
+        .absolute()
+        .when(mobile, |v| {
+            v.top_0()
+                .left(px(12.0))
+                .right(px(12.0))
+                .pt_safe_area_plus(px(8.0))
+                .pointer_events(PointerEvents::BoxNone)
+        })
+        .when(!mobile, |v| v.top(px(8.0)).left(px(160.0)))
+        .child(card)
 }
 
-fn tunnels_popover(st: AppState, tab: SessionTab) -> impl IntoElement {
+fn tunnels_popover(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
     let dark = st.dark_mode;
     let lang = st.language;
     let t_close = tab.clone();
     let t_add = tab.clone();
     let t_rules = tab.clone();
 
-    view()
-        .absolute()
-        .top(px(8.0))
-        .right(px(12.0))
-        .w(px(360.0))
+    let card = view()
+        .when(!mobile, |v| v.w(px(360.0)))
+        .when(mobile, |v| v.w_full())
         .max_h(px(420.0))
         .p(px(14.0))
         .rounded(px(12.0))
@@ -1425,7 +1605,19 @@ fn tunnels_popover(st: AppState, tab: SessionTab) -> impl IntoElement {
                             ))
                     }))
             })),
-        )
+        );
+
+    view()
+        .absolute()
+        .when(mobile, |v| {
+            v.top_0()
+                .left(px(12.0))
+                .right(px(12.0))
+                .pt_safe_area_plus(px(8.0))
+                .pointer_events(PointerEvents::BoxNone)
+        })
+        .when(!mobile, |v| v.top(px(8.0)).right(px(12.0)))
+        .child(card)
 }
 
 fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
@@ -1480,7 +1672,8 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                 .items_center()
                 .justify_between()
                 .px(px(12.0))
-                .py(px(10.0))
+                .when(mobile, |v| v.pt_safe_area_plus(px(10.0)).pb(px(10.0)))
+                .when(!mobile, |v| v.py(px(10.0)))
                 .border_b_1()
                 .border_color(pal.border)
                 .child(
@@ -1658,6 +1851,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
 
                 view()
                     .p(px(8.0))
+                    .when(mobile, |v| v.pb_safe_area_plus(px(12.0)))
                     .gap_1()
                     .children(err.map(|e| text(e).text_size(px(12.0)).text_color(pal.danger)))
                     .children(loading.then(|| {
@@ -1819,6 +2013,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                 view()
                     .max_h(px(150.0))
                     .p(px(10.0))
+                    .when(mobile, |v| v.pb_safe_area_plus(px(10.0)))
                     .border_t_1()
                     .border_color(pal.border)
                     .gap_1()

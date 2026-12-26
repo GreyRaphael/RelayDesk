@@ -845,70 +845,157 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                                 ),
                         )
                 }))
-                // Row 1 (matches img02.jpg): Ctrl | Alt | Shift | Win | Fn | Pin | ...
+                // Row 1 (single horizontally scrollable strip — stays compact in landscape!)
+                // Everyday keys immediately accessible without expanding anything:
+                // Ctrl | Alt | Shift | Win | Esc | Tab | ← ↑ ↓ → | Ctrl+C | Ctrl+V | Del | Enter | Fn | Pin | ...
                 .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(key_pill(
-                            "Ctrl",
-                            ctrl,
-                            Box::new(move || t_ctrl.virtual_ctrl.update(|v| *v = !*v)),
-                        ))
-                        .child(key_pill(
-                            "Alt",
-                            alt,
-                            Box::new(move || t_alt.virtual_alt.update(|v| *v = !*v)),
-                        ))
-                        .child(key_pill(
-                            "Shift",
-                            shift,
-                            Box::new(move || t_shift.virtual_shift.update(|v| *v = !*v)),
-                        ))
-                        .child(key_pill(
-                            "Win",
-                            meta,
-                            Box::new(move || t_meta.virtual_meta.update(|v| *v = !*v)),
-                        ))
-                        .child(key_pill(
-                            "Fn",
-                            fn_open,
-                            Box::new(move || {
-                                let next = !t_fn.mobile_keys_fn.get_untracked();
-                                t_fn.mobile_keys_fn.set(next);
-                                if next {
-                                    t_fn.mobile_keys_more.set(false);
-                                }
-                            }),
-                        ))
-                        .child(
-                            view()
-                                .w(px(34.0))
-                                .h(px(32.0))
-                                .rounded(px(7.0))
-                                .bg(if pinned { rgb(0x2563eb) } else { rgba(0xffffff16) })
-                                .items_center()
-                                .justify_center()
-                                .on_press(move |_: &PressEvent| {
-                                    t_pin.mobile_keys_pinned.update(|v| *v = !*v);
-                                })
-                                .child(icon_view(Icon::Pin, 15.0, "#f8fafc")),
-                        )
-                        .child(key_pill(
-                            "...",
-                            more_open,
-                            Box::new(move || {
-                                let next = !t_more.mobile_keys_more.get_untracked();
-                                t_more.mobile_keys_more.set(next);
-                                if next {
-                                    t_more.mobile_keys_fn.set(false);
-                                }
-                            }),
-                        )),
+                    scroll().horizontal().child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(key_pill(
+                                "Ctrl",
+                                ctrl,
+                                Box::new(move || t_ctrl.virtual_ctrl.update(|v| *v = !*v)),
+                            ))
+                            .child(key_pill(
+                                "Alt",
+                                alt,
+                                Box::new(move || t_alt.virtual_alt.update(|v| *v = !*v)),
+                            ))
+                            .child(key_pill(
+                                "Shift",
+                                shift,
+                                Box::new(move || t_shift.virtual_shift.update(|v| *v = !*v)),
+                            ))
+                            .child(key_pill(
+                                "Win",
+                                meta,
+                                Box::new(move || t_meta.virtual_meta.update(|v| *v = !*v)),
+                            ))
+                            .child(key_pill("Esc", false, send_key(UnifiedKeyCode::Escape)))
+                            .child(key_pill("Tab", false, send_key(UnifiedKeyCode::Tab)))
+                            .child(
+                                view()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xffffff16))
+                                    .items_center()
+                                    .justify_center()
+                                    .on_press({
+                                        let t = t_bar.clone();
+                                        move |_: &PressEvent| {
+                                            send_with_virtual_mods(&t, UnifiedKeyCode::ArrowLeft)
+                                        }
+                                    })
+                                    .child(icon_view(Icon::ChevronLeft, 15.0, "#f8fafc")),
+                            )
+                            .child(
+                                view()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xffffff16))
+                                    .items_center()
+                                    .justify_center()
+                                    .on_press({
+                                        let t = t_bar.clone();
+                                        move |_: &PressEvent| {
+                                            send_with_virtual_mods(&t, UnifiedKeyCode::ArrowUp)
+                                        }
+                                    })
+                                    .child(icon_view(Icon::ChevronUp, 15.0, "#f8fafc")),
+                            )
+                            .child(
+                                view()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xffffff16))
+                                    .items_center()
+                                    .justify_center()
+                                    .on_press({
+                                        let t = t_bar.clone();
+                                        move |_: &PressEvent| {
+                                            send_with_virtual_mods(&t, UnifiedKeyCode::ArrowDown)
+                                        }
+                                    })
+                                    .child(icon_view(Icon::ChevronDown, 15.0, "#f8fafc")),
+                            )
+                            .child(
+                                view()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xffffff16))
+                                    .items_center()
+                                    .justify_center()
+                                    .on_press({
+                                        let t = t_bar.clone();
+                                        move |_: &PressEvent| {
+                                            send_with_virtual_mods(&t, UnifiedKeyCode::ArrowRight)
+                                        }
+                                    })
+                                    .child(icon_view(Icon::ChevronRight, 15.0, "#f8fafc")),
+                            )
+                            .child(key_pill(
+                                "Ctrl+C",
+                                false,
+                                send_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyC]),
+                            ))
+                            .child(key_pill(
+                                "Ctrl+V",
+                                false,
+                                send_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyV]),
+                            ))
+                            .child(key_pill("Del", false, send_key(UnifiedKeyCode::Delete)))
+                            .child(key_pill("Enter", false, send_key(UnifiedKeyCode::Enter)))
+                            .child(key_pill(
+                                "Fn",
+                                fn_open,
+                                Box::new(move || {
+                                    let next = !t_fn.mobile_keys_fn.get_untracked();
+                                    t_fn.mobile_keys_fn.set(next);
+                                    if next {
+                                        t_fn.mobile_keys_more.set(false);
+                                    }
+                                }),
+                            ))
+                            .child(
+                                view()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded(px(7.0))
+                                    .bg(if pinned {
+                                        rgb(0x2563eb)
+                                    } else {
+                                        rgba(0xffffff16)
+                                    })
+                                    .items_center()
+                                    .justify_center()
+                                    .role(AccessibilityRole::Button)
+                                    .label("固定快捷键栏")
+                                    .on_press(move |_: &PressEvent| {
+                                        t_pin.mobile_keys_pinned.update(|v| *v = !*v);
+                                    })
+                                    .child(icon_view(Icon::Pin, 14.0, "#f8fafc")),
+                            )
+                            .child(key_pill(
+                                "...",
+                                more_open,
+                                Box::new(move || {
+                                    let next = !t_more.mobile_keys_more.get_untracked();
+                                    t_more.mobile_keys_more.set(next);
+                                    if next {
+                                        t_more.mobile_keys_fn.set(false);
+                                    }
+                                }),
+                            )),
+                    ),
                 )
-                // Optional Fn row: F1..F12
+                // Optional Row 2a (1 single horizontal row): F1..F12
                 .children(fn_open.then(|| {
                     let fkeys = [
                         ("F1", UnifiedKeyCode::F1),
@@ -924,107 +1011,69 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                         ("F11", UnifiedKeyCode::F11),
                         ("F12", UnifiedKeyCode::F12),
                     ];
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(fkeys.into_iter().map(|(lbl, code)| {
-                            key_pill(lbl, false, send_key(code))
-                        }))
-                }))
-                // Optional Expanded `...` rows (matches img02.jpg exact keys!)
-                .children(more_open.then(|| {
-                    let arrow_btn = |icon: Icon, code: UnifiedKeyCode| {
-                        let t = t_bar.clone();
+                    scroll().horizontal().child(
                         view()
-                            .w(px(34.0))
-                            .h(px(32.0))
-                            .rounded(px(7.0))
-                            .bg(rgba(0xffffff16))
+                            .flex_row()
                             .items_center()
-                            .justify_center()
-                            .on_press(move |_: &PressEvent| send_with_virtual_mods(&t, code))
-                            .child(icon_view(icon, 16.0, "#f8fafc"))
-                    };
-
-                    view()
-                        .gap_1()
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(key_pill("Esc", false, send_key(UnifiedKeyCode::Escape)))
-                                .child(key_pill("Tab", false, send_key(UnifiedKeyCode::Tab)))
-                                .child(key_pill(
-                                    tr.mobile_key_home(),
-                                    false,
-                                    send_key(UnifiedKeyCode::Home),
-                                ))
-                                .child(key_pill("End", false, send_key(UnifiedKeyCode::End)))
-                                .child(key_pill("Ins", false, send_key(UnifiedKeyCode::Insert)))
-                                .child(key_pill("Del", false, send_key(UnifiedKeyCode::Delete)))
-                                .child(key_pill("PgUp", false, send_key(UnifiedKeyCode::PageUp)))
-                                .child(key_pill("PgDn", false, send_key(UnifiedKeyCode::PageDown))),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(key_pill(
-                                    "PrtScr",
-                                    false,
-                                    send_key(UnifiedKeyCode::PrintScreen),
-                                ))
-                                .child(key_pill(
-                                    "ScrollLock",
-                                    false,
-                                    send_key(UnifiedKeyCode::ScrollLock),
-                                ))
-                                .child(key_pill("Pause", false, send_key(UnifiedKeyCode::Pause)))
-                                .child(key_pill(
-                                    "Menu",
-                                    false,
-                                    send_key(UnifiedKeyCode::ContextMenu),
-                                ))
-                                .child(key_pill("Enter", false, send_key(UnifiedKeyCode::Enter))),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_1()
-                                .child(arrow_btn(Icon::ChevronLeft, UnifiedKeyCode::ArrowLeft))
-                                .child(arrow_btn(Icon::ChevronUp, UnifiedKeyCode::ArrowUp))
-                                .child(arrow_btn(Icon::ChevronDown, UnifiedKeyCode::ArrowDown))
-                                .child(arrow_btn(Icon::ChevronRight, UnifiedKeyCode::ArrowRight))
-                                .child(key_pill(
-                                    "Ctrl+C",
-                                    false,
-                                    send_combo(vec![
-                                        UnifiedKeyCode::ControlLeft,
-                                        UnifiedKeyCode::KeyC,
-                                    ]),
-                                ))
-                                .child(key_pill(
-                                    "Ctrl+V",
-                                    false,
-                                    send_combo(vec![
-                                        UnifiedKeyCode::ControlLeft,
-                                        UnifiedKeyCode::KeyV,
-                                    ]),
-                                ))
-                                .child(key_pill(
-                                    "Ctrl+S",
-                                    false,
-                                    send_combo(vec![
-                                        UnifiedKeyCode::ControlLeft,
-                                        UnifiedKeyCode::KeyS,
-                                    ]),
-                                )),
-                        )
+                            .gap_1()
+                            .children(fkeys.into_iter().map(|(lbl, code)| {
+                                key_pill(lbl, false, send_key(code))
+                            })),
+                    )
+                }))
+                // Optional Row 2b (1 single horizontal row so landscape remote screen stays visible!)
+                .children(more_open.then(|| {
+                    scroll().horizontal().child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(key_pill(
+                                tr.mobile_key_home(),
+                                false,
+                                send_key(UnifiedKeyCode::Home),
+                            ))
+                            .child(key_pill("End", false, send_key(UnifiedKeyCode::End)))
+                            .child(key_pill("Ins", false, send_key(UnifiedKeyCode::Insert)))
+                            .child(key_pill("PgUp", false, send_key(UnifiedKeyCode::PageUp)))
+                            .child(key_pill("PgDn", false, send_key(UnifiedKeyCode::PageDown)))
+                            .child(key_pill(
+                                "Ctrl+S",
+                                false,
+                                send_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyS]),
+                            ))
+                            .child(key_pill(
+                                "Ctrl+A",
+                                false,
+                                send_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyA]),
+                            ))
+                            .child(key_pill(
+                                "Ctrl+Z",
+                                false,
+                                send_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyZ]),
+                            ))
+                            .child(key_pill(
+                                "Alt+Tab",
+                                false,
+                                send_combo(vec![UnifiedKeyCode::AltLeft, UnifiedKeyCode::Tab]),
+                            ))
+                            .child(key_pill(
+                                "PrtScr",
+                                false,
+                                send_key(UnifiedKeyCode::PrintScreen),
+                            ))
+                            .child(key_pill(
+                                "ScrollLock",
+                                false,
+                                send_key(UnifiedKeyCode::ScrollLock),
+                            ))
+                            .child(key_pill("Pause", false, send_key(UnifiedKeyCode::Pause)))
+                            .child(key_pill(
+                                "Menu",
+                                false,
+                                send_key(UnifiedKeyCode::ContextMenu),
+                            )),
+                    )
                 }))
         }))
 }
@@ -1062,170 +1111,192 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
     let h_left = tab.handle.clone();
     let h_right = tab.handle.clone();
     let off_sig = tab.mobile_wheel_offset_y;
+    let bounds_sig = tab.canvas_bounds;
+    let t_wheel_vis = tab.clone();
     let t_lr_vis = tab.clone();
 
     view()
         .absolute()
         .inset_0()
         .pointer_events(PointerEvents::BoxNone)
-        // Right-edge translucent capsule wheel (`^` / `≡` / `v`, matches img01.jpg & img02.jpg)
-        .child(
-            view()
-                .absolute()
-                .right(px(14.0))
-                .top(move || px((200.0 + off_sig.get()).clamp(72.0, 420.0)))
-                .w(px(48.0))
-                .rounded(px(24.0))
-                .bg(rgba(0x00000072))
-                .border_1()
-                .border_color(rgba(0xffffffb8))
-                .overflow_hidden()
-                // Scroll Up button (`∧`, tap or hold for continuous scroll)
-                .child(
-                    view()
-                        .w_full()
-                        .h(px(52.0))
-                        .items_center()
-                        .justify_center()
-                        .bg(move || {
-                            if up_active.get() {
-                                rgba(0x2563ebaa)
-                            } else {
-                                rgba(0x00000000)
-                            }
-                        })
-                        .border_b_1()
-                        .border_color(rgba(0xffffff55))
-                        .on_touch(move |ev: &TouchEvent| match ev.phase {
-                            TouchPhase::Start => {
-                                up_active.set(true);
-                                if !run_up.swap(true, Ordering::AcqRel) {
-                                    let h = h_up.clone();
-                                    let flag = Arc::clone(&run_up);
-                                    app_owner.run(|| {
-                                        spawn(async move {
-                                            while flag.load(Ordering::Acquire) {
-                                                h.send_control(ControlMsg::MouseWheel {
-                                                    dx: 0.0,
-                                                    dy: 120.0,
-                                                });
-                                                timer(Duration::from_millis(100)).await;
-                                            }
-                                        });
-                                    });
+        // Right-edge sleek translucent capsule wheel (`^` / `≡` / `v`), dynamically centered
+        // for BOTH portrait and landscape screens (never clipped off-screen!).
+        .child(when(
+            move || t_wheel_vis.mobile_show_virtual_mouse.get(),
+            move || {
+                let h_u = h_up.clone();
+                let r_u = Arc::clone(&run_up);
+                let h_d = h_down.clone();
+                let r_d = Arc::clone(&run_down);
+                let tm = t_mid.clone();
+                let md = Rc::clone(&mid_drag);
+                view()
+                    .absolute()
+                    .right(px(10.0))
+                    .top(move || {
+                        let (_, ch) = bounds_sig.get();
+                        let wheel_h = 126.0;
+                        let center_y = ((ch - wheel_h) * 0.5).max(12.0);
+                        let max_y = (ch - wheel_h - 12.0).max(12.0);
+                        px((center_y + off_sig.get()).clamp(12.0, max_y))
+                    })
+                    .w(px(42.0))
+                    .rounded(px(21.0))
+                    .bg(rgba(0x0f172ab8))
+                    .border_1()
+                    .border_color(rgba(0xffffff38))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    // Scroll Up (`∧`, tap or hold for continuous scroll)
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(42.0))
+                            .items_center()
+                            .justify_center()
+                            .bg(move || {
+                                if up_active.get() {
+                                    rgba(0x2563ebcc)
+                                } else {
+                                    rgba(0x00000000)
                                 }
-                            }
-                            TouchPhase::End | TouchPhase::Cancel => {
-                                up_active.set(false);
-                                run_up.store(false, Ordering::Release);
-                            }
-                            TouchPhase::Move => {}
-                        })
-                        .child(icon_view(Icon::ChevronUp, 24.0, "#f1f5f9")),
-                )
-                // Middle button (`≡`): quick tap = middle click, vertical drag = reposition wheel pill
-                .child(
-                    view()
-                        .w_full()
-                        .h(px(48.0))
-                        .items_center()
-                        .justify_center()
-                        .bg(move || {
-                            if mid_active.get() {
-                                rgba(0x2563ebaa)
-                            } else {
-                                rgba(0x00000000)
-                            }
-                        })
-                        .border_b_1()
-                        .border_color(rgba(0xffffff55))
-                        .on_touch(move |ev: &TouchEvent| {
-                            let Some(pt) = ev.points.first() else {
-                                return;
-                            };
-                            let mut st_d = mid_drag.borrow_mut();
-                            match ev.phase {
+                            })
+                            .border_b_1()
+                            .border_color(rgba(0xffffff22))
+                            .on_touch(move |ev: &TouchEvent| match ev.phase {
                                 TouchPhase::Start => {
-                                    mid_active.set(true);
-                                    *st_d = (pt.page.y.0, pt.page.y.0, false);
-                                }
-                                TouchPhase::Move => {
-                                    let dy = pt.page.y.0 - st_d.1;
-                                    if (pt.page.y.0 - st_d.0).abs() > 8.0 {
-                                        st_d.2 = true;
-                                    }
-                                    if st_d.2 {
-                                        t_mid.mobile_wheel_offset_y.update(|y| {
-                                            *y = (*y + dy).clamp(-120.0, 220.0);
+                                    up_active.set(true);
+                                    if !r_u.swap(true, Ordering::AcqRel) {
+                                        let h = h_u.clone();
+                                        let flag = Arc::clone(&r_u);
+                                        app_owner.run(|| {
+                                            spawn(async move {
+                                                while flag.load(Ordering::Acquire) {
+                                                    h.send_control(ControlMsg::MouseWheel {
+                                                        dx: 0.0,
+                                                        dy: 120.0,
+                                                    });
+                                                    timer(Duration::from_millis(100)).await;
+                                                }
+                                            });
                                         });
                                     }
-                                    st_d.1 = pt.page.y.0;
                                 }
                                 TouchPhase::End | TouchPhase::Cancel => {
-                                    mid_active.set(false);
-                                    if ev.phase == TouchPhase::End && !st_d.2 {
-                                        t_mid.handle.send_control(ControlMsg::MouseButton {
-                                            button: ProtoMouseButton::Middle,
-                                            down: true,
-                                        });
-                                        t_mid.handle.send_control(ControlMsg::MouseButton {
-                                            button: ProtoMouseButton::Middle,
-                                            down: false,
+                                    up_active.set(false);
+                                    r_u.store(false, Ordering::Release);
+                                }
+                                TouchPhase::Move => {}
+                            })
+                            .child(icon_view(Icon::ChevronUp, 20.0, "#f1f5f9")),
+                    )
+                    // Middle grip (`≡`): quick tap = middle click, vertical drag = reposition pill
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(42.0))
+                            .items_center()
+                            .justify_center()
+                            .bg(move || {
+                                if mid_active.get() {
+                                    rgba(0x2563ebcc)
+                                } else {
+                                    rgba(0x00000000)
+                                }
+                            })
+                            .border_b_1()
+                            .border_color(rgba(0xffffff22))
+                            .on_touch(move |ev: &TouchEvent| {
+                                let Some(pt) = ev.points.first() else {
+                                    return;
+                                };
+                                let mut st_d = md.borrow_mut();
+                                match ev.phase {
+                                    TouchPhase::Start => {
+                                        mid_active.set(true);
+                                        *st_d = (pt.page.y.0, pt.page.y.0, false);
+                                    }
+                                    TouchPhase::Move => {
+                                        let dy = pt.page.y.0 - st_d.1;
+                                        if (pt.page.y.0 - st_d.0).abs() > 8.0 {
+                                            st_d.2 = true;
+                                        }
+                                        if st_d.2 {
+                                            let (_, ch) = tm.canvas_bounds.get_untracked();
+                                            let limit = ((ch - 150.0) * 0.5).max(20.0);
+                                            tm.mobile_wheel_offset_y.update(|y| {
+                                                *y = (*y + dy).clamp(-limit, limit);
+                                            });
+                                        }
+                                        st_d.1 = pt.page.y.0;
+                                    }
+                                    TouchPhase::End | TouchPhase::Cancel => {
+                                        mid_active.set(false);
+                                        if ev.phase == TouchPhase::End && !st_d.2 {
+                                            tm.handle.send_control(ControlMsg::MouseButton {
+                                                button: ProtoMouseButton::Middle,
+                                                down: true,
+                                            });
+                                            tm.handle.send_control(ControlMsg::MouseButton {
+                                                button: ProtoMouseButton::Middle,
+                                                down: false,
+                                            });
+                                        }
+                                        st_d.2 = false;
+                                    }
+                                }
+                            })
+                            .child(icon_view(Icon::Grip, 18.0, "#cbd5e1")),
+                    )
+                    // Scroll Down (`∨`, tap or hold for continuous scroll)
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(42.0))
+                            .items_center()
+                            .justify_center()
+                            .bg(move || {
+                                if down_active.get() {
+                                    rgba(0x2563ebcc)
+                                } else {
+                                    rgba(0x00000000)
+                                }
+                            })
+                            .on_touch(move |ev: &TouchEvent| match ev.phase {
+                                TouchPhase::Start => {
+                                    down_active.set(true);
+                                    if !r_d.swap(true, Ordering::AcqRel) {
+                                        let h = h_d.clone();
+                                        let flag = Arc::clone(&r_d);
+                                        app_owner.run(|| {
+                                            spawn(async move {
+                                                while flag.load(Ordering::Acquire) {
+                                                    h.send_control(ControlMsg::MouseWheel {
+                                                        dx: 0.0,
+                                                        dy: -120.0,
+                                                    });
+                                                    timer(Duration::from_millis(100)).await;
+                                                }
+                                            });
                                         });
                                     }
-                                    st_d.2 = false;
                                 }
-                            }
-                        })
-                        .child(icon_view(Icon::Grip, 22.0, "#f1f5f9")),
-                )
-                // Scroll Down button (`∨`, tap or hold for continuous scroll)
-                .child(
-                    view()
-                        .w_full()
-                        .h(px(52.0))
-                        .items_center()
-                        .justify_center()
-                        .bg(move || {
-                            if down_active.get() {
-                                rgba(0x2563ebaa)
-                            } else {
-                                rgba(0x00000000)
-                            }
-                        })
-                        .on_touch(move |ev: &TouchEvent| match ev.phase {
-                            TouchPhase::Start => {
-                                down_active.set(true);
-                                if !run_down.swap(true, Ordering::AcqRel) {
-                                    let h = h_down.clone();
-                                    let flag = Arc::clone(&run_down);
-                                    app_owner.run(|| {
-                                        spawn(async move {
-                                            while flag.load(Ordering::Acquire) {
-                                                h.send_control(ControlMsg::MouseWheel {
-                                                    dx: 0.0,
-                                                    dy: -120.0,
-                                                });
-                                                timer(Duration::from_millis(100)).await;
-                                            }
-                                        });
-                                    });
+                                TouchPhase::End | TouchPhase::Cancel => {
+                                    down_active.set(false);
+                                    r_d.store(false, Ordering::Release);
                                 }
-                            }
-                            TouchPhase::End | TouchPhase::Cancel => {
-                                down_active.set(false);
-                                run_down.store(false, Ordering::Release);
-                            }
-                            TouchPhase::Move => {}
-                        })
-                        .child(icon_view(Icon::ChevronDown, 24.0, "#f1f5f9")),
-                ),
-        )
-        // Bottom-center translucent virtual Left / Right mouse buttons (holdable for drag!)
-        // Hidden while Input Active or gesture sheet is open to keep typing space clear.
+                                TouchPhase::Move => {}
+                            })
+                            .child(icon_view(Icon::ChevronDown, 20.0, "#f1f5f9")),
+                    )
+            },
+        ))
+        // Optional bottom-center floating L / R buttons (off by default to keep Windows taskbar unobstructed;
+        // toggleable inside Mouse Mode sheet for one-handed hold-drag!)
         .child(when(
             move || {
-                !t_lr_vis.mobile_input_active.get()
+                t_lr_vis.mobile_show_lr_buttons.get()
+                    && !t_lr_vis.mobile_input_active.get()
                     && !t_lr_vis.mobile_gesture_help.get()
                     && !t_lr_vis.mobile_more_menu.get()
             },
@@ -1234,7 +1305,8 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
                 let hr = h_right.clone();
                 view()
                     .absolute()
-                    .bottom(px(14.0))
+                    .bottom_0()
+                    .pb_safe_area_plus(px(70.0))
                     .left_0()
                     .right_0()
                     .items_center()
@@ -1242,22 +1314,23 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
                     .child(
                         view()
                             .flex_row()
-                            .gap(px(28.0))
+                            .gap(px(24.0))
                             .pointer_events(PointerEvents::BoxNone)
                             .child(
                                 view()
-                                    .w(px(58.0))
-                                    .h(px(38.0))
-                                    .rounded(px(10.0))
+                                    .w(px(54.0))
+                                    .h(px(34.0))
+                                    .rounded(px(999.0))
                                     .bg(move || {
                                         if left_active.get() {
-                                            rgba(0x2563ebcc)
+                                            rgba(0x2563ebdd)
                                         } else {
-                                            rgba(0x00000072)
+                                            rgba(0x0f172ac0)
                                         }
                                     })
                                     .border_1()
-                                    .border_color(rgba(0xffffffaa))
+                                    .border_color(rgba(0xffffff44))
+                                    .shadow_md()
                                     .items_center()
                                     .justify_center()
                                     .on_touch(move |ev: &TouchEvent| match ev.phase {
@@ -1281,25 +1354,26 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
                                     })
                                     .child(
                                         text("L")
-                                            .text_size(px(13.0))
+                                            .text_size(px(12.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xf8fafc)),
                                     ),
                             )
                             .child(
                                 view()
-                                    .w(px(58.0))
-                                    .h(px(38.0))
-                                    .rounded(px(10.0))
+                                    .w(px(54.0))
+                                    .h(px(34.0))
+                                    .rounded(px(999.0))
                                     .bg(move || {
                                         if right_active.get() {
-                                            rgba(0x2563ebcc)
+                                            rgba(0x2563ebdd)
                                         } else {
-                                            rgba(0x00000072)
+                                            rgba(0x0f172ac0)
                                         }
                                     })
                                     .border_1()
-                                    .border_color(rgba(0xffffffaa))
+                                    .border_color(rgba(0xffffff44))
+                                    .shadow_md()
                                     .items_center()
                                     .justify_center()
                                     .on_touch(move |ev: &TouchEvent| match ev.phase {
@@ -1323,7 +1397,7 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
                                     })
                                     .child(
                                         text("R")
-                                            .text_size(px(13.0))
+                                            .text_size(px(12.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xf8fafc)),
                                     ),
@@ -1340,29 +1414,65 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
 pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElement {
     let tr = st.tr();
     let show_vm = tab.mobile_show_virtual_mouse.get();
+    let show_lr = tab.mobile_show_lr_buttons.get();
     let zoom = tab.zoom.get();
     let t_vm = tab.clone();
+    let t_lr = tab.clone();
     let t_reset = tab.clone();
     let t_close = tab.clone();
+
+    let checkbox_row = |checked: bool, label: &'static str, on_tap: Box<dyn Fn()>| {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .py(px(4.0))
+            .on_press(move |_: &PressEvent| on_tap())
+            .child(
+                view()
+                    .size(px(20.0))
+                    .rounded(px(5.0))
+                    .bg(if checked {
+                        rgb(0x2563eb)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .border_1()
+                    .border_color(if checked {
+                        rgb(0x2563eb)
+                    } else {
+                        rgb(0x94a3b8)
+                    })
+                    .items_center()
+                    .justify_center()
+                    .children(checked.then(|| icon_view(Icon::Check, 13.0, "#ffffff"))),
+            )
+            .child(
+                text(label)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xf8fafc)),
+            )
+    };
 
     let gesture_card = |hint: &'static str, act: &'static str| {
         view()
             .flex_1()
-            .p(px(10.0))
+            .p(px(8.0))
             .rounded(px(10.0))
             .bg(rgba(0xffffff0d))
             .border_1()
             .border_color(rgba(0xffffff14))
             .items_center()
-            .gap_1()
+            .gap(px(2.0))
             .child(
                 text(hint)
-                    .text_size(px(11.5))
+                    .text_size(px(11.0))
                     .text_color(rgb(0x94a3b8)),
             )
             .child(
                 text(act)
-                    .text_size(px(13.0))
+                    .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(0xf8fafc)),
             )
@@ -1370,14 +1480,16 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
 
     view()
         .w_full()
-        .px(px(16.0))
-        .pt(px(14.0))
-        .pb(px(14.0))
-        .bg(rgb(0x1f242c))
-        .border_t_1()
-        .border_color(rgb(0x334155))
-        .gap_3()
-        // Header: blue Mouse Mode pill + close
+        .px(px(14.0))
+        .pt(px(12.0))
+        .pb(px(12.0))
+        .rounded(px(16.0))
+        .bg(rgba(0x0f172af2))
+        .border_1()
+        .border_color(rgba(0xffffff26))
+        .shadow_xl()
+        .gap_2()
+        // Header: Mouse Mode badge + Reset Zoom + close
         .child(
             view()
                 .flex_row()
@@ -1388,14 +1500,14 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .px(px(16.0))
-                        .h(px(36.0))
-                        .rounded(px(10.0))
-                        .bg(rgb(0x1d7dfa))
-                        .child(icon_view(Icon::Mouse, 17.0, "#ffffff"))
+                        .px(px(12.0))
+                        .h(px(32.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(0x2563eb))
+                        .child(icon_view(Icon::Mouse, 15.0, "#ffffff"))
                         .child(
                             text(tr.mobile_mouse_mode())
-                                .text_size(px(14.0))
+                                .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xffffff)),
                         ),
@@ -1421,7 +1533,7 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                         }))
                         .child(
                             view()
-                                .size(px(32.0))
+                                .size(px(30.0))
                                 .rounded(px(8.0))
                                 .bg(rgba(0xffffff14))
                                 .items_center()
@@ -1429,54 +1541,36 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                                 .on_press(move |_: &PressEvent| {
                                     t_close.mobile_gesture_help.set(false);
                                 })
-                                .child(icon_view(Icon::Close, 16.0, "#e2e8f0")),
+                                .child(icon_view(Icon::Close, 15.0, "#e2e8f0")),
                         ),
                 ),
         )
-        // Checkbox row: 显示虚拟鼠标 (matches img02.jpg)
+        // Compact toggle row: right scroll wheel & optional bottom L/R buttons
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
-                .gap_2()
-                .py(px(4.0))
-                .on_press(move |_: &PressEvent| {
-                    t_vm.mobile_show_virtual_mouse.update(|v| *v = !*v);
-                })
-                .child(
-                    view()
-                        .size(px(22.0))
-                        .rounded(px(5.0))
-                        .bg(if show_vm {
-                            rgb(0x1d7dfa)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .border_1()
-                        .border_color(if show_vm {
-                            rgb(0x1d7dfa)
-                        } else {
-                            rgb(0x94a3b8)
-                        })
-                        .items_center()
-                        .justify_center()
-                        .children(show_vm.then(|| icon_view(Icon::Check, 14.0, "#ffffff"))),
-                )
-                .child(
-                    text(tr.mobile_show_virtual_mouse())
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xf8fafc)),
-                ),
+                .gap_4()
+                .child(checkbox_row(
+                    show_vm,
+                    tr.mobile_show_virtual_mouse(),
+                    Box::new(move || t_vm.mobile_show_virtual_mouse.update(|v| *v = !*v)),
+                ))
+                .child(checkbox_row(
+                    show_lr,
+                    tr.mobile_show_lr_buttons(),
+                    Box::new(move || t_lr.mobile_show_lr_buttons.update(|v| *v = !*v)),
+                )),
         )
-        // 2x3 Mouse Mode gesture legend (matches img02.jpg)
+        // 2x3 Mouse Mode gesture legend
         .child(
             view()
-                .gap_2()
+                .gap(px(6.0))
                 .child(
                     view()
                         .flex_row()
-                        .gap_2()
+                        .gap(px(6.0))
                         .child(gesture_card(
                             tr.mobile_gesture_tap_hint(),
                             tr.mobile_gesture_tap_act(),
@@ -1493,7 +1587,7 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                 .child(
                     view()
                         .flex_row()
-                        .gap_2()
+                        .gap(px(6.0))
                         .child(gesture_card(
                             tr.mobile_gesture_wheel_hint(),
                             tr.mobile_gesture_wheel_act(),
@@ -1523,6 +1617,8 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
     let (rw, rh) = tab.remote_size.get();
 
     let st_back = st.clone();
+    let st_disc = st.clone();
+    let disc_id = tab.id;
     let t_info = tab.clone();
     let t_res = tab.clone();
     let t_qual = tab.clone();
@@ -1536,9 +1632,11 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
         .w_full()
         .px(px(14.0))
         .py(px(12.0))
+        .rounded(px(16.0))
         .bg(pal.surface)
-        .border_t_1()
+        .border_1()
         .border_color(pal.border)
+        .shadow_xl()
         .gap_2()
         .child(
             view()
@@ -1576,16 +1674,6 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     },
                 ))
                 .child(action_btn(
-                    tr.conn_info_title(),
-                    pal.surface_alt,
-                    pal.fg,
-                    Some(pal.border),
-                    move || {
-                        t_info.mobile_more_menu.set(false);
-                        t_info.show_conn_info.update(|v| *v = !*v);
-                    },
-                ))
-                .child(action_btn(
                     tr.resolution_title(),
                     pal.surface_alt,
                     pal.fg,
@@ -1604,6 +1692,16 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                         let next = preset.next();
                         t_qual.quality_preset.set(next);
                         t_qual.handle.set_quality_preset(next);
+                    },
+                ))
+                .child(action_btn(
+                    tr.conn_info_title(),
+                    pal.surface_alt,
+                    pal.fg,
+                    Some(pal.border),
+                    move || {
+                        t_info.mobile_more_menu.set(false);
+                        t_info.show_conn_info.update(|v| *v = !*v);
                     },
                 ))
                 .child(action_btn(
@@ -1641,36 +1739,38 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                 ))
                 .child(action_btn(
                     "Ctrl+Alt+Del",
-                    pal.danger_bg,
-                    pal.danger,
-                    None,
+                    pal.surface_alt,
+                    pal.warning,
+                    Some(pal.border),
                     move || {
                         t_cad.handle.send_control(ControlMsg::SendCtrlAltDel);
                         t_cad.mobile_more_menu.set(false);
                     },
+                ))
+                .child(action_btn(
+                    tr.viewer_disconnect(),
+                    pal.danger_bg,
+                    pal.danger,
+                    None,
+                    move || st_disc.close_session(disc_id),
                 )),
         )
 }
 
 // ---------------------------------------------------------------------------
-// 8. Bottom Blue Action Bar & Floating Collapse Button (matches img01/img02)
+// 8. RelayDesk Floating Dark-Glass Pill Dock & Collapse Button
 // ---------------------------------------------------------------------------
 
-/// Bottom blue icon bar matching `img01.jpg`:
-/// `✕` (disconnect) | `🖥️` (display/res) | `⌨️` (toggle Input Active) |
-/// `🖱️` (Mouse Mode & virtual mouse sheet) | `>_` (terminal) | `📁` (files) |
-/// `⋮` (more) | `⌄` (collapse into floating blue circular button)
-pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
+/// Centered RelayDesk-style floating dark-glass pill dock with 6 high-frequency controls:
+/// `⌨️` (Input Active toggle) | `🖱️` (Mouse Mode & wheel/L-R sheet) | `>_` (Terminal) |
+/// `📁` (Files) | `⋮` (More: Status/Res/Quality/Tunnels/Back/Disconnect) | `⌄` (Collapse)
+pub fn mobile_bottom_bar(_st: AppState, tab: SessionTab) -> impl IntoElement {
     let input_active = tab.mobile_input_active.get();
     let gesture_open = tab.mobile_gesture_help.get();
     let term_open = tab.terminal_mode.get() != TerminalMode::Closed;
     let files_open = tab.show_files.get();
     let more_open = tab.mobile_more_menu.get();
-    let res_open = tab.show_res_menu.get();
 
-    let st_disc = st.clone();
-    let disc_id = tab.id;
-    let t_res = tab.clone();
     let t_ime = tab.clone();
     let t_mouse = tab.clone();
     let t_term = tab.clone();
@@ -1678,13 +1778,13 @@ pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
     let t_more = tab.clone();
     let t_coll = tab.clone();
 
-    let bar_icon = |icon: Icon, a11y: &'static str, active: bool, on_tap: Box<dyn Fn()>| {
+    let dock_icon = |icon: Icon, a11y: &'static str, active: bool, on_tap: Box<dyn Fn()>| {
         view()
-            .flex_1()
-            .h(px(44.0))
-            .rounded(px(8.0))
+            .w(px(44.0))
+            .h(px(38.0))
+            .rounded(px(999.0))
             .bg(if active {
-                rgba(0xffffff2c)
+                rgb(0x2563eb)
             } else {
                 rgba(0x00000000)
             })
@@ -1693,140 +1793,143 @@ pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
             .role(AccessibilityRole::Button)
             .label(a11y)
             .on_press(move |_: &PressEvent| on_tap())
-            .child(icon_view(icon, 21.0, "#ffffff"))
+            .child(icon_view(icon, 19.0, if active { "#ffffff" } else { "#e2e8f0" }))
     };
 
     view()
         .w_full()
-        .px(px(6.0))
-        .pt(px(4.0))
-        .pb_safe_area_plus(px(4.0))
-        .bg(rgb(0x1677ff))
-        .flex_row()
+        .pt(px(6.0))
+        .pb_safe_area_plus(px(8.0))
         .items_center()
-        .gap_1()
-        .child(bar_icon(
-            Icon::Close,
-            "断开连接",
-            false,
-            Box::new(move || st_disc.close_session(disc_id)),
-        ))
-        .child(bar_icon(
-            Icon::Monitor,
-            "显示与分辨率",
-            res_open,
-            Box::new(move || {
-                let next = !t_res.show_res_menu.get_untracked();
-                t_res.show_res_menu.set(next);
-                t_res.mobile_gesture_help.set(false);
-                t_res.mobile_more_menu.set(false);
-            }),
-        ))
-        .child(bar_icon(
-            Icon::Keyboard,
-            "激活输入",
-            input_active,
-            Box::new(move || {
-                if t_ime.mobile_input_active.get_untracked() {
-                    deactivate_mobile_input(&t_ime);
-                } else {
-                    activate_mobile_input(&t_ime);
-                }
-            }),
-        ))
-        .child(bar_icon(
-            Icon::Mouse,
-            "鼠标模式设置",
-            gesture_open,
-            Box::new(move || {
-                let next = !t_mouse.mobile_gesture_help.get_untracked();
-                t_mouse.mobile_gesture_help.set(next);
-                t_mouse.mobile_more_menu.set(false);
-                t_mouse.show_res_menu.set(false);
-                if next && t_mouse.mobile_input_active.get_untracked() {
-                    deactivate_mobile_input(&t_mouse);
-                }
-            }),
-        ))
-        .child(bar_icon(
-            Icon::Terminal,
-            "远程终端",
-            term_open,
-            Box::new(move || {
-                let next = if t_term.terminal_mode.get_untracked() == TerminalMode::Closed {
-                    TerminalMode::Full
-                } else {
-                    TerminalMode::Closed
-                };
-                if next != TerminalMode::Closed {
-                    deactivate_mobile_input(&t_term);
-                }
-                t_term.set_terminal_mode(next);
-            }),
-        ))
-        .child(bar_icon(
-            Icon::Folder,
-            "远端文件",
-            files_open,
-            Box::new(move || {
-                let opening = !t_files.show_files.get_untracked();
-                t_files.show_files.set(opening);
-                if opening {
-                    deactivate_mobile_input(&t_files);
-                    if t_files.remote_entries.get_untracked().is_empty() {
-                        t_files.files_loading.set(true);
-                        t_files
-                            .handle
-                            .list_files(t_files.remote_path.get_untracked());
-                    }
-                }
-            }),
-        ))
-        .child(bar_icon(
-            Icon::MoreVertical,
-            "更多操作",
-            more_open,
-            Box::new(move || {
-                let next = !t_more.mobile_more_menu.get_untracked();
-                t_more.mobile_more_menu.set(next);
-                t_more.mobile_gesture_help.set(false);
-                t_more.show_res_menu.set(false);
-                if next && t_more.mobile_input_active.get_untracked() {
-                    deactivate_mobile_input(&t_more);
-                }
-            }),
-        ))
-        .child(bar_icon(
-            Icon::ChevronDown,
-            "收起工具栏",
-            false,
-            Box::new(move || {
-                t_coll.mobile_toolbar_expanded.set(false);
-                t_coll.mobile_gesture_help.set(false);
-                t_coll.mobile_more_menu.set(false);
-            }),
-        ))
+        .pointer_events(PointerEvents::BoxNone)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(999.0))
+                .bg(rgba(0x0f172ae6))
+                .border_1()
+                .border_color(rgba(0xffffff24))
+                .shadow_xl()
+                .child(dock_icon(
+                    Icon::Keyboard,
+                    "激活输入",
+                    input_active,
+                    Box::new(move || {
+                        if t_ime.mobile_input_active.get_untracked() {
+                            deactivate_mobile_input(&t_ime);
+                        } else {
+                            activate_mobile_input(&t_ime);
+                        }
+                    }),
+                ))
+                .child(dock_icon(
+                    Icon::Mouse,
+                    "鼠标模式设置",
+                    gesture_open,
+                    Box::new(move || {
+                        let next = !t_mouse.mobile_gesture_help.get_untracked();
+                        t_mouse.mobile_gesture_help.set(next);
+                        t_mouse.mobile_more_menu.set(false);
+                        t_mouse.show_res_menu.set(false);
+                        if next && t_mouse.mobile_input_active.get_untracked() {
+                            deactivate_mobile_input(&t_mouse);
+                        }
+                    }),
+                ))
+                .child(dock_icon(
+                    Icon::Terminal,
+                    "远程终端",
+                    term_open,
+                    Box::new(move || {
+                        let next = if t_term.terminal_mode.get_untracked() == TerminalMode::Closed {
+                            TerminalMode::Full
+                        } else {
+                            TerminalMode::Closed
+                        };
+                        if next != TerminalMode::Closed {
+                            deactivate_mobile_input(&t_term);
+                            t_term.mobile_gesture_help.set(false);
+                            t_term.mobile_more_menu.set(false);
+                        }
+                        t_term.set_terminal_mode(next);
+                    }),
+                ))
+                .child(dock_icon(
+                    Icon::Folder,
+                    "远端文件",
+                    files_open,
+                    Box::new(move || {
+                        let opening = !t_files.show_files.get_untracked();
+                        t_files.show_files.set(opening);
+                        if opening {
+                            deactivate_mobile_input(&t_files);
+                            t_files.mobile_gesture_help.set(false);
+                            t_files.mobile_more_menu.set(false);
+                            if t_files.remote_entries.get_untracked().is_empty() {
+                                t_files.files_loading.set(true);
+                                t_files
+                                    .handle
+                                    .list_files(t_files.remote_path.get_untracked());
+                            }
+                        }
+                    }),
+                ))
+                .child(dock_icon(
+                    Icon::MoreVertical,
+                    "更多操作",
+                    more_open,
+                    Box::new(move || {
+                        let next = !t_more.mobile_more_menu.get_untracked();
+                        t_more.mobile_more_menu.set(next);
+                        t_more.mobile_gesture_help.set(false);
+                        t_more.show_res_menu.set(false);
+                        if next && t_more.mobile_input_active.get_untracked() {
+                            deactivate_mobile_input(&t_more);
+                        }
+                    }),
+                ))
+                .child(dock_icon(
+                    Icon::ChevronDown,
+                    "收起工具栏",
+                    false,
+                    Box::new(move || {
+                        t_coll.mobile_toolbar_expanded.set(false);
+                        t_coll.mobile_gesture_help.set(false);
+                        t_coll.mobile_more_menu.set(false);
+                    }),
+                )),
+        )
 }
 
-/// Floating circular blue button shown on the right when bottom bar is collapsed (matches `img02.jpg`).
+/// Subtle translucent dark-glass expand pill shown at bottom-right when dock is collapsed.
 pub fn mobile_floating_expand_button(tab: SessionTab) -> impl IntoElement {
     let t_exp = tab.clone();
     view()
         .absolute()
-        .right(px(14.0))
-        .bottom(px(18.0))
-        .size(px(44.0))
-        .rounded(px(999.0))
-        .bg(rgb(0x1677ff))
-        .shadow_lg()
-        .items_center()
-        .justify_center()
-        .role(AccessibilityRole::Button)
-        .label("展开工具栏")
-        .on_press(move |_: &PressEvent| {
-            t_exp.mobile_toolbar_expanded.set(true);
-        })
-        .child(icon_view(Icon::ChevronUp, 22.0, "#ffffff"))
+        .right(px(12.0))
+        .bottom(px(14.0))
+        .pb_safe_area()
+        .child(
+            view()
+                .size(px(40.0))
+                .rounded(px(999.0))
+                .bg(rgba(0x0f172ad8))
+                .border_1()
+                .border_color(rgba(0xffffff33))
+                .shadow_lg()
+                .items_center()
+                .justify_center()
+                .role(AccessibilityRole::Button)
+                .label("展开工具栏")
+                .on_press(move |_: &PressEvent| {
+                    t_exp.mobile_toolbar_expanded.set(true);
+                })
+                .child(icon_view(Icon::ChevronUp, 19.0, "#f8fafc")),
+        )
 }
 
 // ---------------------------------------------------------------------------

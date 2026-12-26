@@ -193,15 +193,18 @@ fn root_shell(st: AppState) -> impl IntoElement {
         }))
         // 3. Settings drawer overlay
         .child(settings::settings_drawer(st.clone()))
-        // 4. Isolated toast banner
+        // 4. Isolated toast banner (clears mobile bottom safe-area & floating glass pill dock)
         .child(dynamic(move || {
+            let mobile = is_mobile();
             st_toast.toast.get().map(|msg| {
                 view()
                     .absolute()
                     .bottom(px(16.0))
                     .left(px(16.0))
                     .right(px(16.0))
+                    .when(mobile, |v| v.pb_safe_area_plus(px(58.0)))
                     .items_center()
+                    .pointer_events(PointerEvents::BoxNone)
                     .child(
                         view()
                             .px(px(14.0))
@@ -495,33 +498,73 @@ mod tests {
             .expect("types LAN target address");
         app.press("立即连接").expect("starts viewer session without Tokio panic");
 
-        // Starts in Input-Inactive Mouse Mode: floating virtual mouse L/R & bottom bar visible,
-        // shortcut key bar hidden until Input Active is triggered.
-        app.wait_for("L").expect("shows floating virtual mouse L button");
+        // Starts in Input-Inactive Mouse Mode: floating glass pill dock active, bottom L/R
+        // buttons hidden by default so Windows taskbar stays unobstructed, and live input off.
+        app.wait_for("激活输入")
+            .expect("shows RelayDesk floating glass pill dock");
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "输入已激活 · 键盘直输"),
+            !app.screen().texts().iter().any(|t| *t == "L"),
+            "bottom L/R buttons must be hidden by default to avoid obstructing the Windows taskbar"
+        );
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "输入已激活 · 点此唤起键盘"),
             "session must start in Input-Inactive state"
         );
 
-        // Open Mouse Mode gesture sheet (img02.jpg bottom)
+        // Open Mouse Mode floating card and toggle optional bottom L/R buttons on
         app.press("鼠标模式设置").expect("opens Mouse Mode sheet");
         app.wait_for("鼠标模式").expect("shows Mouse Mode header");
-        app.wait_for("显示虚拟鼠标").expect("shows virtual mouse checkbox");
-        app.wait_for("双击并移动").expect("shows double-tap drag gesture card");
-        app.wait_for("三指垂直滑动").expect("shows 3-finger wheel gesture card");
+        app.wait_for("显示右侧滚轮")
+            .expect("shows right scroll wheel toggle");
+        app.wait_for("显示底部左/右键")
+            .expect("shows optional bottom L/R toggle");
+        app.wait_for("双击并移动")
+            .expect("shows double-tap drag gesture card");
+        app.wait_for("三指垂直滑动")
+            .expect("shows 3-finger wheel gesture card");
+        app.press("显示底部左/右键")
+            .expect("enables optional bottom L/R buttons");
+        app.press("鼠标模式设置").expect("closes Mouse Mode sheet");
+        app.wait_for("L")
+            .expect("shows floating L button once enabled in Mouse Mode settings");
 
-        // Switch to Input-Active state (img02.jpg top shortcut bar + live Android IME)
+        // Switch to Input-Active state: compact 1-row top shortcut bar + live Android IME
         app.press("激活输入").expect("activates mobile input mode");
-        app.wait_for("输入已激活 · 键盘直输")
-            .expect("shows Input Active indicator");
-        app.wait_for("Ctrl").expect("shows shortcut modifier row");
-        app.press("...").expect("expands extended key rows");
-        app.wait_for("Ctrl+C").expect("shows Ctrl+C in expanded keys");
-        app.wait_for("主页").expect("shows Home key in expanded keys");
+        app.wait_for("输入已激活 · 点此唤起键盘")
+            .expect("shows tappable Input Active badge");
+        app.wait_for("Ctrl").expect("shows Row 1 modifier keys");
+        app.wait_for("Ctrl+C")
+            .expect("shows high-frequency Ctrl+C directly on Row 1");
+        app.press("...").expect("expands compact single-row extra keys");
+        app.wait_for("主页").expect("shows Home key in extra row");
 
         // Exit Input-Active state back to Input-Inactive Mouse Mode
         app.press("结束输入").expect("exits Input Active state");
         app.wait_for("L")
-            .expect("returns to Input-Inactive Mouse Mode with virtual mouse");
+            .expect("returns to Input-Inactive Mouse Mode with enabled virtual buttons");
+
+        // Open mobile native remote terminal: full-screen (no Split/Full toggle) + quick-key strip
+        app.press("远程终端").expect("opens full-screen mobile terminal");
+        app.wait_for("远程终端 (PTY)").expect("shows terminal header");
+        app.wait_for("Tab").expect("shows mobile terminal Tab quick key");
+        app.wait_for("Ctrl+C")
+            .expect("shows mobile terminal Ctrl+C quick key");
+        app.wait_for("Ctrl+D")
+            .expect("shows mobile terminal Ctrl+D quick key");
+        app.wait_for("粘贴")
+            .expect("shows mobile terminal Paste quick key");
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "分屏" || *t == "全屏"),
+            "mobile terminal must omit desktop-only Split/Full button"
+        );
+        app.press("关闭").expect("closes mobile terminal");
+        app.wait_for("激活输入")
+            .expect("restores RelayDesk floating glass pill dock after closing terminal");
     }
 }

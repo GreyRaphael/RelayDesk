@@ -59,7 +59,8 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                         .items_center()
                         .justify_between()
                         .px(px(16.0))
-                        .py(px(14.0))
+                        .when(mobile, |v| v.pt_safe_area_plus(px(10.0)).pb(px(12.0)))
+                        .when(!mobile, |v| v.py(px(14.0)))
                         .border_b_1()
                         .border_color(move || Palette::for_dark(dark.get()).border)
                         .child(
@@ -95,6 +96,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                     scroll().flex_1().child(
                         view()
                             .p(px(16.0))
+                            .when(mobile, |v| v.pb_safe_area_plus(px(20.0)))
                             .gap_5()
                             // Section 1: Desktop-only Device & Access Security
                             .children(host_capable.then(|| {
