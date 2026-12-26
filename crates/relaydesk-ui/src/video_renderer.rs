@@ -116,7 +116,7 @@ impl VideoViewportRect {
 }
 
 struct SharedVideoState {
-    frame: Option<BgraFrame>,
+    frame: Option<Arc<BgraFrame>>,
     frame_gen: u64,
     cursor_shape: Option<CursorBitmap>,
     cursor_gen: u64,
@@ -167,6 +167,7 @@ impl VideoFrameHub {
     }
 
     pub fn push_frame(&self, frame: BgraFrame) {
+        let frame = Arc::new(frame);
         if let Ok(mut g) = self.inner.lock() {
             g.frame = Some(frame);
             g.frame_gen = g.frame_gen.wrapping_add(1);
@@ -598,6 +599,7 @@ impl GpuRenderer for RemoteVideoRenderer {
                 return;
             };
             let pf = if g.frame_gen != self.uploaded_frame_gen {
+                // O(1) `Arc::clone` — never deep-copies an 8–33 MB BGRA frame under mutex.
                 g.frame.clone().map(|f| (g.frame_gen, f))
             } else {
                 None
@@ -875,5 +877,26 @@ mod tests {
             choose_best_resolution(&modes, 2048, 1152),
             Some(DisplayResolution { width: 1920, height: 1080 })
         );
+    }
+
+    #[test]
+    fn video_frame_hub_shares_arc_without_deep_copy() {
+        let hub = VideoFrameHub::new();
+        let frame = BgraFrame::from_tight(4, 2, vec![0x42; 4 * 2 * 4]).expect("valid frame");
+        hub.push_frame(frame);
+
+        let (gen1, first) = {
+            let g = hub.inner.lock().expect("lock hub");
+            (g.frame_gen, g.frame.clone().expect("frame present"))
+        };
+        let second = {
+            let g = hub.inner.lock().expect("lock hub");
+            g.frame.clone().expect("frame still present for remount")
+        };
+
+        assert_eq!(gen1, 1);
+        assert_eq!(hub.remote_dimensions(), (4, 2));
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(Arc::strong_count(&first), 3); // hub + first + second
     }
 }

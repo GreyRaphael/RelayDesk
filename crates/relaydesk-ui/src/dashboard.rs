@@ -4,9 +4,86 @@ use crate::theme::{
     ADAPTIVE_HOVER_SURFACE, Palette, WEIGHT_HEADING, action_btn, badge, icon_btn, is_mobile,
     labeled_field, styled_input, toggle_row,
 };
-use nsh_base::{AlertDialogInput, alert_dialog};
 use nsh_core::prelude::*;
 use relaydesk_core::{HostStatus, config::SavedDeviceKind};
+
+/// Cross-platform modal prompt state for LAN peer PIN entry and local host PIN editing
+/// (replaces `alert_dialog().input(...)`, which Linux GTK 4 does not render).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PinPrompt {
+    ConnectLan {
+        ip: String,
+        port: u16,
+        name: String,
+    },
+    EditLocal,
+}
+
+#[derive(Clone)]
+struct PinPromptState {
+    prompt: Signal<Option<PinPrompt>>,
+    input: Signal<String>,
+    error: Signal<Option<String>>,
+}
+
+impl PinPromptState {
+    fn new() -> Self {
+        Self {
+            prompt: signal(None),
+            input: signal(String::new()),
+            error: signal(None),
+        }
+    }
+
+    fn open_connect_lan(&self, ip: String, port: u16, name: String) {
+        self.input.set(String::new());
+        self.error.set(None);
+        self.prompt.set(Some(PinPrompt::ConnectLan { ip, port, name }));
+    }
+
+    fn open_edit_local(&self, current: String) {
+        self.input.set(current);
+        self.error.set(None);
+        self.prompt.set(Some(PinPrompt::EditLocal));
+    }
+
+    fn close(&self) {
+        self.prompt.set(None);
+        self.error.set(None);
+        self.input.set(String::new());
+    }
+
+    fn submit(&self, st: &AppState) {
+        let Some(kind) = self.prompt.get_untracked() else {
+            return;
+        };
+        let tr = crate::i18n::Tr(st.language.get_untracked());
+        match kind {
+            PinPrompt::ConnectLan { ip, port, name } => {
+                let pin = self.input.get_untracked().trim().to_string();
+                if pin.is_empty() {
+                    self.error.set(Some(
+                        tr.pick("请输入对方 PIN 码", "Please enter the host PIN")
+                            .to_string(),
+                    ));
+                    return;
+                }
+                self.close();
+                st.connect_lan(ip, port, pin, Some(name));
+            }
+            PinPrompt::EditLocal => {
+                let val = self.input.get_untracked();
+                self.close();
+                st.set_lan_pin(val.clone());
+                if val.trim().is_empty() {
+                    st.show_toast(tr.pick("已清空局域网 PIN", "LAN PIN cleared"));
+                } else {
+                    st.show_toast(tr.pick("局域网 PIN 已保存", "LAN PIN saved"));
+                }
+            }
+        }
+    }
+}
 
 /// Main Devices Dashboard (default entry for instant LAN & host readiness) or Relay Sign-In Card.
 pub fn dashboard_view(st: AppState) -> impl IntoElement {
@@ -278,32 +355,49 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
     let mobile = is_mobile();
     let dark = st.dark_mode;
     let lang = st.language;
+    let pin_prompt = PinPromptState::new();
+
+    let ps_clear = pin_prompt.clone();
+    effect(move || {
+        if !ps_clear.input.get().trim().is_empty() && ps_clear.error.get_untracked().is_some() {
+            ps_clear.error.set(None);
+        }
+    });
 
     let st_host = st.clone();
+    let ps_host = pin_prompt.clone();
     let st_actions = st.clone();
     let st_dir_cond = st.clone();
     let st_dir_bar = st.clone();
     let st_lists = st.clone();
+    let ps_lists = pin_prompt.clone();
+    let st_modal = st.clone();
+    let ps_modal = pin_prompt.clone();
 
-    scroll()
+    view()
         .flex_1()
-        .bg(move || Palette::for_dark(dark.get()).bg)
+        .relative()
         .child(
-            view()
-                .w_full()
-                .max_w(px(980.0))
-                .self_center()
-                .p(px(if mobile { 12.0 } else { 20.0 }))
-                .when(mobile, |v| v.pb_safe_area_plus(px(20.0)))
-                .gap_4()
-                // Desktop-only Host Hero Card (never rendered on Android!)
-                .children(st.is_host_capable().then(|| {
-                    let s = st_host.clone();
-                    dynamic(move || {
-                        let pal = Palette::for_dark(s.dark_mode.get());
-                        host_hero_card(s.clone(), pal)
-                    })
-                }))
+            scroll()
+                .flex_1()
+                .bg(move || Palette::for_dark(dark.get()).bg)
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(980.0))
+                        .self_center()
+                        .p(px(if mobile { 12.0 } else { 20.0 }))
+                        .when(mobile, |v| v.pb_safe_area_plus(px(20.0)))
+                        .gap_4()
+                        // Desktop-only Host Hero Card (never rendered on Android!)
+                        .children(st.is_host_capable().then(|| {
+                            let s = st_host.clone();
+                            let p = ps_host.clone();
+                            dynamic(move || {
+                                let pal = Palette::for_dark(s.dark_mode.get());
+                                host_hero_card(s.clone(), p.clone(), pal)
+                            })
+                        }))
                 // Search + Action Bar (statically mounted so search Input NEVER loses focus!)
                 .child(
                     view()
@@ -436,12 +530,14 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                 // Live-filtered device sections (re-renders independently from search/direct inputs)
                 .child(dynamic(move || {
                     let pal = Palette::for_dark(st_lists.dark_mode.get());
-                    device_sections(st_lists.clone(), pal)
+                    device_sections(st_lists.clone(), ps_lists.clone(), pal)
                 })),
+        ),
         )
+        .child(pin_prompt_modal(st_modal, ps_modal))
 }
 
-fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
+fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> impl IntoElement {
     let tr = st.tr();
     let signed_in = st.is_signed_in();
     let cfg = st.get_config();
@@ -517,6 +613,7 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
                     let dev_name = name.clone();
                     let dev_os = dev.os.clone();
                     let dev_key = dev.key.clone();
+                    let ps_saved = pin_prompt.clone();
 
                     device_row(
                         name,
@@ -566,8 +663,7 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
                                             .unwrap_or_default()
                                     };
                                     if saved_pin.is_empty() {
-                                        prompt_lan_pin_and_connect(
-                                            st_conn.clone(),
+                                        ps_saved.open_connect_lan(
                                             ip.clone(),
                                             *port,
                                             dev_name.clone(),
@@ -691,6 +787,7 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
                     let port = peer.direct_port;
                     let name = peer.name.clone();
                     let pin_ok = peer.pin_configured;
+                    let ps_lan = pin_prompt.clone();
                     device_row(
                         peer.name,
                         subtitle,
@@ -719,12 +816,7 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
                             if let Some(pin) = saved_pin.clone() {
                                 st_conn.connect_lan(ip.clone(), port, pin, Some(name.clone()));
                             } else {
-                                prompt_lan_pin_and_connect(
-                                    st_conn.clone(),
-                                    ip.clone(),
-                                    port,
-                                    name.clone(),
-                                );
+                                ps_lan.open_connect_lan(ip.clone(), port, name.clone());
                             }
                         },
                     )
@@ -765,38 +857,178 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
         }))
 }
 
-fn prompt_lan_pin_and_connect(st: AppState, ip: String, port: u16, name: String) {
-    let tr = st.tr();
-    let answer = alert_dialog()
-        .title(tr.enter_pin_title(&name))
-        .description(format!("{ip}:{port}"))
-        .input(
-            AlertDialogInput::new()
-                .placeholder(tr.direct_pin_placeholder())
-                .required(true),
-        )
-        .cancel("cancel", tr.cancel())
-        .action("connect", tr.connect_now())
-        .show();
-    let app_owner = st.app_owner;
-    app_owner.run(|| {
-        spawn(async move {
-            if let Ok(res) = answer.await {
-                if res.action.as_deref() == Some("connect") {
-                    if let Some(pin) = res
-                        .value
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                    {
-                        st.connect_lan(ip, port, pin, Some(name));
+fn pin_prompt_modal(st: AppState, state: PinPromptState) -> impl IntoElement {
+    let mobile = is_mobile();
+    let dark = st.dark_mode;
+    let lang = st.language;
+    let ps_cond = state.clone();
+    let ps_body = state.clone();
+
+    when(
+        move || ps_cond.prompt.get().is_some(),
+        move || {
+            let is_connect = matches!(
+                ps_body.prompt.get_untracked(),
+                Some(PinPrompt::ConnectLan { .. })
+            );
+            let ps_backdrop = ps_body.clone();
+            let ps_esc = ps_body.clone();
+            let ps_title = ps_body.clone();
+            let ps_desc = ps_body.clone();
+            let ps_submit = ps_body.clone();
+            let st_submit = st.clone();
+            let ps_err = ps_body.clone();
+            let ps_btns = ps_body.clone();
+            let st_btns = st.clone();
+
+            view()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .p(px(16.0))
+                .pb(move || {
+                    if mobile {
+                        keyboard_height()
+                    } else {
+                        px(0.0)
                     }
-                }
-            }
-        });
-    });
+                })
+                // Dimmed backdrop is a sibling behind the card so clicks inside the card never dismiss it.
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000077))
+                        .on_press(move |_: &PressEvent| ps_backdrop.close()),
+                )
+                .child(
+                    view()
+                        .relative()
+                        .w_full()
+                        .max_w(px(380.0))
+                        .p(px(20.0))
+                        .gap_3()
+                        .rounded(px(14.0))
+                        .bg(move || Palette::for_dark(dark.get()).surface)
+                        .border_1()
+                        .border_color(move || Palette::for_dark(dark.get()).border)
+                        .shadow_2xl()
+                        .on_key_down(move |ev: &KeyEvent| {
+                            if ev.key.as_ref() == "Escape" {
+                                ps_esc.close();
+                            }
+                        })
+                        .child(
+                            view()
+                                .gap_1()
+                                .child(
+                                    text(move || {
+                                        let tr = crate::i18n::Tr(lang.get());
+                                        match ps_title.prompt.get() {
+                                            Some(PinPrompt::ConnectLan { name, .. }) => {
+                                                tr.enter_pin_title(&name)
+                                            }
+                                            Some(PinPrompt::EditLocal) => {
+                                                tr.edit_pin_title().to_string()
+                                            }
+                                            None => String::new(),
+                                        }
+                                    })
+                                    .text_size(px(15.5))
+                                    .font_weight(WEIGHT_HEADING)
+                                    .text_color(move || Palette::for_dark(dark.get()).fg),
+                                )
+                                .child(
+                                    text(move || {
+                                        let tr = crate::i18n::Tr(lang.get());
+                                        match ps_desc.prompt.get() {
+                                            Some(PinPrompt::ConnectLan { ip, port, .. }) => {
+                                                format!("{ip}:{port}")
+                                            }
+                                            Some(PinPrompt::EditLocal) => {
+                                                tr.edit_pin_desc().to_string()
+                                            }
+                                            None => String::new(),
+                                        }
+                                    })
+                                    .text_size(px(12.5))
+                                    .text_color(move || Palette::for_dark(dark.get()).muted),
+                                ),
+                        )
+                        // Input stays statically mounted while open so theme/language/error changes never drop focus.
+                        .child(
+                            styled_input(
+                                ps_body.input,
+                                move || {
+                                    let tr = crate::i18n::Tr(lang.get());
+                                    if is_connect {
+                                        tr.direct_pin_placeholder().to_string()
+                                    } else {
+                                        tr.lan_pin_placeholder().to_string()
+                                    }
+                                },
+                                is_connect,
+                                dark,
+                            )
+                            .auto_focus(true)
+                            .select_text_on_focus(!is_connect)
+                            .label(move || {
+                                let tr = crate::i18n::Tr(lang.get());
+                                if is_connect {
+                                    tr.direct_pin_placeholder().to_string()
+                                } else {
+                                    tr.lan_pin_placeholder().to_string()
+                                }
+                            })
+                            .on_submit(move |_: &str| ps_submit.submit(&st_submit)),
+                        )
+                        .child(dynamic(move || {
+                            let pal = Palette::for_dark(dark.get());
+                            ps_err.error.get().map(|err| {
+                                view()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.danger_bg)
+                                    .child(text(err).text_size(px(12.0)).text_color(pal.danger))
+                            })
+                        }))
+                        .child(dynamic(move || {
+                            let pal = Palette::for_dark(dark.get());
+                            let tr = crate::i18n::Tr(lang.get());
+                            let ps_cancel = ps_btns.clone();
+                            let ps_ok = ps_btns.clone();
+                            let st_ok = st_btns.clone();
+                            view()
+                                .flex_row()
+                                .justify_end()
+                                .gap_2()
+                                .child(action_btn(
+                                    tr.cancel(),
+                                    pal.surface_alt,
+                                    pal.fg,
+                                    Some(pal.border),
+                                    move || ps_cancel.close(),
+                                ))
+                                .child(action_btn(
+                                    if is_connect {
+                                        tr.connect_now()
+                                    } else {
+                                        tr.save_settings()
+                                    },
+                                    pal.primary,
+                                    pal.primary_fg,
+                                    None,
+                                    move || ps_ok.submit(&st_ok),
+                                ))
+                        })),
+                )
+        },
+    )
 }
 
-fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
+fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> impl IntoElement {
     let tr = st.tr();
     let cfg = st.get_config();
     let running = st.host_running.get();
@@ -830,7 +1062,7 @@ fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
     let st_copy = st.clone();
     let copy_addr = primary_lan.clone();
     let st_gen = st.clone();
-    let st_edit = st.clone();
+    let ps_edit = pin_prompt;
     let edit_pin_default = current_pin.clone().unwrap_or_default();
 
     view()
@@ -953,7 +1185,7 @@ fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
                         let st_cpin = st.clone();
                         let pin_copy = pin_val.clone();
                         let st_regen = st.clone();
-                        let st_ed = st_edit.clone();
+                        let ps_ed = ps_edit.clone();
                         let def_val = edit_pin_default.clone();
                         let masked_or_plain = if pin_revealed {
                             pin_val
@@ -1004,7 +1236,7 @@ fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
                                 pal.muted,
                                 Some(pal.border),
                                 move || {
-                                    prompt_edit_local_pin(st_ed.clone(), def_val.clone());
+                                    ps_ed.open_edit_local(def_val.clone());
                                 },
                             ))
                             .child(action_btn(
@@ -1024,7 +1256,7 @@ fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
                             ))
                     }
                     None => {
-                        let st_ed = st_edit.clone();
+                        let ps_ed = ps_edit.clone();
                         view()
                             .flex_row()
                             .flex_wrap()
@@ -1061,45 +1293,12 @@ fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
                                 pal.muted,
                                 Some(pal.border),
                                 move || {
-                                    prompt_edit_local_pin(st_ed.clone(), String::new());
+                                    ps_ed.open_edit_local(String::new());
                                 },
                             ))
                     }
                 }),
         )
-}
-
-fn prompt_edit_local_pin(st: AppState, current: String) {
-    let tr = st.tr();
-    let answer = alert_dialog()
-        .title(tr.edit_pin_title())
-        .description(tr.edit_pin_desc())
-        .input(
-            AlertDialogInput::new()
-                .default_value(current)
-                .placeholder(tr.lan_pin_placeholder())
-                .select_text_on_focus(true),
-        )
-        .cancel("cancel", tr.cancel())
-        .action("save", tr.save_settings())
-        .show();
-    let app_owner = st.app_owner;
-    app_owner.run(|| {
-        spawn(async move {
-            if let Ok(res) = answer.await {
-                if res.action.as_deref() == Some("save") {
-                    let val = res.value.map(|s| s.to_string()).unwrap_or_default();
-                    st.set_lan_pin(val.clone());
-                    let tr = st.tr();
-                    if val.trim().is_empty() {
-                        st.show_toast(tr.pick("已清空局域网 PIN", "LAN PIN cleared"));
-                    } else {
-                        st.show_toast(tr.pick("局域网 PIN 已保存", "LAN PIN saved"));
-                    }
-                }
-            }
-        });
-    });
 }
 
 fn section_block(
@@ -1208,4 +1407,201 @@ fn device_row(
                     on_connect,
                 )),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::element::Os;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+    use relaydesk_core::{config::AppConfig, transport::lan::DiscoveredLanPeer};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct ConnectObs {
+        session_keys: Vec<String>,
+        remembered_pin: Option<String>,
+    }
+
+    static CONNECT_OBS: Mutex<ConnectObs> = Mutex::new(ConnectObs {
+        session_keys: Vec::new(),
+        remembered_pin: None,
+    });
+    static EDIT_OBS: Mutex<Option<String>> = Mutex::new(None);
+
+    fn isolated_config_path(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "relaydesk-dashboard-test-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        AppConfig::set_app_data_dir_override(dir.clone());
+        dir.join("config.json")
+    }
+
+    #[component]
+    fn TestConnectLanDashboard() -> impl IntoElement {
+        let st = AppState::init();
+        let cfg_path = isolated_config_path("connect_lan_pin");
+        st.config_path.set(cfg_path);
+        st.set_config(AppConfig::default());
+        st.lan_peers.set(vec![DiscoveredLanPeer {
+            device_id: "peer-1".to_string(),
+            name: "Office PC".to_string(),
+            os: "linux".to_string(),
+            ip: "127.0.0.1".to_string(),
+            direct_port: 1,
+            pin_configured: true,
+        }]);
+        let st_obs = st.clone();
+        effect(move || {
+            let keys: Vec<String> = st_obs
+                .sessions
+                .get()
+                .into_iter()
+                .map(|s| s.target_key)
+                .collect();
+            let remembered = st_obs
+                .remembered_lan_pins
+                .borrow()
+                .get("lan:127.0.0.1:1")
+                .cloned();
+            if let Ok(mut g) = CONNECT_OBS.lock() {
+                g.session_keys = keys;
+                g.remembered_pin = remembered;
+            }
+        });
+        devices_dashboard(st)
+    }
+
+    #[component]
+    fn TestEditLocalPinHarness() -> impl IntoElement {
+        let st = AppState::init();
+        let cfg_path = isolated_config_path("edit_local_pin");
+        st.config_path.set(cfg_path);
+        let mut cfg = AppConfig::default();
+        cfg.direct_token = Some("111222".to_string());
+        st.set_config(cfg);
+        let st_obs = st.clone();
+        effect(move || {
+            let pin = st_obs.get_config().direct_token;
+            if let Ok(mut g) = EDIT_OBS.lock() {
+                *g = pin;
+            }
+        });
+        let pin_prompt = PinPromptState::new();
+        let ps_card = pin_prompt.clone();
+        let st_card = st.clone();
+        let st_modal = st.clone();
+        let ps_modal = pin_prompt.clone();
+        view()
+            .flex_1()
+            .relative()
+            .child(dynamic(move || {
+                let pal = Palette::for_dark(st_card.dark_mode.get());
+                host_hero_card(st_card.clone(), ps_card.clone(), pal)
+            }))
+            .child(pin_prompt_modal(st_modal, ps_modal))
+    }
+
+    #[test]
+    fn headless_connect_lan_pin_modal_validates_cancels_and_connects() {
+        if let Ok(mut g) = CONNECT_OBS.lock() {
+            *g = ConnectObs::default();
+        }
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<TestConnectLanDashboard>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("headless engine starts");
+
+        app.wait_for("Office PC").expect("shows discovered LAN peer");
+        app.press("连接").expect("opens LAN PIN modal");
+        app.wait_for("输入 Office PC 的访问 PIN")
+            .expect("shows cross-platform PIN modal title");
+        app.wait_for("127.0.0.1:1").expect("shows peer address");
+
+        // Empty submit stays open with inline validation error.
+        app.press("立即连接").expect("submits empty PIN");
+        app.wait_for("请输入对方 PIN 码")
+            .expect("shows inline validation error for empty PIN");
+        app.wait_for("输入 Office PC 的访问 PIN")
+            .expect("keeps modal open on validation error");
+
+        // Typing clears validation error; Cancel closes without creating a session.
+        app.type_text("输入对方 PIN 码", "998877")
+            .expect("types LAN PIN");
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "请输入对方 PIN 码"),
+            "typing a PIN must clear inline validation error"
+        );
+        app.press("取消").expect("cancels PIN modal");
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "输入 Office PC 的访问 PIN"),
+            "cancel must close modal"
+        );
+        assert!(
+            CONNECT_OBS.lock().unwrap().session_keys.is_empty(),
+            "cancel must not open a session"
+        );
+
+        // Re-open, enter PIN, submit -> creates LAN session and remembers PIN.
+        app.press("连接").expect("re-opens LAN PIN modal");
+        app.wait_for("输入 Office PC 的访问 PIN")
+            .expect("modal re-opened");
+        app.type_text("输入对方 PIN 码", "123456")
+            .expect("types valid LAN PIN");
+        app.press("立即连接").expect("submits LAN PIN");
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "输入 Office PC 的访问 PIN"),
+            "submit must close modal"
+        );
+        let obs = CONNECT_OBS.lock().unwrap();
+        assert_eq!(obs.session_keys, vec!["lan:127.0.0.1:1".to_string()]);
+        assert_eq!(obs.remembered_pin.as_deref(), Some("123456"));
+    }
+
+    #[test]
+    fn headless_edit_local_pin_modal_cancels_saves_and_clears() {
+        *EDIT_OBS.lock().unwrap() = None;
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<TestEditLocalPinHarness>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("headless engine starts");
+
+        app.wait_for("修改").expect("shows edit PIN button");
+
+        // Cancel preserves existing PIN.
+        app.press("修改").expect("opens edit PIN modal");
+        app.wait_for("设置本机局域网 PIN 码")
+            .expect("shows edit local PIN modal");
+        app.type_text("留空则仅允许已登录账号访问", "000000")
+            .expect("edits PIN input");
+        app.press("取消").expect("cancels edit PIN modal");
+        assert_eq!(EDIT_OBS.lock().unwrap().as_deref(), Some("111222"));
+
+        // Save updates local PIN and persists to isolated config.
+        app.press("修改").expect("re-opens edit PIN modal");
+        app.wait_for("设置本机局域网 PIN 码")
+            .expect("modal re-opened");
+        app.type_text("留空则仅允许已登录账号访问", "654321")
+            .expect("types new local PIN");
+        app.press("保存设置").expect("saves local PIN");
+        assert_eq!(EDIT_OBS.lock().unwrap().as_deref(), Some("654321"));
+
+        // Blank submit clears local PIN (allowed per edit_pin_desc).
+        app.press("修改").expect("opens edit PIN modal to clear");
+        app.wait_for("设置本机局域网 PIN 码")
+            .expect("modal re-opened");
+        app.clear("留空则仅允许已登录账号访问")
+            .expect("clears local PIN input");
+        app.press("保存设置").expect("saves cleared local PIN");
+        assert_eq!(*EDIT_OBS.lock().unwrap(), None);
+    }
 }
