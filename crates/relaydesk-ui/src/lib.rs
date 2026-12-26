@@ -464,9 +464,17 @@ mod tests {
         app.wait_for("登录中继服务器")
             .expect("offers 1-click relay sign-in without blocking LAN");
 
-        // Relay sign-in stays 1 click away and returns cleanly to devices list
+        // Relay sign-in stays 1 click away, exposes collapsible SNI/TLS options, and returns cleanly
         app.press("登录中继服务器").expect("opens relay sign-in card");
         app.wait_for("登录并连接").expect("shows relay login submit button");
+        app.press("高级网络选项（代理 / TLS SNI 伪装）")
+            .expect("expands advanced network options");
+        app.wait_for("TLS SNI 伪装域名（可选）")
+            .expect("shows TLS SNI override input");
+        app.wait_for("服务端证书 SHA-256 指纹（可选，防中间人）")
+            .expect("shows SHA-256 cert pin input");
+        app.wait_for("跳过 TLS 证书校验（自签证书 / SNI 伪装）")
+            .expect("shows TLS skip-verify toggle");
         app.press("返回设备列表（局域网直连）")
             .expect("returns to devices dashboard");
         app.wait_for("局域网直连").expect("back on dashboard");

@@ -35,11 +35,27 @@ CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release -p relaydesk-server 
 ```
 
 ### 启动服务端与管理用户（内置 `/admin` WebUI + CLI）
-```bash
-# 直接启动（或使用 deploy/relaydesk-server.service 托管给 systemd）
-./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 127.0.0.1:9000
 
-# 首次部署打开浏览器访问 https://你的域名/admin 即可通过引导页面创建首个管理员账号，
+#### 方式 A：搭配 Caddy 反代（拥有域名，推荐常规部署）
+```bash
+./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 127.0.0.1:9000
+```
+
+#### 方式 B：免域名 / 免 Caddy 原生 TLS（兼容 `wstunnel` 风格 IP:443 + SNI 伪装）
+```bash
+# 自动生成并持久化自签证书至 SQLite，支持任意 SNI（如 www.microsoft.com），启动日志会打印证书 SHA-256 指纹
+./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 0.0.0.0:443 --tls-self-signed
+
+# 或使用自定义 PEM 证书与私钥：
+./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 0.0.0.0:443 --tls-cert cert.pem --tls-key key.pem
+```
+客户端在登录页或设置的「高级网络选项（代理 / TLS SNI 伪装）」中：
+- **服务器地址**填写 `vps_ip:443`；
+- **TLS SNI 伪装域名**填写 `www.microsoft.com`；
+- **服务端证书 SHA-256 指纹**填入服务端启动打印的指纹（推荐，防中间人攻击），或开启「跳过 TLS 证书校验」。
+
+```bash
+# 首次部署打开浏览器访问 https://你的域名(或IP)/admin 即可通过引导页面创建首个管理员账号，
 # 之后可在 Web 控制台直接新建用户、重置密码、启用/禁用账号与强制下线在线设备。
 # 若需完全关闭 Web 管理入口，可加 --no-admin-ui（或环境变量 RELAYDESK_NO_ADMIN_UI=1）。
 

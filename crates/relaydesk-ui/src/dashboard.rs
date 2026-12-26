@@ -136,20 +136,65 @@ fn login_card(st: AppState) -> impl IntoElement {
                                 .child(when(
                                     move || st_proxy_in.show_proxy.get(),
                                     move || {
-                                        labeled_field(
-                                            move || crate::i18n::Tr(lang.get()).http_proxy(),
-                                            styled_input(
-                                                st.proxy_input,
-                                                move || {
-                                                    crate::i18n::Tr(lang.get())
-                                                        .http_proxy_placeholder()
-                                                        .to_string()
-                                                },
-                                                false,
+                                        let st_adv = st.clone();
+                                        let st_insec = st.clone();
+                                        view()
+                                            .gap_3()
+                                            .child(labeled_field(
+                                                move || crate::i18n::Tr(lang.get()).http_proxy(),
+                                                styled_input(
+                                                    st_adv.proxy_input,
+                                                    move || {
+                                                        crate::i18n::Tr(lang.get())
+                                                            .http_proxy_placeholder()
+                                                            .to_string()
+                                                    },
+                                                    false,
+                                                    dark,
+                                                ),
                                                 dark,
-                                            ),
-                                            dark,
-                                        )
+                                            ))
+                                            .child(labeled_field(
+                                                move || crate::i18n::Tr(lang.get()).tls_sni_label(),
+                                                styled_input(
+                                                    st_adv.tls_sni_input,
+                                                    move || {
+                                                        crate::i18n::Tr(lang.get())
+                                                            .tls_sni_placeholder()
+                                                            .to_string()
+                                                    },
+                                                    false,
+                                                    dark,
+                                                ),
+                                                dark,
+                                            ))
+                                            .child(labeled_field(
+                                                move || crate::i18n::Tr(lang.get()).tls_pin_label(),
+                                                styled_input(
+                                                    st_adv.tls_pin_input,
+                                                    move || {
+                                                        crate::i18n::Tr(lang.get())
+                                                            .tls_pin_placeholder()
+                                                            .to_string()
+                                                    },
+                                                    false,
+                                                    dark,
+                                                ),
+                                                dark,
+                                            ))
+                                            .child(dynamic(move || {
+                                                let pal = Palette::for_dark(dark.get());
+                                                let tr = crate::i18n::Tr(lang.get());
+                                                let checked = st_insec.tls_insecure_input.get();
+                                                let sig = st_insec.tls_insecure_input;
+                                                toggle_row(
+                                                    tr.tls_insecure_label(),
+                                                    Some(tr.tls_insecure_desc().into()),
+                                                    checked,
+                                                    pal,
+                                                    move |next| sig.set(next),
+                                                )
+                                            }))
                                     },
                                 )),
                         )
