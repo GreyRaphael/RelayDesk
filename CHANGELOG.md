@@ -1,5 +1,33 @@
 # 更新日志 (Changelog)
 
+## v0.6.4
+
+发布 **RelayDesk v0.6.4** —— 原生支持 **`wstunnel` 风格 TLS SNI 伪装、服务端证书 SHA-256 指纹固定（Pinning）与自签证书裸跑 443 模式**，并统一客户端 REST/WSS 底层传输栈。
+
+### 新增功能与网络穿透增强
+
+- **客户端 TLS SNI 伪装 + 证书 SHA-256 指纹固定 / 跳过校验（Windows / Linux / Android 全端生效）**：
+  - 在登录页与设置抽屉的折叠区「高级网络选项（代理 / TLS SNI 伪装）」中新增：
+    - **TLS SNI 伪装域名**（如 `www.microsoft.com`），支持 TCP 直连 `vps_ip:443` 同时在 TLS ClientHello 中发送伪装 SNI；
+    - **服务端证书 SHA-256 指纹固定（推荐，防中间人）**：支持 64 位十六进制或带冒号格式，校验精确证书指纹并保持完整 TLS 签名验证；
+    - **跳过 TLS 证书校验**：适配自签证书或 SNI 伪装快捷接入（填了指纹时指纹校验优先生效，未配置时默认仍走严格 `webpki_roots` 公网 CA 校验）。
+  - 统一 `RelayApiClient`（REST 登录/设备/会话）与 WebSocket 通道共享同一套 `tokio-rustls` 连接器（TCP / HTTP `CONNECT` 代理 / 自定义 SNI / 证书校验），并从 `relaydesk-core` 移除 `ureq` 依赖，进一步精简客户端体积。
+- **服务端可选内置原生 TLS（免域名、免 Caddy 裸跑 443）**：
+  - `relaydesk-server serve` 新增 `--tls-self-signed`（`RELAYDESK_TLS_SELF_SIGNED`）与 `--tls-cert` / `--tls-key`（`RELAYDESK_TLS_CERT` / `RELAYDESK_TLS_KEY`）。
+  - 开启 `--tls-self-signed` 时使用纯 Rust `rcgen` 自动生成 ECDSA P-256 自签证书并持久化在 SQLite `meta` 表（重启后指纹不变），启动日志自动打印 `Client TLS Cert SHA-256 Pin`，且基于 `with_single_cert` 天然接受任意伪装 SNI（如 `www.microsoft.com`）；同时完全保留无参数运行在 Caddy/Nginx 后的常规部署方式。
+- **端到端集成测试加固**：
+  - 新增 `e2e_tls_sni_override_with_cert_pinning_and_skip_verify` 与自签证书持久化单测，端到端验证严格模式拦截、错误指纹拦截、正确指纹 + `SNI = www.microsoft.com` 全链路 H.264/WSS 传输及跳过校验模式。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.4-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.4-windows-x86_64.zip` | Windows 10/11 客户端（支持 TLS SNI 伪装与证书指纹固定、便携 `config.json`、含 `usbmmidd_v2` 虚拟显示器驱动与 Windows 服务） |
+| `relaydesk-app-v0.6.4-linux-x86_64.tar.gz` | Linux 客户端（NSH GTK 4.14+ + `wgpu`、支持 TLS SNI 伪装与证书指纹固定、Wayland PipeWire / X11、远程终端与 TCP 隧道） |
+| `relaydesk-app-v0.6.4-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（支持 TLS SNI 伪装与证书指纹固定、静态 C++ 运行时、16 KB 页对齐、鼠标模式、双态实时 IME、全屏终端快捷条） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.3
 
 发布 **RelayDesk v0.6.3** —— 为 VPS 中继服务端内置 **单文件零依赖 `/admin` Web 管理控制台**，补齐管理员在线建号、实时凭证吊销、在线设备强制下线与登录防爆破限流。
