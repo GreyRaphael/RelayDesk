@@ -586,6 +586,8 @@ mod tests {
         // Open mobile native remote terminal: full-screen (no Split/Full toggle) + quick-key strip
         app.press("远程终端").expect("opens full-screen mobile terminal");
         app.wait_for("远程终端 (PTY)").expect("shows terminal header");
+        app.wait_for("键盘").expect("shows explicit mobile terminal keyboard focus button");
+        app.wait_for("↵").expect("shows mobile terminal Enter quick key");
         app.wait_for("Tab").expect("shows mobile terminal Tab quick key");
         app.wait_for("Ctrl+C")
             .expect("shows mobile terminal Ctrl+C quick key");

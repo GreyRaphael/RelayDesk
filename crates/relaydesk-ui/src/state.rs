@@ -128,7 +128,10 @@ pub struct SessionTab {
     pub term_ref: ComponentRef<Terminal>,
     pub term_open_sent: Signal<bool>,
     pub term_exit_msg: Signal<Option<String>>,
+    pub term_cols: Signal<u16>,
+    pub term_rows: Signal<u16>,
     pub term_pending: Rc<RefCell<Vec<Vec<u8>>>>,
+    pub term_history: Rc<RefCell<Vec<u8>>>,
 
     // TCP Tunnels state
     pub tunnels: Signal<Vec<TunnelRuleInfo>>,
@@ -153,10 +156,14 @@ impl SessionTab {
         self.term_id.set(next_id);
         self.term_open_sent.set(true);
         self.term_exit_msg.set(None);
+        self.term_pending.borrow_mut().clear();
+        self.term_history.borrow_mut().clear();
         if let Some(api) = self.term_ref.api::<TerminalApi>() {
             api.reset();
         }
-        self.handle.open_terminal(next_id, cols.max(20), rows.max(6));
+        let c = cols.clamp(20, 400);
+        let r = rows.clamp(6, 200);
+        self.handle.open_terminal(next_id, c, r);
     }
 
     pub fn set_terminal_mode(&self, next: TerminalMode) {
@@ -165,6 +172,8 @@ impl SessionTab {
             return;
         }
         self.terminal_mode.set(next);
+        let cols = self.term_cols.get_untracked();
+        let rows = self.term_rows.get_untracked();
         match next {
             TerminalMode::Closed => {
                 if prev == TerminalMode::Full {
@@ -175,26 +184,73 @@ impl SessionTab {
                 if prev == TerminalMode::Full {
                     self.handle.set_stream_paused(false);
                 }
-                if !self.term_open_sent.get_untracked() {
-                    self.open_or_restart_terminal(100, 24);
+                if self.connected.get_untracked() && !self.term_open_sent.get_untracked() {
+                    self.open_or_restart_terminal(cols, rows);
                 }
             }
             TerminalMode::Full => {
                 self.handle.set_stream_paused(true);
-                if !self.term_open_sent.get_untracked() {
-                    self.open_or_restart_terminal(110, 34);
+                if self.connected.get_untracked() && !self.term_open_sent.get_untracked() {
+                    self.open_or_restart_terminal(cols, rows);
                 }
             }
         }
     }
 
-    pub fn flush_pending_terminal_output(&self) {
+    /// Replay buffered PTY history into a freshly mounted [`Terminal`] widget and drain
+    /// `term_pending`. Returns `true` once `term_ref` is bound.
+    pub fn hydrate_mounted_terminal(&self) -> bool {
         let Some(api) = self.term_ref.api::<TerminalApi>() else {
-            return;
+            return false;
         };
-        let chunks: Vec<Vec<u8>> = self.term_pending.borrow_mut().drain(..).collect();
-        for c in chunks {
-            api.write_bytes(&c);
+        self.term_pending.borrow_mut().clear();
+        let history = self.term_history.borrow().clone();
+        if !history.is_empty() {
+            // Reset first so output that arrived between mount and hydration is never duplicated.
+            api.reset();
+            api.write_bytes(&history);
+        }
+        true
+    }
+
+    pub fn focus_terminal(&self) {
+        if let Some(api) = self.term_ref.api::<TerminalApi>() {
+            api.focus();
+        }
+    }
+
+    pub fn clear_terminal_input(&self) {
+        if let Some(api) = self.term_ref.api::<TerminalApi>() {
+            api.clear_input();
+        }
+    }
+
+    pub fn push_terminal_output(&self, data: Vec<u8>) {
+        const MAX_TERM_HISTORY: usize = 64 * 1024;
+        {
+            let mut hist = self.term_history.borrow_mut();
+            hist.extend_from_slice(&data);
+            if hist.len() > MAX_TERM_HISTORY {
+                let mut drop_n = hist.len() - MAX_TERM_HISTORY;
+                if let Some(rel_nl) = hist[drop_n..].iter().take(512).position(|&b| b == b'\n') {
+                    drop_n += rel_nl + 1;
+                }
+                hist.drain(..drop_n);
+            }
+        }
+        if let Some(api) = self.term_ref.api::<TerminalApi>() {
+            let pending: Vec<Vec<u8>> = self.term_pending.borrow_mut().drain(..).collect();
+            for chunk in pending {
+                api.write_bytes(&chunk);
+            }
+            api.write_bytes(&data);
+        } else {
+            let mut pend = self.term_pending.borrow_mut();
+            pend.push(data);
+            if pend.len() > 256 {
+                let drop_n = pend.len() - 256;
+                pend.drain(..drop_n);
+            }
         }
     }
 
@@ -970,7 +1026,10 @@ impl AppState {
             term_ref: component_ref(),
             term_open_sent: signal(false),
             term_exit_msg: signal(None),
+            term_cols: signal(if crate::theme::is_mobile() { 48 } else { 100 }),
+            term_rows: signal(24),
             term_pending: Rc::new(RefCell::new(Vec::new())),
+            term_history: Rc::new(RefCell::new(Vec::new())),
             tunnels: signal(Vec::new()),
             tunnel_local_port: signal("18080".to_string()),
             tunnel_target_host: signal("127.0.0.1".to_string()),
@@ -1013,6 +1072,13 @@ impl AppState {
                         }
                         tab_ev.reconnecting.set(None);
                         tab_ev.disconnected.set(None);
+                        if tab_ev.terminal_mode.get_untracked() != TerminalMode::Closed
+                            && !tab_ev.term_open_sent.get_untracked()
+                        {
+                            let c = tab_ev.term_cols.get_untracked();
+                            let r = tab_ev.term_rows.get_untracked();
+                            tab_ev.open_or_restart_terminal(c, r);
+                        }
                         info!(session = id, %hostname, width, height, "viewer connected");
                     }
                     ViewerEvent::Frame(bgra) => {
@@ -1166,11 +1232,7 @@ impl AppState {
                     }
                     ViewerEvent::TerminalOutput { id: tid, data } => {
                         if tid == tab_ev.term_id.get_untracked() {
-                            if let Some(api) = tab_ev.term_ref.api::<TerminalApi>() {
-                                api.write_bytes(&data);
-                            } else {
-                                tab_ev.term_pending.borrow_mut().push(data);
-                            }
+                            tab_ev.push_terminal_output(data);
                         }
                     }
                     ViewerEvent::TerminalClosed {
@@ -1208,6 +1270,7 @@ impl AppState {
                         reason,
                     } => {
                         tab_ev.connected.set(false);
+                        tab_ev.term_open_sent.set(false);
                         tab_ev.reconnecting.set(Some((attempt, delay_secs, reason)));
                     }
                     ViewerEvent::Disconnected(reason) => {

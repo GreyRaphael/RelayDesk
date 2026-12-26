@@ -119,9 +119,10 @@ fn windows_shell_cmdline(exe: &str) -> String {
     match base.as_str() {
         "pwsh.exe" | "pwsh" | "powershell.exe" | "powershell" => {
             // Configure UTF-8 without BOM so Chinese/CJK and ANSI output work cleanly on
-            // Chinese Windows 10 (whose default OEM codepage is CP936/GBK).
+            // Chinese Windows 10 (whose default OEM codepage is CP936/GBK). Wrap the entire
+            // init block in `try/catch` so restricted environments still reach the prompt.
             format!(
-                "{quoted_exe} -NoLogo -NoExit -Command \"try {{ chcp.com 65001 > $null }} catch {{}}; $utf8 = New-Object System.Text.UTF8Encoding $false; [Console]::InputEncoding = $utf8; [Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8\""
+                "{quoted_exe} -NoLogo -NoExit -Command \"try {{ chcp.com 65001 > $null; $utf8 = New-Object System.Text.UTF8Encoding $false; [Console]::InputEncoding = $utf8; [Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8 }} catch {{}}\""
             )
         }
         "cmd.exe" | "cmd" => format!("{quoted_exe} /K chcp 65001 >NUL"),
@@ -270,7 +271,7 @@ mod platform {
         CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
         EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
         STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
         WaitForSingleObject,
     };
@@ -536,15 +537,13 @@ mod platform {
         let master_out_read = master_out_read;
 
         let mut attr_list = ProcThreadAttrList::with_pseudoconsole(hpcon.hpc)?;
+        // Follow Microsoft's official ConPTY contract: do NOT set STARTF_USESTDHANDLES with
+        // NULL handles (that overrides the pseudo-console attachment with NULL stdio on Win10!).
+        // With `bInheritHandles = false` and `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`, Windows
+        // automatically binds CONIN$/CONOUT$ to the ConPTY without inheriting parent pipes.
         let si = STARTUPINFOEXW {
             StartupInfo: STARTUPINFOW {
                 cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
-                // Clear inherited stdio handles so shells spawned from GUI or daemon/service
-                // processes always bind cleanly to the ConPTY instead of parent redirections.
-                dwFlags: STARTF_USESTDHANDLES,
-                hStdInput: HANDLE::default(),
-                hStdOutput: HANDLE::default(),
-                hStdError: HANDLE::default(),
                 ..Default::default()
             },
             lpAttributeList: attr_list.as_mut_ptr(),

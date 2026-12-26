@@ -1851,7 +1851,9 @@ pub fn mobile_bottom_bar(_st: AppState, tab: SessionTab) -> impl IntoElement {
                             TerminalMode::Closed
                         };
                         if next != TerminalMode::Closed {
-                            deactivate_mobile_input(&t_term);
+                            // Clear remote-desktop IME without calling `dismiss_keyboard()`,
+                            // which would race against `terminal_panel`'s `focus_terminal()`.
+                            t_term.mobile_input_active.set(false);
                             t_term.mobile_gesture_help.set(false);
                             t_term.mobile_more_menu.set(false);
                         }
