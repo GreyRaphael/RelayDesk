@@ -1,6 +1,6 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use relaydesk_server::{build_router_with_options, db::Db, state::ServerState};
+use relaydesk_server::{build_router_with_options, db::Db, state::ServerState, tls};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +31,19 @@ enum Commands {
         /// Disable the built-in `/admin` WebUI and `/api/admin/*` management routes.
         #[arg(long, env = "RELAYDESK_NO_ADMIN_UI", default_value_t = false)]
         no_admin_ui: bool,
+
+        /// Terminate TLS directly with an auto-generated self-signed certificate persisted in SQLite.
+        /// Accepts any client SNI (e.g. `--tls-sni-override www.microsoft.com`) without needing Caddy or a domain.
+        #[arg(long, env = "RELAYDESK_TLS_SELF_SIGNED", default_value_t = false)]
+        tls_self_signed: bool,
+
+        /// Path to a PEM certificate chain file for direct TLS termination (requires `--tls-key`).
+        #[arg(long, env = "RELAYDESK_TLS_CERT")]
+        tls_cert: Option<PathBuf>,
+
+        /// Path to a PEM private key file for direct TLS termination (requires `--tls-cert`).
+        #[arg(long, env = "RELAYDESK_TLS_KEY")]
+        tls_key: Option<PathBuf>,
     },
     /// Manage user accounts in the local SQLite database.
     User {
@@ -123,7 +136,19 @@ async fn main() -> Result<()> {
             listen,
             jwt_secret,
             no_admin_ui,
+            tls_self_signed,
+            tls_cert,
+            tls_key,
         } => {
+            let tls_material = match (tls_cert, tls_key, tls_self_signed) {
+                (Some(cert), Some(key), _) => Some(tls::load_from_pem_files(&cert, &key)?),
+                (Some(_), None, _) | (None, Some(_), _) => {
+                    bail!("--tls-cert and --tls-key must be provided together");
+                }
+                (None, None, true) => Some(tls::load_or_create_self_signed(&db)?),
+                (None, None, false) => None,
+            };
+
             let secret = match jwt_secret {
                 Some(s) if !s.is_empty() => s.into_bytes(),
                 _ => db.load_or_create_jwt_secret()?,
@@ -132,15 +157,30 @@ async fn main() -> Result<()> {
             let app = build_router_with_options(state, !no_admin_ui);
 
             let listener = tokio::net::TcpListener::bind(listen).await?;
-            info!(
-                %listen,
-                db = %cli.db.display(),
-                admin_ui = !no_admin_ui,
-                "relaydesk-server listening"
-            );
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+            if let Some(mat) = tls_material {
+                info!(
+                    %listen,
+                    db = %cli.db.display(),
+                    admin_ui = !no_admin_ui,
+                    tls_sha256 = %mat.sha256_hex,
+                    "relaydesk-server listening with native TLS (accepts any SNI)"
+                );
+                info!(
+                    "Client TLS Cert SHA-256 Pin: {}",
+                    mat.sha256_colon
+                );
+                tls::serve_tls(listener, mat.acceptor, app, shutdown_signal()).await?;
+            } else {
+                info!(
+                    %listen,
+                    db = %cli.db.display(),
+                    admin_ui = !no_admin_ui,
+                    "relaydesk-server listening (plain HTTP; place behind Caddy/Nginx for TLS)"
+                );
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(shutdown_signal())
+                    .await?;
+            }
             info!("relaydesk-server stopped cleanly");
         }
     }

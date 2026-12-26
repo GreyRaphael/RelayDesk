@@ -3,6 +3,7 @@ pub mod auth;
 pub mod db;
 pub mod http;
 pub mod state;
+pub mod tls;
 pub mod ws_agent;
 pub mod ws_session;
 

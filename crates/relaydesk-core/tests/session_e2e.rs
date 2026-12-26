@@ -991,3 +991,139 @@ async fn e2e_send_key_combo_and_host_notice_propagation() {
     handle.disconnect();
     host.stop();
 }
+
+#[tokio::test]
+async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
+    let db = Db::open_in_memory().unwrap();
+    db.create_user("gewei", "pass1234").unwrap();
+    let tls_mat = relaydesk_server::tls::load_or_create_self_signed(&db).unwrap();
+    let secret = db.load_or_create_jwt_secret().unwrap();
+    let state = Arc::new(ServerState::new(db, secret));
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        relaydesk_server::tls::serve_tls(
+            listener,
+            tls_mat.acceptor,
+            app,
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // 1. Default strict verification MUST reject self-signed server with disguised SNI.
+    let strict_ep = ServerEndpoint {
+        host: addr.to_string(),
+        use_tls: true,
+        tls_sni_override: Some("www.microsoft.com".into()),
+        ..Default::default()
+    };
+    let strict_api = RelayApiClient::new(strict_ep).unwrap();
+    assert!(
+        strict_api.login("gewei", "pass1234").await.is_err(),
+        "strict TLS verification must reject untrusted self-signed cert"
+    );
+
+    // 2. Wrong SHA-256 certificate pin MUST be rejected (MITM protection).
+    let wrong_pin_ep = ServerEndpoint {
+        host: addr.to_string(),
+        use_tls: true,
+        tls_sni_override: Some("www.microsoft.com".into()),
+        tls_cert_sha256: Some("0".repeat(64)),
+        ..Default::default()
+    };
+    let wrong_pin_api = RelayApiClient::new(wrong_pin_ep).unwrap();
+    assert!(
+        wrong_pin_api.login("gewei", "pass1234").await.is_err(),
+        "mismatched SHA-256 pin must be rejected"
+    );
+
+    // 3. Exact SHA-256 certificate pin + SNI override ("www.microsoft.com") succeeds for
+    //    BOTH REST API and full WSS dual-channel H.264 video + control relay!
+    let pinned_ep = ServerEndpoint {
+        host: addr.to_string(),
+        use_tls: true,
+        tls_sni_override: Some("www.microsoft.com".into()),
+        tls_cert_sha256: Some(tls_mat.sha256_colon.clone()),
+        ..Default::default()
+    };
+    let pinned_api = RelayApiClient::new(pinned_ep.clone()).unwrap();
+    let login = pinned_api.login("gewei", "pass1234").await.unwrap();
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(MockFactory {
+        recorded: Arc::clone(&recorded),
+    });
+    let host = HostEngine::start(
+        HostConfig {
+            device_id: "sni-host-1".into(),
+            device_name: "SNI Win10".into(),
+            server: Some(pinned_ep.clone()),
+            auth_token: Some(login.token.clone()),
+            direct_port: 0,
+            direct_token: None,
+            encoder_cfg: EncoderConfig {
+                bitrate_bps: 1_500_000,
+                max_fps: 30.0,
+                skip_identical_frames: false,
+                preference: Default::default(),
+            },
+            enable_lan_discovery: false,
+            advertise_lan: false,
+            privacy_blackout: false,
+            virtual_display: false,
+        },
+        factory,
+    )
+    .await
+    .unwrap();
+
+    // Wait for host agent to register over WSS with SNI override + cert pinning.
+    let mut found = false;
+    for _ in 0..30 {
+        let devs = pinned_api.list_devices(&login.token).await.unwrap();
+        if devs.iter().any(|d| d.device_id == "sni-host-1") {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(found, "host agent did not register over TLS SNI-override WSS");
+
+    let (handle, mut events) =
+        ViewerSession::connect_via_relay(&pinned_api, &login.token, "sni-host-1")
+            .await
+            .unwrap();
+
+    let mut got_frame = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout_at(deadline, events.recv()).await {
+            if let ViewerEvent::Frame(f) = ev {
+                assert_eq!((f.width, f.height), (640, 360));
+                got_frame = true;
+                break;
+            }
+        }
+    }
+    assert!(got_frame, "did not receive H.264 video frame over TLS SNI-override WSS");
+
+    // 4. Skip-verify mode (wstunnel-compatible) + SNI override also succeeds without pin.
+    let insecure_ep = ServerEndpoint {
+        host: addr.to_string(),
+        use_tls: true,
+        tls_sni_override: Some("www.microsoft.com".into()),
+        tls_insecure_skip_verify: true,
+        ..Default::default()
+    };
+    let insecure_api = RelayApiClient::new(insecure_ep).unwrap();
+    let login2 = insecure_api.login("gewei", "pass1234").await.unwrap();
+    assert_eq!(login2.username, "gewei");
+
+    handle.disconnect();
+    host.stop();
+    server_task.abort();
+}
