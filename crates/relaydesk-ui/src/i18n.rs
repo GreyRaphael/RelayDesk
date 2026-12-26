@@ -306,6 +306,13 @@ tr_strings! {
     mobile_more_actions => ("更多操作", "More Actions"),
     mobile_back_devices => ("返回设备列表", "Devices List"),
     mobile_display_settings => ("显示与画质", "Display & Quality"),
+    mobile_dock_activate_input => ("激活输入", "Activate Input"),
+    mobile_dock_mouse_mode => ("鼠标模式设置", "Mouse Mode Settings"),
+    mobile_dock_terminal => ("远程终端", "Remote Terminal"),
+    mobile_dock_files => ("远端文件", "Remote Files"),
+    mobile_dock_more => ("更多操作", "More Actions"),
+    mobile_dock_collapse => ("收起工具栏", "Collapse Toolbar"),
+    mobile_dock_expand => ("展开工具栏", "Expand Toolbar"),
 
     // Terminal & Tunnels
     terminal_title => ("远程终端 (PTY)", "Remote Terminal (PTY)"),

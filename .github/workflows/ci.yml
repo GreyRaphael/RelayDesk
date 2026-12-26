@@ -36,6 +36,9 @@ jobs:
       - name: Run full workspace tests (with wayland-pipewire)
         run: cargo test --workspace --features wayland-pipewire
 
+      - name: Check headless Linux relaydesk-app (no GTK 4)
+        run: cargo check -p relaydesk-app --no-default-features
+
       - name: Verify static musl server build
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc

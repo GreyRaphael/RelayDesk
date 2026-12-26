@@ -1576,6 +1576,15 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
             .items_center()
             .gap_2()
             .py(px(4.0))
+            .role(AccessibilityRole::Checkbox)
+            .accessibility_state(AccessibilityState {
+                checked: Some(if checked {
+                    nsh_core::Checked::True
+                } else {
+                    nsh_core::Checked::False
+                }),
+                ..Default::default()
+            })
             .on_press(move |_: &PressEvent| on_tap())
             .child(
                 view()
@@ -1901,8 +1910,9 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
 
 /// Centered RelayDesk-style floating dark-glass pill dock with 6 high-frequency controls:
 /// `⌨️` (Input Active toggle) | `🖱️` (Mouse Mode & wheel/L-R sheet) | `>_` (Terminal) |
-/// `📁` (Files) | `⋮` (More: Status/Res/Quality/Tunnels/Back/Disconnect) | `⌄` (Collapse)
-pub fn mobile_bottom_bar(_st: AppState, tab: SessionTab) -> impl IntoElement {
+/// `📁` (Files) | `⋮` (More: Status/Res/Quality/Back/Disconnect) | `⌄` (Collapse)
+pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
+    let tr = st.tr();
     let input_active = tab.mobile_input_active.get();
     let gesture_open = tab.mobile_gesture_help.get();
     let term_open = tab.terminal_mode.get() != TerminalMode::Closed;
@@ -1963,7 +1973,7 @@ pub fn mobile_bottom_bar(_st: AppState, tab: SessionTab) -> impl IntoElement {
                 .shadow_xl()
                 .child(dock_icon(
                     Icon::Keyboard,
-                    "激活输入",
+                    tr.mobile_dock_activate_input(),
                     input_active,
                     Box::new(move || {
                         if t_ime.mobile_input_active.get_untracked() {
@@ -1975,7 +1985,7 @@ pub fn mobile_bottom_bar(_st: AppState, tab: SessionTab) -> impl IntoElement {
                 ))
                 .child(dock_icon(
                     Icon::Mouse,
-                    "鼠标模式设置",
+                    tr.mobile_dock_mouse_mode(),
                     gesture_open,
                     Box::new(move || {
                         let next = !t_mouse.mobile_gesture_help.get_untracked();
@@ -1989,7 +1999,7 @@ pub fn mobile_bottom_bar(_st: AppState, tab: SessionTab) -> impl IntoElement {
                 ))
                 .child(dock_icon(
                     Icon::Terminal,
-                    "远程终端",
+                    tr.mobile_dock_terminal(),
                     term_open,
                     Box::new(move || {
                         let next = if t_term.terminal_mode.get_untracked() == TerminalMode::Closed {
@@ -2009,7 +2019,7 @@ pub fn mobile_bottom_bar(_st: AppState, tab: SessionTab) -> impl IntoElement {
                 ))
                 .child(dock_icon(
                     Icon::Folder,
-                    "远端文件",
+                    tr.mobile_dock_files(),
                     files_open,
                     Box::new(move || {
                         let opening = !t_files.show_files.get_untracked();
@@ -2029,7 +2039,7 @@ pub fn mobile_bottom_bar(_st: AppState, tab: SessionTab) -> impl IntoElement {
                 ))
                 .child(dock_icon(
                     Icon::MoreVertical,
-                    "更多操作",
+                    tr.mobile_dock_more(),
                     more_open,
                     Box::new(move || {
                         let next = !t_more.mobile_more_menu.get_untracked();
@@ -2043,7 +2053,7 @@ pub fn mobile_bottom_bar(_st: AppState, tab: SessionTab) -> impl IntoElement {
                 ))
                 .child(dock_icon(
                     Icon::ChevronDown,
-                    "收起工具栏",
+                    tr.mobile_dock_collapse(),
                     false,
                     Box::new(move || {
                         t_coll.mobile_toolbar_expanded.set(false);
@@ -2055,8 +2065,9 @@ pub fn mobile_bottom_bar(_st: AppState, tab: SessionTab) -> impl IntoElement {
 }
 
 /// Subtle translucent dark-glass expand pill shown at bottom-right when dock is collapsed.
-pub fn mobile_floating_expand_button(tab: SessionTab) -> impl IntoElement {
+pub fn mobile_floating_expand_button(st: AppState, tab: SessionTab) -> impl IntoElement {
     let t_exp = tab.clone();
+    let lang = st.language;
     view()
         .absolute()
         .right(px(12.0))
@@ -2074,7 +2085,7 @@ pub fn mobile_floating_expand_button(tab: SessionTab) -> impl IntoElement {
                 .items_center()
                 .justify_center()
                 .role(AccessibilityRole::Button)
-                .label("展开工具栏")
+                .label(move || crate::i18n::Tr(lang.get()).mobile_dock_expand())
                 .on_press(move |_: &PressEvent| {
                     t_exp.mobile_toolbar_expanded.set(true);
                 })

@@ -91,7 +91,7 @@ pub fn is_mobile() -> bool {
 }
 
 /// Floating desktop tooltip bubble rendered by NSH's native overlay engine.
-pub fn tip(label: impl Into<SharedString>) -> AnyElement {
+pub fn tip(label: impl IntoReactive<SharedString>) -> AnyElement {
     view()
         .px(px(8.0))
         .py(px(4.0))
@@ -101,7 +101,7 @@ pub fn tip(label: impl Into<SharedString>) -> AnyElement {
         .border_color(rgb(0x334155))
         .shadow_md()
         .child(
-            text(label.into())
+            text(label)
                 .text_size(px(11.5))
                 .text_color(rgb(0xf8fafc)),
         )
@@ -378,6 +378,14 @@ pub fn toggle_row(
                 .hover(|s| s.opacity(0.9))
                 .active(|s| s.opacity(0.75))
                 .role(AccessibilityRole::Switch)
+                .accessibility_state(AccessibilityState {
+                    checked: Some(if checked {
+                        nsh_core::Checked::True
+                    } else {
+                        nsh_core::Checked::False
+                    }),
+                    ..Default::default()
+                })
                 .on_press(move |_: &PressEvent| on_toggle(!checked))
                 .child(
                     view()

@@ -251,6 +251,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let t_mvm = tab.clone();
     let t_mvm_cond = tab.clone();
 
+    let st_mexp = st.clone();
     let t_mexp = tab.clone();
     let t_mexp_cond = tab.clone();
 
@@ -449,7 +450,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                                     && t_mexp_cond.terminal_mode.get() != TerminalMode::Full
                                     && !t_mexp_cond.show_files.get()
                             },
-                            move || mobile_floating_expand_button(t_mexp.clone()),
+                            move || mobile_floating_expand_button(st_mexp.clone(), t_mexp.clone()),
                         ))
                         // Desktop centered top pull-tab when toolbar is collapsed (never blocks remote top-left tabs)
                         .child(when(

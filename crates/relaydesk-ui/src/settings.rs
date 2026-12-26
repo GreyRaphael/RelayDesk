@@ -83,7 +83,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                 .cursor(Cursor::Pointer)
                                 .hover(|s| s.bg(ADAPTIVE_HOVER_SURFACE))
                                 .active(|s| s.opacity(0.6))
-                                .tooltip(tip(crate::i18n::Tr(lang.get_untracked()).close()))
+                                .tooltip(tip(move || crate::i18n::Tr(lang.get()).close()))
                                 .role(AccessibilityRole::Button)
                                 .label(move || crate::i18n::Tr(lang.get()).close())
                                 .on_press(move |_: &PressEvent| {

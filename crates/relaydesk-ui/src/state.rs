@@ -627,17 +627,7 @@ impl AppState {
     }
 
     pub fn generate_random_lan_pin(&self) -> String {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        use std::time::SystemTime;
-        let mut h = RandomState::new().build_hasher();
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        h.write_u128(nanos);
-        let code = 100_000 + (h.finish() % 900_000);
-        let pin = format!("{code:06}");
+        let pin = random_6_digit_pin();
         self.set_lan_pin(pin.clone());
         self.pin_revealed.set(true);
         pin
@@ -1433,5 +1423,38 @@ fn remove_temp_uploads_async(paths: Vec<PathBuf>) {
                 remove_temp_upload(&p);
             }
         });
+    }
+}
+
+/// Generate a uniform 6-digit PIN (`100000..=999999`) from OS CSPRNG (`Uuid::new_v4`)
+/// using rejection sampling to avoid modulo bias.
+pub(crate) fn random_6_digit_pin() -> String {
+    const RANGE: u32 = 900_000;
+    const LIMIT: u32 = (u32::MAX / RANGE) * RANGE;
+    loop {
+        let bytes = *uuid::Uuid::new_v4().as_bytes();
+        let n = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if n < LIMIT {
+            return format!("{:06}", 100_000 + (n % RANGE));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_lan_pin_is_six_digits_and_varies() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let pin = random_6_digit_pin();
+            assert_eq!(pin.len(), 6);
+            assert!(pin.bytes().all(|b| b.is_ascii_digit()));
+            let num: u32 = pin.parse().expect("numeric PIN");
+            assert!((100_000..=999_999).contains(&num));
+            seen.insert(pin);
+        }
+        assert!(seen.len() > 25, "CSPRNG PINs should be well distributed");
     }
 }
