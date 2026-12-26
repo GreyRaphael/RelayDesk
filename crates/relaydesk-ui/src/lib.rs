@@ -84,6 +84,12 @@ fn root_shell(st: AppState) -> impl IntoElement {
         });
     }
 
+    // Android hardware Back button unwinds overlays/panels before exiting the activity.
+    if is_mobile() {
+        let st_back = st.clone();
+        on_back_press(move || handle_android_back(&st_back));
+    }
+
     // Desktop-only native system tray integration.
     if !is_mobile() && st.is_host_capable() {
         let st_tray = st.clone();
@@ -231,6 +237,69 @@ fn root_shell(st: AppState) -> impl IntoElement {
                     )
             })
         }))
+}
+
+fn handle_android_back(st: &AppState) -> bool {
+    if st.settings_open.get_untracked() {
+        st.settings_open.set(false);
+        return true;
+    }
+
+    let Some(active_id) = st.active_tab.get_untracked() else {
+        return st.dismiss_pin_prompt();
+    };
+
+    let active_tab = st
+        .sessions
+        .get_untracked()
+        .into_iter()
+        .find(|s| s.id == active_id);
+    let Some(tab) = active_tab else {
+        st.active_tab.set(None);
+        return true;
+    };
+
+    if tab.mobile_more_menu.get_untracked() {
+        tab.mobile_more_menu.set(false);
+        return true;
+    }
+    if tab.mobile_gesture_help.get_untracked() {
+        tab.mobile_gesture_help.set(false);
+        return true;
+    }
+    if tab.show_conn_info.get_untracked() {
+        tab.show_conn_info.set(false);
+        return true;
+    }
+    if tab.show_res_menu.get_untracked() {
+        tab.show_res_menu.set(false);
+        return true;
+    }
+    if tab.show_tunnels.get_untracked() {
+        tab.show_tunnels.set(false);
+        return true;
+    }
+    if tab.renaming_path.get_untracked().is_some() {
+        tab.renaming_path.set(None);
+        tab.rename_text.set(String::new());
+        return true;
+    }
+    if tab.mobile_input_active.get_untracked() {
+        mobile_controls::deactivate_mobile_input(&tab);
+        return true;
+    }
+    if tab.show_files.get_untracked() {
+        tab.show_files.set(false);
+        return true;
+    }
+    if tab.terminal_mode.get_untracked() != crate::state::TerminalMode::Closed {
+        dismiss_keyboard();
+        tab.set_terminal_mode(crate::state::TerminalMode::Closed);
+        return true;
+    }
+
+    st.active_tab.set(None);
+    true
 }
 
 fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
@@ -428,6 +497,7 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                         .active(|s| s.opacity(0.75))
                         .tooltip(tip(tr.tip_open_settings()))
                         .role(AccessibilityRole::Button)
+                        .label(tr.settings())
                         .on_press(move |_: &PressEvent| st_set.settings_open.update(|v| *v = !*v))
                         .child(icon_view(Icon::Settings, 14.0, pal.fg_hex))
                         .children((!mobile).then(|| {
@@ -628,5 +698,106 @@ mod tests {
         app.press("关闭").expect("closes mobile terminal");
         app.wait_for("激活输入")
             .expect("restores RelayDesk floating glass pill dock after closing terminal");
+    }
+
+    #[test]
+    fn headless_android_back_button_unwinds_layers_before_exit() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        reset_isolated_test_config_dir("android-back");
+        let mut cfg = EngineConfig::new(Root::of::<RelayDeskApp>());
+        cfg.environment.os = Os::Android;
+        let mut app = Headless::start(cfg).expect("headless Android engine starts");
+        app.wait_for("扫描局域网").expect("opens dashboard");
+
+        let back_requested = |app: &Headless| {
+            app.screen()
+                .commands()
+                .iter()
+                .any(|(_, cmd)| matches!(cmd, nsh_core::Command::Back))
+        };
+
+        // On dashboard with nothing open, returning `false` emits `Command::Back` so OS can exit.
+        app.clear_commands();
+        app.back().expect("dispatches Back on bare dashboard");
+        assert!(
+            back_requested(&app),
+            "Back on bare dashboard must emit Command::Back"
+        );
+
+        // Settings drawer closes on Back without emitting Command::Back.
+        app.press("设置").expect("opens settings drawer");
+        app.wait_for("应用设置").expect("settings visible");
+        app.clear_commands();
+        app.back().expect("Back closes settings drawer");
+        assert!(!back_requested(&app), "settings Back must be consumed");
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "应用设置"),
+            "settings drawer should close on Back"
+        );
+
+        // Enter a session and layer: More sheet -> Mobile input -> Terminal -> Files -> Dashboard.
+        app.press("局域网直连").expect("opens LAN direct form");
+        app.wait_for("立即连接").expect("shows Connect button");
+        app.type_text("输入对方 IP:端口（如 192.168.1.50:21121）", "127.0.0.1:1")
+            .expect("types LAN target address");
+        app.press("立即连接").expect("opens session");
+        app.wait_for("激活输入").expect("session dock visible");
+
+        // More sheet closes before leaving session.
+        app.press("更多操作").expect("opens More sheet");
+        app.wait_for("Ctrl+Alt+Del").expect("More sheet visible");
+        app.clear_commands();
+        app.back().expect("Back closes More sheet");
+        assert!(!back_requested(&app), "More sheet Back must be consumed");
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "Ctrl+Alt+Del"),
+            "More sheet should close on Back"
+        );
+
+        // Active mobile input closes before leaving session.
+        app.press("激活输入").expect("activates mobile input");
+        app.wait_for("输入已激活 · 点此唤起键盘")
+            .expect("mobile input active");
+        app.clear_commands();
+        app.back().expect("Back exits mobile input");
+        assert!(!back_requested(&app), "mobile input Back must be consumed");
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "输入已激活 · 点此唤起键盘"),
+            "mobile input bar should close on Back"
+        );
+
+        // Terminal closes before leaving session.
+        app.press("远程终端").expect("opens terminal");
+        app.wait_for("远程终端 (PTY)").expect("terminal visible");
+        app.clear_commands();
+        app.back().expect("Back closes terminal");
+        assert!(!back_requested(&app), "terminal Back must be consumed");
+        app.wait_for("激活输入").expect("returns to session dock");
+
+        // Files drawer closes before leaving session.
+        app.press("远端文件").expect("opens files drawer");
+        app.wait_for("新建").expect("files drawer visible");
+        app.clear_commands();
+        app.back().expect("Back closes files drawer");
+        assert!(!back_requested(&app), "files drawer Back must be consumed");
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "新建"),
+            "files drawer should close on Back"
+        );
+
+        // Final Back inside session returns to dashboard.
+        app.clear_commands();
+        app.back().expect("Back returns to dashboard");
+        assert!(!back_requested(&app), "session exit Back must be consumed");
+        app.wait_for("扫描局域网").expect("back on dashboard");
+        app.clear_commands();
+        app.back().expect("dispatches Back on dashboard after unwinding");
+        assert!(
+            back_requested(&app),
+            "Back on bare dashboard after unwinding must emit Command::Back"
+        );
     }
 }

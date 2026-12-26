@@ -364,6 +364,21 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
         }
     });
 
+    // Expose modal dismissal to Android hardware Back handler while dashboard is mounted.
+    let ps_back = pin_prompt.clone();
+    *st.pin_prompt_dismisser.borrow_mut() = Some(std::rc::Rc::new(move || {
+        if ps_back.prompt.get_untracked().is_some() {
+            ps_back.close();
+            true
+        } else {
+            false
+        }
+    }));
+    let dismisser_cleanup = std::rc::Rc::clone(&st.pin_prompt_dismisser);
+    cleanup(move || {
+        *dismisser_cleanup.borrow_mut() = None;
+    });
+
     let st_host = st.clone();
     let ps_host = pin_prompt.clone();
     let st_actions = st.clone();

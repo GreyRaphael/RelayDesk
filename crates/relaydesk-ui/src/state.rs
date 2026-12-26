@@ -21,8 +21,8 @@ use relaydesk_proto::{
     DeviceInfo, DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -123,6 +123,7 @@ pub struct SessionTab {
     pub mkdir_text: Signal<String>,
     pub renaming_path: Signal<Option<String>>,
     pub rename_text: Signal<String>,
+    pub staged_temp_uploads: Rc<RefCell<HashMap<String, VecDeque<PathBuf>>>>,
 
     // Remote Terminal (PTY) state
     pub term_id: Signal<u32>,
@@ -255,6 +256,44 @@ impl SessionTab {
         }
     }
 
+    pub fn register_temp_upload(&self, remote_name: String, path: PathBuf) {
+        self.staged_temp_uploads
+            .borrow_mut()
+            .entry(remote_name)
+            .or_default()
+            .push_back(path);
+    }
+
+    pub fn take_and_remove_temp_upload(&self, remote_name: &str) {
+        let popped = {
+            let mut map = self.staged_temp_uploads.borrow_mut();
+            if let Some(q) = map.get_mut(remote_name) {
+                let p = q.pop_front();
+                if q.is_empty() {
+                    map.remove(remote_name);
+                }
+                p
+            } else {
+                None
+            }
+        };
+        if let Some(path) = popped {
+            remove_temp_upload_async(path);
+        }
+    }
+
+    pub fn cleanup_all_temp_uploads(&self) {
+        let paths: Vec<PathBuf> = self
+            .staged_temp_uploads
+            .borrow_mut()
+            .drain()
+            .flat_map(|(_, q)| q)
+            .collect();
+        if !paths.is_empty() {
+            remove_temp_uploads_async(paths);
+        }
+    }
+
     pub fn close_and_disconnect(&self) {
         if self.term_open_sent.get_untracked() {
             let tid = self.term_id.get_untracked();
@@ -263,6 +302,7 @@ impl SessionTab {
             }
             self.term_open_sent.set(false);
         }
+        self.cleanup_all_temp_uploads();
         self.handle.disconnect();
     }
 
@@ -300,6 +340,7 @@ pub struct AppState {
     // Navigation & overlays
     pub show_login: Signal<bool>,
     pub settings_open: Signal<bool>,
+    pub pin_prompt_dismisser: Rc<RefCell<Option<Rc<dyn Fn() -> bool>>>>,
     pub active_tab: Signal<Option<u64>>, // None = Devices dashboard
     pub sessions: Signal<Vec<SessionTab>>,
     pub toast: Signal<Option<String>>,
@@ -390,6 +431,7 @@ impl AppState {
             lan_pin_input: signal(cfg.direct_token.clone().unwrap_or_default()),
             show_login: signal(false),
             settings_open: signal(false),
+            pin_prompt_dismisser: Rc::new(RefCell::new(None)),
             active_tab: signal(None),
             sessions: signal(Vec::new()),
             toast: signal(None),
@@ -484,6 +526,11 @@ impl AppState {
 
     pub fn is_host_capable(&self) -> bool {
         self.bridge.is_host_capable()
+    }
+
+    pub fn dismiss_pin_prompt(&self) -> bool {
+        let cb = self.pin_prompt_dismisser.borrow().clone();
+        cb.is_some_and(|f| f())
     }
 
     pub fn save_config(&self) {
@@ -1024,6 +1071,7 @@ impl AppState {
             mkdir_text: signal(String::new()),
             renaming_path: signal(None),
             rename_text: signal(String::new()),
+            staged_temp_uploads: Rc::new(RefCell::new(HashMap::new())),
             term_id: signal(0),
             term_ref: component_ref(),
             term_open_sent: signal(false),
@@ -1241,11 +1289,14 @@ impl AppState {
                                 list.truncate(20);
                             }
                         });
-                        if is_upload && ok && tab_ev.show_files.get_untracked() {
-                            tab_ev
-                                .handle
-                                .list_files(tab_ev.remote_path.get_untracked());
-                        } else if !is_upload {
+                        if is_upload {
+                            tab_ev.take_and_remove_temp_upload(&name);
+                            if ok && tab_ev.show_files.get_untracked() {
+                                tab_ev
+                                    .handle
+                                    .list_files(tab_ev.remote_path.get_untracked());
+                            }
+                        } else {
                             let msg = if ok {
                                 format!("下载完成：{name} ({detail})")
                             } else {
@@ -1302,6 +1353,7 @@ impl AppState {
                         tab_ev.connected.set(false);
                         tab_ev.reconnecting.set(None);
                         tab_ev.disconnected.set(Some(reason.clone()));
+                        tab_ev.cleanup_all_temp_uploads();
                         if let Some(pk) = &lan_pin_key {
                             if reason.contains("PIN") {
                                 st.remembered_lan_pins.borrow_mut().remove(pk);
@@ -1342,5 +1394,39 @@ impl AppState {
         if self.is_host_capable() {
             self.bridge.stop_host();
         }
+    }
+}
+
+/// Remove a staged mobile upload file and its unique parent directory inside `relaydesk-upload`.
+pub fn remove_temp_upload(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    if let Some(parent) = path.parent() {
+        let inside_staging = parent
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "relaydesk-upload");
+        if inside_staging {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+pub fn remove_temp_upload_async(path: PathBuf) {
+    remove_temp_uploads_async(vec![path]);
+}
+
+fn remove_temp_uploads_async(paths: Vec<PathBuf>) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let _ = rt.spawn_blocking(move || {
+            for p in paths {
+                remove_temp_upload(&p);
+            }
+        });
+    } else {
+        let _ = std::thread::spawn(move || {
+            for p in paths {
+                remove_temp_upload(&p);
+            }
+        });
     }
 }

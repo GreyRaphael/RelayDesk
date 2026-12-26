@@ -30,18 +30,29 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Tracks desktop mouse button down/up state across NSH pointer events so ALL buttons
-/// (Left, Right, Middle, Back, Forward) support both single clicks AND hold-and-drag:
-/// - Left: `on_press_down` -> `on_mouse_move` -> `on_mouse_up(Left)`
-/// - Right: `on_context_menu` (fires on press-down on Windows & Linux) -> `on_mouse_move` -> `on_mouse_up(Right)`
-/// - Middle/Back/Forward: first `on_mouse_move` with `pressed_button` emits `down: true` for smooth
-///   hold-and-drag; stationary click without move emits `down: true` + `down: false` on `on_mouse_up`.
+/// Tracks desktop mouse button and keyboard down/up state across NSH input events so:
+/// - All mouse buttons (Left, Right, Middle, Back, Forward) support clicks AND hold-and-drag:
+///   - Left: `on_press_down` -> `on_mouse_move` -> `on_mouse_up(Left)`
+///   - Right: `on_context_menu` (press-down on Windows & Linux) -> `on_mouse_move` -> `on_mouse_up(Right)`
+///   - Middle/Back/Forward: first `on_mouse_move` with `pressed_button` emits `down: true`;
+///     stationary click emits `down: true` + `down: false` on `on_mouse_up`.
+/// - Held mouse buttons and keys are released cleanly on canvas blur, window focus loss,
+///   or unmount (tab switch / close / Full terminal), preventing stuck inputs remotely.
 #[derive(Default)]
-struct DesktopMouseState {
+struct DesktopInputState {
     held_mask: u8,
+    held_keys: Vec<UnifiedKeyCode>,
 }
 
-impl DesktopMouseState {
+impl DesktopInputState {
+    const ALL_BUTTONS: [ProtoMouseButton; 5] = [
+        ProtoMouseButton::Left,
+        ProtoMouseButton::Right,
+        ProtoMouseButton::Middle,
+        ProtoMouseButton::Back,
+        ProtoMouseButton::Forward,
+    ];
+
     const fn bit(btn: ProtoMouseButton) -> u8 {
         match btn {
             ProtoMouseButton::Left => 1 << 0,
@@ -142,6 +153,43 @@ impl DesktopMouseState {
                 down: false,
             });
         }
+    }
+
+    fn on_key_down(&mut self, code: UnifiedKeyCode, out: &mut Vec<ControlMsg>) {
+        if !self.held_keys.contains(&code) {
+            self.held_keys.push(code);
+        }
+        out.push(ControlMsg::KeyEvent { code, down: true });
+    }
+
+    fn on_key_up(&mut self, code: UnifiedKeyCode, out: &mut Vec<ControlMsg>) {
+        self.held_keys.retain(|k| *k != code);
+        out.push(ControlMsg::KeyEvent { code, down: false });
+    }
+
+    /// Idempotently release every held mouse button and keyboard key (keys in LIFO order so
+    /// non-modifiers release before modifiers).
+    fn release_all(&mut self, out: &mut Vec<ControlMsg>) {
+        for btn in Self::ALL_BUTTONS {
+            if self.is_down(btn) {
+                self.set_down(btn, false);
+                out.push(ControlMsg::MouseButton {
+                    button: btn,
+                    down: false,
+                });
+            }
+        }
+        for code in self.held_keys.drain(..).rev() {
+            out.push(ControlMsg::KeyEvent { code, down: false });
+        }
+    }
+}
+
+fn release_all_held_inputs(tab: &SessionTab, input_state: &Rc<RefCell<DesktopInputState>>) {
+    let mut msgs = Vec::new();
+    input_state.borrow_mut().release_all(&mut msgs);
+    for msg in msgs {
+        tab.handle.send_control(msg);
     }
 }
 
@@ -893,10 +941,11 @@ fn desktop_shortcuts_bar(st: AppState, tab: SessionTab, pal: Palette) -> impl In
 fn video_surface(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
     let hub = tab.video_hub.clone();
     let canvas_ref = element_ref();
-    let mouse_state = Rc::new(RefCell::new(DesktopMouseState::default()));
+    let input_state = Rc::new(RefCell::new(DesktopInputState::default()));
     let mobile_gestures = Rc::new(RefCell::new(MobileMouseGestureState::default()));
 
     // Auto-focus desktop canvas on mount so keyboard typing works immediately without clicking first.
+    // Also release held mouse buttons/keys on window focus loss or unmount (tab switch / close / Full term).
     if !mobile {
         let focus_ref = canvas_ref;
         st.app_owner.run(|| {
@@ -904,6 +953,20 @@ fn video_surface(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElemen
                 next_frame().await;
                 focus_ref.focus();
             });
+        });
+
+        let t_wfocus = tab.clone();
+        let is_wfocus = Rc::clone(&input_state);
+        current_window().on_focus_change(move |focused| {
+            if !focused {
+                release_all_held_inputs(&t_wfocus, &is_wfocus);
+            }
+        });
+
+        let t_cleanup = tab.clone();
+        let is_cleanup = Rc::clone(&input_state);
+        cleanup(move || {
+            release_all_held_inputs(&t_cleanup, &is_cleanup);
         });
     }
 
@@ -975,19 +1038,23 @@ fn video_surface(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElemen
     let t_layout = tab.clone();
     let t_mmove = tab.clone();
     let mp_mmove = map_point.clone();
-    let ms_mmove = Rc::clone(&mouse_state);
+    let ms_mmove = Rc::clone(&input_state);
     let t_pdown = tab.clone();
     let mp_pdown = map_point.clone();
-    let ms_pdown = Rc::clone(&mouse_state);
+    let ms_pdown = Rc::clone(&input_state);
     let t_mup = tab.clone();
     let mp_mup = map_point.clone();
-    let ms_mup = Rc::clone(&mouse_state);
+    let ms_mup = Rc::clone(&input_state);
     let t_ctx = tab.clone();
     let mp_ctx = map_point.clone();
-    let ms_ctx = Rc::clone(&mouse_state);
+    let ms_ctx = Rc::clone(&input_state);
     let t_wheel = tab.clone();
     let t_kdown = tab.clone();
+    let is_kdown = Rc::clone(&input_state);
     let t_kup = tab.clone();
+    let is_kup = Rc::clone(&input_state);
+    let t_blur = tab.clone();
+    let is_blur = Rc::clone(&input_state);
     let t_drop = tab.clone();
     let t_touch = tab.clone();
     let trk_touch = Rc::clone(&mobile_gestures);
@@ -1116,16 +1183,37 @@ fn video_surface(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElemen
         // - Mobile uses client-side Android IME via `mobile_ime_bar` (skips composing key events here).
         .on_key_down(move |ev: &KeyEvent| {
             if let Some(code) = map_key_event_for_platform(ev, mobile) {
-                t_kdown
-                    .handle
-                    .send_control(ControlMsg::KeyEvent { code, down: true });
+                if !mobile {
+                    let mut msgs = Vec::with_capacity(1);
+                    is_kdown.borrow_mut().on_key_down(code, &mut msgs);
+                    for msg in msgs {
+                        t_kdown.handle.send_control(msg);
+                    }
+                } else {
+                    t_kdown
+                        .handle
+                        .send_control(ControlMsg::KeyEvent { code, down: true });
+                }
             }
         })
         .on_key_up(move |ev: &KeyEvent| {
             if let Some(code) = map_key_event_for_platform(ev, mobile) {
-                t_kup
-                    .handle
-                    .send_control(ControlMsg::KeyEvent { code, down: false });
+                if !mobile {
+                    let mut msgs = Vec::with_capacity(1);
+                    is_kup.borrow_mut().on_key_up(code, &mut msgs);
+                    for msg in msgs {
+                        t_kup.handle.send_control(msg);
+                    }
+                } else {
+                    t_kup
+                        .handle
+                        .send_control(ControlMsg::KeyEvent { code, down: false });
+                }
+            }
+        })
+        .on_blur(move || {
+            if !mobile {
+                release_all_held_inputs(&t_blur, &is_blur);
             }
         })
         // Desktop external drag-and-drop file upload onto canvas
@@ -1938,6 +2026,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
     let t_hdr = tab.clone();
     let t_path = tab.clone();
     let t_ul_file = tab.clone();
+    let st_ul_file = st.clone();
     let t_ul_dir = tab.clone();
     let t_mkdir = tab.clone();
     let t_mkdir2 = tab.clone();
@@ -2078,6 +2167,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                             None,
                             move || {
                                 let t = t_ul_file.clone();
+                                let st_u = st_ul_file.clone();
                                 app_owner.run(|| {
                                     spawn(async move {
                                         let dest = t.remote_path.get_untracked();
@@ -2087,9 +2177,83 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                                 nsh_core::picker::FilePickRequest::default(),
                                             )
                                             .await;
+                                            let base_dir = picked_upload_base_dir();
                                             for f in picked {
-                                                if let Some(path) = persist_picked_file(&f) {
-                                                    t.handle.upload_path(path, dest.clone(), pol);
+                                                let tr = crate::i18n::Tr(
+                                                    st_u.language.get_untracked(),
+                                                );
+                                                match validate_picked_file_status(&f) {
+                                                    Ok(()) => {}
+                                                    Err(PickedUploadError::TooLarge {
+                                                        name,
+                                                        len,
+                                                    }) => {
+                                                        st_u.show_toast(if tr.is_zh() {
+                                                            format!(
+                                                                "文件过大，无法读取：{name} ({})",
+                                                                format_file_size(len)
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "File too large to read: {name} ({})",
+                                                                format_file_size(len)
+                                                            )
+                                                        });
+                                                        continue;
+                                                    }
+                                                    Err(PickedUploadError::WriteFailed(err)) => {
+                                                        st_u.show_toast(err);
+                                                        continue;
+                                                    }
+                                                }
+                                                let raw_name = f.name.clone();
+                                                let data = f.data.clone();
+                                                let base = base_dir.clone();
+                                                let write_res = tokio::task::spawn_blocking(
+                                                    move || {
+                                                        write_picked_file_sync(
+                                                            &base,
+                                                            &raw_name,
+                                                            data.bytes(),
+                                                        )
+                                                    },
+                                                )
+                                                .await;
+                                                match write_res {
+                                                    Ok(Ok((safe_name, path))) => {
+                                                        if t.disconnected.get_untracked().is_some()
+                                                        {
+                                                            crate::state::remove_temp_upload_async(
+                                                                path,
+                                                            );
+                                                            continue;
+                                                        }
+                                                        t.register_temp_upload(
+                                                            safe_name,
+                                                            path.clone(),
+                                                        );
+                                                        t.handle.upload_path(
+                                                            path,
+                                                            dest.clone(),
+                                                            pol,
+                                                        );
+                                                    }
+                                                    Ok(Err(e)) => {
+                                                        st_u.show_toast(if tr.is_zh() {
+                                                            format!("暂存上传文件失败：{e}")
+                                                        } else {
+                                                            format!("Failed to stage upload: {e}")
+                                                        });
+                                                    }
+                                                    Err(e) => {
+                                                        st_u.show_toast(if tr.is_zh() {
+                                                            format!("暂存上传任务异常：{e}")
+                                                        } else {
+                                                            format!(
+                                                                "Upload staging task failed: {e}"
+                                                            )
+                                                        });
+                                                    }
                                                 }
                                             }
                                         } else if let Ok(paths) = file_dialog().open_files().await {
@@ -2574,22 +2738,71 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
-fn persist_picked_file(f: &nsh_core::picker::PickedFile) -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join("relaydesk-upload");
-    let _ = std::fs::create_dir_all(&dir);
-    let safe_name = f
-        .name
+static UPLOAD_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Debug, PartialEq, Eq)]
+enum PickedUploadError {
+    TooLarge { name: String, len: u64 },
+    WriteFailed(String),
+}
+
+fn validate_picked_file_status(f: &nsh_core::picker::PickedFile) -> Result<(), PickedUploadError> {
+    match f.status {
+        nsh_core::picker::PickedStatus::Read => Ok(()),
+        nsh_core::picker::PickedStatus::TooLarge => Err(PickedUploadError::TooLarge {
+            name: f.name.clone(),
+            len: f.len,
+        }),
+        _ => Err(PickedUploadError::WriteFailed(format!(
+            "unreadable picked file: {}",
+            f.name
+        ))),
+    }
+}
+
+fn picked_upload_base_dir() -> PathBuf {
+    data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("relaydesk-upload")
+}
+
+fn sanitize_upload_filename(raw: &str) -> String {
+    let cleaned: String = raw
         .chars()
-        .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
-        .collect::<String>();
-    let name = if safe_name.is_empty() {
+        .map(|c| {
+            if c == '/' || c == '\\' || c == '\0' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         "upload.bin".to_string()
     } else {
-        safe_name
-    };
-    let path = dir.join(name);
-    std::fs::write(&path, f.data.bytes()).ok()?;
-    Some(path)
+        cleaned
+    }
+}
+
+fn write_picked_file_sync(
+    base_dir: &std::path::Path,
+    raw_name: &str,
+    bytes: &[u8],
+) -> std::io::Result<(String, PathBuf)> {
+    let seq = UPLOAD_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let subdir = base_dir.join(format!("{}-{nanos}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&subdir)?;
+    let safe_name = sanitize_upload_filename(raw_name);
+    let path = subdir.join(&safe_name);
+    if let Err(err) = std::fs::write(&path, bytes) {
+        let _ = std::fs::remove_dir_all(&subdir);
+        return Err(err);
+    }
+    Ok((safe_name, path))
 }
 
 fn kv_row(label: &'static str, val: String, pal: Palette) -> impl IntoElement {
@@ -2613,7 +2826,7 @@ mod tests {
 
     #[test]
     fn desktop_mouse_supports_right_and_middle_hold_drag_and_stationary_clicks() {
-        let mut st = DesktopMouseState::default();
+        let mut st = DesktopInputState::default();
         let mut out = Vec::new();
 
         // 1. Right-button hold & drag: context_menu (down) -> move(Right) -> mouse_up(Right)
@@ -2687,6 +2900,96 @@ mod tests {
         let (_, dy_clamped) =
             normalize_desktop_wheel_delta(WheelDelta::Lines(point(0.0, -999.0)), false);
         assert_eq!(dy_clamped, 10.0);
+    }
+
+    #[test]
+    fn desktop_input_releases_held_buttons_and_keys_lifo_and_is_idempotent() {
+        let mut st = DesktopInputState::default();
+        let mut out = Vec::new();
+
+        st.on_press_down(0.2, 0.2, &mut out);
+        st.on_right_down(0.2, 0.2, &mut out);
+        st.on_key_down(UnifiedKeyCode::ControlLeft, &mut out);
+        st.on_key_down(UnifiedKeyCode::KeyA, &mut out);
+        // OS auto-repeat of KeyA must not duplicate entry in held_keys.
+        st.on_key_down(UnifiedKeyCode::KeyA, &mut out);
+        // Released Shift or KeyZ before blur shouldn't produce spurious release.
+        st.on_key_up(UnifiedKeyCode::KeyZ, &mut out);
+
+        out.clear();
+        st.release_all(&mut out);
+        assert_eq!(
+            out,
+            vec![
+                ControlMsg::MouseButton {
+                    button: ProtoMouseButton::Left,
+                    down: false,
+                },
+                ControlMsg::MouseButton {
+                    button: ProtoMouseButton::Right,
+                    down: false,
+                },
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::KeyA,
+                    down: false,
+                },
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::ControlLeft,
+                    down: false,
+                },
+            ]
+        );
+
+        // Second release_all is strictly idempotent (zero duplicate up events).
+        out.clear();
+        st.release_all(&mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn picked_file_status_rejects_too_large_and_stages_then_cleans_up() {
+        let too_large = nsh_core::picker::PickedFile::too_large(
+            "huge.iso",
+            "application/octet-stream",
+            4 * 1024 * 1024 * 1024,
+        );
+        assert_eq!(
+            validate_picked_file_status(&too_large),
+            Err(PickedUploadError::TooLarge {
+                name: "huge.iso".to_string(),
+                len: 4 * 1024 * 1024 * 1024,
+            })
+        );
+
+        let ok_file = nsh_core::picker::PickedFile::new(
+            "report.txt",
+            "text/plain",
+            nsh_core::image::ImageData::new(b"hello".to_vec()),
+        );
+        assert_eq!(validate_picked_file_status(&ok_file), Ok(()));
+
+        let base = std::env::temp_dir()
+            .join(format!("relaydesk-ui-stage-test-{}", std::process::id()))
+            .join("relaydesk-upload");
+        let _ = std::fs::remove_dir_all(base.parent().unwrap());
+
+        let (name1, path1) = write_picked_file_sync(&base, "dir/dup.txt", b"first").unwrap();
+        let (name2, path2) = write_picked_file_sync(&base, "dir/dup.txt", b"second").unwrap();
+        assert_eq!(name1, "dir_dup.txt");
+        assert_eq!(name2, "dir_dup.txt");
+        assert_ne!(path1, path2, "concurrent same-name uploads must not collide");
+        assert_eq!(std::fs::read(&path1).unwrap(), b"first");
+        assert_eq!(std::fs::read(&path2).unwrap(), b"second");
+
+        let sub1 = path1.parent().unwrap().to_path_buf();
+        crate::state::remove_temp_upload(&path1);
+        assert!(!path1.exists());
+        assert!(!sub1.exists());
+        assert!(path2.exists(), "cleaning upload 1 must not touch upload 2");
+
+        crate::state::remove_temp_upload(&path2);
+        assert!(!path2.exists());
+        let _ = std::fs::remove_dir_all(base.parent().unwrap());
     }
 
     #[test]
