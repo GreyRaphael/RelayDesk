@@ -3,6 +3,7 @@ pub mod dashboard;
 pub mod i18n;
 pub mod icons;
 pub mod keymap;
+pub mod mobile_controls;
 pub mod session_view;
 pub mod settings;
 pub mod state;
@@ -493,7 +494,34 @@ mod tests {
         app.type_text("输入对方 IP:端口（如 192.168.1.50:21121）", "127.0.0.1:1")
             .expect("types LAN target address");
         app.press("立即连接").expect("starts viewer session without Tokio panic");
-        // Mobile session view mounts with floating touch controls pill (top bar hidden).
-        app.wait_for("IME").expect("opens mobile session viewer controls");
+
+        // Starts in Input-Inactive Mouse Mode: floating virtual mouse L/R & bottom bar visible,
+        // shortcut key bar hidden until Input Active is triggered.
+        app.wait_for("L").expect("shows floating virtual mouse L button");
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "输入已激活 · 键盘直输"),
+            "session must start in Input-Inactive state"
+        );
+
+        // Open Mouse Mode gesture sheet (img02.jpg bottom)
+        app.press("鼠标模式设置").expect("opens Mouse Mode sheet");
+        app.wait_for("鼠标模式").expect("shows Mouse Mode header");
+        app.wait_for("显示虚拟鼠标").expect("shows virtual mouse checkbox");
+        app.wait_for("双击并移动").expect("shows double-tap drag gesture card");
+        app.wait_for("三指垂直滑动").expect("shows 3-finger wheel gesture card");
+
+        // Switch to Input-Active state (img02.jpg top shortcut bar + live Android IME)
+        app.press("激活输入").expect("activates mobile input mode");
+        app.wait_for("输入已激活 · 键盘直输")
+            .expect("shows Input Active indicator");
+        app.wait_for("Ctrl").expect("shows shortcut modifier row");
+        app.press("...").expect("expands extended key rows");
+        app.wait_for("Ctrl+C").expect("shows Ctrl+C in expanded keys");
+        app.wait_for("主页").expect("shows Home key in expanded keys");
+
+        // Exit Input-Active state back to Input-Inactive Mouse Mode
+        app.press("结束输入").expect("exits Input Active state");
+        app.wait_for("L")
+            .expect("returns to Input-Inactive Mouse Mode with virtual mouse");
     }
 }

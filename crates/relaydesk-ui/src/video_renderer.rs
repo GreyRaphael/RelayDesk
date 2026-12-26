@@ -65,13 +65,46 @@ impl VideoViewportRect {
 
         let w = base_w * zoom;
         let h = base_h * zoom;
-        let max_pan_x = ((w - cw) * 0.5).max(0.0);
-        let max_pan_y = ((h - ch) * 0.5).max(0.0);
+        let max_pan_x = (w - cw).abs() * 0.5;
+        let max_pan_y = (h - ch).abs() * 0.5;
         let clamped_px = pan_x.clamp(-max_pan_x, max_pan_x);
         let clamped_py = pan_y.clamp(-max_pan_y, max_pan_y);
         let x = (cw - w) * 0.5 + clamped_px;
         let y = (ch - h) * 0.5 + clamped_py;
         Self { x, y, w, h }
+    }
+
+    /// Clamp `(pan_x, pan_y)` to the valid viewport panning range for the current scale & zoom.
+    pub fn clamp_pan(
+        canvas_w: f32,
+        canvas_h: f32,
+        scale: f32,
+        remote_w: u32,
+        remote_h: u32,
+        mode: ScaleMode,
+        zoom: f32,
+        pan_x: f32,
+        pan_y: f32,
+    ) -> (f32, f32) {
+        let cw = canvas_w.max(1.0);
+        let ch = canvas_h.max(1.0);
+        let rw = remote_w.max(1) as f32;
+        let rh = remote_h.max(1) as f32;
+        let scale = scale.max(0.5);
+        let zoom = zoom.clamp(1.0, 5.0);
+        let (base_w, base_h) = match mode {
+            ScaleMode::Fit => {
+                let s = (cw / rw).min(ch / rh);
+                (rw * s, rh * s)
+            }
+            ScaleMode::Original1to1 => (rw / scale, rh / scale),
+        };
+        let max_pan_x = (base_w * zoom - cw).abs() * 0.5;
+        let max_pan_y = (base_h * zoom - ch).abs() * 0.5;
+        (
+            pan_x.clamp(-max_pan_x, max_pan_x),
+            pan_y.clamp(-max_pan_y, max_pan_y),
+        )
     }
 
     /// Map a canvas-local point `(px, py)` (in points) into normalized remote coordinates `[0.0, 1.0]`.
@@ -88,6 +121,7 @@ struct SharedVideoState {
     cursor_shape: Option<CursorBitmap>,
     cursor_gen: u64,
     cursor_pos: (f32, f32, bool),
+    mobile_cursor_dot: bool,
     scale_mode: ScaleMode,
     zoom: f32,
     pan_x: f32,
@@ -116,6 +150,7 @@ impl VideoFrameHub {
                 cursor_shape: None,
                 cursor_gen: 0,
                 cursor_pos: (0.5, 0.5, false),
+                mobile_cursor_dot: false,
                 scale_mode: ScaleMode::Fit,
                 zoom: 1.0,
                 pan_x: 0.0,
@@ -170,6 +205,16 @@ impl VideoFrameHub {
         }
     }
 
+    pub fn set_mobile_cursor_dot(&self, enabled: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.mobile_cursor_dot = enabled;
+            if enabled {
+                g.cursor_pos.2 = true;
+            }
+            self.wake(&g);
+        }
+    }
+
     pub fn set_view_transform(&self, scale_mode: ScaleMode, zoom: f32, pan_x: f32, pan_y: f32) {
         if let Ok(mut g) = self.inner.lock() {
             g.scale_mode = scale_mode;
@@ -210,8 +255,10 @@ struct VideoUniforms {
     rect: [f32; 4],
     /// Cursor rect in normalized remote-frame UV space: `(x0, y0, width, height)`.
     cursor_rect: [f32; 4],
-    /// `(has_video, has_cursor, 0.0, 0.0)`.
+    /// `(has_video, has_cursor_bitmap, show_mobile_dot, canvas_aspect_w_over_h)`.
     flags: [f32; 4],
+    /// Mobile mouse-mode pointer dot in canvas UV space: `(dot_u, dot_v, radius_v, 0.0)`.
+    mobile_dot: [f32; 4],
 }
 
 impl VideoUniforms {
@@ -230,6 +277,7 @@ struct Uniforms {
     rect: vec4<f32>,
     cursor_rect: vec4<f32>,
     flags: vec4<f32>,
+    mobile_dot: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -265,23 +313,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let rx = (in.uv.x - u.rect.x) / max(u.rect.z, 1e-5);
     let ry = (in.uv.y - u.rect.y) / max(u.rect.w, 1e-5);
-    if rx < 0.0 || rx > 1.0 || ry < 0.0 || ry > 1.0 {
-        return bg;
-    }
-    // Uploaded as Rgba8Unorm from raw BGRA bytes so it works on 100% of Android GLES/Vulkan/D3D12
-    // GPUs with zero CPU swizzle: channel .b is R, .g is G, .r is B.
-    let raw = textureSample(video_tex, tex_sampler, vec2<f32>(rx, ry));
-    var color = vec3<f32>(raw.b, raw.g, raw.r);
+    var color = bg.rgb;
+    if rx >= 0.0 && rx <= 1.0 && ry >= 0.0 && ry <= 1.0 {
+        // Uploaded as Rgba8Unorm from raw BGRA bytes so it works on 100% of Android GLES/Vulkan/D3D12
+        // GPUs with zero CPU swizzle: channel .b is R, .g is G, .r is B.
+        let raw = textureSample(video_tex, tex_sampler, vec2<f32>(rx, ry));
+        color = vec3<f32>(raw.b, raw.g, raw.r);
 
-    if u.flags.y > 0.5 {
-        let cx = (rx - u.cursor_rect.x) / max(u.cursor_rect.z, 1e-5);
-        let cy = (ry - u.cursor_rect.y) / max(u.cursor_rect.w, 1e-5);
-        if cx >= 0.0 && cx <= 1.0 && cy >= 0.0 && cy <= 1.0 {
-            let craw = textureSample(cursor_tex, tex_sampler, vec2<f32>(cx, cy));
-            let crgb = vec3<f32>(craw.b, craw.g, craw.r);
-            color = mix(color, crgb, craw.a);
+        if u.flags.y > 0.5 {
+            let cx = (rx - u.cursor_rect.x) / max(u.cursor_rect.z, 1e-5);
+            let cy = (ry - u.cursor_rect.y) / max(u.cursor_rect.w, 1e-5);
+            if cx >= 0.0 && cx <= 1.0 && cy >= 0.0 && cy <= 1.0 {
+                let craw = textureSample(cursor_tex, tex_sampler, vec2<f32>(cx, cy));
+                let crgb = vec3<f32>(craw.b, craw.g, craw.r);
+                color = mix(color, crgb, craw.a);
+            }
         }
     }
+
+    // Crisp RustDesk-style blue pointer dot on mobile mouse mode (always legible over any screen).
+    if u.flags.z > 0.5 {
+        let ddx = (in.uv.x - u.mobile_dot.x) * u.flags.w;
+        let ddy = in.uv.y - u.mobile_dot.y;
+        let dist = sqrt(ddx * ddx + ddy * ddy);
+        let r = u.mobile_dot.z;
+        if dist < r * 1.28 {
+            let outer_a = smoothstep(r * 1.28, r * 1.06, dist);
+            let inner_a = smoothstep(r * 1.00, r * 0.80, dist);
+            let ring_col = vec3<f32>(0.97, 0.98, 1.0);
+            let core_col = vec3<f32>(0.145, 0.455, 0.980);
+            let dot_col = mix(ring_col, core_col, inner_a);
+            color = mix(color, dot_col, outer_a * 0.92);
+        }
+    }
+
     return vec4<f32>(color, 1.0);
 }
 "#;
@@ -519,7 +584,16 @@ impl GpuRenderer for RemoteVideoRenderer {
         self.ensure_pipeline(device, frame.format());
 
         // Snapshot pending video/cursor uploads quickly under lock.
-        let (pending_frame, pending_cursor, cursor_pos, scale_mode, zoom, pan_x, pan_y) = {
+        let (
+            pending_frame,
+            pending_cursor,
+            cursor_pos,
+            mobile_cursor_dot,
+            scale_mode,
+            zoom,
+            pan_x,
+            pan_y,
+        ) = {
             let Ok(g) = self.hub.inner.lock() else {
                 return;
             };
@@ -533,7 +607,16 @@ impl GpuRenderer for RemoteVideoRenderer {
             } else {
                 None
             };
-            (pf, pc, g.cursor_pos, g.scale_mode, g.zoom, g.pan_x, g.pan_y)
+            (
+                pf,
+                pc,
+                g.cursor_pos,
+                g.mobile_cursor_dot,
+                g.scale_mode,
+                g.zoom,
+                g.pan_x,
+                g.pan_y,
+            )
         };
 
         let mut need_rebind = false;
@@ -669,15 +752,21 @@ impl GpuRenderer for RemoteVideoRenderer {
             [0.0, 0.0, 1.0, 1.0]
         };
 
+        let show_mobile_dot = mobile_cursor_dot && self.has_video;
+        let dot_u = (vp.x + cursor_pos.0 * vp.w) / cw;
+        let dot_v = (vp.y + cursor_pos.1 * vp.h) / ch;
+        let dot_radius_v = 6.5 / ch;
+
         let uniforms = VideoUniforms {
             rect: [vp.x / cw, vp.y / ch, vp.w / cw, vp.h / ch],
             cursor_rect,
             flags: [
                 if self.has_video { 1.0 } else { 0.0 },
                 if show_cursor { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
+                if show_mobile_dot { 1.0 } else { 0.0 },
+                cw / ch,
             ],
+            mobile_dot: [dot_u, dot_v, dot_radius_v, 0.0],
         };
 
         if let Some(ubuf) = self.uniform_buf.as_ref() {

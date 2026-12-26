@@ -1,13 +1,18 @@
 use crate::icons::{Icon, icon_view};
 use crate::keymap::map_key_event_for_platform;
-use crate::state::{AppState, SessionTab, TerminalMode, TouchControlMode};
+use crate::mobile_controls::{
+    MobileGestureAction, MobileMouseGestureState, TouchSample, mobile_bottom_bar,
+    mobile_floating_expand_button, mobile_floating_virtual_mouse, mobile_gesture_help_sheet,
+    mobile_more_sheet, mobile_shortcut_and_ime_bar,
+};
+use crate::state::{AppState, SessionTab, TerminalMode};
 use crate::theme::{Palette, action_btn, icon_btn, is_mobile, styled_input, tip, toolbar_btn};
 use crate::video_renderer::{
     RemoteVideoRenderer, ScaleMode, VideoViewportRect, choose_best_resolution,
 };
 use nsh_base::{AlertDialogInput, TerminalEvent, alert_dialog};
 use nsh_core::{
-    TouchEvent, TouchPhase,
+    TouchEvent,
     desktop::WindowMode,
     element::desktop::current_window,
     geometry::Percentage,
@@ -17,7 +22,7 @@ use nsh_gpu::GpuViewExt;
 use relaydesk_proto::{
     ControlMsg, FileConflictPolicy, MouseButton as ProtoMouseButton, UnifiedKeyCode,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -137,23 +142,6 @@ impl DesktopMouseState {
     }
 }
 
-/// Active touch gesture tracker for Android / touchscreen remote control:
-/// - 1 finger tap -> left click
-/// - 1 finger drag -> direct drag or relative trackpad cursor move
-/// - 2 fingers drag -> remote mouse wheel scroll
-/// - 2 fingers pinch -> local video zoom & pan
-#[derive(Default)]
-struct TouchTracker {
-    active_count: usize,
-    start_pos: (f32, f32),
-    last_pos: (f32, f32),
-    moved: bool,
-    was_multi: bool,
-    last_pinch_dist: f32,
-    last_two_center: (f32, f32),
-    virtual_cursor: (f32, f32),
-}
-
 /// Complete remote session view (Desktop & Android responsive).
 /// Uses fine-grained NSH reactivity so `gpu_view()` (`RemoteVideoRenderer`) and
 /// `nsh_base::terminal()` stay mounted across 1s FPS/RTT ticks, toasts, drawers, and popovers.
@@ -161,6 +149,25 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let win = current_window();
     let mobile = is_mobile();
     let dark = st.dark_mode;
+
+    // On mobile, sync Android system soft-keyboard dismissal back to Input-Inactive state:
+    // if the user dismisses the keyboard via system Back / hide arrow, exit Input Active cleanly
+    // (preserving top shortcut bar only when `📌` pinned).
+    if mobile {
+        let kb_was_visible = Rc::new(Cell::new(false));
+        let t_kb = tab.clone();
+        effect(move || {
+            let h = keyboard_height().0;
+            if h > 20.0 {
+                kb_was_visible.set(true);
+            } else if kb_was_visible.get() {
+                kb_was_visible.set(false);
+                if t_kb.mobile_input_active.get_untracked() {
+                    t_kb.mobile_input_active.set(false);
+                }
+            }
+        });
+    }
 
     let st_tb = st.clone();
     let t_tb = tab.clone();
@@ -171,9 +178,9 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let t_sc = tab.clone();
     let t_sc_cond = tab.clone();
 
-    let st_ime = st.clone();
-    let t_ime = tab.clone();
-    let t_ime_cond = tab.clone();
+    let st_mtop = st.clone();
+    let t_mtop = tab.clone();
+    let t_mtop_cond = tab.clone();
 
     let st_rec = st.clone();
     let t_rec = tab.clone();
@@ -183,10 +190,18 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let st_vid = st.clone();
     let t_vid = tab.clone();
     let t_vid_cond = tab.clone();
+    let t_kb_pad = tab.clone();
 
     let st_term = st.clone();
     let t_term = tab.clone();
     let t_term_cond = tab.clone();
+
+    let st_mvm = st.clone();
+    let t_mvm = tab.clone();
+    let t_mvm_cond = tab.clone();
+
+    let t_mexp = tab.clone();
+    let t_mexp_cond = tab.clone();
 
     let st_exp = st.clone();
     let t_exp = tab.clone();
@@ -211,27 +226,31 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let t_files = tab.clone();
     let t_files_cond = tab.clone();
 
-    let st_mkeys = st.clone();
-    let t_mkeys = tab.clone();
-    let t_mkeys_cond = tab.clone();
+    let st_mhelp = st.clone();
+    let t_mhelp = tab.clone();
+    let t_mhelp_cond = tab.clone();
+
+    let st_mmore = st.clone();
+    let t_mmore = tab.clone();
+    let t_mmore_cond = tab.clone();
+
+    let st_mbot = st.clone();
+    let t_mbot = tab.clone();
+    let t_mbot_cond = tab.clone();
 
     view()
         .flex_1()
         .bg(move || Palette::for_dark(dark.get()).canvas_bg)
-        // 1. Top remote toolbar (re-renders independently on FPS/RTT ticks)
+        // 1. Desktop top remote toolbar (mobile uses clean RustDesk-style bottom bar instead)
         .child(when(
-            move || !t_tb_cond.toolbar_collapsed.get(),
+            move || !mobile && !t_tb_cond.toolbar_collapsed.get(),
             move || {
                 let s = st_tb.clone();
                 let t = t_tb.clone();
                 let w = win_tb.clone();
                 dynamic(move || {
                     let pal = Palette::for_dark(s.dark_mode.get());
-                    if mobile {
-                        mobile_toolbar(s.clone(), t.clone(), pal).into_element()
-                    } else {
-                        desktop_toolbar(s.clone(), t.clone(), w.clone(), pal).into_element()
-                    }
+                    desktop_toolbar(s.clone(), t.clone(), w.clone(), pal)
                 })
             },
         ))
@@ -247,10 +266,14 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 })
             },
         ))
-        // 3. Mobile soft keyboard IME bar (statically mounted while open so input never loses focus)
+        // 3. Mobile Input-Active (or pinned) top shortcut & live Android IME bar (img02.jpg top)
         .child(when(
-            move || mobile && t_ime_cond.show_mobile_ime.get(),
-            move || mobile_ime_bar(st_ime.clone(), t_ime.clone()),
+            move || {
+                mobile
+                    && (t_mtop_cond.mobile_input_active.get()
+                        || t_mtop_cond.mobile_keys_pinned.get())
+            },
+            move || mobile_shortcut_and_ime_bar(st_mtop.clone(), t_mtop.clone()),
         ))
         // 4. Reconnecting banner
         .child(dynamic(move || {
@@ -313,6 +336,13 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 .flex_row()
                 .relative()
                 .overflow_hidden()
+                .pb(move || {
+                    if mobile && t_kb_pad.mobile_input_active.get() {
+                        keyboard_height()
+                    } else {
+                        px(0.0)
+                    }
+                })
                 .child(
                     view()
                         .flex_1()
@@ -328,9 +358,29 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                             move || t_term_cond.terminal_mode.get() != TerminalMode::Closed,
                             move || terminal_panel(st_term.clone(), t_term.clone()),
                         ))
-                        // Floating expand pill when toolbar is collapsed
+                        // Mobile RustDesk-style floating virtual mouse wheel (`^ / ≡ / v`) & L/R buttons
                         .child(when(
-                            move || t_exp_cond.toolbar_collapsed.get(),
+                            move || {
+                                mobile
+                                    && t_mvm_cond.mobile_show_virtual_mouse.get()
+                                    && t_mvm_cond.terminal_mode.get() != TerminalMode::Full
+                                    && !t_mvm_cond.show_files.get()
+                            },
+                            move || mobile_floating_virtual_mouse(st_mvm.clone(), t_mvm.clone()),
+                        ))
+                        // Mobile floating blue circular expand button when bottom bar is collapsed
+                        .child(when(
+                            move || {
+                                mobile
+                                    && !t_mexp_cond.mobile_toolbar_expanded.get()
+                                    && !t_mexp_cond.mobile_input_active.get()
+                                    && t_mexp_cond.terminal_mode.get() != TerminalMode::Full
+                            },
+                            move || mobile_floating_expand_button(t_mexp.clone()),
+                        ))
+                        // Desktop floating expand pill when toolbar is collapsed
+                        .child(when(
+                            move || !mobile && t_exp_cond.toolbar_collapsed.get(),
                             move || {
                                 let t = t_exp.clone();
                                 let lang = st_exp.language;
@@ -422,13 +472,38 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                     move || files_drawer(st_files.clone(), t_files.clone(), mobile),
                 )),
         )
-        // 7. Android floating virtual shortcut/key bar at bottom
+        // 7. Mobile Mouse Mode & Gesture Guide sheet (img02.jpg bottom)
         .child(when(
-            move || mobile && t_mkeys_cond.show_mobile_keys.get(),
+            move || mobile && t_mhelp_cond.mobile_gesture_help.get(),
             move || {
-                let s = st_mkeys.clone();
-                let t = t_mkeys.clone();
-                dynamic(move || mobile_virtual_keys_bar(t.clone(), s.tr()))
+                let s = st_mhelp.clone();
+                let t = t_mhelp.clone();
+                dynamic(move || mobile_gesture_help_sheet(s.clone(), t.clone()))
+            },
+        ))
+        // 8. Mobile More Actions sheet (`⋮`)
+        .child(when(
+            move || mobile && t_mmore_cond.mobile_more_menu.get(),
+            move || {
+                let s = st_mmore.clone();
+                let t = t_mmore.clone();
+                dynamic(move || {
+                    let pal = Palette::for_dark(s.dark_mode.get());
+                    mobile_more_sheet(s.clone(), t.clone(), pal)
+                })
+            },
+        ))
+        // 9. Mobile bottom blue bar (img01.jpg bottom — hidden while Input Active or collapsed)
+        .child(when(
+            move || {
+                mobile
+                    && t_mbot_cond.mobile_toolbar_expanded.get()
+                    && !t_mbot_cond.mobile_input_active.get()
+            },
+            move || {
+                let s = st_mbot.clone();
+                let t = t_mbot.clone();
+                dynamic(move || mobile_bottom_bar(s.clone(), t.clone()))
             },
         ))
 }
@@ -653,110 +728,6 @@ fn desktop_toolbar(
         )
 }
 
-fn mobile_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> impl IntoElement {
-    let tr = st.tr();
-    let title = tab.title.get();
-    let rtt = tab.rtt_ms.get();
-    let touch_mode = tab.touch_mode.get();
-    let keys_open = tab.show_mobile_keys.get();
-    let ime_open = tab.show_mobile_ime.get();
-    let term_open = tab.terminal_mode.get() != TerminalMode::Closed;
-    let files_open = tab.show_files.get();
-
-    let st_back = st.clone();
-    let t_touch = tab.clone();
-    let t_keys = tab.clone();
-    let t_ime = tab.clone();
-    let t_term = tab.clone();
-    let t_files = tab.clone();
-    let st_disc = st.clone();
-    let disc_id = tab.id;
-
-    view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_1()
-        .px(px(8.0))
-        .py(px(6.0))
-        .bg(pal.toolbar_bg)
-        .border_b_1()
-        .border_color(pal.toolbar_border)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    view()
-                        .size(px(30.0))
-                        .rounded(px(6.0))
-                        .bg(rgb(0x243044))
-                        .items_center()
-                        .justify_center()
-                        .on_press(move |_: &PressEvent| st_back.active_tab.set(None))
-                        .child(icon_view(Icon::Back, 16.0, "#f8fafc")),
-                )
-                .child(
-                    text(format!("{title} · {rtt}ms"))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xf8fafc)),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(toolbar_btn(
-                    match touch_mode {
-                        TouchControlMode::Direct => tr.touch_direct(),
-                        TouchControlMode::Trackpad => tr.touch_trackpad(),
-                    },
-                    touch_mode == TouchControlMode::Trackpad,
-                    false,
-                    move || {
-                        let next = match t_touch.touch_mode.get_untracked() {
-                            TouchControlMode::Direct => TouchControlMode::Trackpad,
-                            TouchControlMode::Trackpad => TouchControlMode::Direct,
-                        };
-                        t_touch.touch_mode.set(next);
-                    },
-                ))
-                .child(toolbar_btn("IME", ime_open, false, move || {
-                    let next = !t_ime.show_mobile_ime.get_untracked();
-                    t_ime.show_mobile_ime.set(next);
-                    if !next {
-                        dismiss_keyboard();
-                    }
-                }))
-                .child(toolbar_btn(tr.mobile_keyboard(), keys_open, false, move || {
-                    t_keys.show_mobile_keys.update(|v| *v = !*v);
-                }))
-                .child(toolbar_btn(tr.viewer_terminal(), term_open, false, move || {
-                    let next = if t_term.terminal_mode.get_untracked() == TerminalMode::Closed {
-                        TerminalMode::Full
-                    } else {
-                        TerminalMode::Closed
-                    };
-                    t_term.set_terminal_mode(next);
-                }))
-                .child(toolbar_btn(tr.viewer_files(), files_open, false, move || {
-                    let opening = !t_files.show_files.get_untracked();
-                    t_files.show_files.set(opening);
-                    if opening && t_files.remote_entries.get_untracked().is_empty() {
-                        t_files.files_loading.set(true);
-                        t_files.handle.list_files(t_files.remote_path.get_untracked());
-                    }
-                }))
-                .child(toolbar_btn(tr.viewer_disconnect(), false, true, move || {
-                    st_disc.close_session(disc_id);
-                })),
-        )
-}
-
 fn desktop_shortcuts_bar(st: AppState, tab: SessionTab, pal: Palette) -> impl IntoElement {
     let tr = st.tr();
     let grab_on = tab.key_grab_enabled.get();
@@ -847,191 +818,55 @@ fn desktop_shortcuts_bar(st: AppState, tab: SessionTab, pal: Palette) -> impl In
         }))
 }
 
-fn mobile_ime_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
-    let dark = st.dark_mode;
-    let lang = st.language;
-    let t_send = tab.clone();
-    let t_send2 = tab.clone();
-    let t_bksp = tab.clone();
-    let t_enter = tab.clone();
-    let t_clip = tab.clone();
-
-    let do_send = move |t: &SessionTab| {
-        let s = t.mobile_ime_text.get_untracked();
-        if !s.is_empty() {
-            t.handle.send_text(s);
-            t.mobile_ime_text.set(String::new());
-        } else {
-            t.handle.send_key_combo(vec![UnifiedKeyCode::Enter]);
-        }
-    };
-
-    view()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .px(px(8.0))
-        .py(px(6.0))
-        .bg(rgb(0x162032))
-        .border_b_1()
-        .border_color(move || Palette::for_dark(dark.get()).toolbar_border)
-        .child(
-            styled_input(
-                tab.mobile_ime_text,
-                move || {
-                    crate::i18n::Tr(lang.get())
-                        .mobile_ime_placeholder()
-                        .to_string()
-                },
-                false,
-                dark,
-            )
-            .auto_focus(true)
-            .return_key_type(ReturnKeyType::Send)
-            .submit_behavior(SubmitBehavior::Submit)
-            .flex_1()
-            .on_submit(move |_: &str| do_send(&t_send)),
-        )
-        .child(toolbar_btn(
-            move || crate::i18n::Tr(lang.get()).send_btn(),
-            true,
-            false,
-            move || do_send(&t_send2),
-        ))
-        .child(toolbar_btn("⌫", false, false, move || {
-            t_bksp.handle.send_key_combo(vec![UnifiedKeyCode::Backspace]);
-        }))
-        .child(toolbar_btn("↵", false, false, move || {
-            t_enter.handle.send_key_combo(vec![UnifiedKeyCode::Enter]);
-        }))
-        .child(toolbar_btn(
-            move || crate::i18n::Tr(lang.get()).send_clipboard(),
-            false,
-            false,
-            move || {
-                let h = t_clip.handle.clone();
-                spawn(async move {
-                    let txt = clipboard_text().await;
-                    if !txt.is_empty() {
-                        h.send_clipboard_text(txt);
-                    }
-                });
-            },
-        ))
-}
-
-fn mobile_virtual_keys_bar(tab: SessionTab, tr: crate::i18n::Tr) -> impl IntoElement {
-    let ctrl = tab.virtual_ctrl.get();
-    let alt = tab.virtual_alt.get();
-    let shift = tab.virtual_shift.get();
-    let meta = tab.virtual_meta.get();
-
-    let send_with_mods = |key: UnifiedKeyCode| {
-        let t = tab.clone();
-        move || {
-            let mut chord = Vec::new();
-            if t.virtual_ctrl.get_untracked() {
-                chord.push(UnifiedKeyCode::ControlLeft);
-            }
-            if t.virtual_alt.get_untracked() {
-                chord.push(UnifiedKeyCode::AltLeft);
-            }
-            if t.virtual_shift.get_untracked() {
-                chord.push(UnifiedKeyCode::ShiftLeft);
-            }
-            if t.virtual_meta.get_untracked() {
-                chord.push(UnifiedKeyCode::MetaLeft);
-            }
-            chord.push(key);
-            t.handle.send_key_combo(chord);
-            t.virtual_ctrl.set(false);
-            t.virtual_alt.set(false);
-            t.virtual_shift.set(false);
-            t.virtual_meta.set(false);
-        }
-    };
-
-    let t_ctrl = tab.clone();
-    let t_alt = tab.clone();
-    let t_shift = tab.clone();
-    let t_meta = tab.clone();
-    let t_c = tab.clone();
-    let t_v = tab.clone();
-    let t_cad = tab.clone();
-    let t_alttab = tab.clone();
-    let t_zoom_reset = tab.clone();
-
-    scroll()
-        .horizontal()
-        .bg(rgb(0x111827))
-        .border_t_1()
-        .border_color(rgb(0x263244))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .px(px(8.0))
-                .py(px(6.0))
-                .child(toolbar_btn("Ctrl", ctrl, false, move || {
-                    t_ctrl.virtual_ctrl.update(|v| *v = !*v);
-                }))
-                .child(toolbar_btn("Alt", alt, false, move || {
-                    t_alt.virtual_alt.update(|v| *v = !*v);
-                }))
-                .child(toolbar_btn("Shift", shift, false, move || {
-                    t_shift.virtual_shift.update(|v| *v = !*v);
-                }))
-                .child(toolbar_btn("Win", meta, false, move || {
-                    t_meta.virtual_meta.update(|v| *v = !*v);
-                }))
-                .child(toolbar_btn("Esc", false, false, send_with_mods(UnifiedKeyCode::Escape)))
-                .child(toolbar_btn("Tab", false, false, send_with_mods(UnifiedKeyCode::Tab)))
-                .child(toolbar_btn("Enter", false, false, send_with_mods(UnifiedKeyCode::Enter)))
-                .child(toolbar_btn(
-                    "Bksp",
-                    false,
-                    false,
-                    send_with_mods(UnifiedKeyCode::Backspace),
-                ))
-                .child(toolbar_btn("Del", false, false, send_with_mods(UnifiedKeyCode::Delete)))
-                .child(toolbar_btn("↑", false, false, send_with_mods(UnifiedKeyCode::ArrowUp)))
-                .child(toolbar_btn("↓", false, false, send_with_mods(UnifiedKeyCode::ArrowDown)))
-                .child(toolbar_btn("←", false, false, send_with_mods(UnifiedKeyCode::ArrowLeft)))
-                .child(toolbar_btn("→", false, false, send_with_mods(UnifiedKeyCode::ArrowRight)))
-                .child(toolbar_btn("Ctrl+C", false, false, move || {
-                    t_c.handle
-                        .send_key_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyC]);
-                }))
-                .child(toolbar_btn("Ctrl+V", false, false, move || {
-                    t_v.handle
-                        .send_key_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyV]);
-                }))
-                .child(toolbar_btn("Alt+Tab", false, false, move || {
-                    t_alttab
-                        .handle
-                        .send_key_combo(vec![UnifiedKeyCode::AltLeft, UnifiedKeyCode::Tab]);
-                }))
-                .child(toolbar_btn("CAD", false, false, move || {
-                    t_cad.handle.send_control(ControlMsg::SendCtrlAltDel);
-                }))
-                .child(toolbar_btn(tr.viewer_fit(), false, false, move || {
-                    t_zoom_reset.zoom.set(1.0);
-                    t_zoom_reset.pan_x.set(0.0);
-                    t_zoom_reset.pan_y.set(0.0);
-                    t_zoom_reset.sync_video_transform();
-                })),
-        )
-}
-
 fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
     let hub = tab.video_hub.clone();
     let canvas_ref = element_ref();
     let mouse_state = Rc::new(RefCell::new(DesktopMouseState::default()));
-    let tracker = Rc::new(RefCell::new(TouchTracker {
-        virtual_cursor: (0.5, 0.5),
-        ..Default::default()
-    }));
+    let mobile_gestures = Rc::new(RefCell::new(MobileMouseGestureState::default()));
+
+    let apply_mobile_actions = |t: &SessionTab, actions: &[MobileGestureAction]| {
+        for &act in actions {
+            match act {
+                MobileGestureAction::MoveCursor { x_norm, y_norm } => {
+                    t.video_hub.set_cursor_pos(x_norm, y_norm, true);
+                    t.handle
+                        .send_control(ControlMsg::MouseMove { x_norm, y_norm });
+                }
+                MobileGestureAction::MouseButton { button, down } => {
+                    t.handle
+                        .send_control(ControlMsg::MouseButton { button, down });
+                }
+                MobileGestureAction::MouseWheel { dx, dy } => {
+                    t.handle.send_control(ControlMsg::MouseWheel { dx, dy });
+                }
+                MobileGestureAction::ZoomPan {
+                    scale_factor,
+                    pan_dx,
+                    pan_dy,
+                } => {
+                    let new_zoom = (t.zoom.get_untracked() * scale_factor).clamp(1.0, 5.0);
+                    let (cw, ch) = t.canvas_bounds.get_untracked();
+                    let (rw, rh) = t.video_hub.remote_dimensions();
+                    let mode = t.scale_mode.get_untracked();
+                    let (clamped_x, clamped_y) = VideoViewportRect::clamp_pan(
+                        cw,
+                        ch,
+                        pixel_ratio().max(1.0),
+                        rw,
+                        rh,
+                        mode,
+                        new_zoom,
+                        t.pan_x.get_untracked() + pan_dx,
+                        t.pan_y.get_untracked() + pan_dy,
+                    );
+                    t.zoom.set(new_zoom);
+                    t.pan_x.set(clamped_x);
+                    t.pan_y.set(clamped_y);
+                    t.sync_video_transform();
+                }
+            }
+        }
+    };
 
     let map_point = {
         let t = tab.clone();
@@ -1072,10 +907,9 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
     let t_kup = tab.clone();
     let t_drop = tab.clone();
     let t_touch = tab.clone();
-    let mp_touch = map_point.clone();
-    let trk_touch = Rc::clone(&tracker);
+    let trk_touch = Rc::clone(&mobile_gestures);
     let t_long = tab.clone();
-    let mp_long = map_point.clone();
+    let trk_long = Rc::clone(&mobile_gestures);
 
     view()
         .element_ref(&canvas_ref)
@@ -1083,8 +917,7 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
         .w_full()
         .h_full()
         .relative()
-        .focusable(true)
-        .capture_keys(KeyCapture::All)
+        .when(!mobile, |v| v.focusable(true).capture_keys(KeyCapture::All))
         .on_layout(move |b: &Bounds<Points>| {
             t_layout
                 .canvas_bounds
@@ -1186,153 +1019,46 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
                     .set(Some(format!("开始上传 {uploaded} 个拖拽文件/目录...")));
             }
         })
-        // Mobile long-press -> right click
-        .on_long_press(move |ev: &PressEvent| {
+        // Mobile Mouse Mode: long-press -> right click at current virtual cursor (never teleports)
+        .on_long_press(move |_: &PressEvent| {
             if !mobile {
                 return;
             }
-            let (nx, ny) = mp_long(ev.position.x.0, ev.position.y.0);
-            t_long
-                .handle
-                .send_control(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
-            t_long.handle.send_control(ControlMsg::MouseButton {
-                button: ProtoMouseButton::Right,
-                down: true,
-            });
-            t_long.handle.send_control(ControlMsg::MouseButton {
-                button: ProtoMouseButton::Right,
-                down: false,
-            });
+            let mut actions = Vec::with_capacity(3);
+            trk_long.borrow_mut().on_long_press(&mut actions);
+            apply_mobile_actions(&t_long, &actions);
         })
-        // Mobile multi-touch: direct touch / trackpad / 2-finger pinch-zoom & scroll
+        // Mobile Mouse Mode multi-touch (matches RustDesk Mouse Mode in img02.jpg):
+        // - 1-finger slide: relative cursor move
+        // - 1-finger tap: left click
+        // - 1-finger long press: right click
+        // - Double-tap & move: left hold-drag (selection / window drag)
+        // - 2-finger move & pinch: pan & zoom canvas (+ 2-finger quick tap: right click)
+        // - 3-finger vertical drag: remote mouse wheel
         .on_touch(move |ev: &TouchEvent| {
             if !mobile {
                 return;
             }
-            let mut trk = trk_touch.borrow_mut();
-            let pts = &ev.points;
-            match ev.phase {
-                TouchPhase::Start => {
-                    trk.active_count = pts.len();
-                    if pts.len() == 1 {
-                        let p = (pts[0].location.x.0, pts[0].location.y.0);
-                        trk.start_pos = p;
-                        trk.last_pos = p;
-                        trk.moved = false;
-                        trk.was_multi = false;
-                        if t_touch.touch_mode.get_untracked() == TouchControlMode::Direct {
-                            let (nx, ny) = mp_touch(p.0, p.1);
-                            trk.virtual_cursor = (nx, ny);
-                            t_touch
-                                .handle
-                                .send_control(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
-                        }
-                    } else if pts.len() >= 2 {
-                        trk.was_multi = true;
-                        let p0 = (pts[0].location.x.0, pts[0].location.y.0);
-                        let p1 = (pts[1].location.x.0, pts[1].location.y.0);
-                        trk.last_pinch_dist = ((p1.0 - p0.0).hypot(p1.1 - p0.1)).max(1.0);
-                        trk.last_two_center = ((p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5);
-                    }
-                }
-                TouchPhase::Move => {
-                    if pts.len() >= 2 {
-                        trk.was_multi = true;
-                        let p0 = (pts[0].location.x.0, pts[0].location.y.0);
-                        let p1 = (pts[1].location.x.0, pts[1].location.y.0);
-                        let dist = ((p1.0 - p0.0).hypot(p1.1 - p0.1)).max(1.0);
-                        let center = ((p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5);
-                        let ratio = dist / trk.last_pinch_dist.max(1.0);
-                        let dx = center.0 - trk.last_two_center.0;
-                        let dy = center.1 - trk.last_two_center.1;
-
-                        if (ratio - 1.0).abs() > 0.025 {
-                            let new_zoom = (t_touch.zoom.get_untracked() * ratio).clamp(1.0, 4.5);
-                            t_touch.zoom.set(new_zoom);
-                            t_touch.pan_x.update(|px| *px += dx);
-                            t_touch.pan_y.update(|py| *py += dy);
-                            t_touch.sync_video_transform();
-                        } else if t_touch.zoom.get_untracked() > 1.05 {
-                            t_touch.pan_x.update(|px| *px += dx);
-                            t_touch.pan_y.update(|py| *py += dy);
-                            t_touch.sync_video_transform();
-                        } else if dy.abs() > 1.5 || dx.abs() > 1.5 {
-                            t_touch.handle.send_control(ControlMsg::MouseWheel {
-                                dx: dx * 3.0,
-                                dy: dy * 4.0,
-                            });
-                        }
-                        trk.last_pinch_dist = dist;
-                        trk.last_two_center = center;
-                    } else if pts.len() == 1 && !trk.was_multi {
-                        let p = (pts[0].location.x.0, pts[0].location.y.0);
-                        let dx = p.0 - trk.last_pos.0;
-                        let dy = p.1 - trk.last_pos.1;
-                        if (p.0 - trk.start_pos.0).hypot(p.1 - trk.start_pos.1) > 8.0 {
-                            if !trk.moved
-                                && t_touch.touch_mode.get_untracked() == TouchControlMode::Direct
-                            {
-                                t_touch.handle.send_control(ControlMsg::MouseButton {
-                                    button: ProtoMouseButton::Left,
-                                    down: true,
-                                });
-                            }
-                            trk.moved = true;
-                        }
-                        match t_touch.touch_mode.get_untracked() {
-                            TouchControlMode::Direct => {
-                                let (nx, ny) = mp_touch(p.0, p.1);
-                                trk.virtual_cursor = (nx, ny);
-                                t_touch.handle.send_control(ControlMsg::MouseMove {
-                                    x_norm: nx,
-                                    y_norm: ny,
-                                });
-                            }
-                            TouchControlMode::Trackpad => {
-                                let (cw, ch) = t_touch.canvas_bounds.get_untracked();
-                                let nx = (trk.virtual_cursor.0 + dx / cw.max(1.0) * 1.4)
-                                    .clamp(0.0, 1.0);
-                                let ny = (trk.virtual_cursor.1 + dy / ch.max(1.0) * 1.4)
-                                    .clamp(0.0, 1.0);
-                                trk.virtual_cursor = (nx, ny);
-                                t_touch.handle.send_control(ControlMsg::MouseMove {
-                                    x_norm: nx,
-                                    y_norm: ny,
-                                });
-                            }
-                        }
-                        trk.last_pos = p;
-                    }
-                }
-                TouchPhase::End | TouchPhase::Cancel => {
-                    if !trk.was_multi {
-                        if trk.moved {
-                            if t_touch.touch_mode.get_untracked() == TouchControlMode::Direct {
-                                t_touch.handle.send_control(ControlMsg::MouseButton {
-                                    button: ProtoMouseButton::Left,
-                                    down: false,
-                                });
-                            }
-                        } else if ev.phase == TouchPhase::End {
-                            let (nx, ny) = trk.virtual_cursor;
-                            t_touch.handle.send_control(ControlMsg::MouseMove {
-                                x_norm: nx,
-                                y_norm: ny,
-                            });
-                            t_touch.handle.send_control(ControlMsg::MouseButton {
-                                button: ProtoMouseButton::Left,
-                                down: true,
-                            });
-                            t_touch.handle.send_control(ControlMsg::MouseButton {
-                                button: ProtoMouseButton::Left,
-                                down: false,
-                            });
-                        }
-                    }
-                    trk.active_count = 0;
-                    trk.moved = false;
-                }
-            }
+            let samples: Vec<TouchSample> = ev
+                .points
+                .iter()
+                .map(|p| TouchSample {
+                    id: p.id,
+                    x: p.location.x.0,
+                    y: p.location.y.0,
+                    changed: p.changed,
+                })
+                .collect();
+            let mut actions = Vec::with_capacity(4);
+            trk_touch.borrow_mut().on_touch(
+                ev.phase,
+                ev.timestamp,
+                &samples,
+                t_touch.canvas_bounds.get_untracked(),
+                t_touch.zoom.get_untracked(),
+                &mut actions,
+            );
+            apply_mobile_actions(&t_touch, &actions);
         })
         // Underlying wgpu zero-readback GPU surface
         .child(

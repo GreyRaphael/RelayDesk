@@ -38,14 +38,6 @@ pub enum TerminalMode {
     Full,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TouchControlMode {
-    /// Tapping directly clicks at the touched remote coordinate.
-    Direct,
-    /// Finger dragging moves the remote cursor relatively like a laptop trackpad.
-    Trackpad,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferItem {
     pub id: u64,
@@ -99,14 +91,20 @@ pub struct SessionTab {
     pub fullscreen: Signal<bool>,
     pub key_grab_enabled: Signal<bool>,
 
-    // Mobile / Touch & Zoom state
-    pub touch_mode: Signal<TouchControlMode>,
+    // Mobile Mouse Mode & 2-state Input (Active Input vs Inactive Input)
     pub zoom: Signal<f32>,
     pub pan_x: Signal<f32>,
     pub pan_y: Signal<f32>,
-    pub show_mobile_keys: Signal<bool>,
-    pub show_mobile_ime: Signal<bool>,
-    pub mobile_ime_text: Signal<String>,
+    pub mobile_input_active: Signal<bool>,
+    pub mobile_keys_pinned: Signal<bool>,
+    pub mobile_keys_fn: Signal<bool>,
+    pub mobile_keys_more: Signal<bool>,
+    pub mobile_show_virtual_mouse: Signal<bool>,
+    pub mobile_gesture_help: Signal<bool>,
+    pub mobile_toolbar_expanded: Signal<bool>,
+    pub mobile_more_menu: Signal<bool>,
+    pub mobile_wheel_offset_y: Signal<f32>,
+    pub mobile_ime_buf: Signal<String>,
     pub virtual_ctrl: Signal<bool>,
     pub virtual_alt: Signal<bool>,
     pub virtual_shift: Signal<bool>,
@@ -765,6 +763,7 @@ impl AppState {
         let (handle, mut event_rx, driver_fut) =
             ViewerSession::prepare_managed(target, codec_pref);
         let video_hub = Arc::new(VideoFrameHub::new());
+        video_hub.set_mobile_cursor_dot(crate::theme::is_mobile());
 
         // Always allocate `SessionTab` signals and spawn its event pump under `app_owner`,
         // NOT the caller's transient `when(...)`/`dynamic(...)` owner (e.g. `dashboard_view` or
@@ -803,13 +802,19 @@ impl AppState {
             toolbar_collapsed: signal(false),
             fullscreen: signal(false),
             key_grab_enabled: signal(false),
-            touch_mode: signal(TouchControlMode::Direct),
             zoom: signal(1.0),
             pan_x: signal(0.0),
             pan_y: signal(0.0),
-            show_mobile_keys: signal(false),
-            show_mobile_ime: signal(false),
-            mobile_ime_text: signal(String::new()),
+            mobile_input_active: signal(false),
+            mobile_keys_pinned: signal(false),
+            mobile_keys_fn: signal(false),
+            mobile_keys_more: signal(false),
+            mobile_show_virtual_mouse: signal(true),
+            mobile_gesture_help: signal(false),
+            mobile_toolbar_expanded: signal(true),
+            mobile_more_menu: signal(false),
+            mobile_wheel_offset_y: signal(0.0),
+            mobile_ime_buf: signal("1".to_string()),
             virtual_ctrl: signal(false),
             virtual_alt: signal(false),
             virtual_shift: signal(false),
