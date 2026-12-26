@@ -1665,18 +1665,23 @@ pub(crate) fn truncate_terminal_history(hist: &mut Vec<u8>, max_bytes: usize) {
     let lookback_start = drop_n.saturating_sub(64);
     if let Some(rel_esc) = hist[lookback_start..drop_n].iter().rposition(|&b| b == 0x1B) {
         let esc_idx = lookback_start + rel_esc;
+        let body_start = esc_idx + 2;
+        let scan_start = drop_n.max(body_start);
         if let Some(&intro) = hist.get(esc_idx + 1) {
             if intro == b'[' {
                 // CSI ends on first final byte 0x40..=0x7E.
-                let already_closed = hist[esc_idx + 2..drop_n]
-                    .iter()
-                    .any(|&b| (0x40..=0x7E).contains(&b));
+                let already_closed = body_start <= drop_n
+                    && hist[body_start..drop_n]
+                        .iter()
+                        .any(|&b| (0x40..=0x7E).contains(&b));
                 if !already_closed {
-                    if let Some(rel_end) = hist[drop_n..]
+                    if scan_start >= hist.len() {
+                        drop_n = hist.len();
+                    } else if let Some(rel_end) = hist[scan_start..]
                         .iter()
                         .position(|&b| (0x40..=0x7E).contains(&b))
                     {
-                        drop_n += rel_end + 1;
+                        drop_n = scan_start + rel_end + 1;
                     } else {
                         drop_n = hist.len();
                     }
@@ -1684,7 +1689,7 @@ pub(crate) fn truncate_terminal_history(hist: &mut Vec<u8>, max_bytes: usize) {
             } else if intro == b']' {
                 // OSC ends on BEL (0x07) or ST (`ESC \`).
                 let mut closed = false;
-                let mut i = esc_idx + 2;
+                let mut i = body_start;
                 while i < drop_n {
                     if hist[i] == 0x07
                         || (hist[i] == 0x1B && hist.get(i + 1) == Some(&b'\\'))
@@ -1695,7 +1700,7 @@ pub(crate) fn truncate_terminal_history(hist: &mut Vec<u8>, max_bytes: usize) {
                     i += 1;
                 }
                 if !closed {
-                    let mut j = drop_n;
+                    let mut j = scan_start;
                     let mut found_end = None;
                     while j < hist.len() {
                         if hist[j] == 0x07 {
@@ -1836,6 +1841,23 @@ mod tests {
         let mut osc = b"AAAA\x1b]0;title\x07OK".to_vec();
         truncate_terminal_history(&mut osc, 6);
         assert_eq!(osc, b"OK");
+
+        // Regression: `drop_n` directly between `ESC` and `[` (CSI) or `]` (OSC) must not panic
+        // or treat `[` (0x5B) as a CSI final byte.
+        let mut split_csi = b"AAA\x1b[31mhello".to_vec();
+        // len=13, max=9 => drop_n=4, landing right on `[` after `ESC` at index 3.
+        truncate_terminal_history(&mut split_csi, 9);
+        assert_eq!(split_csi, b"hello");
+
+        let mut split_osc = b"AAA\x1b]0;title\x07hello".to_vec();
+        // len=18, max=14 => drop_n=4, landing right on `]` after `ESC` at index 3.
+        truncate_terminal_history(&mut split_osc, 14);
+        assert_eq!(split_osc, b"hello");
+
+        let mut trailing_csi = b"AAA\x1b[".to_vec();
+        // len=5, max=1 => drop_n=4, landing on `[` with body_start == len.
+        truncate_terminal_history(&mut trailing_csi, 1);
+        assert!(trailing_csi.is_empty());
     }
 
     #[test]
