@@ -459,14 +459,26 @@ mod tests {
         let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<RelayDeskApp>());
         cfg.environment.os = Os::Linux;
         let mut app = Headless::start(cfg).expect("headless NSH engine starts");
-        app.wait_for("RelayDesk").expect("shows branding");
-        app.press("暂不登录，仅使用局域网直连")
-            .expect("skip sign-in to LAN mode");
-        app.wait_for("局域网直连").expect("shows LAN direct button");
+        // Opens straight to the clean Devices Dashboard (no first-launch login wall!).
+        app.wait_for("局域网直连").expect("opens directly to LAN dashboard");
+        app.wait_for("登录中继服务器")
+            .expect("offers 1-click relay sign-in without blocking LAN");
+
+        // Relay sign-in stays 1 click away and returns cleanly to devices list
+        app.press("登录中继服务器").expect("opens relay sign-in card");
+        app.wait_for("登录并连接").expect("shows relay login submit button");
+        app.press("返回设备列表（局域网直连）")
+            .expect("returns to devices dashboard");
+        app.wait_for("局域网直连").expect("back on dashboard");
+
+        // Settings drawer includes sticky save footer and live language toggle
         app.press("设置").expect("opens settings drawer");
         app.wait_for("应用设置").expect("shows settings title");
+        app.wait_for("保存并应用").expect("shows sticky settings save footer");
         app.press("简体中文").expect("switches language to English");
         app.wait_for("Settings").expect("UI switches to English");
+        app.wait_for("Save & Apply")
+            .expect("sticky save footer switches to English");
     }
 
     #[test]
@@ -476,10 +488,8 @@ mod tests {
         let mut cfg = EngineConfig::new(Root::of::<RelayDeskApp>());
         cfg.environment.os = Os::Android;
         let mut app = Headless::start(cfg).expect("headless Android engine starts");
-        app.wait_for("RelayDesk").expect("shows branding");
-        app.press("暂不登录，仅使用局域网直连")
-            .expect("enters LAN direct mode on Android");
-        app.wait_for("扫描局域网").expect("shows Scan LAN on Android");
+        app.wait_for("扫描局域网")
+            .expect("opens directly to LAN dashboard on Android");
 
         let texts = app.screen().texts();
         assert!(

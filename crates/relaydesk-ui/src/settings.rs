@@ -27,6 +27,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
     let st_video = st.clone();
     let st_win_svc = st.clone();
     let st_win_vdd = st.clone();
+    let st_footer = st.clone();
     let cfg_path_sig = st.config_path;
 
     // Full-screen dimmed backdrop + right-aligned scrollable sheet
@@ -206,19 +207,11 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                         let pal = Palette::for_dark(st_server_btns.dark_mode.get());
                                         let tr = st_server_btns.tr();
                                         let signed_in = st_server_btns.is_signed_in();
-                                        let st_save = st_server_btns.clone();
                                         let st_signout = st_server_btns.clone();
                                         let st_signin = st_server_btns.clone();
                                         view()
                                             .flex_row()
                                             .gap_2()
-                                            .child(action_btn(
-                                                tr.save_settings(),
-                                                pal.primary,
-                                                pal.primary_fg,
-                                                None,
-                                                move || st_save.save_settings_inputs(),
-                                            ))
                                             .children(signed_in.then(|| {
                                                 action_btn(
                                                     tr.sign_out(),
@@ -238,7 +231,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                     pal.primary,
                                                     Some(pal.border),
                                                     move || {
-                                                        st_signin.lan_only_mode.set(false);
+                                                        st_signin.show_login.set(true);
                                                         st_signin.settings_open.set(false);
                                                     },
                                                 )
@@ -343,7 +336,43 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                     .text_color(move || Palette::for_dark(dark.get()).muted),
                             ),
                     ),
-                ),
+                )
+                // Sticky bottom save footer: always visible regardless of which text field was edited
+                .child(dynamic(move || {
+                    let pal = Palette::for_dark(st_footer.dark_mode.get());
+                    let tr = st_footer.tr();
+                    let dirty = st_footer.has_unsaved_settings();
+                    let st_save = st_footer.clone();
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px(px(16.0))
+                        .pt(px(12.0))
+                        .when(mobile, |v| v.pb_safe_area_plus(px(12.0)))
+                        .when(!mobile, |v| v.pb(px(12.0)))
+                        .bg(pal.surface)
+                        .border_t_1()
+                        .border_color(pal.border)
+                        .child(
+                            text(if dirty {
+                                tr.settings_unsaved_hint()
+                            } else {
+                                tr.settings_autosave_hint()
+                            })
+                            .flex_1()
+                            .text_size(px(12.0))
+                            .text_color(if dirty { pal.warning } else { pal.muted }),
+                        )
+                        .child(action_btn(
+                            tr.save_apply(),
+                            if dirty { pal.primary } else { pal.surface_alt },
+                            if dirty { pal.primary_fg } else { pal.fg },
+                            if dirty { None } else { Some(pal.border) },
+                            move || st_save.save_settings_inputs(),
+                        ))
+                })),
         )
 }
 

@@ -4,16 +4,17 @@ use crate::theme::{
     ADAPTIVE_HOVER_SURFACE, Palette, WEIGHT_HEADING, action_btn, badge, icon_btn, is_mobile,
     labeled_field, styled_input, toggle_row,
 };
+use nsh_base::{AlertDialogInput, alert_dialog};
 use nsh_core::prelude::*;
 use relaydesk_core::{HostStatus, config::SavedDeviceKind};
 
-/// Main Devices Dashboard or Login Onboarding Card (fine-grained: inputs never lose focus).
+/// Main Devices Dashboard (default entry for instant LAN & host readiness) or Relay Sign-In Card.
 pub fn dashboard_view(st: AppState) -> impl IntoElement {
     let st_cond = st.clone();
     let st_login = st.clone();
     let st_dash = st.clone();
     when(
-        move || !st_cond.is_signed_in() && !st_cond.lan_only_mode.get(),
+        move || !st_cond.is_signed_in() && st_cond.show_login.get(),
         move || login_card(st_login.clone()),
     )
     .otherwise(move || devices_dashboard(st_dash.clone()))
@@ -210,7 +211,7 @@ fn login_card(st: AppState) -> impl IntoElement {
                                         .active(|s| s.opacity(0.75))
                                         .role(AccessibilityRole::Button)
                                         .on_press(move |_: &PressEvent| {
-                                            st_skip.lan_only_mode.set(true);
+                                            st_skip.show_login.set(false);
                                             st_skip.scan_lan();
                                         })
                                         .child(
@@ -310,7 +311,7 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                                         pal.surface,
                                         pal.primary,
                                         Some(pal.border),
-                                        move || st_sign_in_back.lan_only_mode.set(false),
+                                        move || st_sign_in_back.show_login.set(true),
                                     )
                                 }))
                                 .child(action_btn(
@@ -520,9 +521,12 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
                                             .unwrap_or_default()
                                     };
                                     if saved_pin.is_empty() {
-                                        st_conn.direct_ip.set(format!("{ip}:{port}"));
-                                        st_conn.direct_pin.set(String::new());
-                                        st_conn.direct_open.set(true);
+                                        prompt_lan_pin_and_connect(
+                                            st_conn.clone(),
+                                            ip.clone(),
+                                            *port,
+                                            dev_name.clone(),
+                                        );
                                     } else {
                                         st_conn.connect_lan(
                                             ip.clone(),
@@ -670,9 +674,12 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
                             if let Some(pin) = saved_pin.clone() {
                                 st_conn.connect_lan(ip.clone(), port, pin, Some(name.clone()));
                             } else {
-                                st_conn.direct_ip.set(format!("{ip}:{port}"));
-                                st_conn.direct_pin.set(String::new());
-                                st_conn.direct_open.set(true);
+                                prompt_lan_pin_and_connect(
+                                    st_conn.clone(),
+                                    ip.clone(),
+                                    port,
+                                    name.clone(),
+                                );
                             }
                         },
                     )
@@ -713,13 +720,46 @@ fn device_sections(st: AppState, pal: Palette) -> impl IntoElement {
         }))
 }
 
+fn prompt_lan_pin_and_connect(st: AppState, ip: String, port: u16, name: String) {
+    let tr = st.tr();
+    let answer = alert_dialog()
+        .title(tr.enter_pin_title(&name))
+        .description(format!("{ip}:{port}"))
+        .input(
+            AlertDialogInput::new()
+                .placeholder(tr.direct_pin_placeholder())
+                .required(true),
+        )
+        .cancel("cancel", tr.cancel())
+        .action("connect", tr.connect_now())
+        .show();
+    let app_owner = st.app_owner;
+    app_owner.run(|| {
+        spawn(async move {
+            if let Ok(res) = answer.await {
+                if res.action.as_deref() == Some("connect") {
+                    if let Some(pin) = res
+                        .value
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        st.connect_lan(ip, port, pin, Some(name));
+                    }
+                }
+            }
+        });
+    });
+}
+
 fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
     let tr = st.tr();
     let cfg = st.get_config();
     let running = st.host_running.get();
     let status = st.host_status.get();
     let svc_running = st.service_running.get();
-    let copied = st.copied_lan.get();
+    let copied_lan = st.copied_lan.get();
+    let copied_pin = st.copied_pin.get();
+    let pin_revealed = st.pin_revealed.get();
     let addrs = st.local_lan_addrs.get();
 
     let (port, relay_online, active_n) = match status {
@@ -734,15 +774,19 @@ fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
         .first()
         .map(|ip| format!("{ip}:{port}"))
         .unwrap_or_else(|| format!("127.0.0.1:{port}"));
-    let pin_configured = cfg
+    let current_pin = cfg
         .direct_token
         .as_deref()
-        .is_some_and(|t| !t.trim().is_empty());
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
 
     let st_toggle = st.clone();
     let st_copy = st.clone();
-    let st_pin = st.clone();
     let copy_addr = primary_lan.clone();
+    let st_gen = st.clone();
+    let st_edit = st.clone();
+    let edit_pin_default = current_pin.clone().unwrap_or_default();
 
     view()
         .p(px(16.0))
@@ -814,44 +858,203 @@ fn host_hero_card(st: AppState, pal: Palette) -> impl IntoElement {
                     move |next| st_toggle.toggle_host(next),
                 )),
         )
+        // Quick-share strip: LAN Address + inline PIN (generate / reveal / copy / edit without digging into Settings!)
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap_2()
+                .gap_3()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(10.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(pal.border)
+                // LAN Address block
                 .child(
-                    text(format!("{}：{primary_lan}", tr.lan_address_label()))
-                        .text_size(px(12.5))
-                        .text_color(pal.muted),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(format!("{}：{primary_lan}", tr.lan_address_label()))
+                                .text_size(px(12.5))
+                                .text_color(pal.fg),
+                        )
+                        .child(action_btn(
+                            if copied_lan { tr.copied() } else { tr.copy() },
+                            pal.surface,
+                            pal.fg,
+                            Some(pal.border),
+                            move || {
+                                let _ = set_clipboard_text(copy_addr.clone());
+                                st_copy.copied_lan.set(true);
+                                let sig = st_copy.copied_lan;
+                                st_copy.app_owner.run(|| {
+                                    spawn(async move {
+                                        timer(std::time::Duration::from_secs(2)).await;
+                                        sig.set(false);
+                                    });
+                                });
+                            },
+                        )),
                 )
-                .child(action_btn(
-                    if copied { tr.copied() } else { tr.copy() },
-                    pal.surface_alt,
-                    pal.fg,
-                    Some(pal.border),
-                    move || {
-                        let _ = set_clipboard_text(copy_addr.clone());
-                        st_copy.copied_lan.set(true);
-                        let sig = st_copy.copied_lan;
-                        st_copy.app_owner.run(|| {
-                            spawn(async move {
-                                timer(std::time::Duration::from_secs(2)).await;
-                                sig.set(false);
-                            });
-                        });
-                    },
-                ))
-                .children((running && !pin_configured).then(|| {
-                    action_btn(
-                        tr.no_lan_pin_cta(),
-                        rgb(0xf59e0b).opacity(0.16),
-                        pal.warning,
-                        None,
-                        move || st_pin.settings_open.set(true),
-                    )
-                })),
+                .child(view().w(px(1.0)).h(px(18.0)).bg(pal.border))
+                // Inline LAN PIN block
+                .child(match current_pin {
+                    Some(pin_val) => {
+                        let st_vis = st.clone();
+                        let st_cpin = st.clone();
+                        let pin_copy = pin_val.clone();
+                        let st_regen = st.clone();
+                        let st_ed = st_edit.clone();
+                        let def_val = edit_pin_default.clone();
+                        let masked_or_plain = if pin_revealed {
+                            pin_val
+                        } else {
+                            "••••••".to_string()
+                        };
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text(format!("{}：{masked_or_plain}", tr.lan_pin_short()))
+                                    .text_size(px(12.5))
+                                    .text_color(pal.fg),
+                            )
+                            .child(action_btn(
+                                if pin_revealed {
+                                    tr.hide_pin()
+                                } else {
+                                    tr.show_pin()
+                                },
+                                pal.surface,
+                                pal.muted,
+                                Some(pal.border),
+                                move || st_vis.pin_revealed.update(|v| *v = !*v),
+                            ))
+                            .child(action_btn(
+                                if copied_pin { tr.copied() } else { tr.copy() },
+                                pal.surface,
+                                pal.fg,
+                                Some(pal.border),
+                                move || {
+                                    let _ = set_clipboard_text(pin_copy.clone());
+                                    st_cpin.copied_pin.set(true);
+                                    let sig = st_cpin.copied_pin;
+                                    st_cpin.app_owner.run(|| {
+                                        spawn(async move {
+                                            timer(std::time::Duration::from_secs(2)).await;
+                                            sig.set(false);
+                                        });
+                                    });
+                                },
+                            ))
+                            .child(action_btn(
+                                tr.edit_pin_btn(),
+                                pal.surface,
+                                pal.muted,
+                                Some(pal.border),
+                                move || {
+                                    prompt_edit_local_pin(st_ed.clone(), def_val.clone());
+                                },
+                            ))
+                            .child(action_btn(
+                                tr.regenerate_pin_btn(),
+                                pal.surface,
+                                pal.muted,
+                                Some(pal.border),
+                                move || {
+                                    let pin = st_regen.generate_random_lan_pin();
+                                    let tr = st_regen.tr();
+                                    st_regen.show_toast(if tr.is_zh() {
+                                        format!("已更新局域网访问 PIN：{pin}")
+                                    } else {
+                                        format!("LAN PIN updated: {pin}")
+                                    });
+                                },
+                            ))
+                    }
+                    None => {
+                        let st_ed = st_edit.clone();
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text(format!("{}：", tr.lan_pin_short()))
+                                    .text_size(px(12.5))
+                                    .text_color(pal.muted),
+                            )
+                            .child(badge(
+                                tr.pin_not_set(),
+                                rgb(0xf59e0b).opacity(0.16),
+                                pal.warning,
+                            ))
+                            .child(action_btn(
+                                tr.generate_pin_btn(),
+                                pal.badge_bg,
+                                pal.primary,
+                                Some(pal.border),
+                                move || {
+                                    let pin = st_gen.generate_random_lan_pin();
+                                    let tr = st_gen.tr();
+                                    st_gen.show_toast(if tr.is_zh() {
+                                        format!("已生成局域网访问 PIN：{pin}")
+                                    } else {
+                                        format!("Generated LAN PIN: {pin}")
+                                    });
+                                },
+                            ))
+                            .child(action_btn(
+                                tr.edit_pin_btn(),
+                                pal.surface,
+                                pal.muted,
+                                Some(pal.border),
+                                move || {
+                                    prompt_edit_local_pin(st_ed.clone(), String::new());
+                                },
+                            ))
+                    }
+                }),
         )
+}
+
+fn prompt_edit_local_pin(st: AppState, current: String) {
+    let tr = st.tr();
+    let answer = alert_dialog()
+        .title(tr.edit_pin_title())
+        .description(tr.edit_pin_desc())
+        .input(
+            AlertDialogInput::new()
+                .default_value(current)
+                .placeholder(tr.lan_pin_placeholder())
+                .select_text_on_focus(true),
+        )
+        .cancel("cancel", tr.cancel())
+        .action("save", tr.save_settings())
+        .show();
+    let app_owner = st.app_owner;
+    app_owner.run(|| {
+        spawn(async move {
+            if let Ok(res) = answer.await {
+                if res.action.as_deref() == Some("save") {
+                    let val = res.value.map(|s| s.to_string()).unwrap_or_default();
+                    st.set_lan_pin(val.clone());
+                    let tr = st.tr();
+                    if val.trim().is_empty() {
+                        st.show_toast(tr.pick("已清空局域网 PIN", "LAN PIN cleared"));
+                    } else {
+                        st.show_toast(tr.pick("局域网 PIN 已保存", "LAN PIN saved"));
+                    }
+                }
+            }
+        });
+    });
 }
 
 fn section_block(

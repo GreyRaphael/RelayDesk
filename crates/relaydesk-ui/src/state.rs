@@ -241,7 +241,7 @@ pub struct AppState {
     pub language: Signal<UiLanguage>,
 
     // Navigation & overlays
-    pub lan_only_mode: Signal<bool>,
+    pub show_login: Signal<bool>,
     pub settings_open: Signal<bool>,
     pub active_tab: Signal<Option<u64>>, // None = Devices dashboard
     pub sessions: Signal<Vec<SessionTab>>,
@@ -278,6 +278,8 @@ pub struct AppState {
     pub host_status: Signal<HostStatus>,
     pub local_lan_addrs: Signal<Vec<String>>,
     pub copied_lan: Signal<bool>,
+    pub copied_pin: Signal<bool>,
+    pub pin_revealed: Signal<bool>,
     pub service_running: Signal<bool>,
     pub vdd_installed: Signal<bool>,
     pub vdd_count: Signal<usize>,
@@ -304,7 +306,6 @@ impl AppState {
         let app_owner = Owner::current();
         let dark_mode = signal(cfg.dark_mode);
         let language = signal(cfg.language);
-        let signed_in = cfg.auth_token.is_some();
 
         let state = Self {
             app_owner,
@@ -319,7 +320,7 @@ impl AppState {
             login_error: signal(None),
             device_name_input: signal(cfg.device_name.clone()),
             lan_pin_input: signal(cfg.direct_token.clone().unwrap_or_default()),
-            lan_only_mode: signal(!signed_in && cfg.saved_devices.iter().any(|d| matches!(d.kind, SavedDeviceKind::DirectLan { .. }))),
+            show_login: signal(false),
             settings_open: signal(false),
             active_tab: signal(None),
             sessions: signal(Vec::new()),
@@ -341,6 +342,8 @@ impl AppState {
                 Vec::new()
             }),
             copied_lan: signal(false),
+            copied_pin: signal(false),
+            pin_revealed: signal(false),
             service_running: signal(bridge.is_windows_service_running()),
             vdd_installed: signal(bridge.is_windows_vdd_installed()),
             vdd_count: signal(bridge.active_windows_vdd_count()),
@@ -369,7 +372,7 @@ impl AppState {
 
         // Handle desktop CLI startup auto-connect (`--connect-lan` / `--connect-relay`)
         if let Some(auto) = state.bridge.initial_auto_connect() {
-            state.lan_only_mode.set(true);
+            state.show_login.set(false);
             match auto {
                 AutoConnectRequest::Lan { ip, port, pin } => {
                     state.connect_lan(ip, port, pin, None);
@@ -460,6 +463,58 @@ impl AppState {
         self.save_config();
     }
 
+    pub fn has_unsaved_settings(&self) -> bool {
+        let cfg = self.get_config();
+        let name = self.device_name_input.get();
+        let pin = self.lan_pin_input.get();
+        let server = self.server_input.get();
+        let proxy = self.proxy_input.get();
+        let saved_pin = cfg.direct_token.as_deref().unwrap_or("");
+        let saved_proxy = cfg.http_proxy.as_deref().unwrap_or("");
+        name.trim() != cfg.device_name.trim()
+            || pin.trim() != saved_pin.trim()
+            || server.trim() != cfg.server_host.trim()
+            || proxy.trim() != saved_proxy.trim()
+    }
+
+    pub fn set_lan_pin(&self, pin: String) {
+        let trimmed = pin.trim().to_string();
+        self.lan_pin_input.set(trimmed.clone());
+        self.update_config(|c| {
+            c.direct_token = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.clone())
+            };
+        });
+        self.save_config();
+        if self.is_host_capable() && self.host_running.get_untracked() {
+            if self.service_running.get_untracked() {
+                let _ = self.bridge.reload_windows_service();
+            } else {
+                let cfg = self.get_config_untracked();
+                let _ = self.bridge.start_host(&cfg);
+            }
+        }
+    }
+
+    pub fn generate_random_lan_pin(&self) -> String {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::time::SystemTime;
+        let mut h = RandomState::new().build_hasher();
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        h.write_u128(nanos);
+        let code = 100_000 + (h.finish() % 900_000);
+        let pin = format!("{code:06}");
+        self.set_lan_pin(pin.clone());
+        self.pin_revealed.set(true);
+        pin
+    }
+
     pub fn save_settings_inputs(&self) {
         let name = self.device_name_input.get_untracked().trim().to_string();
         let pin = self.lan_pin_input.get_untracked().trim().to_string();
@@ -545,7 +600,7 @@ impl AppState {
                             c.http_proxy = proxy_opt;
                         });
                         st.password_input.set(String::new());
-                        st.lan_only_mode.set(false);
+                        st.show_login.set(false);
                         st.save_config();
                         st.refresh_devices();
                         if st.is_host_capable() && st.host_running.get_untracked() {
@@ -564,12 +619,14 @@ impl AppState {
     pub fn sign_out(&self) {
         self.update_config(|c| c.auth_token = None);
         self.devices.set(Vec::new());
-        self.lan_only_mode.set(false);
+        self.show_login.set(false);
         self.save_config();
         if self.is_host_capable() && self.host_running.get_untracked() {
             let cfg = self.get_config_untracked();
             let _ = self.bridge.start_host(&cfg);
         }
+        let tr = Tr(self.language.get_untracked());
+        self.show_toast(tr.pick("已退出中继账号", "Signed out of relay server"));
     }
 
     pub fn refresh_devices(&self) {
@@ -621,12 +678,33 @@ impl AppState {
             return;
         }
         if enable {
+            // For LAN-only users enabling remote control for the first time with no PIN yet,
+            // auto-generate a ready-to-use 6-digit PIN so peers can connect immediately.
+            let mut auto_pin: Option<String> = None;
+            if !self.is_signed_in() {
+                let has_pin = self
+                    .get_config_untracked()
+                    .direct_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty());
+                if !has_pin {
+                    auto_pin = Some(self.generate_random_lan_pin());
+                }
+            }
             let cfg = self.get_config_untracked();
             match self.bridge.start_host(&cfg) {
                 Ok(()) => {
                     self.host_running.set(true);
                     self.host_status.set(self.bridge.host_status());
                     self.local_lan_addrs.set(local_lan_ipv4s());
+                    if let Some(pin) = auto_pin {
+                        let tr = Tr(self.language.get_untracked());
+                        self.show_toast(if tr.is_zh() {
+                            format!("已开启远程控制，局域网访问 PIN：{pin}")
+                        } else {
+                            format!("Remote control enabled · LAN PIN: {pin}")
+                        });
+                    }
                 }
                 Err(e) => {
                     self.show_toast(format!("启动被控端失败：{e}"));

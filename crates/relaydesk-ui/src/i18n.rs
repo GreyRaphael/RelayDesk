@@ -30,6 +30,14 @@ impl Tr {
         if self.is_zh() { zh } else { en }
     }
 
+    pub fn enter_pin_title(self, name: &str) -> String {
+        if self.is_zh() {
+            format!("输入 {name} 的访问 PIN")
+        } else {
+            format!("Enter PIN for {name}")
+        }
+    }
+
     pub fn active_sessions_count(self, n: usize) -> String {
         if self.is_zh() { format!("当前 {n} 个接入") } else { format!("{n} active") }
     }
@@ -156,8 +164,9 @@ tr_strings! {
     advanced_network => ("高级网络选项（代理）", "Advanced Network (Proxy)"),
     sign_in_action => ("登录并连接", "Sign In"),
     signing_in => ("正在登录...", "Signing in..."),
-    use_lan_only => ("暂不登录，仅使用局域网直连", "Skip sign-in, use LAN Direct only"),
-    back_to_sign_in => ("登录中继账号", "Sign In to Relay"),
+    use_lan_only => ("返回设备列表（局域网直连）", "Back to Devices (LAN Direct)"),
+    back_to_sign_in => ("登录中继服务器", "Sign In to Relay"),
+    relay_banner_hint => ("当前为局域网直连模式；登录自建中继服务器即可跨外网控制设备。", "LAN Direct mode · Sign in to your relay server for internet access."),
 
     // This PC / Host Hero Card (Desktop only)
     allow_remote_control => ("允许远程控制", "Allow Remote Control"),
@@ -166,6 +175,18 @@ tr_strings! {
     host_running_lan_only => ("可被局域网控制 · 未连中继", "Ready · LAN Only"),
     host_stopped => ("未开启远程控制", "Remote Control Off"),
     lan_address_label => ("局域网地址", "LAN Address"),
+    lan_pin_short => ("访问 PIN", "PIN"),
+    pin_not_set => ("未设置", "Not set"),
+    generate_pin_btn => ("一键生成 PIN", "Generate PIN"),
+    regenerate_pin_btn => ("更换", "New"),
+    edit_pin_btn => ("修改", "Edit"),
+    edit_pin_title => ("设置本机局域网 PIN 码", "Set Local LAN PIN"),
+    edit_pin_desc => ("留空保存将清空 PIN（仅允许已登录同一账号的设备连接）。", "Leave blank to clear the PIN (signed-in account access only)."),
+    show_pin => ("显示", "Show"),
+    hide_pin => ("隐藏", "Hide"),
+    save_apply => ("保存并应用", "Save & Apply"),
+    settings_unsaved_hint => ("有未保存的文字修改", "Unsaved text changes"),
+    settings_autosave_hint => ("开关与偏好自动保存", "Toggles save automatically"),
     no_lan_pin_cta => ("未设局域网 PIN · 点此设置", "No LAN PIN · Set Now"),
     copy => ("复制", "Copy"),
     copied => ("已复制", "Copied"),
