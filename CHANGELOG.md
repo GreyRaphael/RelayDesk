@@ -1,5 +1,40 @@
 # 更新日志 (Changelog)
 
+## v0.6.6
+
+发布 **RelayDesk v0.6.6**（2026-12-26）—— 补齐 **PC 端应用图标与彩色系统托盘图标**，围绕 **NSH v0.11.1** 完成渲染零拷贝、跨平台 PIN 输入、失焦按键释放、异步上传暂存清理、Android 分层返回键、桌面单实例唤醒、窗口位置记忆、静态 `currentColor` 图标与会话常驻挂载等一系列稳定性与交互改进。
+
+### PC 端应用图标、桌面入口与彩色托盘图标
+
+- **补齐 Windows / Linux 应用图标与桌面入口**（`6b1edc5`）：由 `icon.svg` 生成多分辨率 Windows `icon.ico`（16~256，通过 `relaydesk-app.rc` / `embed-resource` 内嵌为 PE 资源 ID `1`，运行时经 `AppOptions::icon` 传入）、Linux `io.relaydesk.app.png`（256×256）及 `io.relaydesk.app.desktop`，发行包同步随包携带。
+- **修复桌面端 SVG 系统托盘图标变纯白/纯黑方块**：`nsh-platform-windows` / `nsh-platform-linux` 会将 SVG 托盘图标视为单色模板着色；改为内嵌 `64×64` 彩色 PNG data URI，在深浅色任务栏/面板上保留完整品牌配色。
+
+### 性能、输入安全与跨平台交互修复
+
+- **视频帧 `Arc<BgraFrame>` 零深拷贝传递**（`a88506c`）：`VideoFrameHub` 将待渲染帧由 `Option<BgraFrame>` 改为 `Option<Arc<BgraFrame>>`（锁外包装 `Arc`、`render()` 仅做 O(1) `Arc::clone`），消除每帧持锁深拷贝 8–33 MB 视频帧的开销。
+- **替换 Linux GTK 不兼容的 `alert_dialog().input(...)` PIN 弹窗**（`a88506c`）：将连接局域网设备 PIN 与修改本机局域网 PIN 两个弹窗统一替换为跨平台居中模态输入框 `pin_prompt_modal`，支持深浅色/中英文实时切换、空 PIN 校验、点击遮罩/Esc/取消关闭、回车提交及移动端软键盘避让。
+- **失焦与切换时自动释放按住的远端键鼠**（`77b669b`）：`DesktopInputState` 同步追踪鼠标五键与已按下键盘键（去重自动连发），在画布 `on_blur`、窗口失焦、切走标签页、进入全屏终端与会话卸载时按 LIFO 幂等释放，防止卡键。
+- **异步化移动端文件上传暂存与自动清理**（`77b669b`）：`pick_files` 校验 `PickedStatus`（拦截 `TooLarge` 并弹出中英文提示）；通过 `spawn_blocking` 将字节异步写入 `data_dir()/relaydesk-upload/<pid-nanos-seq>/<safe_name>` 唯一暂存目录防重名覆盖，并在 `TransferFinished` / `Disconnected` / 关闭会话时自动异步清理文件与空子目录。
+- **接入 Android 硬件返回键分层回退**（`77b669b`）：在移动端注册 `on_back_press`，按优先级依次关闭设置抽屉、PIN 弹窗、浮层/菜单/分辨率/隧道、文件重命名栏、移动端输入条、文件抽屉、远程终端，再返回设备列表；空设备列表返回 `false` 交由系统退出；同步补齐移动端设置按钮无障碍标签。
+
+### NSH v0.11.1 能力升级与工程卫生
+
+- **桌面窗口位置记忆与单实例唤醒**（`a798a6e`）：主窗口启用 `.restore_bounds(true)` 持久化窗口尺寸与位置（Linux GTK 4 恢复尺寸与模式）；Windows / Linux 启用 `single_instance: true`（不影响 `--host-only` / `--service*` / `--install-*`），并通过 `on_reopen` 与 `next_second_instance()` 唤醒主窗口及转发 `--connect-lan` / `--connect-relay` / `--pin` 参数。
+- **静态 `currentColor` SVG 图标**（`a798a6e`）：全部 27 个图标改为编译期静态 `currentColor` SVG（无 root `color` 属性、无字面量色值），通过 `.text_color(...)` 着色复用 SVG 缓存并修复深色模式下固定蓝图标色问题。
+- **切换标签与全屏终端时保留会话视图挂载**（`ccbb98d`）：设备列表与已打开会话通过持久化容器 + keyed `each` 常驻挂载，非活动视图以 `display: none` 与 `accessibility_elements_hidden` 隐藏，`Split ↔ Full` 终端切换同样保留 `gpu_view()` 挂载，避免反复重建 GPU 管线与丢失状态；桌面 `key_grab` 由 `effect` 严格同步至当前活动标签。
+- **无障碍、国际化、CSPRNG PIN 与 CI 加固**（`a9d521e`）：修复设置抽屉关闭按钮 tooltip 切换语言不刷新的问题；`Switch` / `Checkbox` 补齐 `accessibility_state(Checked)`；移动端悬浮 Dock 与展开按钮无障碍标签接入中英文 i18n；`generate_random_lan_pin` 改用操作系统 CSPRNG（`uuid::Uuid::new_v4()` + 拒绝采样消除取模偏差）；`nsh.json` 补齐 `"svg"` 特性；Linux CI 新增 `cargo check -p relaydesk-app --no-default-features` 无头构建检查；校准 `v0.6.5` 说明中 `#7526` 软件适配器口径与 `#8005` 修复。
+- **已知观察项**：Android 12+（API 31+）上 `backdrop_blur` 叠加 `TextureView` 视频画面会触发逐帧 `RenderNode` 重录与模糊，建议后续在真机上压测帧耗时与发热后再决定是否扩大模糊/玻璃材质使用范围。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.6-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.6-windows-x86_64.zip` | Windows 10/11 客户端（内嵌图标与彩色托盘、单实例唤醒、窗口记忆、零深拷贝视频渲染与失焦按键自动释放，含 `usbmmidd_v2` 虚拟显示器驱动与 Windows 服务） |
+| `relaydesk-app-v0.6.6-linux-x86_64.tar.gz` | Linux 客户端（内嵌图标/桌面入口与彩色托盘、修复 PIN 弹窗、单实例唤醒与尺寸记忆、会话常驻挂载，支持 GTK 4.14+ / PipeWire / X11） |
+| `relaydesk-app-v0.6.6-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（分层返回键、异步上传暂存清理、会话常驻挂载与无障碍标签国际化） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.5
 
 发布 **RelayDesk v0.6.5** —— 全面修复 **Android 与桌面端（Win10 / Linux）局域网控制、远程终端（PTY）、远程文件传输、锁屏控制与输入交互** 实测问题。
