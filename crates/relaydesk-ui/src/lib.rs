@@ -290,6 +290,10 @@ fn handle_android_back(st: &AppState) -> bool {
     }
 
     let Some(active_id) = st.active_tab.get_untracked() else {
+        if !st.is_signed_in() && st.show_login.get_untracked() {
+            st.show_login.set(false);
+            return true;
+        }
         return st.dismiss_pin_prompt();
     };
 
@@ -779,6 +783,14 @@ mod tests {
             "settings drawer should close on Back"
         );
 
+        // Relay sign-in screen returns to dashboard on Back instead of exiting the app.
+        app.press("登录中继服务器").expect("opens relay sign-in card");
+        app.wait_for("登录并连接").expect("relay sign-in visible");
+        app.clear_commands();
+        app.back().expect("Back closes relay sign-in card");
+        assert!(!back_requested(&app), "login Back must be consumed");
+        app.wait_for("扫描局域网").expect("returned to LAN dashboard");
+
         // Enter a session and layer: More sheet -> Mobile input -> Terminal -> Files -> Dashboard.
         app.press("局域网直连").expect("opens LAN direct form");
         app.wait_for("立即连接").expect("shows Connect button");
@@ -842,6 +854,81 @@ mod tests {
         assert!(
             back_requested(&app),
             "Back on bare dashboard after unwinding must emit Command::Back"
+        );
+    }
+
+    #[test]
+    fn headless_android_modifiers_overlays_and_disconnect_cleanup() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        reset_isolated_test_config_dir("android-cleanup");
+
+        #[component]
+        fn CleanupHarness() -> impl IntoElement {
+            let st = AppState::init();
+            st.connect_lan("127.0.0.1".to_string(), 1, "123456".to_string(), None);
+            let tab = st.sessions.get_untracked()[0].clone();
+
+            // 1. Virtual modifiers + Fn reset cleanly on `reset_mobile_input_state` (without dismissing keyboard).
+            mobile_controls::activate_mobile_input(&tab);
+            tab.virtual_ctrl.set(true);
+            tab.virtual_alt.set(true);
+            tab.virtual_shift.set(true);
+            tab.virtual_meta.set(true);
+            tab.mobile_keys_fn.set(true);
+            mobile_controls::reset_mobile_input_state(&tab);
+            assert!(!tab.mobile_input_active.get_untracked());
+            assert!(!tab.mobile_keys_fn.get_untracked());
+            assert!(!tab.virtual_ctrl.get_untracked());
+            assert!(!tab.virtual_alt.get_untracked());
+            assert!(!tab.virtual_shift.get_untracked());
+            assert!(!tab.virtual_meta.get_untracked());
+
+            // 2. Closing Files drawer clears `renaming_path` and `rename_text` so Back isn't swallowed.
+            tab.show_files.set(true);
+            tab.renaming_path.set(Some("/tmp/a.txt".to_string()));
+            tab.rename_text.set("b.txt".to_string());
+            mobile_controls::close_files_drawer(&tab);
+            assert!(!tab.show_files.get_untracked());
+            assert!(tab.renaming_path.get_untracked().is_none());
+            assert!(tab.rename_text.get_untracked().is_empty());
+
+            // 3. Disconnect clears every transient mobile overlay, input state, modifiers, and rename state.
+            tab.mobile_input_active.set(true);
+            tab.mobile_keys_fn.set(true);
+            tab.virtual_ctrl.set(true);
+            tab.mobile_more_menu.set(true);
+            tab.mobile_gesture_help.set(true);
+            tab.show_conn_info.set(true);
+            tab.show_res_menu.set(true);
+            tab.show_files.set(true);
+            tab.renaming_path.set(Some("/tmp/c.txt".to_string()));
+            tab.rename_text.set("d.txt".to_string());
+            mobile_controls::clear_mobile_overlays_on_disconnect(&tab);
+            assert!(!tab.mobile_input_active.get_untracked());
+            assert!(!tab.mobile_keys_fn.get_untracked());
+            assert!(!tab.virtual_ctrl.get_untracked());
+            assert!(!tab.mobile_more_menu.get_untracked());
+            assert!(!tab.mobile_gesture_help.get_untracked());
+            assert!(!tab.show_conn_info.get_untracked());
+            assert!(!tab.show_res_menu.get_untracked());
+            assert!(!tab.show_files.get_untracked());
+            assert!(tab.renaming_path.get_untracked().is_none());
+            assert!(tab.rename_text.get_untracked().is_empty());
+
+            // Verify conn-info popover doesn't leak over Files drawer or More sheet.
+            tab.show_conn_info.set(true);
+            tab.show_files.set(true);
+            tab.disconnected.set(None);
+            root_shell(st)
+        }
+
+        let mut cfg = EngineConfig::new(Root::of::<CleanupHarness>());
+        cfg.environment.os = Os::Android;
+        let mut app = Headless::start(cfg).expect("headless Android cleanup harness starts");
+        app.wait_for("新建").expect("files drawer visible");
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "连接详情"),
+            "connection info popover must stay hidden behind Files drawer"
         );
     }
 

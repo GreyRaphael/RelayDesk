@@ -1348,6 +1348,9 @@ impl AppState {
                         tab_ev.connected.set(false);
                         tab_ev.reconnecting.set(None);
                         tab_ev.disconnected.set(Some(reason.clone()));
+                        if crate::theme::is_mobile() {
+                            crate::mobile_controls::clear_mobile_overlays_on_disconnect(&tab_ev);
+                        }
                         tab_ev.cleanup_all_temp_uploads();
                         if let Some(pk) = &lan_pin_key {
                             if reason.contains("PIN") {

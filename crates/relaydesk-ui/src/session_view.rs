@@ -1,9 +1,9 @@
 use crate::icons::{Icon, icon_view};
 use crate::keymap::map_key_event_for_platform;
 use crate::mobile_controls::{
-    MobileGestureAction, MobileMouseGestureState, TouchSample, mobile_bottom_bar,
+    MobileTouchUiState, apply_mobile_gesture_actions, close_files_drawer, mobile_bottom_bar,
     mobile_floating_expand_button, mobile_floating_virtual_mouse, mobile_gesture_help_sheet,
-    mobile_more_sheet, mobile_shortcut_and_ime_bar,
+    mobile_more_sheet, mobile_shortcut_and_ime_bar, reset_mobile_input_state,
 };
 use crate::state::{AppState, SessionTab, TerminalMode};
 use crate::theme::{
@@ -200,10 +200,11 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let win = current_window();
     let mobile = is_mobile();
     let dark = st.dark_mode;
+    let mobile_touch = MobileTouchUiState::new(st.app_owner);
 
     // On mobile, sync Android system soft-keyboard dismissal back to Input-Inactive state:
     // if the user dismisses the keyboard via system Back / hide arrow, exit Input Active cleanly
-    // (preserving top shortcut bar only when `📌` pinned).
+    // and clear latched virtual modifiers + Fn row.
     if mobile {
         let kb_was_visible = Rc::new(Cell::new(false));
         let t_kb = tab.clone();
@@ -214,7 +215,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
             } else if kb_was_visible.get() {
                 kb_was_visible.set(false);
                 if t_kb.mobile_input_active.get_untracked() {
-                    t_kb.mobile_input_active.set(false);
+                    reset_mobile_input_state(&t_kb);
                 }
             }
         });
@@ -241,6 +242,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let st_vid = st.clone();
     let t_vid = tab.clone();
     let t_vid_cond = tab.clone();
+    let mt_vid = mobile_touch.clone();
     let t_kb_pad = tab.clone();
 
     let st_term = st.clone();
@@ -250,6 +252,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let st_mvm = st.clone();
     let t_mvm = tab.clone();
     let t_mvm_cond = tab.clone();
+    let mt_mvm = mobile_touch.clone();
 
     let st_mexp = st.clone();
     let t_mexp = tab.clone();
@@ -423,7 +426,12 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                                 .accessibility_elements_hidden(move || {
                                     t_vid_cond.terminal_mode.get() == TerminalMode::Full
                                 })
-                                .child(video_surface(st_vid.clone(), t_vid.clone(), mobile)),
+                                .child(video_surface(
+                                    st_vid.clone(),
+                                    t_vid.clone(),
+                                    mobile,
+                                    mt_vid.clone(),
+                                )),
                         )
                         // Native Terminal mounts ONCE while open and preserves buffer across Split <-> Full!
                         .child(when(
@@ -438,8 +446,15 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                                         || t_mvm_cond.mobile_show_lr_buttons.get())
                                     && t_mvm_cond.terminal_mode.get() != TerminalMode::Full
                                     && !t_mvm_cond.show_files.get()
+                                    && t_mvm_cond.disconnected.get().is_none()
                             },
-                            move || mobile_floating_virtual_mouse(st_mvm.clone(), t_mvm.clone()),
+                            move || {
+                                mobile_floating_virtual_mouse(
+                                    st_mvm.clone(),
+                                    t_mvm.clone(),
+                                    mt_mvm.clone(),
+                                )
+                            },
                         ))
                         // Mobile floating dark-glass expand pill when dock is collapsed
                         .child(when(
@@ -449,6 +464,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                                     && !t_mexp_cond.mobile_input_active.get()
                                     && t_mexp_cond.terminal_mode.get() != TerminalMode::Full
                                     && !t_mexp_cond.show_files.get()
+                                    && t_mexp_cond.disconnected.get().is_none()
                             },
                             move || mobile_floating_expand_button(st_mexp.clone(), t_mexp.clone()),
                         ))
@@ -545,6 +561,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                             && t_mhelp_cond.mobile_gesture_help.get()
                             && t_mhelp_cond.terminal_mode.get() != TerminalMode::Full
                             && !t_mhelp_cond.show_files.get()
+                            && t_mhelp_cond.disconnected.get().is_none()
                     },
                     move || {
                         let s = st_mhelp.clone();
@@ -569,6 +586,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                             && t_mmore_cond.mobile_more_menu.get()
                             && t_mmore_cond.terminal_mode.get() != TerminalMode::Full
                             && !t_mmore_cond.show_files.get()
+                            && t_mmore_cond.disconnected.get().is_none()
                     },
                     move || {
                         let s = st_mmore.clone();
@@ -595,6 +613,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                             && !t_mbot_cond.mobile_input_active.get()
                             && t_mbot_cond.terminal_mode.get() != TerminalMode::Full
                             && !t_mbot_cond.show_files.get()
+                            && t_mbot_cond.disconnected.get().is_none()
                     },
                     move || {
                         let s = st_mbot.clone();
@@ -610,7 +629,13 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 ))
                 // Connection details popover
                 .child(when(
-                    move || t_info_cond.show_conn_info.get(),
+                    move || {
+                        t_info_cond.show_conn_info.get()
+                            && (!mobile
+                                || (!t_info_cond.show_files.get()
+                                    && t_info_cond.terminal_mode.get() != TerminalMode::Full
+                                    && t_info_cond.disconnected.get().is_none()))
+                    },
                     move || {
                         let s = st_info.clone();
                         let t = t_info.clone();
@@ -622,7 +647,13 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 ))
                 // Resolution picker popover
                 .child(when(
-                    move || t_res_cond.show_res_menu.get(),
+                    move || {
+                        t_res_cond.show_res_menu.get()
+                            && (!mobile
+                                || (!t_res_cond.show_files.get()
+                                    && t_res_cond.terminal_mode.get() != TerminalMode::Full
+                                    && t_res_cond.disconnected.get().is_none()))
+                    },
                     move || {
                         let s = st_res.clone();
                         let t = t_res.clone();
@@ -950,11 +981,15 @@ fn desktop_shortcuts_bar(st: AppState, tab: SessionTab, pal: Palette) -> impl In
         }))
 }
 
-fn video_surface(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
+fn video_surface(
+    st: AppState,
+    tab: SessionTab,
+    mobile: bool,
+    mobile_touch: MobileTouchUiState,
+) -> impl IntoElement {
     let hub = tab.video_hub.clone();
     let canvas_ref = element_ref();
     let input_state = Rc::new(RefCell::new(DesktopInputState::default()));
-    let mobile_gestures = Rc::new(RefCell::new(MobileMouseGestureState::default()));
 
     // Auto-focus desktop canvas on mount/reactivation so keyboard typing works immediately,
     // and release held mouse buttons/keys whenever the tab becomes inactive, enters Full
@@ -1009,50 +1044,6 @@ fn video_surface(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElemen
         });
     }
 
-    let apply_mobile_actions = |t: &SessionTab, actions: &[MobileGestureAction]| {
-        for &act in actions {
-            match act {
-                MobileGestureAction::MoveCursor { x_norm, y_norm } => {
-                    t.video_hub.set_cursor_pos(x_norm, y_norm, true);
-                    t.handle
-                        .send_control(ControlMsg::MouseMove { x_norm, y_norm });
-                }
-                MobileGestureAction::MouseButton { button, down } => {
-                    t.handle
-                        .send_control(ControlMsg::MouseButton { button, down });
-                }
-                MobileGestureAction::MouseWheel { dx, dy } => {
-                    t.handle.send_control(ControlMsg::MouseWheel { dx, dy });
-                }
-                MobileGestureAction::ZoomPan {
-                    scale_factor,
-                    pan_dx,
-                    pan_dy,
-                } => {
-                    let new_zoom = (t.zoom.get_untracked() * scale_factor).clamp(1.0, 5.0);
-                    let (cw, ch) = t.canvas_bounds.get_untracked();
-                    let (rw, rh) = t.video_hub.remote_dimensions();
-                    let mode = t.scale_mode.get_untracked();
-                    let (clamped_x, clamped_y) = VideoViewportRect::clamp_pan(
-                        cw,
-                        ch,
-                        pixel_ratio().max(1.0),
-                        rw,
-                        rh,
-                        mode,
-                        new_zoom,
-                        t.pan_x.get_untracked() + pan_dx,
-                        t.pan_y.get_untracked() + pan_dy,
-                    );
-                    t.zoom.set(new_zoom);
-                    t.pan_x.set(clamped_x);
-                    t.pan_y.set(clamped_y);
-                    t.sync_video_transform();
-                }
-            }
-        }
-    };
-
     let map_point = {
         let t = tab.clone();
         move |px_x: f32, px_y: f32| -> (f32, f32) {
@@ -1096,9 +1087,9 @@ fn video_surface(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElemen
     let is_blur = Rc::clone(&input_state);
     let t_drop = tab.clone();
     let t_touch = tab.clone();
-    let trk_touch = Rc::clone(&mobile_gestures);
+    let mt_touch = mobile_touch.clone();
     let t_long = tab.clone();
-    let trk_long = Rc::clone(&mobile_gestures);
+    let mt_long = mobile_touch;
     let has_cur_sig = tab.has_remote_cursor;
 
     view()
@@ -1279,8 +1270,8 @@ fn video_surface(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElemen
                 return;
             }
             let mut actions = Vec::with_capacity(3);
-            trk_long.borrow_mut().on_long_press(&mut actions);
-            apply_mobile_actions(&t_long, &actions);
+            mt_long.router.borrow_mut().on_long_press(&mut actions);
+            apply_mobile_gesture_actions(&t_long, &actions);
         })
         // Mobile Mouse Mode multi-touch (matches RustDesk Mouse Mode in img02.jpg):
         // - 1-finger slide: relative cursor move
@@ -1293,41 +1284,7 @@ fn video_surface(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElemen
             if !mobile {
                 return;
             }
-            // Use stable `page` coordinates so top-bar / keyboard height changes never inject
-            // synthetic jumps into relative cursor deltas.
-            let samples: Vec<TouchSample> = ev
-                .points
-                .iter()
-                .map(|p| TouchSample {
-                    id: p.id,
-                    x: p.page.x.0,
-                    y: p.page.y.0,
-                    changed: p.changed,
-                })
-                .collect();
-            let (cw, ch) = t_touch.canvas_bounds.get_untracked();
-            let (rw, rh) = t_touch.video_hub.remote_dimensions();
-            let (mode, zoom, pan_x, pan_y) = t_touch.video_hub.view_transform();
-            let vp = VideoViewportRect::compute(
-                cw,
-                ch,
-                pixel_ratio().max(1.0),
-                rw,
-                rh,
-                mode,
-                zoom,
-                pan_x,
-                pan_y,
-            );
-            let mut actions = Vec::with_capacity(4);
-            trk_touch.borrow_mut().on_touch(
-                ev.phase,
-                ev.timestamp,
-                &samples,
-                (vp.w, vp.h),
-                &mut actions,
-            );
-            apply_mobile_actions(&t_touch, &actions);
+            mt_touch.dispatch_touch(&t_touch, None, ev);
         })
         // Underlying wgpu zero-readback GPU surface
         .child(
@@ -2146,7 +2103,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                             pal.fg,
                             pal.hover_surface,
                             Some(tr.close()),
-                            move || t_close.show_files.set(false),
+                            move || close_files_drawer(&t_close),
                         )),
                 )
         }))
