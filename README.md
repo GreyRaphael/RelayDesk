@@ -114,6 +114,14 @@ cargo build --release -p relaydesk-app --features wayland-pipewire
 ./target/release/relaydesk-app
 ```
 
+> **桌面图标与启动器集成**：Windows 可执行文件构建时已自动内嵌 `crates/relaydesk-app/assets/icon.ico`（资源 ID `1`），发行包同时携带 `icon.ico` 供通知使用。Linux 发行包附带 `io.relaydesk.app.png`、`io.relaydesk.app.svg` 与 `io.relaydesk.app.desktop`；如需在应用菜单与任务栏显示图标，可将图标与 `.desktop` 文件安装到用户目录：
+> ```bash
+> install -Dm644 io.relaydesk.app.svg ~/.local/share/icons/hicolor/scalable/apps/io.relaydesk.app.svg
+> install -Dm644 io.relaydesk.app.png ~/.local/share/icons/hicolor/256x256/apps/io.relaydesk.app.png
+> install -Dm644 io.relaydesk.app.desktop ~/.local/share/applications/io.relaydesk.app.desktop
+> ```
+> （若二进制不在 `PATH` 中，请将 `.desktop` 文件里的 `Exec=relaydesk-app` 改为实际绝对路径。）
+
 ### 无头被控模式（`--host-only`，无需 GTK 4）
 ```bash
 cargo build --release -p relaydesk-app --no-default-features --features wayland-pipewire

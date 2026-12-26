@@ -10,17 +10,14 @@ pub mod state;
 pub mod theme;
 pub mod video_renderer;
 
-use crate::icons::{Icon, TRAY_ICON_SVG, icon_view};
+use crate::icons::{Icon, icon_view, tray_icon};
 use crate::state::AppState;
 use crate::theme::{Palette, WEIGHT_REGULAR, is_mobile, tip};
 use nsh_core::{
     desktop::{CloseReason, MenuRole},
-    element::{
-        ImageSrc,
-        desktop::{
-            MenuItem, current_window, on_app_quit, quit, set_tray, tray,
-            window as app_window,
-        },
+    element::desktop::{
+        MenuItem, current_window, on_app_quit, quit, set_tray, tray,
+        window as app_window,
     },
     prelude::*,
 };
@@ -91,6 +88,7 @@ fn root_shell(st: AppState) -> impl IntoElement {
     if !is_mobile() && st.is_host_capable() {
         let st_tray = st.clone();
         let win_tray = win.clone();
+        let tray_icon_src = tray_icon();
         effect(move || {
             let tr = st_tray.tr();
             let running = st_tray.host_running.get();
@@ -101,7 +99,7 @@ fn root_shell(st: AppState) -> impl IntoElement {
 
             set_tray(
                 tray()
-                    .icon(ImageSrc::svg_markup(TRAY_ICON_SVG))
+                    .icon(tray_icon_src.clone())
                     .tooltip(if running {
                         tr.pick("RelayDesk · 允许远程控制中", "RelayDesk · Host Active")
                     } else {

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RelayDesk
+Comment=Lightweight cross-platform remote desktop client
+Exec=relaydesk-app
+Icon=io.relaydesk.app
+StartupWMClass=io.relaydesk.app
+Terminal=false
+Categories=Network;RemoteAccess;

@@ -88,6 +88,8 @@ jobs:
         run: |
           mkdir -p dist stage-app stage-server/deploy
           cp target/release/relaydesk-app README.md stage-app/
+          cp crates/relaydesk-app/assets/io.relaydesk.app.png crates/relaydesk-app/assets/io.relaydesk.app.desktop stage-app/
+          cp crates/relaydesk-ui/assets/icon.svg stage-app/io.relaydesk.app.svg
           tar -czf "dist/relaydesk-app-${TAG}-linux-x86_64.tar.gz" -C stage-app .
 
           cp target/x86_64-unknown-linux-musl/release/relaydesk-server README.md stage-server/
@@ -119,6 +121,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist, stage-app | Out-Null
           Copy-Item target\release\relaydesk-app.exe, README.md -Destination stage-app\
+          Copy-Item crates\relaydesk-app\assets\icon.ico -Destination stage-app\icon.ico
           Copy-Item usbmmidd_v2 -Destination stage-app\usbmmidd_v2 -Recurse
           Compress-Archive -Path stage-app\* -DestinationPath "dist\relaydesk-app-${env:TAG}-windows-x86_64.zip"
 

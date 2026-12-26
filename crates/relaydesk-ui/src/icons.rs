@@ -78,5 +78,67 @@ pub fn icon_view(icon: Icon, size: f32, hex_color: &str) -> impl IntoElement {
     svg(ImageSrc::svg_markup(&icon.markup(hex_color))).size(px(size))
 }
 
-/// App tray icon SVG markup (used on desktop notification area / StatusNotifierItem).
-pub const TRAY_ICON_SVG: &str = include_str!("../assets/icon.svg");
+/// Embedded 64x64 full-color PNG tray icon rendered from `assets/icon.svg`.
+///
+/// Desktop NSH backends (`nsh-platform-windows` and `nsh-platform-linux`) treat
+/// any SVG passed to `tray().icon(...)` as a monochrome template (`Natural::Vector`)
+/// and replace all opaque pixels with solid white/black, turning the full-bleed
+/// `assets/icon.svg` into a blank square. Passing a raster PNG keeps `template = false`
+/// and preserves the full-color brand icon on both light and dark taskbars/panels.
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon.png");
+
+fn encode_png_data_uri(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(22 + bytes.len().div_ceil(3) * 4);
+    out.push_str("data:image/png;base64,");
+    let mut chunks = bytes.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        out.push(ALPHABET[(n & 0x3f) as usize] as char);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Full-color desktop tray icon source (data URI PNG).
+pub fn tray_icon() -> ImageSrc {
+    ImageSrc::from(encode_png_data_uri(TRAY_ICON_PNG))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_decodes_as_raster_png_not_vector_template() {
+        let uri = encode_png_data_uri(TRAY_ICON_PNG);
+        let (mime, bytes) =
+            nsh_core::image::decode_data_uri(&uri).expect("tray icon data URI decodes");
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, TRAY_ICON_PNG);
+        assert_eq!(
+            nsh_core::image::Natural::of(&bytes),
+            Some(nsh_core::image::Natural::Pixels(64, 64))
+        );
+    }
+}

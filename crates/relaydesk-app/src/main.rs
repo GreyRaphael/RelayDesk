@@ -442,6 +442,13 @@ use nsh_platform_linux as desktop_platform;
 #[cfg(target_os = "macos")]
 use nsh_platform_macos as desktop_platform;
 
+#[cfg(target_os = "windows")]
+fn windows_runtime_icon_path() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let beside_exe = exe_dir.join("icon.ico");
+    beside_exe.is_file().then_some(beside_exe)
+}
+
 fn run_desktop_gui(initial_dark: bool) -> Result<()> {
     #[cfg(any(
         target_os = "windows",
@@ -456,6 +463,8 @@ fn run_desktop_gui(initial_dark: bool) -> Result<()> {
             desktop_platform::AppOptions {
                 title: "RelayDesk".to_owned(),
                 app_id: "io.relaydesk.app".to_owned(),
+                #[cfg(target_os = "windows")]
+                icon: windows_runtime_icon_path(),
                 size: (1160, 740),
                 appearance: if initial_dark {
                     desktop_platform::Appearance::Dark
