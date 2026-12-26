@@ -8,7 +8,7 @@ use crate::mobile_controls::{
 use crate::state::{AppState, SessionTab, TerminalMode};
 use crate::theme::{
     Palette, WEIGHT_HEADING, WEIGHT_REGULAR, action_btn, icon_btn, is_mobile, styled_input, tip,
-    toolbar_btn,
+    toolbar_btn, toolbar_icon_btn, toolbar_square_icon_btn,
 };
 use crate::video_renderer::{
     RemoteVideoRenderer, ScaleMode, VideoViewportRect, choose_best_resolution,
@@ -394,7 +394,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                             },
                             move || mobile_floating_expand_button(t_mexp.clone()),
                         ))
-                        // Desktop floating expand pill when toolbar is collapsed
+                        // Desktop centered top pull-tab when toolbar is collapsed (never blocks remote top-left tabs)
                         .child(when(
                             move || !mobile && t_exp_cond.toolbar_collapsed.get(),
                             move || {
@@ -402,14 +402,41 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                                 let lang = st_exp.language;
                                 view()
                                     .absolute()
-                                    .top(px(10.0))
-                                    .left(px(12.0))
-                                    .child(toolbar_btn(
-                                        move || crate::i18n::Tr(lang.get()).viewer_expand_toolbar(),
-                                        false,
-                                        false,
-                                        move || t.toolbar_collapsed.set(false),
-                                    ))
+                                    .top(px(4.0))
+                                    .left_0()
+                                    .right_0()
+                                    .items_center()
+                                    .pointer_events(PointerEvents::BoxNone)
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .px(px(12.0))
+                                            .h(px(26.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x0f172ae0))
+                                            .border_1()
+                                            .border_color(rgba(0xffffff2e))
+                                            .shadow_md()
+                                            .cursor(Cursor::Pointer)
+                                            .hover(|s| s.bg(rgb(0x1e293b)))
+                                            .active(|s| s.opacity(0.75))
+                                            .role(AccessibilityRole::Button)
+                                            .on_press(move |_: &PressEvent| {
+                                                t.toolbar_collapsed.set(false)
+                                            })
+                                            .child(icon_view(Icon::ChevronDown, 13.0, "#e2e8f0"))
+                                            .child(
+                                                text(move || {
+                                                    crate::i18n::Tr(lang.get())
+                                                        .viewer_expand_toolbar()
+                                                })
+                                                .text_size(px(11.5))
+                                                .font_weight(WEIGHT_REGULAR)
+                                                .text_color(rgb(0xf8fafc)),
+                                            ),
+                                    )
                             },
                         ))
                         // Disconnected overlay
@@ -574,8 +601,7 @@ fn desktop_toolbar(
     let (rw, rh) = tab.remote_size.get();
     let displays = tab.displays.get();
     let active_disp = tab.active_display.get();
-    let preset = tab.quality_preset.get();
-    let scale = tab.scale_mode.get();
+    let display_open = tab.show_res_menu.get();
     let term_open = tab.terminal_mode.get() != TerminalMode::Closed;
     let files_open = tab.show_files.get();
     let tunnels_open = tab.show_tunnels.get();
@@ -594,18 +620,21 @@ fn desktop_toolbar(
     };
 
     let t_info = tab.clone();
-    let t_res = tab.clone();
-    let t_qual = tab.clone();
-    let t_scale = tab.clone();
+    let t_disp = tab.clone();
     let t_keys = tab.clone();
     let t_term = tab.clone();
     let t_tun = tab.clone();
     let t_files = tab.clone();
-    let t_idr = tab.clone();
     let t_full = tab.clone();
     let t_coll = tab.clone();
     let st_disc = st.clone();
     let disc_id = tab.id;
+
+    let display_label = if rw > 0 && rh > 0 {
+        format!("{} · {rw}×{rh}", tr.viewer_display())
+    } else {
+        tr.viewer_display().to_string()
+    };
 
     view()
         .flex_row()
@@ -618,6 +647,7 @@ fn desktop_toolbar(
         .bg(pal.toolbar_bg)
         .border_b_1()
         .border_color(pal.toolbar_border)
+        // Left: Session title + live health pill + multi-monitor switch
         .child(
             view()
                 .flex_row()
@@ -669,74 +699,34 @@ fn desktop_toolbar(
                             t_d.handle.select_display(idx);
                         })
                     }))
-                }))
-                .children((rw > 0 && rh > 0).then(|| {
-                    toolbar_btn(
-                        format!("{rw}×{rh}"),
-                        tab.show_res_menu.get(),
-                        false,
-                        move || {
-                            t_res.show_res_menu.update(|v| *v = !*v);
-                            t_res.show_conn_info.set(false);
-                            t_res.show_tunnels.set(false);
-                        },
-                    )
-                    .tooltip(tip(tr.tip_resolution()))
                 })),
         )
+        // Right: Clean icon + label single-row action strip (never wraps at 1160px or 125% laptop DPI)
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap_1()
+                .gap(px(5.0))
                 .child(
-                    toolbar_btn(tr.quality_short(preset), false, false, move || {
-                        let next = preset.next();
-                        t_qual.quality_preset.set(next);
-                        t_qual.handle.set_quality_preset(next);
+                    toolbar_icon_btn(Icon::Sliders, display_label, display_open, false, move || {
+                        t_disp.show_res_menu.update(|v| *v = !*v);
+                        t_disp.show_conn_info.set(false);
+                        t_disp.show_tunnels.set(false);
                     })
-                    .tooltip(tip(tr.tip_quality())),
+                    .tooltip(tip(tr.tip_display_menu())),
                 )
-                .child(
-                    toolbar_btn(
-                        match scale {
-                            ScaleMode::Fit => tr.viewer_fit(),
-                            ScaleMode::Original1to1 => tr.viewer_original(),
-                        },
-                        scale == ScaleMode::Original1to1,
-                        false,
-                        move || {
-                            let next = match t_scale.scale_mode.get_untracked() {
-                                ScaleMode::Fit => ScaleMode::Original1to1,
-                                ScaleMode::Original1to1 => ScaleMode::Fit,
-                            };
-                            t_scale.scale_mode.set(next);
-                            t_scale.zoom.set(1.0);
-                            t_scale.pan_x.set(0.0);
-                            t_scale.pan_y.set(0.0);
-                            t_scale.sync_video_transform();
-                        },
-                    )
-                    .tooltip(tip(tr.tip_scale_mode())),
-                )
-                .child(toolbar_btn(tr.viewer_keys(), shortcuts_open, false, move || {
-                    t_keys.show_shortcuts.update(|v| *v = !*v);
-                }))
-                .child(toolbar_btn(tr.viewer_terminal(), term_open, false, move || {
-                    let next = if t_term.terminal_mode.get_untracked() == TerminalMode::Closed {
-                        TerminalMode::Split
-                    } else {
-                        TerminalMode::Closed
-                    };
-                    t_term.set_terminal_mode(next);
-                }))
-                .child(toolbar_btn(tr.viewer_tunnels(), tunnels_open, false, move || {
-                    t_tun.show_tunnels.update(|v| *v = !*v);
-                    t_tun.show_conn_info.set(false);
-                    t_tun.show_res_menu.set(false);
-                }))
-                .child(toolbar_btn(
+                .child(toolbar_icon_btn(
+                    Icon::Keyboard,
+                    tr.viewer_keys(),
+                    shortcuts_open,
+                    false,
+                    move || {
+                        t_keys.show_shortcuts.update(|v| *v = !*v);
+                    },
+                ))
+                .child(toolbar_icon_btn(
+                    Icon::Folder,
                     if active_xfers > 0 {
                         format!("{} ({active_xfers})", tr.viewer_files())
                     } else {
@@ -749,31 +739,63 @@ fn desktop_toolbar(
                         t_files.show_files.set(opening);
                         if opening && t_files.remote_entries.get_untracked().is_empty() {
                             t_files.files_loading.set(true);
-                            t_files.handle.list_files(t_files.remote_path.get_untracked());
+                            t_files
+                                .handle
+                                .list_files(t_files.remote_path.get_untracked());
                         }
                     },
                 ))
-                .child(
-                    toolbar_btn(tr.viewer_keyframe(), false, false, move || {
-                        t_idr.handle.request_keyframe();
-                    })
-                    .tooltip(tip(tr.tip_keyframe())),
-                )
-                .child(toolbar_btn(tr.viewer_fullscreen(is_full), is_full, false, move || {
-                    let next = !t_full.fullscreen.get_untracked();
-                    t_full.fullscreen.set(next);
-                    win.set_mode(if next {
-                        WindowMode::FullScreen
+                .child(toolbar_icon_btn(
+                    Icon::Terminal,
+                    tr.viewer_terminal(),
+                    term_open,
+                    false,
+                    move || {
+                        let next = if t_term.terminal_mode.get_untracked() == TerminalMode::Closed
+                        {
+                            TerminalMode::Split
+                        } else {
+                            TerminalMode::Closed
+                        };
+                        t_term.set_terminal_mode(next);
+                    },
+                ))
+                .child(toolbar_btn(
+                    tr.viewer_tunnels(),
+                    tunnels_open,
+                    false,
+                    move || {
+                        t_tun.show_tunnels.update(|v| *v = !*v);
+                        t_tun.show_conn_info.set(false);
+                        t_tun.show_res_menu.set(false);
+                    },
+                ))
+                .child(toolbar_square_icon_btn(
+                    if is_full {
+                        Icon::Minimize
                     } else {
-                        WindowMode::Normal
-                    });
-                }))
-                .child(
-                    toolbar_btn(tr.viewer_collapse(), false, false, move || {
+                        Icon::Maximize
+                    },
+                    is_full,
+                    tr.viewer_fullscreen(is_full),
+                    move || {
+                        let next = !t_full.fullscreen.get_untracked();
+                        t_full.fullscreen.set(next);
+                        win.set_mode(if next {
+                            WindowMode::FullScreen
+                        } else {
+                            WindowMode::Normal
+                        });
+                    },
+                ))
+                .child(toolbar_square_icon_btn(
+                    Icon::ChevronUp,
+                    false,
+                    tr.tip_collapse_bar(),
+                    move || {
                         t_coll.toolbar_collapsed.set(true);
-                    })
-                    .tooltip(tip(tr.tip_collapse_bar())),
-                )
+                    },
+                ))
                 .child(toolbar_btn(tr.viewer_disconnect(), false, true, move || {
                     st_disc.close_session(disc_id);
                 })),
@@ -1404,10 +1426,13 @@ fn resolution_popover(
     pal: Palette,
     mobile: bool,
 ) -> impl IntoElement {
+    use relaydesk_core::viewer::QualityPreset;
     let modes = tab.modes.get();
     let (cur_w, cur_h) = tab.remote_size.get();
     let is_headless = tab.is_headless.get();
     let init_res = tab.initial_res.get();
+    let cur_preset = tab.quality_preset.get();
+    let cur_scale = tab.scale_mode.get();
     let (cw, ch) = tab.canvas_bounds.get();
     let scale = pixel_ratio().max(1.0);
     let local_w = (cw * scale).round() as u32;
@@ -1417,69 +1442,216 @@ fn resolution_popover(
     let t_close = tab.clone();
     let t_match = tab.clone();
     let t_restore = tab.clone();
+    let t_fit = tab.clone();
+    let t_orig = tab.clone();
+    let t_idr = tab.clone();
+
+    let presets = [
+        QualityPreset::AutoAbr,
+        QualityPreset::Smooth,
+        QualityPreset::Balanced,
+        QualityPreset::High,
+    ];
 
     let card = view()
-        .when(!mobile, |v| v.w(px(270.0)))
+        .when(!mobile, |v| v.w(px(310.0)))
         .when(mobile, |v| v.w_full())
-        .max_h(px(380.0))
-        .p(px(12.0))
+        .max_h(px(480.0))
+        .p(px(14.0))
         .rounded(px(12.0))
         .bg(pal.surface)
         .border_1()
         .border_color(pal.border)
         .shadow_xl()
-        .gap_2()
-        .child(popover_header(tr.resolution_title(), pal, move || {
-            t_close.show_res_menu.set(false);
+        .gap_3()
+        .child(popover_header(
+            if mobile {
+                tr.resolution_title()
+            } else {
+                tr.mobile_display_settings()
+            },
+            pal,
+            move || {
+                t_close.show_res_menu.set(false);
+            },
+        ))
+        // Desktop-only grouped Quality + Scale controls (replaces cryptic bare toolbar pills)
+        .children((!mobile).then(|| {
+            view()
+                .gap_2()
+                .child(
+                    view()
+                        .gap_1()
+                        .child(
+                            text(tr.display_quality_section())
+                                .text_size(px(11.5))
+                                .text_color(pal.muted),
+                        )
+                        .child(view().flex_row().gap_1().children(presets.into_iter().map(
+                            |p| {
+                                let active = p == cur_preset;
+                                let t_q = tab.clone();
+                                action_btn(
+                                    tr.quality_short(p),
+                                    if active { pal.primary } else { pal.surface_alt },
+                                    if active { pal.primary_fg } else { pal.fg },
+                                    if active { None } else { Some(pal.border) },
+                                    move || {
+                                        t_q.quality_preset.set(p);
+                                        t_q.handle.set_quality_preset(p);
+                                    },
+                                )
+                                .flex_1()
+                            },
+                        ))),
+                )
+                .child(
+                    view()
+                        .gap_1()
+                        .child(
+                            text(tr.display_scale_section())
+                                .text_size(px(11.5))
+                                .text_color(pal.muted),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap_1()
+                                .child(
+                                    action_btn(
+                                        tr.viewer_fit(),
+                                        if cur_scale == ScaleMode::Fit {
+                                            pal.primary
+                                        } else {
+                                            pal.surface_alt
+                                        },
+                                        if cur_scale == ScaleMode::Fit {
+                                            pal.primary_fg
+                                        } else {
+                                            pal.fg
+                                        },
+                                        if cur_scale == ScaleMode::Fit {
+                                            None
+                                        } else {
+                                            Some(pal.border)
+                                        },
+                                        move || {
+                                            t_fit.scale_mode.set(ScaleMode::Fit);
+                                            t_fit.zoom.set(1.0);
+                                            t_fit.pan_x.set(0.0);
+                                            t_fit.pan_y.set(0.0);
+                                            t_fit.sync_video_transform();
+                                        },
+                                    )
+                                    .flex_1(),
+                                )
+                                .child(
+                                    action_btn(
+                                        tr.viewer_original(),
+                                        if cur_scale == ScaleMode::Original1to1 {
+                                            pal.primary
+                                        } else {
+                                            pal.surface_alt
+                                        },
+                                        if cur_scale == ScaleMode::Original1to1 {
+                                            pal.primary_fg
+                                        } else {
+                                            pal.fg
+                                        },
+                                        if cur_scale == ScaleMode::Original1to1 {
+                                            None
+                                        } else {
+                                            Some(pal.border)
+                                        },
+                                        move || {
+                                            t_orig.scale_mode.set(ScaleMode::Original1to1);
+                                            t_orig.zoom.set(1.0);
+                                            t_orig.pan_x.set(0.0);
+                                            t_orig.pan_y.set(0.0);
+                                            t_orig.sync_video_transform();
+                                        },
+                                    )
+                                    .flex_1(),
+                                ),
+                        ),
+                )
+                .child(view().w_full().h(px(1.0)).bg(pal.border))
         }))
-        .children(best_match.map(|m| {
-            action_btn(
-                tr.resolution_match_local(m.width, m.height),
-                pal.primary,
-                pal.primary_fg,
-                None,
-                move || {
-                    t_match.handle.set_resolution(m.width, m.height);
-                    t_match.show_res_menu.set(false);
-                },
-            )
-        }))
-        .children(init_res.filter(|&(w, h)| (w, h) != (cur_w, cur_h)).map(|(w, h)| {
-            action_btn(
-                tr.resolution_restore(w, h),
-                pal.surface_alt,
-                pal.fg,
-                Some(pal.border),
-                move || {
-                    t_restore.handle.set_resolution(w, h);
-                    t_restore.show_res_menu.set(false);
-                },
-            )
-        }))
+        // Remote resolution picker
         .child(
-            scroll().max_h(px(220.0)).child(
-                view().gap_1().children(modes.iter().map(|m| {
-                    let is_cur = m.width == cur_w && m.height == cur_h;
-                    let w = m.width;
-                    let h = m.height;
-                    let t_m = tab.clone();
+            view()
+                .gap_2()
+                .children((!mobile).then(|| {
+                    text(tr.resolution_title())
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                }))
+                .children(best_match.map(|m| {
                     action_btn(
-                        format!("{w} × {h}"),
-                        if is_cur { pal.badge_bg } else { pal.surface_alt },
-                        if is_cur { pal.primary } else { pal.fg },
-                        Some(pal.border),
+                        tr.resolution_match_local(m.width, m.height),
+                        pal.primary,
+                        pal.primary_fg,
+                        None,
                         move || {
-                            t_m.handle.set_resolution(w, h);
-                            t_m.show_res_menu.set(false);
+                            t_match.handle.set_resolution(m.width, m.height);
+                            t_match.show_res_menu.set(false);
                         },
                     )
+                }))
+                .children(init_res.filter(|&(w, h)| (w, h) != (cur_w, cur_h)).map(|(w, h)| {
+                    action_btn(
+                        tr.resolution_restore(w, h),
+                        pal.surface_alt,
+                        pal.fg,
+                        Some(pal.border),
+                        move || {
+                            t_restore.handle.set_resolution(w, h);
+                            t_restore.show_res_menu.set(false);
+                        },
+                    )
+                }))
+                .children((!modes.is_empty()).then(|| {
+                    scroll().max_h(px(180.0)).child(
+                        view().gap_1().children(modes.iter().map(|m| {
+                            let is_cur = m.width == cur_w && m.height == cur_h;
+                            let w = m.width;
+                            let h = m.height;
+                            let t_m = tab.clone();
+                            action_btn(
+                                format!("{w} × {h}"),
+                                if is_cur { pal.badge_bg } else { pal.surface_alt },
+                                if is_cur { pal.primary } else { pal.fg },
+                                Some(pal.border),
+                                move || {
+                                    t_m.handle.set_resolution(w, h);
+                                    t_m.show_res_menu.set(false);
+                                },
+                            )
+                        })),
+                    )
+                }))
+                .children((is_headless && modes.len() <= 1).then(|| {
+                    text(tr.resolution_headless_hint())
+                        .text_size(px(11.5))
+                        .text_color(pal.warning)
                 })),
-            ),
         )
-        .children((is_headless && modes.len() <= 1).then(|| {
-            text(tr.resolution_headless_hint())
-                .text_size(px(11.5))
-                .text_color(pal.warning)
+        // Troubleshooting: Refresh full keyframe (tucked cleanly inside Display menu)
+        .children((!mobile).then(|| {
+            view()
+                .pt(px(4.0))
+                .border_t_1()
+                .border_color(pal.border)
+                .child(action_btn(
+                    tr.viewer_keyframe(),
+                    pal.surface_alt,
+                    pal.fg,
+                    Some(pal.border),
+                    move || {
+                        t_idr.handle.request_keyframe();
+                        t_idr.show_res_menu.set(false);
+                    },
+                ))
         }));
 
     view()
@@ -1491,7 +1663,7 @@ fn resolution_popover(
                 .pt_safe_area_plus(px(8.0))
                 .pointer_events(PointerEvents::BoxNone)
         })
-        .when(!mobile, |v| v.top(px(8.0)).left(px(160.0)))
+        .when(!mobile, |v| v.top(px(8.0)).right(px(12.0)))
         .child(card)
 }
 

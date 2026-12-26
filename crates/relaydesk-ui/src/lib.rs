@@ -479,6 +479,24 @@ mod tests {
         app.wait_for("Settings").expect("UI switches to English");
         app.wait_for("Save & Apply")
             .expect("sticky save footer switches to English");
+        app.press("English").expect("switches back to Chinese");
+        app.wait_for("应用设置").expect("UI switches back to Chinese");
+        app.press("关闭").expect("closes settings drawer");
+
+        // Verify streamlined desktop session toolbar: unified Display popover + centered collapse tab
+        app.press("局域网直连").expect("opens direct connect form");
+        app.wait_for("立即连接").expect("shows Connect button");
+        app.type_text("输入对方 IP:端口（如 192.168.1.50:21121）", "127.0.0.1:1")
+            .expect("types LAN target address");
+        app.press("立即连接").expect("opens desktop remote session");
+        app.wait_for("显示").expect("shows unified Display toolbar item");
+        app.press("显示").expect("opens Display & Quality popover");
+        app.wait_for("画质模式").expect("shows Quality selector in Display popover");
+        app.wait_for("画面缩放").expect("shows Scale selector in Display popover");
+        app.wait_for("刷新画面").expect("shows Refresh Frame inside Display popover");
+        app.press("收起顶部工具栏").expect("collapses desktop toolbar");
+        app.wait_for("展开工具栏")
+            .expect("shows centered top expand pull-tab when toolbar collapsed");
     }
 
     #[test]

@@ -185,6 +185,72 @@ pub fn toolbar_btn(
         )
 }
 
+/// Dark toolbar button with leading vector icon + short label.
+pub fn toolbar_icon_btn(
+    icon: Icon,
+    label: impl IntoReactive<SharedString>,
+    active: bool,
+    danger: bool,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let (bg, hover_bg) = if danger {
+        (rgb(0xdc2626), rgb(0xef4444))
+    } else if active {
+        (rgb(0x2563eb), rgb(0x3b82f6))
+    } else {
+        (rgb(0x243044), rgb(0x334155))
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .px(px(9.0))
+        .h(px(28.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(hover_bg))
+        .active(|s| s.opacity(0.75))
+        .role(AccessibilityRole::Button)
+        .on_press(move |_: &PressEvent| on_press())
+        .child(icon_view(icon, 13.5, "#f8fafc"))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(WEIGHT_REGULAR)
+                .text_color(rgb(0xf8fafc)),
+        )
+}
+
+/// Square icon-only dark toolbar button with tooltip & accessibility label.
+pub fn toolbar_square_icon_btn(
+    icon: Icon,
+    active: bool,
+    tooltip_text: &'static str,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let (bg, hover_bg) = if active {
+        (rgb(0x2563eb), rgb(0x3b82f6))
+    } else {
+        (rgb(0x243044), rgb(0x334155))
+    };
+    view()
+        .size(px(28.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(hover_bg))
+        .active(|s| s.opacity(0.75))
+        .tooltip(tip(tooltip_text))
+        .role(AccessibilityRole::Button)
+        .label(tooltip_text)
+        .on_press(move |_: &PressEvent| on_press())
+        .child(icon_view(icon, 14.0, "#f8fafc"))
+}
+
 /// Square icon button with pointer cursor, subtle hover surface, and optional tooltip.
 pub fn icon_btn(
     icon: Icon,
@@ -206,7 +272,7 @@ pub fn icon_btn(
         .on_press(move |_: &PressEvent| on_press())
         .child(icon_view(icon, icon_size, color_hex));
     if let Some(t) = tooltip_text {
-        btn = btn.tooltip(tip(t));
+        btn = btn.tooltip(tip(t)).label(t);
     }
     btn
 }

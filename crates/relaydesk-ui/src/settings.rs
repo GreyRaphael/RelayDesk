@@ -82,6 +82,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                 .active(|s| s.opacity(0.6))
                                 .tooltip(tip(crate::i18n::Tr(lang.get_untracked()).close()))
                                 .role(AccessibilityRole::Button)
+                                .label(move || crate::i18n::Tr(lang.get()).close())
                                 .on_press(move |_: &PressEvent| {
                                     st_close_btn.settings_open.set(false);
                                 })
