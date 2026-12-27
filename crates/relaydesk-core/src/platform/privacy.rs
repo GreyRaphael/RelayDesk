@@ -63,7 +63,9 @@ impl PrivacyBlackoutGuard {
 #[cfg(target_os = "windows")]
 mod win_blackout {
     use anyhow::{Context, Result, bail};
-    use std::sync::mpsc;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::thread::JoinHandle;
     use tracing::warn;
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -75,36 +77,46 @@ mod win_blackout {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
         GetMessageW, GetSystemMetrics, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST,
-        KillTimer, LWA_ALPHA, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
-        SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
-        WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_PAINT,
-        WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        KillTimer, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetTimer,
+        SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+        WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+        WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
     const TIMER_KEEP_TOP_ID: usize = 1;
 
+    thread_local! {
+        /// Tracks the single committed blackout HWND on the blackout UI thread so destroying
+        /// rejected fallback windows in `create_protected_blackout_window` never posts `WM_QUIT`.
+        static COMMITTED_BLACKOUT_HWND: Cell<isize> = const { Cell::new(0) };
+    }
+
     pub struct WinBlackout {
         hwnd_raw: usize,
+        alive: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl WinBlackout {
         pub fn start() -> Result<(Self, &'static str)> {
             let (tx, rx) = mpsc::channel::<Result<(usize, &'static str)>>();
+            let alive = Arc::new(AtomicBool::new(false));
+            let alive_thread = Arc::clone(&alive);
             let thread = std::thread::Builder::new()
                 .name("relaydesk-privacy-blackout".into())
-                .spawn(move || run_blackout_window(tx))
+                .spawn(move || run_blackout_window(tx, alive_thread))
                 .context("spawn privacy blackout thread failed")?;
 
             match rx.recv() {
                 Ok(Ok((hwnd_raw, strategy))) => Ok((
                     Self {
                         hwnd_raw,
+                        alive,
                         thread: Some(thread),
                     },
                     strategy,
@@ -123,7 +135,7 @@ mod win_blackout {
 
     impl Drop for WinBlackout {
         fn drop(&mut self) {
-            if self.hwnd_raw != 0 {
+            if self.hwnd_raw != 0 && self.alive.load(Ordering::Acquire) {
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(self.hwnd_raw as *mut _)),
@@ -208,8 +220,11 @@ mod win_blackout {
                 LRESULT(0)
             }
             WM_DESTROY => {
-                unsafe {
-                    PostQuitMessage(0);
+                if hwnd.0 as isize == COMMITTED_BLACKOUT_HWND.get() {
+                    COMMITTED_BLACKOUT_HWND.set(0);
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
                 }
                 LRESULT(0)
             }
@@ -331,7 +346,11 @@ mod win_blackout {
         )
     }
 
-    fn run_blackout_window(tx: mpsc::Sender<Result<(usize, &'static str)>>) {
+    fn run_blackout_window(
+        tx: mpsc::Sender<Result<(usize, &'static str)>>,
+        alive: Arc<AtomicBool>,
+    ) {
+        COMMITTED_BLACKOUT_HWND.set(0);
         unsafe {
             let hmod = match GetModuleHandleW(PCWSTR::null()) {
                 Ok(m) => m,
@@ -361,18 +380,24 @@ mod win_blackout {
                 }
             };
 
+            COMMITTED_BLACKOUT_HWND.set(hwnd.0 as isize);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() {}
+
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
             let _ = UpdateWindow(hwnd);
             let _ = SetTimer(Some(hwnd), TIMER_KEEP_TOP_ID, 500, None);
 
+            alive.store(true, Ordering::Release);
             let _ = tx.send(Ok((hwnd.0 as usize, strategy)));
 
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            alive.store(false, Ordering::Release);
+            COMMITTED_BLACKOUT_HWND.set(0);
         }
     }
 }
