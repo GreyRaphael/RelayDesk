@@ -1,5 +1,34 @@
 # 更新日志 (Changelog)
 
+## v0.6.14
+
+发布 **RelayDesk v0.6.14**（2026-12-27）—— 全面落地 `v0.6.7`→`v0.6.13` 深度审查的 P0/P1/P2 修复，涵盖 **Win10 防偷窥回退消息循环毒化（C1）**、**文件弹窗关闭会话 Panic（H1）**、**Android `MediaCodec` 解码与稳态轮询（H2/M9）**、**TLS SNI 风险提示与隐藏旧字段清理（H3）**、**自动虚拟屏引用计数与对齐 UB（H4/H5/M10）**、**UDP 发现端口重绑竞态（H6）** 以及多项 UI/传输边界修复。
+
+### P0 修复（崩溃、隐私泄露、安全与核心解码）
+
+- **Win10 防偷窥回退策略毒化消息循环（`e26a82d`，C1）**：新增线程局部 `COMMITTED_BLACKOUT_HWND` 仅允许最终提交窗口在 `WM_DESTROY` 时触发 `PostQuitMessage(0)`；进入消息循环前 `PeekMessageW(..., WM_QUIT, WM_QUIT, PM_REMOVE)` 清空残留退出消息；循环改为 `GetMessageW(...).0 > 0` 防 `-1` 死循环；`WinBlackout` 增加 `alive: Arc<AtomicBool>` 避免向已销毁/复用 `HWND` 发消息。
+- **文件选择器与删除弹窗关闭会话 Panic（`53bb37e`，H1）**：4 处原生弹窗（`pick_files` / `open_files` / `open_folder` / 删除确认）在 `.await` 返回后先校验 `tab_is_closed()`（`closing || !owner.is_live()`），移动端取消选文件（`picked.is_empty()`）直接返回不误弹 Toast。
+- **Android `MediaCodec` 硬解修复与加固（`9201f5d`，H2/M9）**：`drain_latest_output` 改为 deadline 预算 + `OutputBufferGuard` RAII 释放，并在 `OUTPUT_FORMAT_CHANGED` 时先释放旧格式帧且保留超时预算；`teardown`/`configure_and_start` 重置 `emitted_any`、配置 `max-input-size`、纯 `[SPS, PPS]` 配置包直接返 `Ok(None)`；补全 `dequeueInputBuffer < 0` 排空重试与报错回落、`getInputBuffer` null 归还、SPS 缩放表溢出防护、crop 与 `stride`/`slice_height` 校验、resize 要求新 SPS+PPS 配对及偏移 `checked_mul`/`checked_add`；`viewer.rs` 新增稳态 `hw_pending_since` 异步轮询（上限 400ms）并仅用 IDR 覆盖回放缓存 `last_idr_nal`。
+- **TLS SNI 风险透明化与隐藏旧配置清理（`900a834`，H3）**：切换服务器或 TLS 模式时清空隐藏的 `tls_cert_sha256` 与 `tls_insecure_skip_verify`；`ws_client.rs` 在无指纹 skip-verify 分支打印 `warn!`；登录页与设置页在填写 `tls_sni_override` 且未配置指纹时展示简洁琥珀色风险提示。
+- **无头自动虚拟屏恒定开启（`ad0f648`，H4）**：`host.rs` 恒定调用 `set_auto_virtual_display(true)`，避免 `<= v0.6.11` 老用户遗留 `"virtual_display": false` 且无 UI 开关可恢复。
+
+### P1 / P2 修复与打磨
+
+- **虚拟屏引用计数、错误区分、对齐 UB 与安装回滚（`072106a`，H5/M10）**：新增进程级 `AutoVddLease` 引用计数避免多会话互相拔屏；仅在 DXGI 确认无输出（`no attached display output found`）时自动插屏（锁屏/UAC/RDP 不误插）；无头低分 GDI 回落时补试一次 `AutoVddLease`；`apply_windows_display_resolution` 透传 `allow_null_fallback` 防多屏误改主屏；`open_vdd_device_path` 改用 `Vec<u32>` 消除 1 字节对齐强转 UB，驱动安装失败时回滚孤儿设备节点。
+- **UDP 发现端口重绑竞态与 `DisplayList` 重试（`237871a`，H6/L9）**：新增 `LanDiscoveryHandle` + `DiscoverySocketGuard` 确保先 drop `UdpSocket` 再通知，`HostEngine::stop_and_wait()` 并行等待 TCP/UDP 关闭，`InProcessHostRuntime::stop()` 改为阻塞等待；新增 20 次连续 UDP 重绑压测；仅在 `try_send(DisplayList)` 成功时更新缓存状态。
+- **文件传输取消/预启动失败事件与并发边界（`2611017`，M2/L1/L2）**：`FileTransferCancel` 清理 `pending_outgoing` 并对 `download_pending_names` 补发 `Failed`；`FileTransferFinish` 对预启动失败/空目录下载补发 `Failed`/`Completed`（附回归单测）；`Drop` 顺手清理空剪贴板批次目录；`ClipboardWorker::apply_text()` 检查通道断开；`ViewerHandle::send_control()` 在清理旧抬起事件时持锁包裹 `try_send`。
+- **UI 交互、配置切换、横屏滚动与工具栏细节（`378adc1`，M1/M3–M8/L3/L5–L8/L10）**：修复 `decide_headless_auto_res` 德摩根律错误并支持 `1366×768` 笔记本与竖屏手机（补全边界单测）；`shutdown_all` 延迟释放会话 `Owner`、`exit_app` 轮询等待 `unfullscreen`；`apply_config_path_switch` 在账号/服务器变更时递增代际号、清旧设备列表并按需刷新；`set_lan_pin` 保存失败回滚、`toggle_host` 检查 PIN 保存结果、`sign_out` 仅在成功时弹退出 Toast；`ViewerEvent::Connected` 回填 `saved_devices` 的 `os` 与占位名；UAC 轮询改为 60s 分段退避、合并期望且关闭设置页即停；`resolution_popover` 与 `mobile_more_sheet` 横屏支持滚动；补齐 `pin_prompt_modal` `Esc`、移动端文件抽屉触控取消与返回键收键盘；`desktop_toolbar` 将传输计数隔离到局部 `dynamic`；修正过时 `设置 → 系统服务` 提示并在服务重载后同步 `ipc_direct_port`。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.14-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.14-windows-x86_64.zip` | Windows 10/11 客户端（含防偷窥 C1 修复、自动虚拟屏引用计数/对齐 UB 修复与全部 P0–P2 修复） |
+| `relaydesk-app-v0.6.14-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含全部 P0–P2 修复） |
+| `relaydesk-app-v0.6.14-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含 `MediaCodec` H2/M9 全面修复与横屏滚动优化，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.13
 
 发布 **RelayDesk v0.6.13**（2026-12-27）—— 修复 **开启「允许远程控制」时保存设置触发的端口占用竞态** 与 **收藏/最近记录显示「未知系统」**，并合并精简 **Windows 增强功能（后台服务 + 虚拟显示器）** 设置面板。
