@@ -1,5 +1,45 @@
 # 更新日志 (Changelog)
 
+## v0.6.8
+
+发布 **RelayDesk v0.6.8**（2026-12-27）—— 全量代码审查后的 P0/P1/P2 三阶段修复与结构重构：补齐 **覆盖写入/目录与盘符路径防护、Win32 钩子防死锁、移动端 IME 与滚轮竞态、全屏锁定与 PIN 遮罩、会话独立 `Owner` 与后台暂停流、异步服务轮询**，完成 **`mobile_controls` / `session_view` 模块化拆分与 `SessionTab` 子结构重构**，并实现 **Clippy 零告警**。
+
+### P0 高危与交互修复（`0c5c844`、`019d11b`、`acd3093`）
+
+- **文件覆盖与取消队列安全（`0c5c844`）**：阻止 `Overwrite` 覆盖目录及目录 symlink / junction（防止已有目录被移入 `.rd-*.bak` 隐藏）；`cancel_and_pump` 补发 `TransferEvent::Failed` 并覆盖启动前下载取消。
+- **Win32 系统键钩子防死锁与盘符建目录（`0c5c844`）**：Win32 `key_grab` 线程先调用 `PeekMessageW` 创建消息队列再回传 TID，并对 `PostThreadMessageW` 做有界重试消除启动/停止死锁；修复 `do_mkdir` 允许在 `C:\` 等盘符根目录新建文件夹。
+- **Android IME 组合竞态与悬浮滚轮并发修复（`019d11b`）**：修复移动端 `IME_GRID` 组合期重置竞态（改用交替哨兵、800ms 超时兜底与 `sentinel_tail_deletes` 前向 `Delete`）；悬浮滚轮改用 `AtomicU64` 代际号防并发循环叠加；上传改为先入队再登记暂存、`Reconnecting` 清理暂存与中断传输，并补齐选完目录后的二次校验。
+- **全屏锁定、PIN 遮罩/Esc 与认证测试隔离（`acd3093`）**：追踪 `pre_fullscreen_mode` 并在退出/关标签/进程退出前恢复，启动时通过一次性 `effect` 清理残留 `FullScreen`，并订阅 `win.on_mode_change` 反向同步 OS/WM 退出；将 `pin_prompt_modal` 提升至 `root_shell`（物理遮蔽 Windows/Linux 顶栏）且在输入框上补 `on_key_press("Escape")`；统一 `test_config_lock()` 隔离并消除 `refresh_devices` 401 竞态测试单跑失败。
+
+### P1 稳定性、资源与安全加固（`278e047`、`113a364`、`8fa1d6f`）
+
+- **核心钩子、路径/权限防护、剪贴板批次与释放时序（`278e047`）**：追踪 `key_grab` 合成修饰键并在停止时补发抬起、重连期间停用钩子、`window_focused` 直读响应式 `win.state()`；拦截 Unix `/` 及 Windows `\\?\C:\` / `C:\foo\..` 等根路径，非 Windows 不再伪造 `__drives__`，Unix `clear_readonly_file` 改用 `mode | 0o200`（仅属主可写）；补齐剪贴板多文件前置失败消息与 `Drop` 回收；剪贴板 worker 三态初始化缓冲早到图片/文本并统一 20 文件哈希口径；新 `down: true` 入队时清除 `pending_releases` 同键旧抬起；`TerminalClosed` 改可靠发送、TCP 隧道支持未加括号 IPv6。
+- **异步服务轮询、会话 `Owner` 释放、后台暂停流与认证竞态（`113a364`）**：Windows Service 轮询合并为单次异步 `query_service_status()` 并同步 `direct_port`，配置切换在干净时同步表单、有未保存编辑时保留并告警、服务停止回退至 `initial_config_path()`；每个 `SessionTab` 拥有独立 `Owner` 并在关闭后下一帧释放（`MobileTouchUiState` 仅在移动端分配）；后台保活 Tab 自动 `set_stream_paused(true)`；修复登出关闭登录页重置 `signing_in`、重叠 `refresh_devices`（`devices_req_gen`）、换服清空旧 token、设置点击登录切回仪表盘、`set_lan_pin` 失败不覆盖错误提示、`pin_prompt_modal` 内嵌滚动及启动清扫孤儿上传暂存目录。
+- **桌面失焦/终端回放 `Owner`、移动端手势回弹/返回顺序与打磨（`8fa1d6f`）**：分离桌面画布 `was_active` / `was_blocked` 状态，终端回放循环移至局部 `Owner` 并加卸载/关闭取消；断连重置 `terminal_mode`，切 Tab / 开设置 / 全屏终端时取消触控路由，双指缩放单指抬起再落指不再误发右键，16ms 方向键与 800ms 兜底定时器绑定局部 `Owner`；`handle_android_back` 优先关闭 `renaming_path` / `show_files` 并调用 `dismiss_keyboard()`；补齐 `Switch` 无障碍标签、滚轮死区降至 `1e-4`、统一 `on_file_drop` 与国际化文案、清除无用 `reset_utf16_len` 与冗余 `when`，并加固孤儿目录清扫跳过符号链接与设置保存失败不弹“已保存”。
+
+### P2 结构拆分、性能隔离与 Clippy 零告警（`49e8cad`、`0ce4d39`、`b77560d`、`02e7dda`）
+
+- **`mobile_controls` 与 `session_view` 模块化拆分（`49e8cad`、`0ce4d39`）**：将 `mobile_controls.rs` 拆分为 `mod` / `gestures` / `touch_router` / `ime` / `views` 并收口 `clear_transient_overlays()`；将 `session_view.rs` 拆分为 `mod` / `desktop_input` / `files_drawer` / `terminal_panel` / `popovers`，对外保持既有模块接口不变。
+- **`SessionTab` 子结构重构（`b77560d`）**：将平铺字段按职责归并为 `FilesState`、`TerminalState`、`MobileState` 子结构，保留核心状态与既有辅助方法。
+- **高频重建隔离与 Clippy 零告警（`0ce4d39`、`02e7dda`）**：桌面工具栏健康胶囊独立 `dynamic(...)` 隔离每秒 RTT/FPS 刷新，设置底栏改用 `computed(...)` 记忆脏状态并移除关闭按钮多余 `dynamic`；清理全部 Clippy 告警（`relaydesk-proto`、`relaydesk-core --lib`、`relaydesk-ui`、`relaydesk-app --no-default-features` 均零警告且无新增 `#[allow]`），并补齐剪贴板批次空 `batch-<id>` 目录回收。
+
+### 保留观察项
+
+- **Android 终端 `.send_composing(true)`**：需在真机中文输入法（Gboard/搜狗等）上复测预编辑字符行为。
+- **桌面端多按键同时拖拽**：待 `nsh` 上游在鼠标移动事件中暴露完整按键位掩码后进一步支持。
+- **无头 Linux `arboard` 初始化失败**：`WORKER_INIT` 阶段缓冲的早到剪贴板项在 `arboard` 无法打开时会转为 `WORKER_UNAVAILABLE` 并丢弃，属有意识取舍。
+- **实机与 CI 验收项**：Windows `key_grab.rs` / Windows Service IPC 路径、Linux GTK 4 界面及 Android 实机软键盘/触控手势仍需在对应平台及 CI 上回归验证。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.8-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.8-windows-x86_64.zip` | Windows 10/11 客户端（`key_grab` 防死锁、动态异步服务轮询、覆盖/盘符安全传输与全屏锁定修复，含 `usbmmidd_v2` 虚拟显示器驱动与 Windows 服务） |
+| `relaydesk-app-v0.6.8-linux-x86_64.tar.gz` | Linux 客户端（PIN 遮罩/Esc、后台 Tab 暂停流、会话 `Owner` 释放、Wayland `restore_token` 保留与模块重构，支持 GTK 4.14+ / PipeWire / X11） |
+| `relaydesk-app-v0.6.8-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（IME 哨兵竞态/滚轮代际/双指抬起回弹/返回顺序修复与剪贴板/上传暂存加固） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.7
 
 发布 **RelayDesk v0.6.7**（2026-12-27）—— 全仓库深度缺陷审计与四批稳定性加固：覆盖 **核心数据安全与隧道/终端/剪贴板背压**、**Android 移动端 P0 触控/IME 交互**、**桌面端焦点/系统键钩子/全屏与滚轮**、以及 **Windows Service 运行时同步、配置不覆盖、设备列表竞态与地址解析收口**。
