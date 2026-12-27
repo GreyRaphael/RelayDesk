@@ -22,8 +22,11 @@ impl PrivacyBlackoutGuard {
         #[cfg(target_os = "windows")]
         {
             match win_blackout::WinBlackout::start() {
-                Ok(inner) => {
-                    info!("host privacy blackout activated (Windows WDA_EXCLUDEFROMCAPTURE)");
+                Ok((inner, strategy)) => {
+                    info!(
+                        strategy,
+                        "host privacy blackout activated (Windows WDA_EXCLUDEFROMCAPTURE)"
+                    );
                     Self {
                         _inner: Some(inner),
                     }
@@ -62,18 +65,24 @@ mod win_blackout {
     use anyhow::{Context, Result, bail};
     use std::sync::mpsc;
     use std::thread::JoinHandle;
+    use tracing::warn;
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
+    use windows::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, HBRUSH, PAINTSTRUCT,
+        UpdateWindow,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, HWND_TOPMOST, KillTimer, LWA_ALPHA, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-        ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY,
-        WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
+        GetMessageW, GetSystemMetrics, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST,
+        KillTimer, LWA_ALPHA, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
+        SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
+        WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_PAINT,
+        WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -85,18 +94,21 @@ mod win_blackout {
     }
 
     impl WinBlackout {
-        pub fn start() -> Result<Self> {
-            let (tx, rx) = mpsc::channel::<Result<usize>>();
+        pub fn start() -> Result<(Self, &'static str)> {
+            let (tx, rx) = mpsc::channel::<Result<(usize, &'static str)>>();
             let thread = std::thread::Builder::new()
                 .name("relaydesk-privacy-blackout".into())
                 .spawn(move || run_blackout_window(tx))
                 .context("spawn privacy blackout thread failed")?;
 
             match rx.recv() {
-                Ok(Ok(hwnd_raw)) => Ok(Self {
-                    hwnd_raw,
-                    thread: Some(thread),
-                }),
+                Ok(Ok((hwnd_raw, strategy))) => Ok((
+                    Self {
+                        hwnd_raw,
+                        thread: Some(thread),
+                    },
+                    strategy,
+                )),
                 Ok(Err(e)) => {
                     let _ = thread.join();
                     Err(e)
@@ -156,6 +168,17 @@ mod win_blackout {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_invalid() {
+                    let black_brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                    let _ = FillRect(hdc, &ps.rcPaint, black_brush);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                LRESULT(0)
+            },
             WM_TIMER if wparam.0 == TIMER_KEEP_TOP_ID => {
                 unsafe {
                     let _ = SetWindowPos(
@@ -194,7 +217,121 @@ mod win_blackout {
         }
     }
 
-    fn run_blackout_window(tx: mpsc::Sender<Result<usize>>) {
+    unsafe fn verify_exclude_from_capture(hwnd: HWND) -> Result<()> {
+        let mut affinity = 0u32;
+        unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }
+            .context("GetWindowDisplayAffinity failed")?;
+        if affinity != WDA_EXCLUDEFROMCAPTURE.0 {
+            bail!(
+                "window display affinity mismatch: expected {}, got {}",
+                WDA_EXCLUDEFROMCAPTURE.0,
+                affinity
+            );
+        }
+        Ok(())
+    }
+
+    unsafe fn create_protected_blackout_window(
+        hinst: HINSTANCE,
+        class_name: PCWSTR,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> Result<(HWND, &'static str)> {
+        let full_ex = WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_TRANSPARENT
+            | WS_EX_NOACTIVATE
+            | WS_EX_LAYERED;
+        let non_layered_ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let strategies: [(&str, WINDOW_EX_STYLE, bool); 3] = [
+            // Initialize layered surface BEFORE calling SetWindowDisplayAffinity (fixes Win10 21H2
+            // returning ERROR_NOT_ENOUGH_MEMORY / 0x80070008 on uninitialized layered windows).
+            ("layered-init-first", full_ex, true),
+            // Apply WDA_EXCLUDEFROMCAPTURE before adding WS_EX_LAYERED | WS_EX_TRANSPARENT, then
+            // re-verify affinity so click-through never disables capture exclusion silently.
+            ("non-layered-then-layer", non_layered_ex, false),
+            // Minimal topmost popup first, then add tool/noactivate/click-through styles.
+            ("minimal-popup-then-style", WS_EX_TOPMOST, false),
+        ];
+
+        let mut errors = Vec::new();
+        for (name, ex_style, layered_first) in strategies {
+            let hwnd = match unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    class_name,
+                    w!("RelayDesk Privacy Screen"),
+                    WS_POPUP,
+                    x,
+                    y,
+                    w,
+                    h,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                )
+            } {
+                Ok(h) => h,
+                Err(e) => {
+                    warn!(strategy = name, error = %e, "privacy blackout CreateWindowExW failed");
+                    errors.push(format!("{name}: CreateWindowExW: {e}"));
+                    continue;
+                }
+            };
+
+            let step_res: Result<()> = (|| unsafe {
+                if layered_first {
+                    SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
+                        .context("SetLayeredWindowAttributes failed")?;
+                    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+                        .context("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed")?;
+                    verify_exclude_from_capture(hwnd)?;
+                } else {
+                    // CRITICAL: Keep window hidden until WDA_EXCLUDEFROMCAPTURE succeeds so
+                    // unsupported hosts abort safely instead of blacking out the remote viewer.
+                    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+                        .context("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed")?;
+                    let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    let target = cur | full_ex.0 as isize;
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target);
+                    SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
+                        .context("SetLayeredWindowAttributes(after affinity) failed")?;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                    verify_exclude_from_capture(hwnd)?;
+                }
+                Ok(())
+            })();
+
+            match step_res {
+                Ok(()) => return Ok((hwnd, name)),
+                Err(e) => {
+                    warn!(strategy = name, error = %e, "privacy blackout strategy failed");
+                    errors.push(format!("{name}: {e:#}"));
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+            }
+        }
+
+        bail!(
+            "all Windows privacy blackout strategies failed ({})",
+            errors.join("; ")
+        )
+    }
+
+    fn run_blackout_window(tx: mpsc::Sender<Result<(usize, &'static str)>>) {
         unsafe {
             let hmod = match GetModuleHandleW(PCWSTR::null()) {
                 Ok(m) => m,
@@ -216,49 +353,20 @@ mod win_blackout {
             let _ = RegisterClassW(&wc);
 
             let (x, y, w, h) = virtual_screen_bounds();
-            let ex_style = WS_EX_TOPMOST
-                | WS_EX_TOOLWINDOW
-                | WS_EX_TRANSPARENT
-                | WS_EX_NOACTIVATE
-                | WS_EX_LAYERED;
-
-            let hwnd = match CreateWindowExW(
-                ex_style,
-                class_name,
-                w!("RelayDesk Privacy Screen"),
-                WS_POPUP,
-                x,
-                y,
-                w,
-                h,
-                None,
-                None,
-                Some(hinst),
-                None,
-            ) {
-                Ok(h) => h,
+            let (hwnd, strategy) = match create_protected_blackout_window(hinst, class_name, x, y, w, h) {
+                Ok(pair) => pair,
                 Err(e) => {
-                    let _ = tx.send(Err(anyhow::anyhow!("CreateWindowExW failed: {e}")));
+                    let _ = tx.send(Err(e));
                     return;
                 }
             };
 
-            // CRITICAL: Enable `WDA_EXCLUDEFROMCAPTURE` BEFORE showing the window so
-            // pre-Win10-2004 hosts abort safely instead of blacking out the remote viewer.
-            if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
-                let _ = DestroyWindow(hwnd);
-                let _ = tx.send(Err(anyhow::anyhow!(
-                    "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) unsupported (requires Windows 10 2004+): {e}"
-                )));
-                return;
-            }
-
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+            let _ = UpdateWindow(hwnd);
             let _ = SetTimer(Some(hwnd), TIMER_KEEP_TOP_ID, 500, None);
 
-            let _ = tx.send(Ok(hwnd.0 as usize));
+            let _ = tx.send(Ok((hwnd.0 as usize, strategy)));
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
