@@ -842,8 +842,12 @@ async fn run_viewer_transport(
                 return;
             }
         };
+        const HW_STALL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+        const HW_STALL_FALLBACK_TIMEOUT: Duration = Duration::from_millis(1500);
+
         let mut consecutive_errors: u32 = 0;
         let mut silent_packets_without_frame: u32 = 0;
+        let mut stalled_hw_since: Option<Instant> = None;
         let mut decoded_any = false;
         let mut last_nal: Option<bytes::Bytes> = None;
 
@@ -878,29 +882,68 @@ async fn run_viewer_transport(
         };
 
         loop {
-            let wait_for_stalled_hw = !decoded_any
+            let poll_async_hw = !decoded_any
                 && silent_packets_without_frame > 0
-                && codec_pref == CodecPreference::Auto
                 && backend != CodecBackend::OpenH264;
-            let nal = if wait_for_stalled_hw {
-                match raw_nal_rx.recv_timeout(Duration::from_millis(600)) {
+            let nal = if poll_async_hw {
+                match raw_nal_rx.recv_timeout(HW_STALL_POLL_INTERVAL) {
                     Ok(nal) => nal,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        // Hardware decoder (e.g. VA-API DPB reorder buffering or DXVA) swallowed
-                        // the initial IDR on a static desktop without emitting any frame.
-                        switch_to_openh264(
-                            "stalled initial keyframe (0 frames after 600ms)",
-                            &mut decoder,
-                            &mut backend,
-                            &mut decoded_any,
-                            &mut consecutive_errors,
-                            &mut silent_packets_without_frame,
-                            last_nal.as_ref(),
-                        );
-                        if decoded_any {
-                            last_nal = None;
+                        // Drain asynchronously decoded output frames (e.g. Android `MediaCodec`)
+                        // on static desktops that emit only the initial IDR before giving up.
+                        match decoder.poll_output() {
+                            Ok(Some(bgra)) => {
+                                decoded_any = true;
+                                last_nal = None;
+                                stalled_hw_since = None;
+                                consecutive_errors = 0;
+                                silent_packets_without_frame = 0;
+                                frames_dec.fetch_add(1, Ordering::Relaxed);
+                                let _ = event_tx_dec.try_send(ViewerEvent::Frame(bgra));
+                                continue;
+                            }
+                            Ok(None) => {
+                                let timed_out = stalled_hw_since
+                                    .is_some_and(|t| t.elapsed() >= HW_STALL_FALLBACK_TIMEOUT);
+                                if codec_pref == CodecPreference::Auto && timed_out {
+                                    switch_to_openh264(
+                                        "stalled initial keyframe (0 frames after 1500ms)",
+                                        &mut decoder,
+                                        &mut backend,
+                                        &mut decoded_any,
+                                        &mut consecutive_errors,
+                                        &mut silent_packets_without_frame,
+                                        last_nal.as_ref(),
+                                    );
+                                    stalled_hw_since = None;
+                                    if decoded_any {
+                                        last_nal = None;
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(e) => {
+                                if codec_pref == CodecPreference::Auto {
+                                    let reason = format!("async output poll error: {e}");
+                                    switch_to_openh264(
+                                        &reason,
+                                        &mut decoder,
+                                        &mut backend,
+                                        &mut decoded_any,
+                                        &mut consecutive_errors,
+                                        &mut silent_packets_without_frame,
+                                        last_nal.as_ref(),
+                                    );
+                                    stalled_hw_since = None;
+                                    if decoded_any {
+                                        last_nal = None;
+                                    }
+                                } else {
+                                    warn!(error = %e, "HW decoder async output poll error");
+                                }
+                                continue;
+                            }
                         }
-                        continue;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -919,6 +962,7 @@ async fn run_viewer_transport(
                 Ok(Some(bgra)) => {
                     decoded_any = true;
                     last_nal = None;
+                    stalled_hw_since = None;
                     consecutive_errors = 0;
                     silent_packets_without_frame = 0;
                     frames_dec.fetch_add(1, Ordering::Relaxed);
@@ -926,6 +970,7 @@ async fn run_viewer_transport(
                 }
                 Ok(None) => {
                     if !decoded_any {
+                        stalled_hw_since.get_or_insert_with(Instant::now);
                         silent_packets_without_frame =
                             silent_packets_without_frame.saturating_add(1);
                         if codec_pref == CodecPreference::Auto
@@ -941,6 +986,7 @@ async fn run_viewer_transport(
                                 &mut silent_packets_without_frame,
                                 last_nal.as_ref(),
                             );
+                            stalled_hw_since = None;
                             if decoded_any {
                                 last_nal = None;
                             }
@@ -963,6 +1009,7 @@ async fn run_viewer_transport(
                             &mut silent_packets_without_frame,
                             Some(&nal),
                         );
+                        stalled_hw_since = None;
                         if decoded_any {
                             last_nal = None;
                         }

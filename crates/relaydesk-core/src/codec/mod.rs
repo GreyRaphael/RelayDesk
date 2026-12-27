@@ -177,6 +177,12 @@ pub trait VideoEncoder {
 /// Always constructed and used on the dedicated decode thread.
 pub trait VideoDecoder {
     fn decode(&mut self, nal_annex_b: &[u8]) -> Result<Option<BgraFrame>, CodecError>;
+
+    /// Non-blocking poll for asynchronously buffered output frames (e.g. Android `MediaCodec`)
+    /// when a static remote desktop stops sending new input packets.
+    fn poll_output(&mut self) -> Result<Option<BgraFrame>, CodecError> {
+        Ok(None)
+    }
 }
 
 /// Create the best available H.264 encoder according to `cfg.preference`.

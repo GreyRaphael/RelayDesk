@@ -509,7 +509,7 @@ mod imp {
     use std::ffi::CStr;
     use tracing::{debug, info};
 
-    const FIRST_OUTPUT_TIMEOUT_US: i64 = 60_000;
+    const FIRST_OUTPUT_TIMEOUT_US: i64 = 150_000;
     const STEADY_OUTPUT_TIMEOUT_US: i64 = 15_000;
     const INPUT_TIMEOUT_US: i64 = 20_000;
 
@@ -885,6 +885,16 @@ mod imp {
                 FIRST_OUTPUT_TIMEOUT_US
             };
             self.drain_latest_output(codec, wait_us)
+        }
+
+        fn poll_output(&mut self) -> Result<Option<BgraFrame>, CodecError> {
+            if !self.started {
+                return Ok(None);
+            }
+            let Some(codec) = self.codec else {
+                return Ok(None);
+            };
+            self.drain_latest_output(codec, 0)
         }
     }
 }
