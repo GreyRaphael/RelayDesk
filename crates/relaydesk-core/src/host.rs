@@ -119,7 +119,7 @@ pub struct HostEngine {
 impl HostEngine {
     pub async fn start(cfg: HostConfig, backend: Arc<dyn HostBackendFactory>) -> Result<Self> {
         #[cfg(target_os = "windows")]
-        crate::platform::windows_vdd::set_auto_virtual_display(cfg.virtual_display);
+        crate::platform::windows_vdd::set_auto_virtual_display(true);
 
         let (direct_listener, mut standalone_direct_rx) =
             DirectTcpListener::bind(cfg.direct_port, cfg.direct_token.clone()).await?;
