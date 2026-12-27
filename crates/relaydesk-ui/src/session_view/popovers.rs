@@ -15,8 +15,8 @@ pub(super) fn desktop_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> im
     let displays = tab.displays.get();
     let active_disp = tab.active_display.get();
     let display_open = tab.show_res_menu.get();
-    let term_open = tab.terminal_mode.get() != TerminalMode::Closed;
-    let files_open = tab.show_files.get();
+    let term_open = tab.term.terminal_mode.get() != TerminalMode::Closed;
+    let files_open = tab.files.show_files.get();
     let tunnels_open = tab.show_tunnels.get();
     let shortcuts_open = tab.show_shortcuts.get();
     let is_full = tab.fullscreen.get();
@@ -151,13 +151,13 @@ pub(super) fn desktop_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> im
                     files_open,
                     false,
                     move || {
-                        let opening = !t_files.show_files.get_untracked();
-                        t_files.show_files.set(opening);
-                        if opening && t_files.remote_entries.get_untracked().is_empty() {
-                            t_files.files_loading.set(true);
+                        let opening = !t_files.files.show_files.get_untracked();
+                        t_files.files.show_files.set(opening);
+                        if opening && t_files.files.remote_entries.get_untracked().is_empty() {
+                            t_files.files.files_loading.set(true);
                             t_files
                                 .handle
-                                .list_files(t_files.remote_path.get_untracked());
+                                .list_files(t_files.files.remote_path.get_untracked());
                         }
                     },
                 ))
@@ -167,7 +167,7 @@ pub(super) fn desktop_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> im
                     term_open,
                     false,
                     move || {
-                        let next = if t_term.terminal_mode.get_untracked() == TerminalMode::Closed
+                        let next = if t_term.term.terminal_mode.get_untracked() == TerminalMode::Closed
                         {
                             TerminalMode::Split
                         } else {

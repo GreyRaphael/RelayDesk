@@ -324,7 +324,7 @@ pub(super) fn video_surface(
         let was_active = Rc::new(Cell::new(initially_active));
         let was_blocked = Rc::new(Cell::new(initially_blocked));
         let was_term_open = Rc::new(Cell::new(
-            tab.terminal_mode.get_untracked() != TerminalMode::Closed,
+            tab.term.terminal_mode.get_untracked() != TerminalMode::Closed,
         ));
         let st_vis = st.clone();
         let t_vis = tab.clone();
@@ -333,7 +333,7 @@ pub(super) fn video_surface(
             let settings_open = st_vis.settings_open.get();
             let is_active = st_vis.active_tab.get() == Some(t_vis.id);
             let blocked = t_vis.has_desktop_blocking_overlay(settings_open);
-            let term_open = t_vis.terminal_mode.get() != TerminalMode::Closed;
+            let term_open = t_vis.term.terminal_mode.get() != TerminalMode::Closed;
 
             let prev_active = was_active.replace(is_active);
             let prev_blocked = was_blocked.replace(blocked);

@@ -38,12 +38,12 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
         let was_interactive = Rc::new(Cell::new(
             st.active_tab.get_untracked() == Some(tab.id)
                 && !st.settings_open.get_untracked()
-                && tab.terminal_mode.get_untracked() != TerminalMode::Full,
+                && tab.term.terminal_mode.get_untracked() != TerminalMode::Full,
         ));
         effect(move || {
             let interactive = st_mt.active_tab.get() == Some(t_mt.id)
                 && !st_mt.settings_open.get()
-                && t_mt.terminal_mode.get() != TerminalMode::Full;
+                && t_mt.term.terminal_mode.get() != TerminalMode::Full;
             if was_interactive.replace(interactive) && !interactive {
                 mt.cancel_all(&t_mt);
             }
@@ -62,7 +62,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 kb_was_visible.set(true);
             } else if kb_was_visible.get() {
                 kb_was_visible.set(false);
-                if t_kb.mobile_input_active.get_untracked() {
+                if t_kb.mobile.mobile_input_active.get_untracked() {
                     reset_mobile_input_state(&t_kb);
                 }
             }
@@ -171,8 +171,8 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
         .child(when(
             move || {
                 mobile
-                    && t_mtop_cond.terminal_mode.get() != TerminalMode::Full
-                    && t_mtop_cond.mobile_input_active.get()
+                    && t_mtop_cond.term.terminal_mode.get() != TerminalMode::Full
+                    && t_mtop_cond.mobile.mobile_input_active.get()
             },
             move || mobile_shortcut_and_ime_bar(st_mtop.clone(), t_mtop.clone()),
         ))
@@ -180,7 +180,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
         .child(dynamic(move || {
             let tr = st_rec.tr();
             let t = t_rec.clone();
-            let top_bar_shown = t.mobile_input_active.get();
+            let top_bar_shown = t.mobile.mobile_input_active.get();
             t_rec.reconnecting.get().map(|(attempt, delay_secs, reason)| {
                 view()
                     .flex_row()
@@ -208,7 +208,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
         .child(dynamic(move || {
             let t = t_notice.clone();
             let top_occupied =
-                t.mobile_input_active.get() || t.reconnecting.get().is_some();
+                t.mobile.mobile_input_active.get() || t.reconnecting.get().is_some();
             t_notice.notice.get().map(|msg| {
                 view()
                     .flex_row()
@@ -247,7 +247,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 .relative()
                 .overflow_hidden()
                 .pb(move || {
-                    if mobile && t_kb_pad.mobile_input_active.get() {
+                    if mobile && t_kb_pad.mobile.mobile_input_active.get() {
                         keyboard_height()
                     } else {
                         px(0.0)
@@ -266,11 +266,11 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                                 .w_full()
                                 .h_full()
                                 .style_when(
-                                    move || t_vid_cond.terminal_mode.get() == TerminalMode::Full,
+                                    move || t_vid_cond.term.terminal_mode.get() == TerminalMode::Full,
                                     |s| s.hidden(),
                                 )
                                 .accessibility_elements_hidden(move || {
-                                    t_vid_cond.terminal_mode.get() == TerminalMode::Full
+                                    t_vid_cond.term.terminal_mode.get() == TerminalMode::Full
                                 })
                                 .child(video_surface(
                                     st_vid.clone(),
@@ -281,17 +281,17 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                         )
                         // Native Terminal mounts ONCE while open and preserves buffer across Split <-> Full!
                         .child(when(
-                            move || t_term_cond.terminal_mode.get() != TerminalMode::Closed,
+                            move || t_term_cond.term.terminal_mode.get() != TerminalMode::Closed,
                             move || terminal_panel(st_term.clone(), t_term.clone(), mobile),
                         ))
                         // Mobile floating virtual mouse wheel (`^ / ≡ / v`) & optional L/R buttons
                         .child(when(
                             move || {
                                 mobile
-                                    && (t_mvm_cond.mobile_show_virtual_mouse.get()
-                                        || t_mvm_cond.mobile_show_lr_buttons.get())
-                                    && t_mvm_cond.terminal_mode.get() != TerminalMode::Full
-                                    && !t_mvm_cond.show_files.get()
+                                    && (t_mvm_cond.mobile.mobile_show_virtual_mouse.get()
+                                        || t_mvm_cond.mobile.mobile_show_lr_buttons.get())
+                                    && t_mvm_cond.term.terminal_mode.get() != TerminalMode::Full
+                                    && !t_mvm_cond.files.show_files.get()
                                     && t_mvm_cond.disconnected.get().is_none()
                             },
                             move || {
@@ -311,10 +311,10 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                         .child(when(
                             move || {
                                 mobile
-                                    && !t_mexp_cond.mobile_toolbar_expanded.get()
-                                    && !t_mexp_cond.mobile_input_active.get()
-                                    && t_mexp_cond.terminal_mode.get() != TerminalMode::Full
-                                    && !t_mexp_cond.show_files.get()
+                                    && !t_mexp_cond.mobile.mobile_toolbar_expanded.get()
+                                    && !t_mexp_cond.mobile.mobile_input_active.get()
+                                    && t_mexp_cond.term.terminal_mode.get() != TerminalMode::Full
+                                    && !t_mexp_cond.files.show_files.get()
                                     && t_mexp_cond.disconnected.get().is_none()
                             },
                             move || mobile_floating_expand_button(st_mexp.clone(), t_mexp.clone()),
@@ -409,9 +409,9 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 .child(when(
                     move || {
                         mobile
-                            && t_mhelp_cond.mobile_gesture_help.get()
-                            && t_mhelp_cond.terminal_mode.get() != TerminalMode::Full
-                            && !t_mhelp_cond.show_files.get()
+                            && t_mhelp_cond.mobile.mobile_gesture_help.get()
+                            && t_mhelp_cond.term.terminal_mode.get() != TerminalMode::Full
+                            && !t_mhelp_cond.files.show_files.get()
                             && t_mhelp_cond.disconnected.get().is_none()
                     },
                     move || {
@@ -434,9 +434,9 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 .child(when(
                     move || {
                         mobile
-                            && t_mmore_cond.mobile_more_menu.get()
-                            && t_mmore_cond.terminal_mode.get() != TerminalMode::Full
-                            && !t_mmore_cond.show_files.get()
+                            && t_mmore_cond.mobile.mobile_more_menu.get()
+                            && t_mmore_cond.term.terminal_mode.get() != TerminalMode::Full
+                            && !t_mmore_cond.files.show_files.get()
                             && t_mmore_cond.disconnected.get().is_none()
                     },
                     move || {
@@ -460,10 +460,10 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 .child(when(
                     move || {
                         mobile
-                            && t_mbot_cond.mobile_toolbar_expanded.get()
-                            && !t_mbot_cond.mobile_input_active.get()
-                            && t_mbot_cond.terminal_mode.get() != TerminalMode::Full
-                            && !t_mbot_cond.show_files.get()
+                            && t_mbot_cond.mobile.mobile_toolbar_expanded.get()
+                            && !t_mbot_cond.mobile.mobile_input_active.get()
+                            && t_mbot_cond.term.terminal_mode.get() != TerminalMode::Full
+                            && !t_mbot_cond.files.show_files.get()
                             && t_mbot_cond.disconnected.get().is_none()
                     },
                     move || {
@@ -483,8 +483,8 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                     move || {
                         t_info_cond.show_conn_info.get()
                             && (!mobile
-                                || (!t_info_cond.show_files.get()
-                                    && t_info_cond.terminal_mode.get() != TerminalMode::Full
+                                || (!t_info_cond.files.show_files.get()
+                                    && t_info_cond.term.terminal_mode.get() != TerminalMode::Full
                                     && t_info_cond.disconnected.get().is_none()))
                     },
                     move || {
@@ -501,8 +501,8 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                     move || {
                         t_res_cond.show_res_menu.get()
                             && (!mobile
-                                || (!t_res_cond.show_files.get()
-                                    && t_res_cond.terminal_mode.get() != TerminalMode::Full
+                                || (!t_res_cond.files.show_files.get()
+                                    && t_res_cond.term.terminal_mode.get() != TerminalMode::Full
                                     && t_res_cond.disconnected.get().is_none()))
                     },
                     move || {
@@ -521,7 +521,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 ))
                 // Remote Files Drawer (mkdir input mounted ONCE; entries & transfers update locally)
                 .child(when(
-                    move || t_files_cond.show_files.get(),
+                    move || t_files_cond.files.show_files.get(),
                     move || files_drawer(st_files.clone(), t_files.clone(), mobile),
                 )),
         )

@@ -18,26 +18,26 @@ use std::time::Duration;
 
 fn active_virtual_mods(tab: &SessionTab) -> Vec<UnifiedKeyCode> {
     let mut mods = Vec::new();
-    if tab.virtual_ctrl.get_untracked() {
+    if tab.mobile.virtual_ctrl.get_untracked() {
         mods.push(UnifiedKeyCode::ControlLeft);
     }
-    if tab.virtual_alt.get_untracked() {
+    if tab.mobile.virtual_alt.get_untracked() {
         mods.push(UnifiedKeyCode::AltLeft);
     }
-    if tab.virtual_shift.get_untracked() {
+    if tab.mobile.virtual_shift.get_untracked() {
         mods.push(UnifiedKeyCode::ShiftLeft);
     }
-    if tab.virtual_meta.get_untracked() {
+    if tab.mobile.virtual_meta.get_untracked() {
         mods.push(UnifiedKeyCode::MetaLeft);
     }
     mods
 }
 
 fn clear_virtual_mods(tab: &SessionTab) {
-    tab.virtual_ctrl.set(false);
-    tab.virtual_alt.set(false);
-    tab.virtual_shift.set(false);
-    tab.virtual_meta.set(false);
+    tab.mobile.virtual_ctrl.set(false);
+    tab.mobile.virtual_alt.set(false);
+    tab.mobile.virtual_shift.set(false);
+    tab.mobile.virtual_meta.set(false);
 }
 
 fn send_with_virtual_mods(tab: &SessionTab, key: UnifiedKeyCode) {
@@ -49,14 +49,14 @@ fn send_with_virtual_mods(tab: &SessionTab, key: UnifiedKeyCode) {
 
 pub fn activate_mobile_input(tab: &SessionTab) {
     tab.clear_transient_overlays();
-    tab.mobile_input_active.set(true);
+    tab.mobile.mobile_input_active.set(true);
 }
 
 /// Clear active mobile input state, virtual modifiers, and Fn row without calling
 /// `dismiss_keyboard()` (for keyboard-hide sync or switching directly into the terminal).
 pub fn reset_mobile_input_state(tab: &SessionTab) {
-    tab.mobile_input_active.set(false);
-    tab.mobile_keys_fn.set(false);
+    tab.mobile.mobile_input_active.set(false);
+    tab.mobile.mobile_keys_fn.set(false);
     clear_virtual_mods(tab);
 }
 
@@ -67,9 +67,9 @@ pub fn deactivate_mobile_input(tab: &SessionTab) {
 
 /// Clear mobile Files drawer and any open inline rename bar cleanly.
 pub fn close_files_drawer(tab: &SessionTab) {
-    tab.show_files.set(false);
-    tab.renaming_path.set(None);
-    tab.rename_text.set(String::new());
+    tab.files.show_files.set(false);
+    tab.files.renaming_path.set(None);
+    tab.files.rename_text.set(String::new());
 }
 
 /// Reset transient mobile overlays, input state, and keyboard on disconnect so the
@@ -77,7 +77,7 @@ pub fn close_files_drawer(tab: &SessionTab) {
 pub fn clear_mobile_overlays_on_disconnect(tab: &SessionTab) {
     deactivate_mobile_input(tab);
     tab.clear_transient_overlays();
-    tab.terminal_mode.set(TerminalMode::Closed);
+    tab.term.terminal_mode.set(TerminalMode::Closed);
     close_files_drawer(tab);
 }
 
@@ -117,7 +117,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
 
     // Reset sentinel engine whenever Input Active turns on.
     effect(move || {
-        if t_eff.mobile_input_active.get() {
+        if t_eff.mobile.mobile_input_active.get() {
             ime_reset_eff.borrow_mut().reset();
             input_ref.focus();
         }
@@ -153,7 +153,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
             let t_fb = tab.clone();
             input_owner.run(|| {
                 set_timeout(Duration::from_millis(800), move || {
-                    if !t_fb.mobile_input_active.get_untracked()
+                    if !t_fb.mobile.mobile_input_active.get_untracked()
                         || t_fb.closing.load(Ordering::Acquire)
                     {
                         return;
@@ -242,7 +242,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                             input_owner.run(|| {
                                 set_timeout(Duration::from_millis(16), move || {
                                     if ssl_t.get() != next_seq
-                                        || !t_t.mobile_input_active.get_untracked()
+                                        || !t_t.mobile.mobile_input_active.get_untracked()
                                         || t_t.closing.load(Ordering::Acquire)
                                     {
                                         return;
@@ -274,12 +274,12 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
         // Reactive shortcut keys & status strip
         .child(dynamic(move || {
             let tr = st_bar.tr();
-            let input_active = t_bar.mobile_input_active.get();
-            let ctrl = t_bar.virtual_ctrl.get();
-            let alt = t_bar.virtual_alt.get();
-            let shift = t_bar.virtual_shift.get();
-            let meta = t_bar.virtual_meta.get();
-            let fn_open = t_bar.mobile_keys_fn.get();
+            let input_active = t_bar.mobile.mobile_input_active.get();
+            let ctrl = t_bar.mobile.virtual_ctrl.get();
+            let alt = t_bar.mobile.virtual_alt.get();
+            let shift = t_bar.mobile.virtual_shift.get();
+            let meta = t_bar.mobile.virtual_meta.get();
+            let fn_open = t_bar.mobile.mobile_keys_fn.get();
 
             let t_ctrl = t_bar.clone();
             let t_alt = t_bar.clone();
@@ -426,22 +426,22 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                                 .child(key_pill(
                                     "Ctrl",
                                     ctrl,
-                                    Box::new(move || t_ctrl.virtual_ctrl.update(|v| *v = !*v)),
+                                    Box::new(move || t_ctrl.mobile.virtual_ctrl.update(|v| *v = !*v)),
                                 ))
                                 .child(key_pill(
                                     "Alt",
                                     alt,
-                                    Box::new(move || t_alt.virtual_alt.update(|v| *v = !*v)),
+                                    Box::new(move || t_alt.mobile.virtual_alt.update(|v| *v = !*v)),
                                 ))
                                 .child(key_pill(
                                     "Shift",
                                     shift,
-                                    Box::new(move || t_shift.virtual_shift.update(|v| *v = !*v)),
+                                    Box::new(move || t_shift.mobile.virtual_shift.update(|v| *v = !*v)),
                                 ))
                                 .child(key_pill(
                                     "Win",
                                     meta,
-                                    Box::new(move || t_meta.virtual_meta.update(|v| *v = !*v)),
+                                    Box::new(move || t_meta.mobile.virtual_meta.update(|v| *v = !*v)),
                                 ))
                                 .child(key_pill("Esc", false, send_key(UnifiedKeyCode::Escape)))
                                 .child(key_pill("Tab", false, send_key(UnifiedKeyCode::Tab)))
@@ -481,7 +481,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                                     "Fn",
                                     fn_open,
                                     Box::new(move || {
-                                        t_fn.mobile_keys_fn.update(|v| *v = !*v);
+                                        t_fn.mobile.mobile_keys_fn.update(|v| *v = !*v);
                                     }),
                                 )),
                         ),
@@ -531,7 +531,7 @@ pub fn mobile_floating_virtual_mouse(
     tab: SessionTab,
     touch_ui: MobileTouchUiState,
 ) -> impl IntoElement {
-    let off_sig = tab.mobile_wheel_offset_y;
+    let off_sig = tab.mobile.mobile_wheel_offset_y;
     let bounds_sig = tab.canvas_bounds;
     let t_wheel_vis = tab.clone();
     let t_wheel_cleanup = tab.clone();
@@ -564,7 +564,7 @@ pub fn mobile_floating_virtual_mouse(
         // Right-edge sleek translucent capsule wheel (`^` / `≡` / `v`), dynamically centered
         // for BOTH portrait and landscape screens (never clipped off-screen!).
         .child(when(
-            move || t_wheel_vis.mobile_show_virtual_mouse.get(),
+            move || t_wheel_vis.mobile.mobile_show_virtual_mouse.get(),
             move || {
                 let tc = t_wheel_cleanup.clone();
                 let uic = ui_wheel_cleanup.clone();
@@ -664,10 +664,10 @@ pub fn mobile_floating_virtual_mouse(
         // toggleable inside Mouse Mode sheet for one-handed hold-drag!)
         .child(when(
             move || {
-                t_lr_vis.mobile_show_lr_buttons.get()
-                    && !t_lr_vis.mobile_input_active.get()
-                    && !t_lr_vis.mobile_gesture_help.get()
-                    && !t_lr_vis.mobile_more_menu.get()
+                t_lr_vis.mobile.mobile_show_lr_buttons.get()
+                    && !t_lr_vis.mobile.mobile_input_active.get()
+                    && !t_lr_vis.mobile.mobile_gesture_help.get()
+                    && !t_lr_vis.mobile.mobile_more_menu.get()
             },
             move || {
                 let tc = t_lr_cleanup.clone();
@@ -758,8 +758,8 @@ pub fn mobile_floating_virtual_mouse(
 
 pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElement {
     let tr = st.tr();
-    let show_vm = tab.mobile_show_virtual_mouse.get();
-    let show_lr = tab.mobile_show_lr_buttons.get();
+    let show_vm = tab.mobile.mobile_show_virtual_mouse.get();
+    let show_lr = tab.mobile.mobile_show_lr_buttons.get();
     let zoom = tab.zoom.get();
     let pan_x = tab.pan_x.get();
     let pan_y = tab.pan_y.get();
@@ -901,7 +901,7 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                                 .items_center()
                                 .justify_center()
                                 .on_press(move |_: &PressEvent| {
-                                    t_close.mobile_gesture_help.set(false);
+                                    t_close.mobile.mobile_gesture_help.set(false);
                                 })
                                 .child(icon_view(Icon::Close, 15.0, rgb(0xe2e8f0))),
                         ),
@@ -917,12 +917,12 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                 .child(checkbox_row(
                     show_vm,
                     tr.mobile_show_virtual_mouse(),
-                    Box::new(move || t_vm.mobile_show_virtual_mouse.update(|v| *v = !*v)),
+                    Box::new(move || t_vm.mobile.mobile_show_virtual_mouse.update(|v| *v = !*v)),
                 ))
                 .child(checkbox_row(
                     show_lr,
                     tr.mobile_show_lr_buttons(),
-                    Box::new(move || t_lr.mobile_show_lr_buttons.update(|v| *v = !*v)),
+                    Box::new(move || t_lr.mobile.mobile_show_lr_buttons.update(|v| *v = !*v)),
                 )),
         )
         // 2x3 Mouse Mode gesture legend
@@ -1017,7 +1017,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                         .rounded(px(6.0))
                         .items_center()
                         .justify_center()
-                        .on_press(move |_: &PressEvent| t_close.mobile_more_menu.set(false))
+                        .on_press(move |_: &PressEvent| t_close.mobile.mobile_more_menu.set(false))
                         .child(icon_view(Icon::Close, 15.0, pal.muted)),
                 ),
         )
@@ -1032,7 +1032,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     pal.fg,
                     Some(pal.border),
                     move || {
-                        t_back.mobile_more_menu.set(false);
+                        t_back.mobile.mobile_more_menu.set(false);
                         st_back.active_tab.set(None);
                     },
                 ))
@@ -1042,7 +1042,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     pal.fg,
                     Some(pal.border),
                     move || {
-                        t_res.mobile_more_menu.set(false);
+                        t_res.mobile.mobile_more_menu.set(false);
                         t_res.show_conn_info.set(false);
                         t_res.show_res_menu.update(|v| *v = !*v);
                     },
@@ -1064,7 +1064,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     pal.fg,
                     Some(pal.border),
                     move || {
-                        t_info.mobile_more_menu.set(false);
+                        t_info.mobile.mobile_more_menu.set(false);
                         t_info.show_res_menu.set(false);
                         t_info.show_conn_info.update(|v| *v = !*v);
                     },
@@ -1076,7 +1076,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     Some(pal.border),
                     move || {
                         t_idr.handle.request_keyframe();
-                        t_idr.mobile_more_menu.set(false);
+                        t_idr.mobile.mobile_more_menu.set(false);
                     },
                 ))
                 .child(action_btn(
@@ -1089,7 +1089,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                         t_zoom.pan_x.set(0.0);
                         t_zoom.pan_y.set(0.0);
                         t_zoom.sync_video_transform();
-                        t_zoom.mobile_more_menu.set(false);
+                        t_zoom.mobile.mobile_more_menu.set(false);
                     },
                 ))
                 .child(action_btn(
@@ -1099,7 +1099,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     Some(pal.border),
                     move || {
                         t_cad.handle.send_control(ControlMsg::SendCtrlAltDel);
-                        t_cad.mobile_more_menu.set(false);
+                        t_cad.mobile.mobile_more_menu.set(false);
                     },
                 ))
                 .child(action_btn(
@@ -1121,11 +1121,11 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
 /// `📁` (Files) | `⋮` (More: Status/Res/Quality/Back/Disconnect) | `⌄` (Collapse)
 pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
     let tr = st.tr();
-    let input_active = tab.mobile_input_active.get();
-    let gesture_open = tab.mobile_gesture_help.get();
-    let term_open = tab.terminal_mode.get() != TerminalMode::Closed;
-    let files_open = tab.show_files.get();
-    let more_open = tab.mobile_more_menu.get();
+    let input_active = tab.mobile.mobile_input_active.get();
+    let gesture_open = tab.mobile.mobile_gesture_help.get();
+    let term_open = tab.term.terminal_mode.get() != TerminalMode::Closed;
+    let files_open = tab.files.show_files.get();
+    let more_open = tab.mobile.mobile_more_menu.get();
 
     let t_ime = tab.clone();
     let t_mouse = tab.clone();
@@ -1184,7 +1184,7 @@ pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
                     tr.mobile_dock_activate_input(),
                     input_active,
                     Box::new(move || {
-                        if t_ime.mobile_input_active.get_untracked() {
+                        if t_ime.mobile.mobile_input_active.get_untracked() {
                             deactivate_mobile_input(&t_ime);
                         } else {
                             activate_mobile_input(&t_ime);
@@ -1196,10 +1196,10 @@ pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
                     tr.mobile_dock_mouse_mode(),
                     gesture_open,
                     Box::new(move || {
-                        let next = !t_mouse.mobile_gesture_help.get_untracked();
+                        let next = !t_mouse.mobile.mobile_gesture_help.get_untracked();
                         t_mouse.clear_transient_overlays();
-                        t_mouse.mobile_gesture_help.set(next);
-                        if next && t_mouse.mobile_input_active.get_untracked() {
+                        t_mouse.mobile.mobile_gesture_help.set(next);
+                        if next && t_mouse.mobile.mobile_input_active.get_untracked() {
                             deactivate_mobile_input(&t_mouse);
                         }
                     }),
@@ -1209,7 +1209,7 @@ pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
                     tr.mobile_dock_terminal(),
                     term_open,
                     Box::new(move || {
-                        let next = if t_term.terminal_mode.get_untracked() == TerminalMode::Closed {
+                        let next = if t_term.term.terminal_mode.get_untracked() == TerminalMode::Closed {
                             TerminalMode::Full
                         } else {
                             TerminalMode::Closed
@@ -1228,16 +1228,16 @@ pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
                     tr.mobile_dock_files(),
                     files_open,
                     Box::new(move || {
-                        let opening = !t_files.show_files.get_untracked();
+                        let opening = !t_files.files.show_files.get_untracked();
                         if opening {
-                            t_files.show_files.set(true);
+                            t_files.files.show_files.set(true);
                             deactivate_mobile_input(&t_files);
                             t_files.clear_transient_overlays();
-                            if t_files.remote_entries.get_untracked().is_empty() {
-                                t_files.files_loading.set(true);
+                            if t_files.files.remote_entries.get_untracked().is_empty() {
+                                t_files.files.files_loading.set(true);
                                 t_files
                                     .handle
-                                    .list_files(t_files.remote_path.get_untracked());
+                                    .list_files(t_files.files.remote_path.get_untracked());
                             }
                         } else {
                             close_files_drawer(&t_files);
@@ -1249,10 +1249,10 @@ pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
                     tr.mobile_dock_more(),
                     more_open,
                     Box::new(move || {
-                        let next = !t_more.mobile_more_menu.get_untracked();
+                        let next = !t_more.mobile.mobile_more_menu.get_untracked();
                         t_more.clear_transient_overlays();
-                        t_more.mobile_more_menu.set(next);
-                        if next && t_more.mobile_input_active.get_untracked() {
+                        t_more.mobile.mobile_more_menu.set(next);
+                        if next && t_more.mobile.mobile_input_active.get_untracked() {
                             deactivate_mobile_input(&t_more);
                         }
                     }),
@@ -1262,9 +1262,9 @@ pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
                     tr.mobile_dock_collapse(),
                     false,
                     Box::new(move || {
-                        t_coll.mobile_toolbar_expanded.set(false);
-                        t_coll.mobile_gesture_help.set(false);
-                        t_coll.mobile_more_menu.set(false);
+                        t_coll.mobile.mobile_toolbar_expanded.set(false);
+                        t_coll.mobile.mobile_gesture_help.set(false);
+                        t_coll.mobile.mobile_more_menu.set(false);
                     }),
                 )),
         )
@@ -1293,7 +1293,7 @@ pub fn mobile_floating_expand_button(st: AppState, tab: SessionTab) -> impl Into
                 .role(AccessibilityRole::Button)
                 .label(move || crate::i18n::Tr(lang.get()).mobile_dock_expand())
                 .on_press(move |_: &PressEvent| {
-                    t_exp.mobile_toolbar_expanded.set(true);
+                    t_exp.mobile.mobile_toolbar_expanded.set(true);
                 })
                 .child(icon_view(Icon::ChevronUp, 19.0, rgb(0xf8fafc))),
         )

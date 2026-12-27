@@ -56,7 +56,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
         .child(dynamic(move || {
             let pal = Palette::for_dark(dark.get());
             let tr = crate::i18n::Tr(lang.get());
-            let conflict = t_hdr.conflict_policy.get();
+            let conflict = t_hdr.files.conflict_policy.get();
             let t_conflict = t_hdr.clone();
             let t_close = t_hdr.clone();
             let conflict_label = match conflict {
@@ -89,12 +89,12 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                             pal.muted,
                             Some(pal.border),
                             move || {
-                                let next = match t_conflict.conflict_policy.get_untracked() {
+                                let next = match t_conflict.files.conflict_policy.get_untracked() {
                                     FileConflictPolicy::Rename => FileConflictPolicy::Overwrite,
                                     FileConflictPolicy::Overwrite => FileConflictPolicy::Skip,
                                     FileConflictPolicy::Skip => FileConflictPolicy::Rename,
                                 };
-                                t_conflict.conflict_policy.set(next);
+                                t_conflict.files.conflict_policy.set(next);
                             },
                         ))
                         .child(icon_btn(
@@ -117,8 +117,8 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                 .child(dynamic(move || {
                     let pal = Palette::for_dark(dark.get());
                     let tr = crate::i18n::Tr(lang.get());
-                    let cur_path = t_path.remote_path.get();
-                    let parent = t_path.remote_parent.get();
+                    let cur_path = t_path.files.remote_path.get();
+                    let parent = t_path.files.remote_parent.get();
                     let t_up = t_path.clone();
                     let t_ref = t_path.clone();
                     view()
@@ -127,7 +127,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                         .gap_1()
                         .children(parent.map(|p| {
                             action_btn("↑", pal.surface_alt, pal.fg, Some(pal.border), move || {
-                                t_up.files_loading.set(true);
+                                t_up.files.files_loading.set(true);
                                 t_up.handle.list_files(p.clone());
                             })
                         }))
@@ -149,8 +149,8 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                             pal.fg,
                             Some(pal.border),
                             move || {
-                                t_ref.files_loading.set(true);
-                                t_ref.handle.list_files(t_ref.remote_path.get_untracked());
+                                t_ref.files.files_loading.set(true);
+                                t_ref.handle.list_files(t_ref.files.remote_path.get_untracked());
                             },
                         ))
                 }))
@@ -171,7 +171,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                     spawn(async move {
                                         let tr = crate::i18n::Tr(st_u.language.get_untracked());
                                         if let Err(err) =
-                                            validate_upload_dest(&t.remote_path.get_untracked())
+                                            validate_upload_dest(&t.files.remote_path.get_untracked())
                                         {
                                             toast_upload_dest_error(&st_u, &t, err);
                                             return;
@@ -186,14 +186,14 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                             ));
                                             return;
                                         }
-                                        let pol = t.conflict_policy.get_untracked();
+                                        let pol = t.files.conflict_policy.get_untracked();
                                         if is_mobile() {
                                             let picked = pick_files(
                                                 nsh_core::picker::FilePickRequest::default(),
                                             )
                                             .await;
                                             if let Err(err) =
-                                                validate_upload_dest(&t.remote_path.get_untracked())
+                                                validate_upload_dest(&t.files.remote_path.get_untracked())
                                             {
                                                 toast_upload_dest_error(&st_u, &t, err);
                                                 return;
@@ -252,7 +252,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                                             continue;
                                                         }
                                                         let cur_dest = match validate_upload_dest(
-                                                            &t.remote_path.get_untracked(),
+                                                            &t.files.remote_path.get_untracked(),
                                                         ) {
                                                             Ok(d) => d,
                                                             Err(err) => {
@@ -303,7 +303,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                             }
                                         } else if let Ok(paths) = file_dialog().open_files().await {
                                             let dest = match validate_upload_dest(
-                                                &t.remote_path.get_untracked(),
+                                                &t.files.remote_path.get_untracked(),
                                             ) {
                                                 Ok(d) => d,
                                                 Err(err) => {
@@ -337,17 +337,17 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                     app_owner.run(|| {
                                         spawn(async move {
                                             if let Err(err) =
-                                                validate_upload_dest(&t.remote_path.get_untracked())
+                                                validate_upload_dest(&t.files.remote_path.get_untracked())
                                             {
                                                 toast_upload_dest_error(&st_u, &t, err);
                                                 return;
                                             }
-                                            let pol = t.conflict_policy.get_untracked();
+                                            let pol = t.files.conflict_policy.get_untracked();
                                             if let Ok(Some(dir)) =
                                                 file_dialog().open_folder().await
                                             {
                                                 let dest = match validate_upload_dest(
-                                                    &t.remote_path.get_untracked(),
+                                                    &t.files.remote_path.get_untracked(),
                                                 ) {
                                                     Ok(d) => d,
                                                     Err(err) => {
@@ -371,7 +371,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                 )
                 .child(when(
                     move || {
-                        t_mkdir_cond.remote_path.get()
+                        t_mkdir_cond.files.remote_path.get()
                             != relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH
                     },
                     move || {
@@ -379,8 +379,8 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                         let s_mk2 = st_mkdir2.clone();
                         let t_mk1 = t_mkdir.clone();
                         let t_mk2 = t_mkdir2.clone();
-                        let mk_sig = tab.mkdir_text;
-                        let mk_esc = tab.mkdir_text;
+                        let mk_sig = tab.files.mkdir_text;
+                        let mk_esc = tab.files.mkdir_text;
                         view()
                             .flex_row()
                             .gap_1()
@@ -415,7 +415,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                 // Cross-platform inline rename bar (works identically on Linux GTK, Windows, and
                 // Android — avoids `alert_dialog().input()` which Linux GTK does not render!).
                 .child(when(
-                    move || t_rn_cond.renaming_path.get().is_some(),
+                    move || t_rn_cond.files.renaming_path.get().is_some(),
                     move || {
                         let s_sub = st_rn_bar.clone();
                         let s_ok = st_rn_bar.clone();
@@ -423,7 +423,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                         let t_ok = t_rn_bar.clone();
                         let t_cancel = t_rn_bar.clone();
                         let t_esc = t_rn_bar.clone();
-                        let rn_sig = t_rn_bar.rename_text;
+                        let rn_sig = t_rn_bar.files.rename_text;
                         view()
                             .p(px(8.0))
                             .rounded(px(8.0))
@@ -455,8 +455,8 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                         .flex_1()
                                         .on_key_press(move |k: &str| {
                                             if k == "Escape" {
-                                                t_esc.renaming_path.set(None);
-                                                t_esc.rename_text.set(String::new());
+                                                t_esc.files.renaming_path.set(None);
+                                                t_esc.files.rename_text.set(String::new());
                                             }
                                         })
                                         .on_submit(move |_: &str| do_rename(&s_sub, &t_sub)),
@@ -474,8 +474,8 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                         move || Palette::for_dark(dark.get()).fg,
                                         None,
                                         move || {
-                                            t_cancel.renaming_path.set(None);
-                                            t_cancel.rename_text.set(String::new());
+                                            t_cancel.files.renaming_path.set(None);
+                                            t_cancel.files.rename_text.set(String::new());
                                         },
                                     )),
                             )
@@ -487,10 +487,10 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
             scroll().flex_1().child(dynamic(move || {
                 let pal = Palette::for_dark(dark.get());
                 let tr = crate::i18n::Tr(lang.get());
-                let cur_path_for_entries = t_entries.remote_path.get();
-                let entries = t_entries.remote_entries.get();
-                let loading = t_entries.files_loading.get();
-                let err = t_entries.files_error.get();
+                let cur_path_for_entries = t_entries.files.remote_path.get();
+                let entries = t_entries.files.remote_entries.get();
+                let loading = t_entries.files.files_loading.get();
+                let err = t_entries.files.files_error.get();
 
                 view()
                     .p(px(8.0))
@@ -538,7 +538,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                             .when(is_dir, |v| v.cursor(Cursor::Pointer))
                             .on_press(move |_: &PressEvent| {
                                 if is_dir {
-                                    t_open.files_loading.set(true);
+                                    t_open.files.files_loading.set(true);
                                     t_open.handle.list_files(ep.clone());
                                 }
                             })
@@ -572,8 +572,8 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                 pal.fg,
                                 Some(pal.border),
                                 move || {
-                                    let dst = t_dl.local_download_dir.get_untracked();
-                                    let pol = t_dl.conflict_policy.get_untracked();
+                                    let dst = t_dl.files.local_download_dir.get_untracked();
+                                    let pol = t_dl.files.conflict_policy.get_untracked();
                                     t_dl.handle.download_path(ep_dl.clone(), dst, pol);
                                 },
                             ))
@@ -583,8 +583,8 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                 pal.muted,
                                 Some(pal.border),
                                 move || {
-                                    t_rn.renaming_path.set(Some(ep_rn.clone()));
-                                    t_rn.rename_text.set(ename_rn.clone());
+                                    t_rn.files.renaming_path.set(Some(ep_rn.clone()));
+                                    t_rn.files.rename_text.set(ename_rn.clone());
                                 },
                             ))
                             .child(action_btn(
@@ -610,7 +610,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                                 // `FileListResponse` (including any error); do NOT
                                                 // follow up with a redundant `list_files` that would
                                                 // overwrite error feedback.
-                                                t.files_loading.set(true);
+                                                t.files.files_loading.set(true);
                                                 t.handle.delete_remote(target_path);
                                             }
                                         });
@@ -636,7 +636,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
         .child(dynamic(move || {
             let pal = Palette::for_dark(dark.get());
             let tr = crate::i18n::Tr(lang.get());
-            let transfers = t_xfers.transfers.get();
+            let transfers = t_xfers.files.transfers.get();
             (!transfers.is_empty()).then(|| {
                 view()
                     .max_h(px(150.0))
@@ -720,7 +720,7 @@ fn validate_remote_entry_name(raw: &str) -> Result<String, &'static str> {
 }
 
 fn do_mkdir(st: &AppState, tab: &SessionTab) {
-    let raw = tab.mkdir_text.get_untracked();
+    let raw = tab.files.mkdir_text.get_untracked();
     if raw.trim().is_empty() {
         return;
     }
@@ -735,28 +735,28 @@ fn do_mkdir(st: &AppState, tab: &SessionTab) {
             return;
         }
     };
-    let cur = tab.remote_path.get_untracked();
+    let cur = tab.files.remote_path.get_untracked();
     let Some(full) = build_mkdir_target_path(&cur, &name) else {
         return;
     };
-    tab.files_loading.set(true);
+    tab.files.files_loading.set(true);
     tab.handle.mkdir(full);
-    tab.mkdir_text.set(String::new());
+    tab.files.mkdir_text.set(String::new());
 }
 
 pub(super) fn handle_file_drop(st: &AppState, tab: &SessionTab, uris: &[String], from_canvas: bool) {
-    let dest = match validate_upload_dest(&tab.remote_path.get_untracked()) {
+    let dest = match validate_upload_dest(&tab.files.remote_path.get_untracked()) {
         Ok(d) => d,
         Err(err) => {
             if matches!(err, UploadDestError::Empty) && from_canvas {
-                tab.show_files.set(true);
+                tab.files.show_files.set(true);
             }
             toast_upload_dest_error(st, tab, err);
             return;
         }
     };
     let tr = crate::i18n::Tr(st.language.get_untracked());
-    let conflict = tab.conflict_policy.get_untracked();
+    let conflict = tab.files.conflict_policy.get_untracked();
     let mut uploaded = 0usize;
     for uri in uris {
         if let Some(path) = file_uri_to_path(uri) {
@@ -767,7 +767,7 @@ pub(super) fn handle_file_drop(st: &AppState, tab: &SessionTab, uris: &[String],
     }
     if uploaded > 0 {
         if from_canvas {
-            tab.show_files.set(true);
+            tab.files.show_files.set(true);
         }
         tab.notice.set(Some(if tr.is_zh() {
             format!("开始上传 {uploaded} 个拖拽文件/目录...")
@@ -804,7 +804,7 @@ fn toast_upload_dest_error(st: &AppState, tab: &SessionTab, err: UploadDestError
             ));
         }
         UploadDestError::Empty => {
-            tab.files_loading.set(true);
+            tab.files.files_loading.set(true);
             tab.handle.list_files(String::new());
             st.show_toast(tr.pick(
                 "请先在远端文件面板选择目标目录后再上传",
@@ -829,10 +829,10 @@ fn build_mkdir_target_path(cur: &str, name: &str) -> Option<String> {
 }
 
 fn do_rename(st: &AppState, tab: &SessionTab) {
-    let Some(old_path) = tab.renaming_path.get_untracked() else {
+    let Some(old_path) = tab.files.renaming_path.get_untracked() else {
         return;
     };
-    let raw = tab.rename_text.get_untracked();
+    let raw = tab.files.rename_text.get_untracked();
     let tr = crate::i18n::Tr(st.language.get_untracked());
     let new_name = match validate_remote_entry_name(&raw) {
         Ok(n) => n,
@@ -844,14 +844,14 @@ fn do_rename(st: &AppState, tab: &SessionTab) {
             return;
         }
     };
-    tab.renaming_path.set(None);
-    tab.rename_text.set(String::new());
+    tab.files.renaming_path.set(None);
+    tab.files.rename_text.set(String::new());
     if relaydesk_core::file_transfer::is_windows_drive_root_or_virtual(&old_path) {
         return;
     }
     let new_path = join_remote_sibling(&old_path, &new_name);
     if new_path != old_path {
-        tab.files_loading.set(true);
+        tab.files.files_loading.set(true);
         tab.handle.rename_remote(old_path, new_path);
     }
 }

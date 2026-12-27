@@ -375,7 +375,7 @@ fn root_shell(st: AppState) -> impl IntoElement {
         let active_id = st_pause.active_tab.get();
         let sessions = st_pause.sessions.get();
         for tab in sessions {
-            let _ = tab.terminal_mode.get();
+            let _ = tab.term.terminal_mode.get();
             if tab.connected.get() {
                 tab.sync_stream_paused(active_id);
             }
@@ -537,21 +537,21 @@ fn handle_android_back(st: &AppState) -> bool {
         return true;
     };
 
-    if tab.mobile_more_menu.get_untracked() {
-        tab.mobile_more_menu.set(false);
+    if tab.mobile.mobile_more_menu.get_untracked() {
+        tab.mobile.mobile_more_menu.set(false);
         return true;
     }
-    if tab.mobile_gesture_help.get_untracked() {
-        tab.mobile_gesture_help.set(false);
+    if tab.mobile.mobile_gesture_help.get_untracked() {
+        tab.mobile.mobile_gesture_help.set(false);
         return true;
     }
-    if tab.renaming_path.get_untracked().is_some() {
+    if tab.files.renaming_path.get_untracked().is_some() {
         dismiss_keyboard();
-        tab.renaming_path.set(None);
-        tab.rename_text.set(String::new());
+        tab.files.renaming_path.set(None);
+        tab.files.rename_text.set(String::new());
         return true;
     }
-    if tab.show_files.get_untracked() {
+    if tab.files.show_files.get_untracked() {
         dismiss_keyboard();
         mobile_controls::close_files_drawer(&tab);
         return true;
@@ -568,11 +568,11 @@ fn handle_android_back(st: &AppState) -> bool {
         tab.show_res_menu.set(false);
         return true;
     }
-    if tab.mobile_input_active.get_untracked() {
+    if tab.mobile.mobile_input_active.get_untracked() {
         mobile_controls::deactivate_mobile_input(&tab);
         return true;
     }
-    if tab.terminal_mode.get_untracked() != crate::state::TerminalMode::Closed {
+    if tab.term.terminal_mode.get_untracked() != crate::state::TerminalMode::Closed {
         dismiss_keyboard();
         tab.set_terminal_mode(crate::state::TerminalMode::Closed);
         return true;
@@ -1109,62 +1109,62 @@ pub(crate) mod tests {
 
             // 1. Virtual modifiers + Fn reset cleanly on `reset_mobile_input_state` (without dismissing keyboard).
             mobile_controls::activate_mobile_input(&tab);
-            tab.virtual_ctrl.set(true);
-            tab.virtual_alt.set(true);
-            tab.virtual_shift.set(true);
-            tab.virtual_meta.set(true);
-            tab.mobile_keys_fn.set(true);
+            tab.mobile.virtual_ctrl.set(true);
+            tab.mobile.virtual_alt.set(true);
+            tab.mobile.virtual_shift.set(true);
+            tab.mobile.virtual_meta.set(true);
+            tab.mobile.mobile_keys_fn.set(true);
             mobile_controls::reset_mobile_input_state(&tab);
-            assert!(!tab.mobile_input_active.get_untracked());
-            assert!(!tab.mobile_keys_fn.get_untracked());
-            assert!(!tab.virtual_ctrl.get_untracked());
-            assert!(!tab.virtual_alt.get_untracked());
-            assert!(!tab.virtual_shift.get_untracked());
-            assert!(!tab.virtual_meta.get_untracked());
+            assert!(!tab.mobile.mobile_input_active.get_untracked());
+            assert!(!tab.mobile.mobile_keys_fn.get_untracked());
+            assert!(!tab.mobile.virtual_ctrl.get_untracked());
+            assert!(!tab.mobile.virtual_alt.get_untracked());
+            assert!(!tab.mobile.virtual_shift.get_untracked());
+            assert!(!tab.mobile.virtual_meta.get_untracked());
 
             // 2. Closing Files drawer clears `renaming_path` and `rename_text` so Back isn't swallowed.
-            tab.show_files.set(true);
-            tab.renaming_path.set(Some("/tmp/a.txt".to_string()));
-            tab.rename_text.set("b.txt".to_string());
+            tab.files.show_files.set(true);
+            tab.files.renaming_path.set(Some("/tmp/a.txt".to_string()));
+            tab.files.rename_text.set("b.txt".to_string());
             mobile_controls::close_files_drawer(&tab);
-            assert!(!tab.show_files.get_untracked());
-            assert!(tab.renaming_path.get_untracked().is_none());
-            assert!(tab.rename_text.get_untracked().is_empty());
+            assert!(!tab.files.show_files.get_untracked());
+            assert!(tab.files.renaming_path.get_untracked().is_none());
+            assert!(tab.files.rename_text.get_untracked().is_empty());
 
             // 3. Disconnect clears every transient mobile overlay, input state, modifiers, and rename state.
-            tab.mobile_input_active.set(true);
-            tab.mobile_keys_fn.set(true);
-            tab.virtual_ctrl.set(true);
-            tab.mobile_more_menu.set(true);
-            tab.mobile_gesture_help.set(true);
+            tab.mobile.mobile_input_active.set(true);
+            tab.mobile.mobile_keys_fn.set(true);
+            tab.mobile.virtual_ctrl.set(true);
+            tab.mobile.mobile_more_menu.set(true);
+            tab.mobile.mobile_gesture_help.set(true);
             tab.show_conn_info.set(true);
             tab.show_res_menu.set(true);
-            tab.show_files.set(true);
-            tab.terminal_mode.set(crate::state::TerminalMode::Full);
-            tab.renaming_path.set(Some("/tmp/c.txt".to_string()));
-            tab.rename_text.set("d.txt".to_string());
+            tab.files.show_files.set(true);
+            tab.term.terminal_mode.set(crate::state::TerminalMode::Full);
+            tab.files.renaming_path.set(Some("/tmp/c.txt".to_string()));
+            tab.files.rename_text.set("d.txt".to_string());
             mobile_controls::clear_mobile_overlays_on_disconnect(&tab);
-            assert!(!tab.mobile_input_active.get_untracked());
-            assert!(!tab.mobile_keys_fn.get_untracked());
-            assert!(!tab.virtual_ctrl.get_untracked());
-            assert!(!tab.mobile_more_menu.get_untracked());
-            assert!(!tab.mobile_gesture_help.get_untracked());
+            assert!(!tab.mobile.mobile_input_active.get_untracked());
+            assert!(!tab.mobile.mobile_keys_fn.get_untracked());
+            assert!(!tab.mobile.virtual_ctrl.get_untracked());
+            assert!(!tab.mobile.mobile_more_menu.get_untracked());
+            assert!(!tab.mobile.mobile_gesture_help.get_untracked());
             assert!(!tab.show_conn_info.get_untracked());
             assert!(!tab.show_res_menu.get_untracked());
-            assert!(!tab.show_files.get_untracked());
+            assert!(!tab.files.show_files.get_untracked());
             assert_eq!(
-                tab.terminal_mode.get_untracked(),
+                tab.term.terminal_mode.get_untracked(),
                 crate::state::TerminalMode::Closed
             );
-            assert!(tab.renaming_path.get_untracked().is_none());
-            assert!(tab.rename_text.get_untracked().is_empty());
+            assert!(tab.files.renaming_path.get_untracked().is_none());
+            assert!(tab.files.rename_text.get_untracked().is_empty());
 
             // 4. `handle_android_back` closes `show_files` before covered `show_conn_info`/`show_res_menu`.
             tab.show_conn_info.set(true);
             tab.show_res_menu.set(true);
-            tab.show_files.set(true);
+            tab.files.show_files.set(true);
             assert!(handle_android_back(&st));
-            assert!(!tab.show_files.get_untracked());
+            assert!(!tab.files.show_files.get_untracked());
             assert!(tab.show_conn_info.get_untracked());
             assert!(tab.show_res_menu.get_untracked());
             tab.show_conn_info.set(false);
@@ -1172,7 +1172,7 @@ pub(crate) mod tests {
 
             // Verify conn-info popover doesn't leak over Files drawer or More sheet.
             tab.show_conn_info.set(true);
-            tab.show_files.set(true);
+            tab.files.show_files.set(true);
             tab.disconnected.set(None);
             root_shell(st)
         }
@@ -1329,7 +1329,7 @@ pub(crate) mod tests {
             assert!(!b.is_desktop_canvas_focus_eligible_untracked(true));
 
             // Each blocking overlay/drawer/popover/Full/reconnect/disconnect disables grab & focus.
-            for toggle in [b.show_files, b.show_tunnels, b.show_res_menu, b.show_conn_info] {
+            for toggle in [b.files.show_files, b.show_tunnels, b.show_res_menu, b.show_conn_info] {
                 toggle.set(true);
                 assert!(!b.is_desktop_key_grab_eligible(false, true));
                 assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
@@ -1339,13 +1339,13 @@ pub(crate) mod tests {
             assert!(!b.is_desktop_key_grab_eligible(false, true));
             assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
             b.reconnecting.set(None);
-            b.terminal_mode.set(crate::state::TerminalMode::Split);
+            b.term.terminal_mode.set(crate::state::TerminalMode::Split);
             assert!(b.is_desktop_key_grab_eligible(false, true));
             assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
-            b.terminal_mode.set(crate::state::TerminalMode::Full);
+            b.term.terminal_mode.set(crate::state::TerminalMode::Full);
             assert!(!b.is_desktop_key_grab_eligible(false, true));
             assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
-            b.terminal_mode.set(crate::state::TerminalMode::Closed);
+            b.term.terminal_mode.set(crate::state::TerminalMode::Closed);
             b.disconnected.set(Some("lost".to_string()));
             assert!(!b.is_desktop_key_grab_eligible(false, true));
             assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));

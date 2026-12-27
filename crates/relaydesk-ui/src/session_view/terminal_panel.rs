@@ -9,7 +9,7 @@ use std::rc::Rc;
 pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
     let lang = st.language;
     let app_owner = st.app_owner;
-    let mode_sig = tab.terminal_mode;
+    let mode_sig = tab.term.terminal_mode;
     let t_hdr = tab.clone();
     let t_data = tab.clone();
     let t_resize = tab.clone();
@@ -73,7 +73,7 @@ pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> imp
         .child(dynamic(move || {
             let tr = crate::i18n::Tr(lang.get());
             let full = mode_sig.get() == TerminalMode::Full;
-            let exit_msg = t_hdr.term_exit_msg.get();
+            let exit_msg = t_hdr.term.term_exit_msg.get();
             let t_restart = t_hdr.clone();
             let t_full = t_hdr.clone();
             let t_close = t_hdr.clone();
@@ -109,8 +109,8 @@ pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> imp
                         .items_center()
                         .gap_1()
                         .child(toolbar_btn(tr.terminal_restart(), false, false, move || {
-                            let c = t_restart.term_cols.get_untracked();
-                            let r = t_restart.term_rows.get_untracked();
+                            let c = t_restart.term.term_cols.get_untracked();
+                            let r = t_restart.term.term_rows.get_untracked();
                             t_restart.open_or_restart_terminal(c, r);
                             t_restart.focus_terminal();
                         }))
@@ -135,7 +135,7 @@ pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> imp
         // Built-in NSH cross-platform Terminal (mounted ONCE for the terminal session lifetime!)
         .child(
             nsh_base::terminal()
-                .component_ref(&tab.term_ref)
+                .component_ref(&tab.term.term_ref)
                 .palette(dark_term_palette)
                 .send_composing(mobile)
                 .flex_1()
@@ -145,7 +145,7 @@ pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> imp
                 .font_size(px(13.0))
                 .line_height(px(18.0))
                 .on_data(move |data: &SharedString| {
-                    let tid = t_data.term_id.get_untracked();
+                    let tid = t_data.term.term_id.get_untracked();
                     if tid > 0 {
                         t_data
                             .handle
@@ -156,10 +156,10 @@ pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> imp
                     if let TerminalEvent::Resize(cols, rows) = *ev {
                         let c = cols.clamp(20, 400) as u16;
                         let r = rows.clamp(6, 200) as u16;
-                        t_resize.term_cols.set(c);
-                        t_resize.term_rows.set(r);
-                        let tid = t_resize.term_id.get_untracked();
-                        if tid > 0 && t_resize.term_open_sent.get_untracked() {
+                        t_resize.term.term_cols.set(c);
+                        t_resize.term.term_rows.set(r);
+                        let tid = t_resize.term.term_id.get_untracked();
+                        if tid > 0 && t_resize.term.term_open_sent.get_untracked() {
                             t_resize.handle.terminal_resize(tid, c, r);
                         }
                     }
@@ -249,7 +249,7 @@ pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> imp
                                     .active(|s| s.bg(rgb(0x2563eb)))
                                     .role(AccessibilityRole::Button)
                                     .on_press(move |_: &PressEvent| {
-                                        let tid = t_k.term_id.get_untracked();
+                                        let tid = t_k.term.term_id.get_untracked();
                                         if tid > 0 {
                                             t_k.handle.terminal_input(tid, bytes.to_vec());
                                             if clear_ime {
@@ -280,7 +280,7 @@ pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> imp
                                         let t = t_paste.clone();
                                         app_owner.run(|| {
                                             spawn(async move {
-                                                let tid = t.term_id.get_untracked();
+                                                let tid = t.term.term_id.get_untracked();
                                                 if tid > 0 {
                                                     let txt = clipboard_text().await;
                                                     if !txt.is_empty() {

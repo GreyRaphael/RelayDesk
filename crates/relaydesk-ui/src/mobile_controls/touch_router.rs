@@ -388,7 +388,7 @@ impl MobileTouchUiState {
         if let Some(dy) = fx.wheel_offset_delta {
             let (_, ch) = tab.canvas_bounds.get_untracked();
             let limit = ((ch - 150.0) * 0.5).max(20.0);
-            tab.mobile_wheel_offset_y.update(|y| {
+            tab.mobile.mobile_wheel_offset_y.update(|y| {
                 *y = (*y + dy).clamp(-limit, limit);
             });
         }
