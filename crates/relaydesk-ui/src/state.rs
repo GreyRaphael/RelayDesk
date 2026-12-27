@@ -253,15 +253,28 @@ impl SessionTab {
     }
 
     pub fn register_temp_upload(&self, remote_name: String, path: PathBuf) {
-        if self.closing.load(Ordering::Acquire) {
-            remove_temp_upload_async(path);
-            return;
-        }
-        self.staged_temp_uploads
-            .borrow_mut()
-            .entry(remote_name)
-            .or_default()
-            .push_back(path);
+        self.register_temp_upload_if_enqueued(true, remote_name, path);
+    }
+
+    /// Record `path` ONLY when `upload_path` succeeded (`enqueued == true`). When `false`,
+    /// delete `path` directly instead of calling `take_and_remove_temp_upload` (`pop_front`),
+    /// which would delete an unrelated in-flight upload sharing the same filename.
+    pub fn register_temp_upload_if_enqueued(
+        &self,
+        enqueued: bool,
+        remote_name: String,
+        path: PathBuf,
+    ) {
+        let closing = self.closing.load(Ordering::Acquire);
+        let mut map = self.staged_temp_uploads.borrow_mut();
+        apply_temp_upload_enqueue(
+            &mut map,
+            closing,
+            enqueued,
+            remote_name,
+            path,
+            remove_temp_upload_async,
+        );
     }
 
     pub fn take_and_remove_temp_upload(&self, remote_name: &str) {
@@ -292,6 +305,20 @@ impl SessionTab {
         if !paths.is_empty() {
             remove_temp_uploads_async(paths);
         }
+    }
+
+    /// Clean all staged temp uploads and mark any in-flight transfers failed when the viewer
+    /// drops its `FileTransferEngine` on reconnect or disconnect without sending `TransferFinished`.
+    pub fn handle_reconnect_transfers(&self, reason: &str) {
+        self.cleanup_all_temp_uploads();
+        let detail = if reason.trim().is_empty() {
+            "连接已中断".to_string()
+        } else {
+            format!("连接已中断 ({reason})")
+        };
+        self.transfers.update(|list| {
+            fail_in_flight_transfers_list(list, &detail);
+        });
     }
 
     pub fn close_and_disconnect(&self) {
@@ -1489,6 +1516,7 @@ impl AppState {
                         }
                         tab_ev.tunnels.set(Vec::new());
                         tab_ev.term_open_sent.set(false);
+                        tab_ev.handle_reconnect_transfers(&reason);
                         tab_ev.reconnecting.set(Some((attempt, delay_secs, reason)));
                     }
                     ViewerEvent::Disconnected(reason) => {
@@ -1503,7 +1531,7 @@ impl AppState {
                         if crate::theme::is_mobile() {
                             crate::mobile_controls::clear_mobile_overlays_on_disconnect(&tab_ev);
                         }
-                        tab_ev.cleanup_all_temp_uploads();
+                        tab_ev.handle_reconnect_transfers(&reason);
                         if let Some(pk) = &lan_pin_key {
                             if reason.contains("PIN") {
                                 st.remembered_lan_pins.borrow_mut().remove(pk);
@@ -1631,6 +1659,51 @@ pub(crate) fn clear_saved_lan_pin(cfg: &mut AppConfig, key: &str) -> bool {
         }
     }
     changed
+}
+
+/// Record a staged upload path only when `enqueued && !closing`; otherwise remove only `path`.
+pub(crate) fn apply_temp_upload_enqueue(
+    map: &mut HashMap<String, VecDeque<PathBuf>>,
+    closing: bool,
+    enqueued: bool,
+    remote_name: String,
+    path: PathBuf,
+    on_remove: impl FnOnce(PathBuf),
+) {
+    if closing || !enqueued {
+        on_remove(path);
+        return;
+    }
+    map.entry(remote_name).or_default().push_back(path);
+}
+
+/// Mark every in-flight transfer (`finished.is_none()`) as failed with `reason`.
+pub(crate) fn fail_in_flight_transfers_list(list: &mut [TransferItem], reason: &str) -> usize {
+    let mut updated = 0usize;
+    for item in list.iter_mut() {
+        if item.finished.is_none() {
+            item.finished = Some((false, reason.to_string()));
+            updated += 1;
+        }
+    }
+    updated
+}
+
+/// Drain all staged upload paths and mark in-flight transfers failed on reconnect/disconnect.
+#[cfg(test)]
+pub(crate) fn reset_transfers_for_disconnect(
+    staged: &mut HashMap<String, VecDeque<PathBuf>>,
+    transfers: &mut [TransferItem],
+    reason: &str,
+) -> Vec<PathBuf> {
+    let paths = staged.drain().flat_map(|(_, q)| q).collect();
+    let detail = if reason.trim().is_empty() {
+        "连接已中断".to_string()
+    } else {
+        format!("连接已中断 ({reason})")
+    };
+    fail_in_flight_transfers_list(transfers, &detail);
+    paths
 }
 
 /// Cap transfer history to `max_len` by dropping the oldest finished items first, never evicting
@@ -2035,5 +2108,77 @@ mod tests {
         assert_eq!(obs.3, 3);
         assert_eq!(obs.4.as_deref(), Some("same"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_duplicate_upload_enqueue_preserves_in_flight_staged_file() {
+        let mut staged: HashMap<String, VecDeque<PathBuf>> = HashMap::new();
+        let mut removed: Vec<PathBuf> = Vec::new();
+        let p1 = PathBuf::from("/tmp/relaydesk-upload/sub1/photo.jpg");
+        let p2 = PathBuf::from("/tmp/relaydesk-upload/sub2/photo.jpg");
+
+        // Upload #1 enqueues successfully and is registered.
+        apply_temp_upload_enqueue(
+            &mut staged,
+            false,
+            true,
+            "photo.jpg".into(),
+            p1.clone(),
+            |p| removed.push(p),
+        );
+        // Duplicate filename upload #2 fails `upload_path` (`enqueued == false`).
+        apply_temp_upload_enqueue(
+            &mut staged,
+            false,
+            false,
+            "photo.jpg".into(),
+            p2.clone(),
+            |p| removed.push(p),
+        );
+
+        assert_eq!(removed, vec![p2], "only failed upload #2 may be deleted");
+        assert_eq!(
+            staged.get("photo.jpg").map(|q| q.iter().cloned().collect::<Vec<_>>()),
+            Some(vec![p1]),
+            "in-flight upload #1 must remain registered"
+        );
+    }
+
+    #[test]
+    fn reconnect_cleans_staged_uploads_and_fails_only_in_flight_transfers() {
+        let mut staged: HashMap<String, VecDeque<PathBuf>> = HashMap::new();
+        let p1 = PathBuf::from("/tmp/relaydesk-upload/a/file1.bin");
+        let p2 = PathBuf::from("/tmp/relaydesk-upload/b/file2.bin");
+        staged.entry("file1.bin".into()).or_default().push_back(p1.clone());
+        staged.entry("file2.bin".into()).or_default().push_back(p2.clone());
+
+        let mut transfers = vec![
+            TransferItem {
+                id: 1,
+                name: "file1.bin".into(),
+                done_bytes: 50,
+                total_bytes: 100,
+                is_upload: true,
+                finished: None,
+            },
+            TransferItem {
+                id: 2,
+                name: "already-done.txt".into(),
+                done_bytes: 10,
+                total_bytes: 10,
+                is_upload: false,
+                finished: Some((true, "ok".into())),
+            },
+        ];
+
+        let drained = reset_transfers_for_disconnect(&mut staged, &mut transfers, "timeout");
+        assert!(staged.is_empty());
+        assert_eq!(drained.len(), 2);
+        assert!(drained.contains(&p1) && drained.contains(&p2));
+        assert_eq!(
+            transfers[0].finished,
+            Some((false, "连接已中断 (timeout)".into()))
+        );
+        assert_eq!(transfers[1].finished, Some((true, "ok".into())));
     }
 }

@@ -2198,6 +2198,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
     let t_ul_file = tab.clone();
     let st_ul_file = st.clone();
     let t_ul_dir = tab.clone();
+    let st_ul_dir = st.clone();
     let st_mkdir = st.clone();
     let st_mkdir2 = st.clone();
     let t_mkdir = tab.clone();
@@ -2370,13 +2371,35 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                 let st_u = st_ul_file.clone();
                                 app_owner.run(|| {
                                     spawn(async move {
-                                        let dest = t.remote_path.get_untracked();
+                                        let tr = crate::i18n::Tr(st_u.language.get_untracked());
+                                        if let Err(err) =
+                                            validate_upload_dest(&t.remote_path.get_untracked())
+                                        {
+                                            toast_upload_dest_error(&st_u, &t, err);
+                                            return;
+                                        }
+                                        if t.closing.load(std::sync::atomic::Ordering::Acquire)
+                                            || !t.connected.get_untracked()
+                                            || t.disconnected.get_untracked().is_some()
+                                        {
+                                            st_u.show_toast(tr.pick(
+                                                "连接已断开，无法上传文件",
+                                                "Disconnected; cannot upload files",
+                                            ));
+                                            return;
+                                        }
                                         let pol = t.conflict_policy.get_untracked();
                                         if is_mobile() {
                                             let picked = pick_files(
                                                 nsh_core::picker::FilePickRequest::default(),
                                             )
                                             .await;
+                                            if let Err(err) =
+                                                validate_upload_dest(&t.remote_path.get_untracked())
+                                            {
+                                                toast_upload_dest_error(&st_u, &t, err);
+                                                return;
+                                            }
                                             let base_dir = picked_upload_base_dir();
                                             for f in picked {
                                                 let tr = crate::i18n::Tr(
@@ -2422,6 +2445,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                                 match write_res {
                                                     Ok(Ok((safe_name, path))) => {
                                                         if t.closing.load(std::sync::atomic::Ordering::Acquire)
+                                                            || !t.connected.get_untracked()
                                                             || t.disconnected.get_untracked().is_some()
                                                         {
                                                             crate::state::remove_temp_upload_async(
@@ -2429,18 +2453,27 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                                             );
                                                             continue;
                                                         }
-                                                        t.register_temp_upload(
-                                                            safe_name.clone(),
-                                                            path.clone(),
-                                                        );
-                                                        if !t.handle.upload_path(
-                                                            path,
-                                                            dest.clone(),
-                                                            pol,
+                                                        let cur_dest = match validate_upload_dest(
+                                                            &t.remote_path.get_untracked(),
                                                         ) {
-                                                            t.take_and_remove_temp_upload(
-                                                                &safe_name,
-                                                            );
+                                                            Ok(d) => d,
+                                                            Err(err) => {
+                                                                crate::state::remove_temp_upload_async(path);
+                                                                toast_upload_dest_error(&st_u, &t, err);
+                                                                continue;
+                                                            }
+                                                        };
+                                                        let enqueued = t.handle.upload_path(
+                                                            path.clone(),
+                                                            cur_dest,
+                                                            pol,
+                                                        );
+                                                        t.register_temp_upload_if_enqueued(
+                                                            enqueued,
+                                                            safe_name.clone(),
+                                                            path,
+                                                        );
+                                                        if !enqueued {
                                                             st_u.show_toast(if tr.is_zh() {
                                                                 format!(
                                                                     "上传队列已满或连接已断开：{safe_name}"
@@ -2471,6 +2504,21 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                                 }
                                             }
                                         } else if let Ok(paths) = file_dialog().open_files().await {
+                                            let dest = match validate_upload_dest(
+                                                &t.remote_path.get_untracked(),
+                                            ) {
+                                                Ok(d) => d,
+                                                Err(err) => {
+                                                    toast_upload_dest_error(&st_u, &t, err);
+                                                    return;
+                                                }
+                                            };
+                                            if t.closing.load(std::sync::atomic::Ordering::Acquire)
+                                                || !t.connected.get_untracked()
+                                                || t.disconnected.get_untracked().is_some()
+                                            {
+                                                return;
+                                            }
                                             for p in paths {
                                                 t.handle.upload_path(p, dest.clone(), pol);
                                             }
@@ -2487,13 +2535,34 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                 None,
                                 move || {
                                     let t = t_ul_dir.clone();
+                                    let st_u = st_ul_dir.clone();
                                     app_owner.run(|| {
                                         spawn(async move {
-                                            let dest = t.remote_path.get_untracked();
+                                            if let Err(err) =
+                                                validate_upload_dest(&t.remote_path.get_untracked())
+                                            {
+                                                toast_upload_dest_error(&st_u, &t, err);
+                                                return;
+                                            }
                                             let pol = t.conflict_policy.get_untracked();
                                             if let Ok(Some(dir)) =
                                                 file_dialog().open_folder().await
                                             {
+                                                let dest = match validate_upload_dest(
+                                                    &t.remote_path.get_untracked(),
+                                                ) {
+                                                    Ok(d) => d,
+                                                    Err(err) => {
+                                                        toast_upload_dest_error(&st_u, &t, err);
+                                                        return;
+                                                    }
+                                                };
+                                                if t.closing.load(std::sync::atomic::Ordering::Acquire)
+                                                    || !t.connected.get_untracked()
+                                                    || t.disconnected.get_untracked().is_some()
+                                                {
+                                                    return;
+                                                }
                                                 t.handle.upload_path(dir, dest, pol);
                                             }
                                         });
@@ -2900,6 +2969,43 @@ fn do_mkdir(st: &AppState, tab: &SessionTab) {
     tab.files_loading.set(true);
     tab.handle.mkdir(full);
     tab.mkdir_text.set(String::new());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadDestError {
+    VirtualDrives,
+    Empty,
+}
+
+fn validate_upload_dest(dest: &str) -> Result<String, UploadDestError> {
+    let trimmed = dest.trim();
+    if trimmed.is_empty() {
+        return Err(UploadDestError::Empty);
+    }
+    if trimmed == relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH {
+        return Err(UploadDestError::VirtualDrives);
+    }
+    Ok(dest.to_string())
+}
+
+fn toast_upload_dest_error(st: &AppState, tab: &SessionTab, err: UploadDestError) {
+    let tr = crate::i18n::Tr(st.language.get_untracked());
+    match err {
+        UploadDestError::VirtualDrives => {
+            st.show_toast(tr.pick(
+                "不能直接上传到驱动器列表，请先进入某个磁盘目录",
+                "Cannot upload to Drives list; open a drive folder first",
+            ));
+        }
+        UploadDestError::Empty => {
+            tab.files_loading.set(true);
+            tab.handle.list_files(String::new());
+            st.show_toast(tr.pick(
+                "请先在远端文件面板选择目标目录后再上传",
+                "Please choose a remote folder in Files before uploading",
+            ));
+        }
+    }
 }
 
 fn build_mkdir_target_path(cur: &str, name: &str) -> Option<String> {
@@ -3455,5 +3561,20 @@ mod tests {
             build_mkdir_target_path("/tmp", "sub"),
             Some("/tmp/sub".to_string())
         );
+    }
+
+    #[test]
+    fn validate_upload_dest_rejects_empty_and_virtual_drives() {
+        assert_eq!(validate_upload_dest(""), Err(UploadDestError::Empty));
+        assert_eq!(validate_upload_dest("   "), Err(UploadDestError::Empty));
+        assert_eq!(
+            validate_upload_dest(relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH),
+            Err(UploadDestError::VirtualDrives)
+        );
+        assert_eq!(
+            validate_upload_dest(r"C:\Users\demo"),
+            Ok(r"C:\Users\demo".to_string())
+        );
+        assert_eq!(validate_upload_dest("/tmp"), Ok("/tmp".to_string()));
     }
 }

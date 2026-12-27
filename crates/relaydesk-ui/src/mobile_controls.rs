@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -730,8 +730,18 @@ pub struct MobileTouchUiState {
     pub down_active: Signal<bool>,
     pub left_active: Signal<bool>,
     pub right_active: Signal<bool>,
-    pub scroll_up_running: Arc<AtomicBool>,
-    pub scroll_down_running: Arc<AtomicBool>,
+    pub scroll_up_gen: Arc<AtomicU64>,
+    pub scroll_down_gen: Arc<AtomicU64>,
+}
+
+/// Advance a monotonic scroll-loop generation counter and return the new active generation.
+fn advance_scroll_gen(gen_ctr: &AtomicU64) -> u64 {
+    gen_ctr.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+/// True only while the sleeping async scroll loop still owns the latest press generation.
+fn scroll_gen_active(gen_ctr: &AtomicU64, my_gen: u64) -> bool {
+    gen_ctr.load(Ordering::Acquire) == my_gen
 }
 
 impl MobileTouchUiState {
@@ -744,8 +754,8 @@ impl MobileTouchUiState {
             down_active: signal(false),
             left_active: signal(false),
             right_active: signal(false),
-            scroll_up_running: Arc::new(AtomicBool::new(false)),
-            scroll_down_running: Arc::new(AtomicBool::new(false)),
+            scroll_up_gen: Arc::new(AtomicU64::new(0)),
+            scroll_down_gen: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -787,40 +797,34 @@ impl MobileTouchUiState {
         }
         if let Some(active) = fx.wheel_up_changed {
             self.up_active.set(active);
+            let my_gen = advance_scroll_gen(&self.scroll_up_gen);
             if active {
-                if !self.scroll_up_running.swap(true, Ordering::AcqRel) {
-                    let h = tab.handle.clone();
-                    let flag = Arc::clone(&self.scroll_up_running);
-                    self.app_owner.run(|| {
-                        spawn(async move {
-                            while flag.load(Ordering::Acquire) {
-                                h.send_control(ControlMsg::MouseWheel { dx: 0.0, dy: 1.5 });
-                                timer(Duration::from_millis(100)).await;
-                            }
-                        });
+                let h = tab.handle.clone();
+                let gen_ctr = Arc::clone(&self.scroll_up_gen);
+                self.app_owner.run(|| {
+                    spawn(async move {
+                        while scroll_gen_active(&gen_ctr, my_gen) {
+                            h.send_control(ControlMsg::MouseWheel { dx: 0.0, dy: 1.5 });
+                            timer(Duration::from_millis(100)).await;
+                        }
                     });
-                }
-            } else {
-                self.scroll_up_running.store(false, Ordering::Release);
+                });
             }
         }
         if let Some(active) = fx.wheel_down_changed {
             self.down_active.set(active);
+            let my_gen = advance_scroll_gen(&self.scroll_down_gen);
             if active {
-                if !self.scroll_down_running.swap(true, Ordering::AcqRel) {
-                    let h = tab.handle.clone();
-                    let flag = Arc::clone(&self.scroll_down_running);
-                    self.app_owner.run(|| {
-                        spawn(async move {
-                            while flag.load(Ordering::Acquire) {
-                                h.send_control(ControlMsg::MouseWheel { dx: 0.0, dy: -1.5 });
-                                timer(Duration::from_millis(100)).await;
-                            }
-                        });
+                let h = tab.handle.clone();
+                let gen_ctr = Arc::clone(&self.scroll_down_gen);
+                self.app_owner.run(|| {
+                    spawn(async move {
+                        while scroll_gen_active(&gen_ctr, my_gen) {
+                            h.send_control(ControlMsg::MouseWheel { dx: 0.0, dy: -1.5 });
+                            timer(Duration::from_millis(100)).await;
+                        }
                     });
-                }
-            } else {
-                self.scroll_down_running.store(false, Ordering::Release);
+                });
             }
         }
     }
@@ -940,8 +944,13 @@ fn avg_y(points: &[TouchSample]) -> f32 {
 ///   Left / Right / Up / Down arrow keys (and Gboard spacebar cursor drag) always produce
 ///   detectable caret movements via `on_selection_change`.
 pub const IME_GRID: &str = "  \n  \n  ";
+/// Alternating reset sentinel (one extra trailing space on line 3) so a native reset echo
+/// always differs from the resting grid and from a user Space typed after Backspace ate the
+/// leading sentinel space (`"  \n \n  "` + `' '` == `IME_GRID`).
+const IME_GRID_ALT: &str = "  \n  \n   ";
 const IME_PREFIX: &str = "  \n ";
 const IME_SUFFIX: &str = " \n  ";
+const IME_SUFFIX_ALT: &str = " \n   ";
 pub const IME_CENTER: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -954,8 +963,12 @@ pub enum LiveImeAction {
 pub struct LiveImeResult {
     pub actions: Vec<LiveImeAction>,
     /// When `Some(utf16_len)`, caller should immediately replace `0..utf16_len` in the native
-    /// `EditText` with `IME_GRID` via `set_selection + insert_text` and place caret at `IME_CENTER`.
+    /// `EditText` with `reset_text` (defaulting to `IME_GRID`) via `set_selection + insert_text`
+    /// and place caret at `IME_CENTER`.
     pub reset_utf16_len: Option<u32>,
+    /// Sentinel text to insert for the queued native reset (alternates between `IME_GRID` and
+    /// `IME_GRID_ALT` so user Space edits and reset echoes are never confused).
+    pub reset_text: Option<&'static str>,
 }
 
 /// 3-line sentinel-grid live IME engine for Android soft keyboards:
@@ -967,10 +980,14 @@ pub struct LiveImeResult {
 /// - Combines single ASCII keystrokes and arrows with any latched virtual modifiers (`Ctrl`/`Alt`/`Shift`/`Win`).
 pub struct MobileLiveImeState {
     composing: bool,
+    active_grid: &'static str,
     last_middle: String,
     latest_text: String,
     pending_reset: bool,
+    reset_target: &'static str,
     reset_baseline_text: Option<String>,
+    reset_gen: u64,
+    last_expired_reset_target: Option<&'static str>,
     edit_gen: u64,
 }
 
@@ -978,10 +995,14 @@ impl Default for MobileLiveImeState {
     fn default() -> Self {
         Self {
             composing: false,
+            active_grid: IME_GRID,
             last_middle: String::new(),
             latest_text: IME_GRID.to_string(),
             pending_reset: false,
+            reset_target: IME_GRID,
             reset_baseline_text: None,
+            reset_gen: 0,
+            last_expired_reset_target: None,
             edit_gen: 0,
         }
     }
@@ -990,10 +1011,14 @@ impl Default for MobileLiveImeState {
 impl MobileLiveImeState {
     pub fn reset(&mut self) {
         self.composing = false;
+        self.active_grid = IME_GRID;
         self.last_middle.clear();
         self.latest_text = IME_GRID.to_string();
         self.pending_reset = false;
+        self.reset_target = IME_GRID;
         self.reset_baseline_text = None;
+        self.reset_gen = self.reset_gen.wrapping_add(1);
+        self.last_expired_reset_target = None;
         self.edit_gen = self.edit_gen.wrapping_add(1);
     }
 
@@ -1003,6 +1028,78 @@ impl MobileLiveImeState {
 
     pub fn edit_gen(&self) -> u64 {
         self.edit_gen
+    }
+
+    pub fn reset_gen(&self) -> u64 {
+        self.reset_gen
+    }
+
+    fn active_suffix(&self) -> &'static str {
+        if self.active_grid == IME_GRID_ALT {
+            IME_SUFFIX_ALT
+        } else {
+            IME_SUFFIX
+        }
+    }
+
+    fn pick_reset_grid(&self, current_text: &str) -> &'static str {
+        let candidate = if self.active_grid == IME_GRID {
+            IME_GRID_ALT
+        } else {
+            IME_GRID
+        };
+        if candidate == current_text {
+            self.active_grid
+        } else {
+            candidate
+        }
+    }
+
+    fn begin_reset(&mut self, current_text: &str) -> (u32, &'static str) {
+        let target = self.pick_reset_grid(current_text);
+        self.pending_reset = true;
+        self.reset_target = target;
+        self.reset_baseline_text = Some(current_text.to_string());
+        self.last_expired_reset_target = None;
+        self.reset_gen = self.reset_gen.wrapping_add(1);
+        self.last_middle.clear();
+        (current_text.encode_utf16().count() as u32, target)
+    }
+
+    fn finish_reset(&mut self, grid: &'static str) {
+        self.active_grid = grid;
+        self.pending_reset = false;
+        self.reset_target = grid;
+        self.reset_baseline_text = None;
+        self.last_expired_reset_target = None;
+        self.reset_gen = self.reset_gen.wrapping_add(1);
+        self.last_middle.clear();
+        self.latest_text = grid.to_string();
+    }
+
+    /// Safety fallback when an expected native reset echo never arrived (e.g. dropped command):
+    /// clears `pending_reset` so selection arrows and future resets never remain stuck forever,
+    /// while remembering the expired target so a very late echo is swallowed without emitting
+    /// spurious Backspaces.
+    pub fn expire_pending_reset(&mut self, captured_gen: u64) -> bool {
+        if !self.pending_reset || self.reset_gen != captured_gen || self.composing {
+            return false;
+        }
+        let expired_target = self.reset_target;
+        self.pending_reset = false;
+        self.reset_baseline_text = None;
+        self.last_expired_reset_target = Some(expired_target);
+        let suffix = self.active_suffix();
+        if self.latest_text.len() >= IME_PREFIX.len() + suffix.len()
+            && self.latest_text.starts_with(IME_PREFIX)
+            && self.latest_text.ends_with(suffix)
+        {
+            let mid = &self.latest_text[IME_PREFIX.len()..self.latest_text.len() - suffix.len()];
+            self.last_middle = mid.to_string();
+        } else {
+            self.last_middle.clear();
+        }
+        true
     }
 
     pub fn expected_caret(&self) -> u32 {
@@ -1015,6 +1112,20 @@ impl MobileLiveImeState {
         active_mods: &[UnifiedKeyCode],
     ) -> LiveImeResult {
         self.edit_gen = self.edit_gen.wrapping_add(1);
+        // Process an in-flight reset echo BEFORE checking `self.composing` so a reset landing
+        // after the next Pinyin composition starts clears `pending_reset` instead of causing
+        // 4 spurious Backspaces on commit and locking `resolve_selection_arrow()`.
+        if self.pending_reset && new_text == self.reset_target {
+            self.finish_reset(self.reset_target);
+            return LiveImeResult::default();
+        }
+        if !self.pending_reset
+            && let Some(expired_target) = self.last_expired_reset_target
+            && new_text == expired_target
+        {
+            self.finish_reset(expired_target);
+            return LiveImeResult::default();
+        }
         self.latest_text = new_text.to_string();
         if self.composing {
             return LiveImeResult::default();
@@ -1112,12 +1223,11 @@ impl MobileLiveImeState {
         new_text: &str,
         active_mods: &[UnifiedKeyCode],
     ) -> LiveImeResult {
+        let suffix = self.active_suffix();
+        let active_grid = self.active_grid;
         if self.pending_reset {
-            if new_text == IME_GRID {
-                self.pending_reset = false;
-                self.reset_baseline_text = None;
-                self.last_middle.clear();
-                self.latest_text = IME_GRID.to_string();
+            if new_text == self.reset_target {
+                self.finish_reset(self.reset_target);
                 return LiveImeResult::default();
             }
             if new_text.is_empty() && self.reset_baseline_text.as_deref() == Some("") {
@@ -1129,61 +1239,70 @@ impl MobileLiveImeState {
             let baseline = self
                 .reset_baseline_text
                 .clone()
-                .unwrap_or_else(|| IME_GRID.to_string());
-            let actions = diff_middle(&baseline, new_text, active_mods);
+                .unwrap_or_else(|| active_grid.to_string());
+            let actions = diff_middle(&baseline, new_text, suffix, active_mods);
             self.reset_baseline_text = Some(new_text.to_string());
             return LiveImeResult {
                 actions,
                 reset_utf16_len: None,
+                reset_text: None,
             };
         }
 
-        let expected_full = format!("{IME_PREFIX}{}{IME_SUFFIX}", self.last_middle);
+        let expected_full = format!("{IME_PREFIX}{}{suffix}", self.last_middle);
         if new_text == expected_full {
             return LiveImeResult::default();
         }
 
         // Case A: 3-line sentinel prefix & suffix are intact (standard typing & in-word Backspace).
-        if new_text.len() >= IME_PREFIX.len() + IME_SUFFIX.len()
+        if new_text.len() >= IME_PREFIX.len() + suffix.len()
             && new_text.starts_with(IME_PREFIX)
-            && new_text.ends_with(IME_SUFFIX)
+            && new_text.ends_with(suffix)
         {
-            let new_middle = &new_text[IME_PREFIX.len()..new_text.len() - IME_SUFFIX.len()];
+            let new_middle = &new_text[IME_PREFIX.len()..new_text.len() - suffix.len()];
             let actions = diff_segment(&self.last_middle, new_middle, active_mods);
             if new_middle.chars().count() > 16 {
-                self.pending_reset = true;
-                self.reset_baseline_text = Some(new_text.to_string());
-                self.last_middle.clear();
+                let (reset_len, reset_text) = self.begin_reset(new_text);
                 return LiveImeResult {
                     actions,
-                    reset_utf16_len: Some(new_text.encode_utf16().count() as u32),
+                    reset_utf16_len: Some(reset_len),
+                    reset_text: Some(reset_text),
                 };
             }
             self.last_middle = new_middle.to_string();
             return LiveImeResult {
                 actions,
                 reset_utf16_len: None,
+                reset_text: None,
             };
         }
 
         // Case B: Edit crossed a grid boundary (Backspace ate leading sentinel space, Delete ate
         // trailing sentinel space, or a keyboard replaced the field). Never re-emit old text!
         let mut actions = Vec::new();
-        if let Some(rest) = new_text.strip_prefix(IME_GRID) {
+        if let Some(rest) = new_text.strip_prefix(active_grid) {
             // Guard against any stale character left appended after the sentinel grid.
             if !rest.is_empty() && !rest.trim_matches([' ', '\n']).is_empty() {
                 actions = diff_segment("", rest, active_mods);
             }
-        } else if let Some(rest) = new_text.strip_suffix(IME_GRID) {
+        } else if let Some(rest) = new_text.strip_suffix(active_grid) {
             if !rest.is_empty() && !rest.trim_matches([' ', '\n']).is_empty() {
                 actions = diff_segment("", rest, active_mods);
             }
-        } else if let Some(before_suffix) = new_text.strip_suffix(IME_SUFFIX) {
+        } else if let Some(before_suffix) = new_text.strip_suffix(suffix) {
             let old_before_suffix = format!("{IME_PREFIX}{}", self.last_middle);
             actions = diff_segment(&old_before_suffix, before_suffix, active_mods);
         } else if let Some(after_prefix) = new_text.strip_prefix(IME_PREFIX) {
-            let old_after_prefix = format!("{}{IME_SUFFIX}", self.last_middle);
-            if after_prefix.chars().count() < old_after_prefix.chars().count()
+            let old_after_prefix = format!("{}{suffix}", self.last_middle);
+            if let Some(tail) = after_prefix.strip_prefix(&self.last_middle)
+                && let Some(del) = sentinel_tail_deletes(suffix, tail)
+            {
+                for _ in 0..del {
+                    let mut chord = active_mods.to_vec();
+                    chord.push(UnifiedKeyCode::Delete);
+                    actions.push(LiveImeAction::KeyCombo(chord));
+                }
+            } else if after_prefix.chars().count() < old_after_prefix.chars().count()
                 && old_after_prefix.starts_with(after_prefix)
             {
                 let mut chord = active_mods.to_vec();
@@ -1212,19 +1331,42 @@ impl MobileLiveImeState {
         } else {
             // Whole-field replacement (e.g. direct IME paste).
             let trimmed = new_text.trim_matches('\n');
-            if !trimmed.is_empty() && trimmed != IME_GRID.trim_matches('\n') {
+            if !trimmed.is_empty() && trimmed != active_grid.trim_matches('\n') {
                 actions.push(LiveImeAction::Text(trimmed.to_string()));
             }
         }
 
-        self.pending_reset = true;
-        self.reset_baseline_text = Some(new_text.to_string());
-        self.last_middle.clear();
+        let (reset_len, reset_text) = self.begin_reset(new_text);
         LiveImeResult {
             actions,
-            reset_utf16_len: Some(new_text.encode_utf16().count() as u32),
+            reset_utf16_len: Some(reset_len),
+            reset_text: Some(reset_text),
         }
     }
+}
+
+/// Returns the number of deleted characters (`1..=4`) when `new_tail` is formed by deleting
+/// characters from anywhere inside `old_tail` (e.g. deleting the space right before `\n`
+/// when pressing forward `Delete` at the end of the middle segment).
+fn sentinel_tail_deletes(old_tail: &str, new_tail: &str) -> Option<usize> {
+    let old_c: Vec<char> = old_tail.chars().collect();
+    let new_c: Vec<char> = new_tail.chars().collect();
+    if new_c.len() >= old_c.len() {
+        return None;
+    }
+    let deleted = old_c.len() - new_c.len();
+    if deleted > 4 {
+        return None;
+    }
+    let mut oi = 0;
+    let mut ni = 0;
+    while oi < old_c.len() && ni < new_c.len() {
+        if old_c[oi] == new_c[ni] {
+            ni += 1;
+        }
+        oi += 1;
+    }
+    (ni == new_c.len()).then_some(deleted)
 }
 
 /// Diff two full strings by trimming their longest shared prefix and suffix (in chars) so
@@ -1232,6 +1374,7 @@ impl MobileLiveImeState {
 fn diff_middle(
     old_full: &str,
     new_full: &str,
+    active_suffix: &str,
     active_mods: &[UnifiedKeyCode],
 ) -> Vec<LiveImeAction> {
     let old_chars: Vec<char> = old_full.chars().collect();
@@ -1251,10 +1394,19 @@ fn diff_middle(
         .count();
     let old_mid = &old_chars[prefix..old_chars.len() - suffix];
     let new_mid: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
+    let prefix_bytes: usize = old_chars[..prefix].iter().map(|c| c.len_utf8()).sum();
 
     let mut actions = Vec::new();
     let del_count = old_mid.len().min(4);
-    if del_count > 0 && new_mid.is_empty() && new_full.starts_with(IME_PREFIX) && old_full.starts_with(new_full) {
+    if del_count > 0
+        && new_mid.is_empty()
+        && new_full.starts_with(IME_PREFIX)
+        && (old_full.starts_with(new_full)
+            || (!new_full.ends_with(active_suffix)
+                && old_chars[prefix..].iter().all(|c| matches!(c, ' ' | '\n'))
+                && sentinel_tail_deletes(&old_full[prefix_bytes..], &new_full[prefix_bytes..])
+                    .is_some()))
+    {
         for _ in 0..del_count {
             let mut chord = active_mods.to_vec();
             chord.push(UnifiedKeyCode::Delete);
@@ -1490,7 +1642,9 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
         }
     });
 
-    let apply_actions = move |tab: &SessionTab, res: LiveImeResult| {
+    let apply_actions = move |tab: &SessionTab,
+                              ime: &Rc<RefCell<MobileLiveImeState>>,
+                              res: LiveImeResult| {
         let mut consumed_mods = false;
         for act in res.actions {
             match act {
@@ -1507,12 +1661,26 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
             clear_virtual_mods(tab);
         }
         if res.reset_utf16_len.is_some() {
+            let reset_text = res.reset_text.unwrap_or(IME_GRID);
+            let captured_reset_gen = ime.borrow().reset_gen();
             // Select the entire current EditText range (clamped to `edit.length()` in Android's
             // `InputBox.java:1058`) so any keystroke typed before this batch lands is replaced
-            // cleanly instead of leaving trailing characters after `IME_GRID`.
+            // cleanly instead of leaving trailing characters after the sentinel grid.
             input_ref.set_selection(0, i32::MAX as u32);
-            input_ref.insert_text(IME_GRID);
+            input_ref.insert_text(reset_text);
             input_ref.set_selection(IME_CENTER, IME_CENTER);
+            let ime_fb = Rc::clone(ime);
+            let t_fb = tab.clone();
+            app_owner.run(|| {
+                set_timeout(Duration::from_millis(800), move || {
+                    if !t_fb.mobile_input_active.get_untracked()
+                        || t_fb.closing.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    ime_fb.borrow_mut().expire_pending_reset(captured_reset_gen);
+                });
+            });
         }
     };
 
@@ -1565,21 +1733,23 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                             .on_change(move |txt: &str| {
                                 let mods = active_virtual_mods(&t_c);
                                 let res = ic.borrow_mut().on_change(txt, &mods);
-                                apply_actions(&t_c, res);
+                                apply_actions(&t_c, &ic, res);
                             })
                             .on_composition_change(move |c: &Composition| {
                                 let mods = active_virtual_mods(&t_cp);
                                 let res = icp.borrow_mut().on_composition_change(c.composing, &mods);
-                                apply_actions(&t_cp, res);
+                                apply_actions(&t_cp, &icp, res);
                             })
                             .on_key_press(move |k: &str| {
                                 let mods = active_virtual_mods(&t_k);
                                 let acts = ik.borrow_mut().on_key_press(k, &mods);
                                 apply_actions(
                                     &t_k,
+                                    &ik,
                                     LiveImeResult {
                                         actions: acts,
                                         reset_utf16_len: None,
+                                        reset_text: None,
                                     },
                                 );
                             })
@@ -1603,9 +1773,11 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                                         {
                                             apply_actions(
                                                 &t_t,
+                                                &isl_t,
                                                 LiveImeResult {
                                                     actions: vec![act],
                                                     reset_utf16_len: None,
+                                                    reset_text: None,
                                                 },
                                             );
                                             input_ref.set_selection(recenter, recenter);
@@ -2901,25 +3073,28 @@ mod tests {
             vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Backspace])]
         );
         assert_eq!(r.reset_utf16_len, Some(7));
-        // Native `insert_text(IME_GRID)` reports `on_change(IME_GRID)` -> clears reset with ZERO paste!
-        let r = ime.on_change(IME_GRID, &[]);
+        let reset1 = r.reset_text.expect("must supply reset grid");
+        // Native `insert_text(reset_text)` reports `on_change(reset_text)` -> clears reset with ZERO paste!
+        let r = ime.on_change(reset1, &[]);
         assert!(r.actions.is_empty(), "grid reset must never re-send/paste text");
 
         // Long text > 16 chars resets cleanly and subsequent Backspace NEVER pastes!
-        let r = ime.on_change("  \n abcdefghijklmnopq \n  ", &[]);
+        let r = ime.on_change("  \n abcdefghijklmnopq \n   ", &[]);
         assert_eq!(
             r.actions,
             vec![LiveImeAction::Text("abcdefghijklmnopq".into())]
         );
         assert!(r.reset_utf16_len.is_some());
-        let r = ime.on_change(IME_GRID, &[]);
+        let reset2 = r.reset_text.expect("must supply reset grid");
+        let r = ime.on_change(reset2, &[]);
         assert!(r.actions.is_empty());
         let r = ime.on_change("  \n \n  ", &[]);
         assert_eq!(
             r.actions,
             vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Backspace])]
         );
-        let _ = ime.on_change(IME_GRID, &[]);
+        let reset3 = r.reset_text.expect("must supply reset grid");
+        let _ = ime.on_change(reset3, &[]);
 
         // Built-in Android keyboard Left / Right / Up / Down arrow detection via selection change
         let g = ime.edit_gen();
@@ -3019,45 +3194,193 @@ mod tests {
             "overlapping reset must not queue a second batch"
         );
 
-        let r3 = ime.on_change(IME_GRID, &[]);
+        let reset1 = r1.reset_text.expect("must supply reset grid");
+        let r3 = ime.on_change(reset1, &[]);
         assert!(r3.actions.is_empty());
         assert_eq!(r3.reset_utf16_len, None);
 
         // Typing 'z' while a >16-char reset is in flight emits ONLY "z" (no re-send, no second reset).
-        let r4 = ime.on_change("  \n abcdefghijklmnopq \n  ", &[]);
+        let r4 = ime.on_change("  \n abcdefghijklmnopq \n   ", &[]);
         assert_eq!(
             r4.actions,
             vec![LiveImeAction::Text("abcdefghijklmnopq".into())]
         );
         assert!(r4.reset_utf16_len.is_some());
+        let reset2 = r4.reset_text.expect("must supply reset grid");
 
-        let r5 = ime.on_change("  \n abcdefghijklmnopqz \n  ", &[]);
+        let r5 = ime.on_change("  \n abcdefghijklmnopqz \n   ", &[]);
         assert_eq!(r5.actions, vec![LiveImeAction::Text("z".into())]);
         assert_eq!(r5.reset_utf16_len, None);
 
-        let r6 = ime.on_change(IME_GRID, &[]);
+        let r6 = ime.on_change(reset2, &[]);
         assert!(r6.actions.is_empty());
 
-        // Even if a stale character somehow remains after `IME_GRID`, sentinel chars must not leak.
+        // Even if a stale character somehow remains after the active grid, sentinel chars must not leak.
         let r7 = ime.on_change("  \n  \n  z", &[]);
         assert_eq!(r7.actions, vec![LiveImeAction::Text("z".into())]);
         assert!(r7.reset_utf16_len.is_some());
-        let r8 = ime.on_change(IME_GRID, &[]);
+        let reset3 = r7.reset_text.expect("must supply reset grid");
+        let r8 = ime.on_change(reset3, &[]);
         assert!(r8.actions.is_empty());
 
-        // Delete while pending reset keeps emitting Delete instead of Backspace.
-        let r9 = ime.on_change("  \n \n  ", &[]);
+        // Real cursor-position forward Delete after `a` (`"  \n a| \n   "` -> `"  \n a\n   "`),
+        // followed by a second Delete while reset is pending (`"  \n a\n   "` -> `"  \n a   "`).
+        assert!(ime.on_change("  \n a \n   ", &[]).actions == vec![LiveImeAction::Text("a".into())]);
+        let r9 = ime.on_change("  \n a\n   ", &[]);
         assert_eq!(
             r9.actions,
-            vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Backspace])]
+            vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Delete])]
         );
-        let r10 = ime.on_change("  \n \n ", &[]);
+        let reset4 = r9.reset_text.expect("must supply reset grid");
+        let r10 = ime.on_change("  \n a   ", &[]);
         assert_eq!(
             r10.actions,
             vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Delete])]
         );
         assert_eq!(r10.reset_utf16_len, None);
-        assert!(ime.on_change(IME_GRID, &[]).actions.is_empty());
+        assert!(ime.on_change(reset4, &[]).actions.is_empty());
+    }
+
+    #[test]
+    fn live_ime_reset_echo_during_composition_and_expiry_fallback() {
+        let mut ime = MobileLiveImeState::default();
+
+        // Trigger a >16-char reset, then start Pinyin composition BEFORE the reset echo lands.
+        let r = ime.on_change("  \n abcdefghijklmnopq \n  ", &[]);
+        assert_eq!(
+            r.actions,
+            vec![LiveImeAction::Text("abcdefghijklmnopq".into())]
+        );
+        let reset_text = r.reset_text.expect("must supply reset grid");
+        assert!(ime.on_composition_change(true, &[]).actions.is_empty());
+
+        // Delayed reset echo arrives mid-composition: must clear `pending_reset` immediately.
+        let echo = ime.on_change(reset_text, &[]);
+        assert!(echo.actions.is_empty());
+        assert!(ime.on_change("  \n ni \n   ", &[]).actions.is_empty());
+        assert!(ime.on_change("  \n 你 \n   ", &[]).actions.is_empty());
+        let commit = ime.on_composition_change(false, &[]);
+        assert_eq!(
+            commit.actions,
+            vec![LiveImeAction::Text("你".into())],
+            "must emit zero spurious Backspaces after reset echo landed during composition"
+        );
+
+        // Selection arrows must work immediately afterward (`pending_reset` is not stuck).
+        let g = ime.edit_gen();
+        assert_eq!(
+            ime.resolve_selection_arrow(g, Selection { start: 4, end: 4 }, &[]),
+            Some((LiveImeAction::KeyCombo(vec![UnifiedKeyCode::ArrowLeft]), 5))
+        );
+
+        // Dropped reset echo expires safely via `expire_pending_reset`, unlocking arrows and
+        // swallowing a very late reset echo with zero spurious Backspaces.
+        let r2 = ime.on_change("  \n abcdefghijklmnopqr \n   ", &[]);
+        assert!(r2.reset_utf16_len.is_some());
+        let late_reset = r2.reset_text.expect("must supply reset grid");
+        let reset_gen = ime.reset_gen();
+        assert!(ime.expire_pending_reset(reset_gen));
+        let g2 = ime.edit_gen();
+        assert!(
+            ime.resolve_selection_arrow(g2, Selection { start: 4, end: 4 }, &[])
+                .is_some(),
+            "expired pending_reset must unblock selection arrows"
+        );
+        let late = ime.on_change(late_reset, &[]);
+        assert!(
+            late.actions.is_empty(),
+            "very late reset echo must not emit spurious Backspaces; got {:?}",
+            late.actions
+        );
+    }
+
+    #[test]
+    fn live_ime_backspace_into_sentinel_then_space_not_swallowed() {
+        let mut ime = MobileLiveImeState::default();
+
+        // Backspace into leading sentinel space on resting `IME_GRID`.
+        let r1 = ime.on_change("  \n \n  ", &[]);
+        assert_eq!(
+            r1.actions,
+            vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Backspace])]
+        );
+        let reset1 = r1.reset_text.expect("must supply alternating reset grid");
+        assert_ne!(reset1, IME_GRID);
+
+        // User presses Space before the reset arrives -> produces `IME_GRID`, must NOT be swallowed.
+        let r_space = ime.on_change(IME_GRID, &[]);
+        assert_eq!(r_space.actions, vec![LiveImeAction::Text(" ".into())]);
+        assert_eq!(r_space.reset_utf16_len, None);
+
+        // Alternating reset echo finally lands -> zero actions, clean state.
+        let r_echo = ime.on_change(reset1, &[]);
+        assert!(r_echo.actions.is_empty());
+
+        // Repeat from `IME_GRID_ALT`: Backspace into sentinel + Space must also not be swallowed.
+        let r2 = ime.on_change("  \n \n   ", &[]);
+        assert_eq!(
+            r2.actions,
+            vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Backspace])]
+        );
+        let reset2 = r2.reset_text.expect("must cycle back to IME_GRID");
+        assert_eq!(reset2, IME_GRID);
+        let r_space2 = ime.on_change("  \n  \n   ", &[]);
+        assert_eq!(r_space2.actions, vec![LiveImeAction::Text(" ".into())]);
+        assert!(ime.on_change(reset2, &[]).actions.is_empty());
+    }
+
+    #[test]
+    fn live_ime_forward_delete_at_end_of_middle_segment() {
+        let mut ime = MobileLiveImeState::default();
+
+        assert_eq!(
+            ime.on_change("  \n a \n  ", &[]).actions,
+            vec![LiveImeAction::Text("a".into())]
+        );
+        // Cursor at `"  \n a| \n  "` pressing forward Delete removes the space before `\n`.
+        let r = ime.on_change("  \n a\n  ", &[]);
+        assert_eq!(
+            r.actions,
+            vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Delete])]
+        );
+        assert!(r.reset_utf16_len.is_some());
+        let reset_text = r.reset_text.expect("must supply reset grid");
+        assert!(ime.on_change(reset_text, &[]).actions.is_empty());
+
+        // Backspace on a trailing space inside line 2 (while sentinel suffix remains intact)
+        // during `pending_reset` must still emit Backspace, not Delete.
+        let r_long = ime.on_change("  \n a                 \n   ", &[]);
+        assert!(r_long.reset_utf16_len.is_some());
+        let r_bs = ime.on_change("  \n a                \n   ", &[]);
+        assert_eq!(
+            r_bs.actions,
+            vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Backspace])]
+        );
+        assert!(ime.on_change(r_long.reset_text.unwrap(), &[]).actions.is_empty());
+    }
+
+    #[test]
+    fn scroll_wheel_gen_prevents_overlapping_loops() {
+        let gen_ctr = AtomicU64::new(0);
+
+        // t=0ms press #1 starts loop #1.
+        let g1 = advance_scroll_gen(&gen_ctr);
+        assert!(scroll_gen_active(&gen_ctr, g1));
+
+        // t=40ms release invalidates loop #1.
+        let g_rel = advance_scroll_gen(&gen_ctr);
+        assert!(!scroll_gen_active(&gen_ctr, g1));
+        assert!(g_rel > g1);
+
+        // t=70ms press #2 starts loop #2; when loop #1 wakes at t=100ms it MUST exit.
+        let g2 = advance_scroll_gen(&gen_ctr);
+        assert!(!scroll_gen_active(&gen_ctr, g1));
+        assert!(scroll_gen_active(&gen_ctr, g2));
+
+        // Release / unmount cleanup invalidates loop #2.
+        let g_stop = advance_scroll_gen(&gen_ctr);
+        assert!(!scroll_gen_active(&gen_ctr, g2));
+        assert!(g_stop > g2);
     }
 
     #[test]
