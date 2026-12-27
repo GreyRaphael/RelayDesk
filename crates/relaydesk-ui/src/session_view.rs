@@ -292,6 +292,26 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let dark = st.dark_mode;
     let mobile_touch = mobile.then(|| MobileTouchUiState::new(Owner::current()));
 
+    // Cancel any active mobile gesture / drag / floating-button hold whenever switching away
+    // from this keepalive tab, opening Settings, or entering Full terminal mode.
+    if let Some(mt) = mobile_touch.clone() {
+        let st_mt = st.clone();
+        let t_mt = tab.clone();
+        let was_interactive = Rc::new(Cell::new(
+            st.active_tab.get_untracked() == Some(tab.id)
+                && !st.settings_open.get_untracked()
+                && tab.terminal_mode.get_untracked() != TerminalMode::Full,
+        ));
+        effect(move || {
+            let interactive = st_mt.active_tab.get() == Some(t_mt.id)
+                && !st_mt.settings_open.get()
+                && t_mt.terminal_mode.get() != TerminalMode::Full;
+            if was_interactive.replace(interactive) && !interactive {
+                mt.cancel_all(&t_mt);
+            }
+        });
+    }
+
     // On mobile, sync Android system soft-keyboard dismissal back to Input-Inactive state:
     // if the user dismisses the keyboard via system Back / hide arrow, exit Input Active cleanly
     // and clear latched virtual modifiers + Fn row.
@@ -1104,15 +1124,17 @@ fn video_surface(
             }
         };
 
-        let initially_uncovered = st.active_tab.get_untracked() == Some(tab.id)
-            && !tab.has_desktop_blocking_overlay_untracked(st.settings_open.get_untracked());
-        let initially_focus_eligible = st.active_tab.get_untracked() == Some(tab.id)
+        let initially_active = st.active_tab.get_untracked() == Some(tab.id);
+        let initially_blocked =
+            tab.has_desktop_blocking_overlay_untracked(st.settings_open.get_untracked());
+        let initially_focus_eligible = initially_active
             && tab.is_desktop_canvas_focus_eligible_untracked(st.settings_open.get_untracked());
         if initially_focus_eligible {
             schedule_focus_if_eligible();
         }
 
-        let was_uncovered = Rc::new(Cell::new(initially_uncovered));
+        let was_active = Rc::new(Cell::new(initially_active));
+        let was_blocked = Rc::new(Cell::new(initially_blocked));
         let was_term_open = Rc::new(Cell::new(
             tab.terminal_mode.get_untracked() != TerminalMode::Closed,
         ));
@@ -1124,18 +1146,27 @@ fn video_surface(
             let is_active = st_vis.active_tab.get() == Some(t_vis.id);
             let blocked = t_vis.has_desktop_blocking_overlay(settings_open);
             let term_open = t_vis.terminal_mode.get() != TerminalMode::Closed;
-            let uncovered = is_active && !blocked;
 
-            let prev_uncovered = was_uncovered.replace(uncovered);
+            let prev_active = was_active.replace(is_active);
+            let prev_blocked = was_blocked.replace(blocked);
             let prev_term_open = was_term_open.replace(term_open);
 
-            if prev_uncovered && !uncovered {
-                release_all_held_inputs(&t_vis, &is_vis);
-                focus_ref.blur();
-            } else if (!prev_uncovered && uncovered && !term_open)
-                || (is_active && uncovered && prev_term_open && !term_open)
-            {
-                schedule_focus_if_eligible();
+            match compute_desktop_canvas_vis_action(
+                prev_active,
+                prev_blocked,
+                prev_term_open,
+                is_active,
+                blocked,
+                term_open,
+            ) {
+                DesktopCanvasVisAction::ReleaseAndBlur => {
+                    release_all_held_inputs(&t_vis, &is_vis);
+                    focus_ref.blur();
+                }
+                DesktopCanvasVisAction::ScheduleFocus => {
+                    schedule_focus_if_eligible();
+                }
+                DesktopCanvasVisAction::None => {}
             }
         });
 
@@ -1354,7 +1385,7 @@ fn video_surface(
         })
         .on_wheel(move |ev: &WheelEvent| {
             let (dx, dy) = normalize_desktop_wheel_delta(ev.delta, cfg!(target_os = "windows"));
-            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+            if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
                 t_wheel
                     .handle
                     .send_control(ControlMsg::MouseWheel { dx, dy });
@@ -1400,40 +1431,7 @@ fn video_surface(
         })
         // Desktop external drag-and-drop file upload onto canvas
         .on_file_drop(move |ev: &FileDropEvent| {
-            let dest = t_drop.remote_path.get_untracked();
-            let tr = crate::i18n::Tr(st_drop.language.get_untracked());
-            if dest == relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH {
-                st_drop.show_toast(tr.pick(
-                    "不能直接上传到驱动器列表，请先进入某个磁盘目录",
-                    "Cannot upload to Drives list; open a drive folder first",
-                ));
-                return;
-            }
-            if dest.trim().is_empty() {
-                t_drop.show_files.set(true);
-                t_drop.files_loading.set(true);
-                t_drop.handle.list_files(String::new());
-                st_drop.show_toast(tr.pick(
-                    "请先在远端文件面板选择目标目录后再上传",
-                    "Please choose a remote folder in Files before uploading",
-                ));
-                return;
-            }
-            let conflict = t_drop.conflict_policy.get_untracked();
-            let mut uploaded = 0usize;
-            for uri in &ev.uris {
-                if let Some(path) = file_uri_to_path(uri) {
-                    if t_drop.handle.upload_path(path, dest.clone(), conflict) {
-                        uploaded += 1;
-                    }
-                }
-            }
-            if uploaded > 0 {
-                t_drop.show_files.set(true);
-                t_drop
-                    .notice
-                    .set(Some(format!("开始上传 {uploaded} 个拖拽文件/目录...")));
-            }
+            handle_file_drop(&st_drop, &t_drop, &ev.uris, true);
         })
         // Mobile Mouse Mode: long-press -> right click at current virtual cursor (never teleports)
         .on_long_press(move |_: &PressEvent| {
@@ -1484,11 +1482,22 @@ fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
 
     // Wait for `nsh_base::terminal()` to mount & bind `term_ref`, then replay any buffered
     // shell output (initial banner/prompt or history across close/reopen) and focus input.
-    app_owner.run(|| {
+    // Tie the retry loop to `Owner::current()` with a mount flag so rapid close/reopen cancels
+    // stale loops before they can call `reset()` on a fresh terminal.
+    let term_mounted = Rc::new(Cell::new(true));
+    let tm_clean = Rc::clone(&term_mounted);
+    cleanup(move || tm_clean.set(false));
+    let tm_task = Rc::clone(&term_mounted);
+    Owner::current().run(|| {
         spawn(async move {
             for _ in 0..30 {
+                if !tm_task.get() || t_flush.closing.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 if t_flush.hydrate_mounted_terminal() {
-                    t_flush.focus_terminal();
+                    if tm_task.get() {
+                        t_flush.focus_terminal();
+                    }
                     break;
                 }
                 next_frame().await;
@@ -2163,10 +2172,17 @@ fn tunnels_popover(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElem
                                         .text_color(pal.fg),
                                     )
                                     .child(
-                                        text(format!(
-                                            "活跃 {} · ↑{}B ↓{}B",
-                                            r.active_conns, r.bytes_up, r.bytes_down
-                                        ))
+                                        text(if tr.is_zh() {
+                                            format!(
+                                                "活跃 {} · ↑{}B ↓{}B",
+                                                r.active_conns, r.bytes_up, r.bytes_down
+                                            )
+                                        } else {
+                                            format!(
+                                                "Active {} · ↑{}B ↓{}B",
+                                                r.active_conns, r.bytes_up, r.bytes_down
+                                            )
+                                        })
                                         .text_size(px(11.0))
                                         .text_color(pal.muted),
                                     ),
@@ -2239,30 +2255,7 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
         .border_color(move || Palette::for_dark(dark.get()).border)
         .shadow_xl()
         .on_file_drop(move |ev: &FileDropEvent| {
-            let dest = t_drop.remote_path.get_untracked();
-            let tr = crate::i18n::Tr(st_drop.language.get_untracked());
-            if dest == relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH {
-                st_drop.show_toast(tr.pick(
-                    "不能直接上传到驱动器列表，请先进入某个磁盘目录",
-                    "Cannot upload to Drives list; open a drive folder first",
-                ));
-                return;
-            }
-            if dest.trim().is_empty() {
-                t_drop.files_loading.set(true);
-                t_drop.handle.list_files(String::new());
-                st_drop.show_toast(tr.pick(
-                    "请先选择目标目录后再上传",
-                    "Please choose a remote folder before uploading",
-                ));
-                return;
-            }
-            let pol = t_drop.conflict_policy.get_untracked();
-            for uri in &ev.uris {
-                if let Some(p) = file_uri_to_path(uri) {
-                    let _ = t_drop.handle.upload_path(p, dest.clone(), pol);
-                }
-            }
+            handle_file_drop(&st_drop, &t_drop, &ev.uris, false);
         })
         // Drawer header
         .child(dynamic(move || {
@@ -2982,6 +2975,70 @@ fn do_mkdir(st: &AppState, tab: &SessionTab) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopCanvasVisAction {
+    None,
+    ReleaseAndBlur,
+    ScheduleFocus,
+}
+
+fn compute_desktop_canvas_vis_action(
+    prev_active: bool,
+    prev_blocked: bool,
+    prev_term_open: bool,
+    is_active: bool,
+    blocked: bool,
+    term_open: bool,
+) -> DesktopCanvasVisAction {
+    let prev_uncovered = prev_active && !prev_blocked;
+    let uncovered = is_active && !blocked;
+    // Release & blur whenever leaving the active tab (even if a non-modal drawer already set
+    // `blocked = true`, because the user may have clicked back onto the canvas) or transitioning
+    // from uncovered to blocked.
+    if (prev_active && !is_active) || (prev_uncovered && !uncovered) {
+        DesktopCanvasVisAction::ReleaseAndBlur
+    } else if (!prev_uncovered && uncovered && !term_open)
+        || (is_active && uncovered && prev_term_open && !term_open)
+    {
+        DesktopCanvasVisAction::ScheduleFocus
+    } else {
+        DesktopCanvasVisAction::None
+    }
+}
+
+fn handle_file_drop(st: &AppState, tab: &SessionTab, uris: &[String], from_canvas: bool) {
+    let dest = match validate_upload_dest(&tab.remote_path.get_untracked()) {
+        Ok(d) => d,
+        Err(err) => {
+            if matches!(err, UploadDestError::Empty) && from_canvas {
+                tab.show_files.set(true);
+            }
+            toast_upload_dest_error(st, tab, err);
+            return;
+        }
+    };
+    let tr = crate::i18n::Tr(st.language.get_untracked());
+    let conflict = tab.conflict_policy.get_untracked();
+    let mut uploaded = 0usize;
+    for uri in uris {
+        if let Some(path) = file_uri_to_path(uri) {
+            if tab.handle.upload_path(path, dest.clone(), conflict) {
+                uploaded += 1;
+            }
+        }
+    }
+    if uploaded > 0 {
+        if from_canvas {
+            tab.show_files.set(true);
+        }
+        tab.notice.set(Some(if tr.is_zh() {
+            format!("开始上传 {uploaded} 个拖拽文件/目录...")
+        } else {
+            format!("Uploading {uploaded} dropped item(s)...")
+        }));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UploadDestError {
     VirtualDrives,
     Empty,
@@ -3584,5 +3641,35 @@ mod tests {
             Ok(r"C:\Users\demo".to_string())
         );
         assert_eq!(validate_upload_dest("/tmp"), Ok("/tmp".to_string()));
+    }
+
+    #[test]
+    fn desktop_canvas_vis_releases_on_tab_switch_even_when_drawer_remained_open() {
+        // Active tab had a non-modal drawer open (`blocked = true`), user clicked back onto canvas,
+        // then switched tabs (`is_active: true -> false`): must still release & blur!
+        assert_eq!(
+            compute_desktop_canvas_vis_action(true, true, false, false, true, false),
+            DesktopCanvasVisAction::ReleaseAndBlur
+        );
+        // Uncovered -> blocked still releases & blurs.
+        assert_eq!(
+            compute_desktop_canvas_vis_action(true, false, false, true, true, false),
+            DesktopCanvasVisAction::ReleaseAndBlur
+        );
+        // Blocked -> uncovered with terminal closed schedules focus.
+        assert_eq!(
+            compute_desktop_canvas_vis_action(true, true, false, true, false, false),
+            DesktopCanvasVisAction::ScheduleFocus
+        );
+        // Closing terminal on active uncovered tab schedules focus.
+        assert_eq!(
+            compute_desktop_canvas_vis_action(true, false, true, true, false, false),
+            DesktopCanvasVisAction::ScheduleFocus
+        );
+        // Staying inactive with blocked drawer stays None.
+        assert_eq!(
+            compute_desktop_canvas_vis_action(false, true, false, false, true, false),
+            DesktopCanvasVisAction::None
+        );
     }
 }

@@ -520,7 +520,11 @@ fn handle_android_back(st: &AppState) -> bool {
             st.dismiss_login();
             return true;
         }
-        return st.dismiss_pin_prompt();
+        if st.dismiss_pin_prompt() {
+            dismiss_keyboard();
+            return true;
+        }
+        return false;
     };
 
     let active_tab = st
@@ -541,6 +545,21 @@ fn handle_android_back(st: &AppState) -> bool {
         tab.mobile_gesture_help.set(false);
         return true;
     }
+    if tab.renaming_path.get_untracked().is_some() {
+        dismiss_keyboard();
+        tab.renaming_path.set(None);
+        tab.rename_text.set(String::new());
+        return true;
+    }
+    if tab.show_files.get_untracked() {
+        dismiss_keyboard();
+        mobile_controls::close_files_drawer(&tab);
+        return true;
+    }
+    if tab.show_tunnels.get_untracked() {
+        tab.show_tunnels.set(false);
+        return true;
+    }
     if tab.show_conn_info.get_untracked() {
         tab.show_conn_info.set(false);
         return true;
@@ -549,21 +568,8 @@ fn handle_android_back(st: &AppState) -> bool {
         tab.show_res_menu.set(false);
         return true;
     }
-    if tab.show_tunnels.get_untracked() {
-        tab.show_tunnels.set(false);
-        return true;
-    }
-    if tab.renaming_path.get_untracked().is_some() {
-        tab.renaming_path.set(None);
-        tab.rename_text.set(String::new());
-        return true;
-    }
     if tab.mobile_input_active.get_untracked() {
         mobile_controls::deactivate_mobile_input(&tab);
-        return true;
-    }
-    if tab.show_files.get_untracked() {
-        tab.show_files.set(false);
         return true;
     }
     if tab.terminal_mode.get_untracked() != crate::state::TerminalMode::Closed {
@@ -1134,6 +1140,7 @@ pub(crate) mod tests {
             tab.show_conn_info.set(true);
             tab.show_res_menu.set(true);
             tab.show_files.set(true);
+            tab.terminal_mode.set(crate::state::TerminalMode::Full);
             tab.renaming_path.set(Some("/tmp/c.txt".to_string()));
             tab.rename_text.set("d.txt".to_string());
             mobile_controls::clear_mobile_overlays_on_disconnect(&tab);
@@ -1145,8 +1152,23 @@ pub(crate) mod tests {
             assert!(!tab.show_conn_info.get_untracked());
             assert!(!tab.show_res_menu.get_untracked());
             assert!(!tab.show_files.get_untracked());
+            assert_eq!(
+                tab.terminal_mode.get_untracked(),
+                crate::state::TerminalMode::Closed
+            );
             assert!(tab.renaming_path.get_untracked().is_none());
             assert!(tab.rename_text.get_untracked().is_empty());
+
+            // 4. `handle_android_back` closes `show_files` before covered `show_conn_info`/`show_res_menu`.
+            tab.show_conn_info.set(true);
+            tab.show_res_menu.set(true);
+            tab.show_files.set(true);
+            assert!(handle_android_back(&st));
+            assert!(!tab.show_files.get_untracked());
+            assert!(tab.show_conn_info.get_untracked());
+            assert!(tab.show_res_menu.get_untracked());
+            tab.show_conn_info.set(false);
+            tab.show_res_menu.set(false);
 
             // Verify conn-info popover doesn't leak over Files drawer or More sheet.
             tab.show_conn_info.set(true);

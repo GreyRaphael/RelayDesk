@@ -325,12 +325,15 @@ impl SessionTab {
 
     /// Clean all staged temp uploads and mark any in-flight transfers failed when the viewer
     /// drops its `FileTransferEngine` on reconnect or disconnect without sending `TransferFinished`.
-    pub fn handle_reconnect_transfers(&self, reason: &str) {
+    pub fn handle_reconnect_transfers(&self, reason: &str, lang: UiLanguage) {
         self.cleanup_all_temp_uploads();
+        let tr = Tr(lang);
         let detail = if reason.trim().is_empty() {
-            "连接已中断".to_string()
-        } else {
+            tr.pick("连接已中断", "Connection lost").to_string()
+        } else if tr.is_zh() {
             format!("连接已中断 ({reason})")
+        } else {
+            format!("Connection lost ({reason})")
         };
         self.transfers.update(|list| {
             fail_in_flight_transfers_list(list, &detail);
@@ -689,7 +692,12 @@ impl AppState {
         let path = self.config_path.get_untracked();
         if let Err(e) = cfg.save(&path) {
             warn!(error = %e, path = %path.display(), "failed to save config");
-            self.show_toast(format!("保存配置失败：{e}"));
+            let tr = Tr(self.language.get_untracked());
+            self.show_toast(if tr.is_zh() {
+                format!("保存配置失败：{e}")
+            } else {
+                format!("Failed to save config: {e}")
+            });
             false
         } else {
             true
@@ -958,7 +966,9 @@ impl AppState {
             };
             c.tls_insecure_skip_verify = insecure;
         });
-        self.save_config();
+        if !self.save_config() {
+            return;
+        }
 
         if self.reload_running_host() {
             if cleared_auth {
@@ -1118,7 +1128,12 @@ impl AppState {
                     }
                     Err(e) => {
                         warn!(error = %e, "failed to refresh devices");
-                        st.show_toast(format!("刷新设备失败：{e}"));
+                        let tr = Tr(st.language.get_untracked());
+                        st.show_toast(if tr.is_zh() {
+                            format!("刷新设备失败：{e}")
+                        } else {
+                            format!("Failed to refresh devices: {e}")
+                        });
                     }
                 }
             });
@@ -1177,7 +1192,12 @@ impl AppState {
                     }
                 }
                 Err(e) => {
-                    self.show_toast(format!("启动被控端失败：{e}"));
+                    let tr = Tr(self.language.get_untracked());
+                    self.show_toast(if tr.is_zh() {
+                        format!("启动被控端失败：{e}")
+                    } else {
+                        format!("Failed to start host: {e}")
+                    });
                 }
             }
         } else {
@@ -1238,7 +1258,11 @@ impl AppState {
         }
         let cfg = self.get_config_untracked();
         let (Some(token), Some(endpoint)) = (cfg.auth_token.clone(), cfg.server_endpoint()) else {
-            self.show_toast("请先登录中继服务器");
+            let tr = Tr(self.language.get_untracked());
+            self.show_toast(tr.pick(
+                "请先登录中继服务器",
+                "Please sign in to the relay server first",
+            ));
             return;
         };
 
@@ -1567,13 +1591,20 @@ impl AppState {
                         height,
                         error,
                     } => {
+                        let tr = Tr(st.language.get_untracked());
                         if ok {
                             tab_ev.remote_size.set((width, height));
-                            tab_ev
-                                .notice
-                                .set(Some(format!("分辨率已切换至 {width}×{height}")));
+                            tab_ev.notice.set(Some(if tr.is_zh() {
+                                format!("分辨率已切换至 {width}×{height}")
+                            } else {
+                                format!("Resolution changed to {width}×{height}")
+                            }));
                         } else if let Some(err) = error {
-                            tab_ev.notice.set(Some(format!("切换分辨率失败：{err}")));
+                            tab_ev.notice.set(Some(if tr.is_zh() {
+                                format!("切换分辨率失败：{err}")
+                            } else {
+                                format!("Failed to change resolution: {err}")
+                            }));
                         }
                     }
                     ViewerEvent::Clipboard(text) => {
@@ -1655,10 +1686,17 @@ impl AppState {
                                     .list_files(tab_ev.remote_path.get_untracked());
                             }
                         } else {
+                            let tr = Tr(st.language.get_untracked());
                             let msg = if ok {
-                                format!("下载完成：{name} ({detail})")
-                            } else {
+                                if tr.is_zh() {
+                                    format!("下载完成：{name} ({detail})")
+                                } else {
+                                    format!("Downloaded: {name} ({detail})")
+                                }
+                            } else if tr.is_zh() {
                                 format!("下载失败：{name} ({detail})")
+                            } else {
+                                format!("Download failed: {name} ({detail})")
                             };
                             tab_ev.notice.set(Some(msg));
                         }
@@ -1675,10 +1713,25 @@ impl AppState {
                     } => {
                         if tid == tab_ev.term_id.get_untracked() {
                             tab_ev.term_open_sent.set(false);
+                            let tr = Tr(st.language.get_untracked());
                             let msg = match (exit_code, error) {
-                                (_, Some(err)) => format!("终端启动失败：{err}"),
-                                (Some(code), None) => format!("终端已退出 (exit {code})"),
-                                (None, None) => "终端会话已结束".to_string(),
+                                (_, Some(err)) => {
+                                    if tr.is_zh() {
+                                        format!("终端启动失败：{err}")
+                                    } else {
+                                        format!("Terminal failed to start: {err}")
+                                    }
+                                }
+                                (Some(code), None) => {
+                                    if tr.is_zh() {
+                                        format!("终端已退出 (exit {code})")
+                                    } else {
+                                        format!("Terminal exited (exit {code})")
+                                    }
+                                }
+                                (None, None) => tr
+                                    .pick("终端会话已结束", "Terminal session ended")
+                                    .to_string(),
                             };
                             tab_ev.term_exit_msg.set(Some(msg));
                         }
@@ -1709,7 +1762,7 @@ impl AppState {
                         }
                         tab_ev.tunnels.set(Vec::new());
                         tab_ev.term_open_sent.set(false);
-                        tab_ev.handle_reconnect_transfers(&reason);
+                        tab_ev.handle_reconnect_transfers(&reason, st.language.get_untracked());
                         tab_ev.reconnecting.set(Some((attempt, delay_secs, reason)));
                     }
                     ViewerEvent::Disconnected(reason) => {
@@ -1724,7 +1777,7 @@ impl AppState {
                         if crate::theme::is_mobile() {
                             crate::mobile_controls::clear_mobile_overlays_on_disconnect(&tab_ev);
                         }
-                        tab_ev.handle_reconnect_transfers(&reason);
+                        tab_ev.handle_reconnect_transfers(&reason, st.language.get_untracked());
                         if let Some(pk) = &lan_pin_key {
                             if reason.contains("PIN") {
                                 st.remembered_lan_pins.borrow_mut().remove(pk);
@@ -1804,9 +1857,18 @@ pub(crate) fn sweep_stale_upload_dirs(base_dir: &Path, max_age: Duration) -> usi
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
+        if ft.is_symlink() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let is_stale = meta
             .modified()
             .ok()
@@ -2507,10 +2569,19 @@ mod tests {
     #[test]
     fn sweep_stale_upload_dirs_removes_only_expired_entries() {
         let base = std::env::temp_dir().join(format!("relaydesk-sweep-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("relaydesk-sweep-outside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
         let old_dir = base.join("old-job");
         std::fs::create_dir_all(&old_dir).unwrap();
         std::fs::write(old_dir.join("a.bin"), b"123").unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("keep.txt");
+        std::fs::write(&outside_file, b"keep").unwrap();
+        #[cfg(unix)]
+        let link_path = base.join("old-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
         std::thread::sleep(Duration::from_millis(60));
         let fresh_dir = base.join("fresh-job");
         std::fs::create_dir_all(&fresh_dir).unwrap();
@@ -2520,7 +2591,11 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!old_dir.exists());
         assert!(fresh_dir.exists());
+        assert!(outside_file.exists(), "sweep must not follow symlinks");
+        #[cfg(unix)]
+        assert!(link_path.symlink_metadata().is_ok(), "sweep must skip symlinks");
         let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

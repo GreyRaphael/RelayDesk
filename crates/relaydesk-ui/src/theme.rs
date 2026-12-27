@@ -340,6 +340,7 @@ pub fn toggle_row(
     pal: Palette,
     on_toggle: impl Fn(bool) + 'static,
 ) -> impl IntoElement {
+    let title: SharedString = title.into();
     let track_bg = if checked { pal.primary } else { pal.border };
     view()
         .flex_row()
@@ -352,7 +353,7 @@ pub fn toggle_row(
                 .flex_1()
                 .gap(px(2.0))
                 .child(
-                    text(title.into())
+                    text(title.clone())
                         .text_size(px(13.0))
                         .font_weight(WEIGHT_REGULAR)
                         .text_color(pal.fg),
@@ -378,6 +379,7 @@ pub fn toggle_row(
                 .hover(|s| s.opacity(0.9))
                 .active(|s| s.opacity(0.75))
                 .role(AccessibilityRole::Switch)
+                .label(title)
                 .accessibility_state(AccessibilityState {
                     checked: Some(if checked {
                         nsh_core::Checked::True
