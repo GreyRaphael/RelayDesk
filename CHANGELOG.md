@@ -1,5 +1,28 @@
 # 更新日志 (Changelog)
 
+## v0.6.13
+
+发布 **RelayDesk v0.6.13**（2026-12-27）—— 修复 **开启「允许远程控制」时保存设置触发的端口占用竞态** 与 **收藏/最近记录显示「未知系统」**，并合并精简 **Windows 增强功能（后台服务 + 虚拟显示器）** 设置面板。
+
+### 修复
+
+- **修复重载被控端时 `21121` 端口占用竞态（`803752d`）**：`DirectTcpListener::shutdown()` 原先仅调用异步非阻塞 `AbortHandle::abort()`，在 `InProcessHostRuntime::start()` 立即重新 `bind` 时旧 socket 尚未释放。现通过 `AcceptSocketGuard` 显式先 drop `TcpListener` 再发送关闭通知，新增 `shutdown_and_wait()` 与 `HostEngine::stop_and_wait()` 等待释放后再重绑；重载失败时同步 `host_running` 与真实 `host_status`（补充多线程连续 30 次重绑压测）。
+- **修复「收藏与最近使用」局域网直连记录显示「未知系统」（`83accfc`）**：新增 `connect_lan_with_os()` 并在 `PinPrompt::ConnectLan`、局域网发现及收藏列表中透传 `os`；扫描局域网完成时自动为已保存但 `os` 为空的直连记录回填系统类型（仅在有变更时写回 `config.json`）；同步修正未设置 PIN 提示中的旧文案（`「设置」` → `首页`）。
+
+### 优化
+
+- **合并精简 Windows 增强功能设置（`ea76ce9`）**：将「Windows 后台服务」与「Windows 虚拟显示器」合并为单个「Windows 增强功能」分组；未运行/未安装时仅显示 `安装服务（管理员）` / `安装驱动（管理员）`，运行中/已就绪时仅显示 `卸载服务（管理员）` / `卸载驱动（管理员）`；移除「刷新状态」「添加虚拟屏」「移除虚拟屏」与手动自动插屏开关（无头机默认自动按会话维护 1 块虚拟屏），并在打开设置页与拉起 UAC 成功后自动轮询刷新状态。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.13-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.13-windows-x86_64.zip` | Windows 10/11 客户端（含端口重载竞态修复、精简 Windows 增强功能面板与收藏系统类型修复） |
+| `relaydesk-app-v0.6.13-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含端口重载竞态与收藏系统类型修复） |
+| `relaydesk-app-v0.6.13-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（持久签名，可直接覆盖升级 `v0.6.12`） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.12
 
 发布 **RelayDesk v0.6.12**（2026-12-27）—— 修复 **Android `MediaCodec` 静止桌面误回落 OpenH264** 与 **Win10 防偷窥黑屏遮罩 `0x80070008` 激活失败**，简化 **TLS SNI 伪装配置（对齐 `wstunnel`）**，默认开启 **无头主机自动插入虚拟屏**，移除设置页重复的局域网 PIN 配置，并补充中继服务器部署文档。
