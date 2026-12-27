@@ -1,5 +1,24 @@
 # 更新日志 (Changelog)
 
+## v0.6.9
+
+发布 **RelayDesk v0.6.9**（2026-12-27）—— 修复 **`v0.6.8` Windows 平台 CI / Release 编译失败**（因 `v0.6.8` 的 `Build (windows-x86_64)` 未通过，远端未生成 `v0.6.8` Release 产物；本版本包含 `v0.6.8` 全部 P0/P1/P2 修复与重构内容，并恢复三端发布）。
+
+### 本次修复
+
+- **修复 Windows `ServiceResponse` 私有导入与模式匹配（`crates/relaydesk-app/src/main.rs`）**：将 `ServiceResponse` 改为从公开模块 `relaydesk_core::service_ipc::ServiceResponse` 导入，并在 `ServiceResponse::Status` 匹配分支补齐 `..` 以忽略 `active_session_id` 字段（解决 `error[E0603]` 及隐藏的模式匹配缺字段错误）。
+- **清理 Windows `key_grab` 多余导入（`crates/relaydesk-app/src/key_grab.rs`）**：移除 `mod imp` 中未使用的 `relaydesk_proto::ControlMsg` 导入，消除 Windows 编译告警。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.9-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.9-windows-x86_64.zip` | Windows 10/11 客户端（修复 `v0.6.8` Windows 编译问题，含 `v0.6.8` 全部修复、`usbmmidd_v2` 虚拟显示器驱动与 Windows 服务） |
+| `relaydesk-app-v0.6.9-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含 `v0.6.8` 全部修复与重构） |
+| `relaydesk-app-v0.6.9-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含 `v0.6.8` 全部修复与重构） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.8
 
 发布 **RelayDesk v0.6.8**（2026-12-27）—— 全量代码审查后的 P0/P1/P2 三阶段修复与结构重构：补齐 **覆盖写入/目录与盘符路径防护、Win32 钩子防死锁、移动端 IME 与滚轮竞态、全屏锁定与 PIN 遮罩、会话独立 `Owner` 与后台暂停流、异步服务轮询**，完成 **`mobile_controls` / `session_view` 模块化拆分与 `SessionTab` 子结构重构**，并实现 **Clippy 零告警**。
