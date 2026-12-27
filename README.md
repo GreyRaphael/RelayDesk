@@ -121,7 +121,7 @@ cargo build --release -p relaydesk-app --no-default-features --features wayland-
 ```
 
 ### Android 控制端（ARMv8 `arm64-v8a` APK）
-需要安装 [nsh CLI](https://nsh.dev)（`0.11.0`）、JDK 17、Android SDK（`platforms;android-36`、`build-tools;35.0.1`、`platform-tools`）、Android NDK 与 `aarch64-linux-android` Rust 目标：
+需要安装与 `Cargo.toml` 中 `nsh-core` 锁定版本一致的 [nsh CLI](https://nsh.dev)（当前为 `0.11.1`）、JDK 17、Android SDK（`platforms;android-36`、`build-tools;35.0.1`、`platform-tools`）、Android NDK 与 `aarch64-linux-android` Rust 目标：
 
 ```bash
 rustup target add aarch64-linux-android

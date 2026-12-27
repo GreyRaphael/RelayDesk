@@ -23,13 +23,13 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.11.0", default-features = false, features = ["shader", "term", "svg"], optional = true }
+nsh-platform-linux = { version = "=0.11.1", default-features = false, features = ["shader", "term", "svg"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.11.0", default-features = false, features = ["shader", "term", "svg"] }
+nsh-platform-macos = { version = "=0.11.1", default-features = false, features = ["shader", "term", "svg"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.11.0", default-features = false, features = ["shader", "term", "svg"] }
+nsh-platform-windows = { version = "=0.11.1", default-features = false, features = ["shader", "term", "svg"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_HiDpi",

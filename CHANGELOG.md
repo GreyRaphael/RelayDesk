@@ -4,6 +4,11 @@
 
 发布 **RelayDesk v0.6.5** —— 全面修复 **Android 与桌面端（Win10 / Linux）局域网控制、远程终端（PTY）、远程文件传输、锁屏控制与输入交互** 实测问题。
 
+### 底层引擎升级（NSH v0.11.1）与工程稳定性
+
+- **全面升级并精确锁定 NSH v0.11.1**：所有 `nsh-*` 依赖精确锁定为 `=0.11.1`，GitHub Actions（`ci.yml` / `release.yml`）改为直接从 `Cargo.toml` 读取版本号同步拉取对应 `nsh` CLI，彻底杜绝上游小版本发布导致 Android 打包版本失配。
+- **充分利用 NSH v0.11.1 性能与稳定性红利**：Windows 端单 GPU 视图峰值内存提交直降 65%（87.2 MB → 30.1 MB）；修复 Linux Wayland 托盘恢复窗口假死与 Windows 托盘首次唤醒焦点；修复 Android 8–10 软键盘高度避让与终端滚动列表横竖屏回底；并为 Android 悬浮毛玻璃胶囊 Dock 与悬浮滚轮启用新版 3.4× 提速的原生 `backdrop_blur` 毛玻璃渲染。
+
 ### 远程终端（PTY）全链路修复
 
 - **Win10 被控端 ConPTY 标准句柄修复**：按微软官方 ConPTY 规范移除 `STARTUPINFOEXW` 中误传的 `STARTF_USESTDHANDLES` + `NULL` 句柄设置，并将 PowerShell UTF-8 初始化逻辑整体包裹在 `try/catch` 内，解决 Win10 被控端终端无法启动或无输出的问题。
