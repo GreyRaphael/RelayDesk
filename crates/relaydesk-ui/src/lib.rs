@@ -73,11 +73,67 @@ pub fn RelayDeskApp() -> impl IntoElement {
 fn root_shell(st: AppState) -> impl IntoElement {
     let win = current_window();
 
+    // Desktop fullscreen state tracking shared by `on_close_press`, tray Quit, startup reset,
+    // session fullscreen drive `effect`, and OS/WM `on_mode_change` reverse sync.
+    let pre_fullscreen_mode = Rc::new(Cell::new(WindowMode::Normal));
+    let last_fullscreen = Rc::new(Cell::new(false));
+    let quitting = Rc::new(Cell::new(false));
+
+    let exit_app = {
+        let st_q = st.clone();
+        let win_q = win.clone();
+        let pre_fs_q = Rc::clone(&pre_fullscreen_mode);
+        let last_fs_q = Rc::clone(&last_fullscreen);
+        let quitting_q = Rc::clone(&quitting);
+        Rc::new(move || {
+            if quitting_q.replace(true) {
+                return;
+            }
+            let active_fs = st_q.active_tab.get_untracked().is_some_and(|id| {
+                st_q.sessions
+                    .get_untracked()
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .is_some_and(|s| s.fullscreen.get_untracked())
+            });
+            let current_is_fs = active_fs
+                || last_fs_q.get()
+                || win_q
+                    .state()
+                    .is_some_and(|s| s.mode == WindowMode::FullScreen);
+            if current_is_fs {
+                last_fs_q.set(false);
+                if let Some(id) = st_q.active_tab.get_untracked() {
+                    if let Some(tab) = st_q
+                        .sessions
+                        .get_untracked()
+                        .into_iter()
+                        .find(|s| s.id == id)
+                    {
+                        tab.fullscreen.set(false);
+                    }
+                }
+                win_q.set_mode(pre_fs_q.get());
+                st_q.shutdown_all();
+                st_q.app_owner.run(|| {
+                    spawn(async move {
+                        next_frame().await;
+                        quit();
+                    });
+                });
+            } else {
+                st_q.shutdown_all();
+                quit();
+            }
+        })
+    };
+
     // Desktop close-to-tray handling (always intercepts close press since `close_on_press` is false),
     // reopen wake, and second-instance forwarded CLI auto-connect.
     if !is_mobile() {
         let st_close = st.clone();
         let win_close = win.clone();
+        let exit_close = Rc::clone(&exit_app);
         win.on_close_press(move |reason: CloseReason| {
             if reason != CloseReason::System
                 && st_close.is_host_capable()
@@ -85,8 +141,7 @@ fn root_shell(st: AppState) -> impl IntoElement {
             {
                 win_close.hide();
             } else {
-                st_close.shutdown_all();
-                quit();
+                exit_close();
             }
         });
 
@@ -127,7 +182,7 @@ fn root_shell(st: AppState) -> impl IntoElement {
             let win_click = win_tray.clone();
             let win_show = win_tray.clone();
             let st_host = st_tray.clone();
-            let st_exit = st_tray.clone();
+            let exit_tray = Rc::clone(&exit_app);
 
             set_tray(
                 tray()
@@ -161,8 +216,7 @@ fn root_shell(st: AppState) -> impl IntoElement {
                         MenuItem::role(MenuRole::Quit)
                             .label(tr.pick("退出 RelayDesk", "Quit RelayDesk"))
                             .on_select(move || {
-                                st_exit.shutdown_all();
-                                quit();
+                                exit_tray();
                             }),
                     ]),
             );
@@ -212,11 +266,73 @@ fn root_shell(st: AppState) -> impl IntoElement {
             }
         });
 
+        // One-shot startup guard: `win.state()` may be `None` during initial `root_shell` render.
+        // If `restore_bounds(true)` opened the window in `FullScreen` without an active fullscreen
+        // session tab, restore `WindowMode::Normal`.
+        let startup_checked = Rc::new(Cell::new(false));
+        let win_startup = win.clone();
+        let st_startup = st.clone();
+        let pre_fs_startup = Rc::clone(&pre_fullscreen_mode);
+        let prev_os_mode = Rc::new(Cell::new(None::<WindowMode>));
+        let prev_os_mode_init = Rc::clone(&prev_os_mode);
+        effect(move || {
+            if startup_checked.get() {
+                return;
+            }
+            let Some(ws) = win_startup.state() else {
+                return;
+            };
+            startup_checked.set(true);
+            prev_os_mode_init.set(Some(ws.mode));
+            let desired = st_startup.active_tab.get_untracked().is_some_and(|id| {
+                st_startup
+                    .sessions
+                    .get_untracked()
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .is_some_and(|s| s.fullscreen.get_untracked())
+            });
+            if ws.mode == WindowMode::FullScreen && !desired {
+                pre_fs_startup.set(WindowMode::Normal);
+                win_startup.set_mode(WindowMode::Normal);
+            } else if ws.mode != WindowMode::FullScreen {
+                pre_fs_startup.set(ws.mode);
+            }
+        });
+
+        // Reverse-sync OS/WM-initiated fullscreen exit (e.g. Esc / macOS green button) back to
+        // the active tab's `fullscreen` signal, and keep `pre_fullscreen_mode` updated outside
+        // session fullscreen.
+        let st_mode = st.clone();
+        let pre_fs_mode = Rc::clone(&pre_fullscreen_mode);
+        let last_fs_mode = Rc::clone(&last_fullscreen);
+        win.on_mode_change(move |mode, _minimized| {
+            let prev = prev_os_mode.replace(Some(mode));
+            if mode != WindowMode::FullScreen {
+                pre_fs_mode.set(mode);
+                if prev == Some(WindowMode::FullScreen) && last_fs_mode.get() {
+                    last_fs_mode.set(false);
+                    if let Some(id) = st_mode.active_tab.get_untracked() {
+                        if let Some(tab) = st_mode
+                            .sessions
+                            .get_untracked()
+                            .into_iter()
+                            .find(|s| s.id == id)
+                        {
+                            tab.fullscreen.set(false);
+                        }
+                    }
+                }
+            }
+        });
+
         // Drive desktop OS fullscreen from the active tab's `fullscreen` signal (edge-triggered
-        // so normal OS maximize/resize is untouched). Closing a fullscreen tab resets Normal mode.
+        // so normal OS maximize/resize is preserved). Closing a fullscreen tab restores the
+        // pre-fullscreen mode (`Normal` or `Maximized`).
         let st_fs = st.clone();
         let win_fs = win.clone();
-        let last_fullscreen = Rc::new(Cell::new(false));
+        let pre_fs_drive = Rc::clone(&pre_fullscreen_mode);
+        let last_fs_drive = Rc::clone(&last_fullscreen);
         effect(move || {
             let desired = st_fs.active_tab.get().is_some_and(|id| {
                 st_fs
@@ -226,20 +342,25 @@ fn root_shell(st: AppState) -> impl IntoElement {
                     .find(|s| s.id == id)
                     .is_some_and(|s| s.fullscreen.get())
             });
-            if last_fullscreen.replace(desired) != desired {
-                win_fs.set_mode(if desired {
-                    WindowMode::FullScreen
+            if last_fs_drive.get() != desired {
+                if desired {
+                    if let Some(ws) = win_fs.state() {
+                        if ws.mode != WindowMode::FullScreen {
+                            pre_fs_drive.set(ws.mode);
+                        }
+                    }
+                    last_fs_drive.set(true);
+                    win_fs.set_mode(WindowMode::FullScreen);
                 } else {
-                    WindowMode::Normal
-                });
+                    last_fs_drive.set(false);
+                    win_fs.set_mode(pre_fs_drive.get());
+                }
             }
         });
     }
 
     let st_bg_dis = st.clone();
     let st_bg_a11y = st.clone();
-    let st_top_dis = st.clone();
-    let st_top_a11y = st.clone();
     let st_root_up = st.clone();
 
     // Automatically dismiss any open dashboard PIN modal when switching to a session tab so a
@@ -279,45 +400,39 @@ fn root_shell(st: AppState) -> impl IntoElement {
                 tab.release_desktop_mouse_button(btn);
             }
         })
-        // Background shell disabled + hidden from accessibility while Settings drawer is open so
-        // Tab traversal never escapes behind the dimmed backdrop onto `video_surface`.
+        // Background shell disabled + hidden from accessibility while Settings drawer or PIN modal
+        // is open so Tab traversal never escapes behind the dimmed backdrop onto `video_surface`.
         .child(
             view()
                 .flex_1()
-                .disabled(move || st_bg_dis.settings_open.get())
-                .accessibility_elements_hidden(move || st_bg_a11y.settings_open.get())
+                .disabled(move || st_bg_dis.settings_open.get() || st_bg_dis.pin_prompt_open.get())
+                .accessibility_elements_hidden(move || {
+                    st_bg_a11y.settings_open.get() || st_bg_a11y.pin_prompt_open.get()
+                })
                 // 1. Top chrome bar (hidden during mobile remote session or desktop fullscreen/collapsed)
-                .child(
-                    view()
-                        .disabled(move || {
-                            st_top_dis.active_tab.get().is_none()
-                                && st_top_dis.pin_prompt_open.get()
+                .child(when(
+                    move || {
+                        let mobile = is_mobile();
+                        let active_id = st_top_cond.active_tab.get();
+                        let Some(id) = active_id else {
+                            return true;
+                        };
+                        let sessions = st_top_cond.sessions.get();
+                        !sessions
+                            .iter()
+                            .find(|s| s.id == id)
+                            .is_some_and(|s| {
+                                mobile || s.fullscreen.get() || s.toolbar_collapsed.get()
+                            })
+                    },
+                    move || {
+                        let st_b = st_top_bar.clone();
+                        dynamic(move || {
+                            let pal = Palette::for_dark(st_b.dark_mode.get());
+                            top_chrome_bar(st_b.clone(), pal)
                         })
-                        .accessibility_elements_hidden(move || {
-                            st_top_a11y.active_tab.get().is_none()
-                                && st_top_a11y.pin_prompt_open.get()
-                        })
-                        .child(when(
-                            move || {
-                                let mobile = is_mobile();
-                                let active_id = st_top_cond.active_tab.get();
-                                let Some(id) = active_id else {
-                                    return true;
-                                };
-                                let sessions = st_top_cond.sessions.get();
-                                !sessions.iter().find(|s| s.id == id).is_some_and(|s| {
-                                    mobile || s.fullscreen.get() || s.toolbar_collapsed.get()
-                                })
-                            },
-                            move || {
-                                let st_b = st_top_bar.clone();
-                                dynamic(move || {
-                                    let pal = Palette::for_dark(st_b.dark_mode.get());
-                                    top_chrome_bar(st_b.clone(), pal)
-                                })
-                            },
-                        )),
-                )
+                    },
+                ))
                 // 2a. Persistent Dashboard (hidden while any session tab is active)
                 .child(
                     view()
@@ -350,8 +465,9 @@ fn root_shell(st: AppState) -> impl IntoElement {
                     },
                 )),
         )
-        // 3. Settings drawer overlay
+        // 3. Settings drawer overlay & lifted PIN prompt modal (covers top chrome bar too)
         .child(settings::settings_drawer(st.clone()))
+        .child(dashboard::pin_prompt_modal(st.clone()))
         // 4. Isolated toast banner (clears mobile bottom safe-area & floating glass pill dock)
         .child(dynamic(move || {
             let mobile = is_mobile();
@@ -659,7 +775,7 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nsh_core::element::Os;
     use nsh_engine::{EngineConfig, Root};
@@ -668,7 +784,11 @@ mod tests {
 
     static TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn reset_isolated_test_config_dir(name: &str) {
+    pub(crate) fn test_config_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn reset_isolated_test_config_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "relaydesk-ui-test-{}-{}",
             std::process::id(),
@@ -676,7 +796,8 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
-        AppConfig::set_app_data_dir_override(dir);
+        AppConfig::set_app_data_dir_override(dir.clone());
+        dir
     }
 
     #[test]

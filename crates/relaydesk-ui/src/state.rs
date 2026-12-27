@@ -412,7 +412,7 @@ pub struct AppState {
     pub show_login: Signal<bool>,
     pub settings_open: Signal<bool>,
     pub pin_prompt_open: Signal<bool>,
-    pub pin_prompt_dismisser: Rc<RefCell<Option<Rc<dyn Fn() -> bool>>>>,
+    pub(crate) pin_prompt: crate::dashboard::PinPromptState,
     pub active_tab: Signal<Option<u64>>, // None = Devices dashboard
     pub sessions: Signal<Vec<SessionTab>>,
     pub toast: Signal<Option<String>>,
@@ -487,6 +487,9 @@ impl AppState {
         let dark_mode = signal(cfg.dark_mode);
         let language = signal(cfg.language);
 
+        let pin_prompt_open = signal(false);
+        let pin_prompt = crate::dashboard::PinPromptState::new(pin_prompt_open);
+
         let state = Self {
             app_owner,
             bridge: Arc::clone(&bridge),
@@ -510,8 +513,8 @@ impl AppState {
             lan_pin_input: signal(cfg.direct_token.clone().unwrap_or_default()),
             show_login: signal(false),
             settings_open: signal(false),
-            pin_prompt_open: signal(false),
-            pin_prompt_dismisser: Rc::new(RefCell::new(None)),
+            pin_prompt_open,
+            pin_prompt,
             active_tab: signal(None),
             sessions: signal(Vec::new()),
             toast: signal(None),
@@ -612,8 +615,7 @@ impl AppState {
     }
 
     pub fn dismiss_pin_prompt(&self) -> bool {
-        let cb = self.pin_prompt_dismisser.borrow().clone();
-        cb.is_some_and(|f| f())
+        self.pin_prompt.dismiss()
     }
 
     pub fn apply_auto_connect(&self, auto: AutoConnectRequest) {
@@ -1938,46 +1940,47 @@ mod tests {
         use nsh_core::element::Os;
         use nsh_engine::EngineConfig;
         use nsh_testing::Headless;
-        use std::sync::{Arc, Mutex};
+        use std::sync::{Mutex, mpsc};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let dir = std::env::temp_dir().join(format!("relaydesk-auth-race-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        AppConfig::set_app_data_dir_override(dir.clone());
+        let _guard = crate::tests::test_config_lock();
+        let dir = crate::tests::reset_isolated_test_config_dir("auth-race");
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let addr = listener.local_addr().unwrap();
-        let mode = Arc::new(Mutex::new(0u8));
-        let mode_srv = Arc::clone(&mode);
+
+        let (req1_seen_tx, req1_seen_rx) = mpsc::channel::<()>();
+        let (req1_release_tx, req1_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (req1_sent_tx, req1_sent_rx) = mpsc::channel::<()>();
 
         let srv_handle = std::thread::spawn(move || {
             rt.block_on(async move {
-                for _ in 0..2 {
-                    let Ok((mut sock, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let mut buf = [0u8; 1024];
-                    let _ = sock.read(&mut buf).await;
-                    let m = *mode_srv.lock().unwrap();
-                    if m == 0 {
-                        tokio::time::sleep(Duration::from_millis(120)).await;
-                        let body = r#"{"devices":[{"device_id":"d1","name":"GhostPC","os":"linux","online":true,"lan_addrs":[],"direct_port":21121}]}"#;
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    } else {
-                        let body = "expired";
-                        let resp = format!(
-                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    }
-                }
+                // Request 1: held until after `sign_out()` completes, then replies 200 OK.
+                let (mut sock1, _) = listener.accept().await.expect("accepts req1");
+                let mut buf = [0u8; 1024];
+                let _ = sock1.read(&mut buf).await;
+                let _ = req1_seen_tx.send(());
+                let _ = req1_release_rx.await;
+                let body = r#"{"devices":[{"device_id":"d1","name":"GhostPC","os":"linux","online":true,"lan_addrs":[],"direct_port":21121}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock1.write_all(resp.as_bytes()).await;
+                let _ = sock1.flush().await;
+                let _ = req1_sent_tx.send(());
+
+                // Request 2: replies HTTP 401 Unauthorized.
+                let (mut sock2, _) = listener.accept().await.expect("accepts req2");
+                let _ = sock2.read(&mut buf).await;
+                let body2 = "expired";
+                let resp2 = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                    body2.len()
+                );
+                let _ = sock2.write_all(resp2.as_bytes()).await;
+                let _ = sock2.flush().await;
             });
         });
 
@@ -1985,20 +1988,25 @@ mod tests {
         let mut init_cfg = AppConfig::default();
         init_cfg.server_host = addr.to_string();
         init_cfg.use_tls = false;
-        init_cfg.auth_token = Some("tok-1".into());
+        // Start signed out so `AppState::init()` does not issue an extra background request.
+        init_cfg.auth_token = None;
         init_cfg.save(&cfg_path).unwrap();
 
         static OBS: Mutex<Option<(bool, usize, Option<String>)>> = Mutex::new(None);
-        static TEST_STATE: Mutex<Option<String>> = Mutex::new(None);
+        static TEST_PATH: Mutex<Option<String>> = Mutex::new(None);
+        static SIGNED_OUT_TX: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+
+        let (signed_out_tx, signed_out_rx) = mpsc::channel::<()>();
+        *OBS.lock().unwrap() = None;
+        *TEST_PATH.lock().unwrap() = Some(cfg_path.display().to_string());
+        *SIGNED_OUT_TX.lock().unwrap() = Some(signed_out_tx);
 
         #[component]
         fn AuthHarness() -> impl IntoElement {
             let st = AppState::init();
-            let p = std::path::PathBuf::from(TEST_STATE.lock().unwrap().clone().unwrap());
+            let p = std::path::PathBuf::from(TEST_PATH.lock().unwrap().clone().unwrap());
             st.config_path.set(p.clone());
             st.set_config(AppConfig::load_or_default(&p));
-            st.refresh_devices();
-            st.sign_out();
             let st_obs = st.clone();
             effect(move || {
                 let signed_in = st_obs.is_signed_in();
@@ -2006,34 +2014,75 @@ mod tests {
                 let toast = st_obs.toast.get();
                 *OBS.lock().unwrap() = Some((signed_in, dev_len, toast));
             });
-            view().flex_1().child(
-                view()
-                    .role(AccessibilityRole::Button)
-                    .on_press(move |_: &PressEvent| {
-                        st.update_config(|c| c.auth_token = Some("expired".into()));
-                        st.refresh_devices();
-                    })
-                    .child(text("reauth-401")),
-            )
+            let st_stale = st.clone();
+            let st_401 = st.clone();
+            let st_toast = st.clone();
+            view()
+                .flex_1()
+                .child(text(move || st_toast.toast.get().unwrap_or_default()))
+                .child(
+                    view()
+                        .role(AccessibilityRole::Button)
+                        .on_press(move |_: &PressEvent| {
+                            st_stale.update_config(|c| c.auth_token = Some("tok-1".into()));
+                            st_stale.refresh_devices();
+                            st_stale.sign_out();
+                            if let Some(tx) = SIGNED_OUT_TX.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                        })
+                        .child(text("start-stale-refresh")),
+                )
+                .child(
+                    view()
+                        .role(AccessibilityRole::Button)
+                        .on_press(move |_: &PressEvent| {
+                            st_401.update_config(|c| c.auth_token = Some("expired".into()));
+                            st_401.refresh_devices();
+                        })
+                        .child(text("reauth-401")),
+                )
         }
 
-        *TEST_STATE.lock().unwrap() = Some(cfg_path.display().to_string());
         let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<AuthHarness>());
         cfg.environment.os = Os::Linux;
         let mut app = Headless::start(cfg).expect("headless starts");
-        std::thread::sleep(Duration::from_millis(250));
-        app.wait_for("reauth-401").unwrap();
+        app.wait_for("start-stale-refresh").unwrap();
+
+        // 1. Trigger refresh_devices + immediate sign_out; only release the 200 OK after both
+        //    the server has received request #1 and sign_out() has finished.
+        app.press("start-stale-refresh").unwrap();
+        signed_out_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sign_out completed");
+        req1_seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mock server received req1");
+        let _ = req1_release_tx.send(());
+        req1_sent_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mock server sent stale 200 OK");
+        // Yield briefly on the engine loop so the stale async task finishes processing.
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < deadline {
+            app.wait_for("start-stale-refresh").unwrap();
+            if OBS.lock().unwrap().as_ref().is_some_and(|o| o.1 > 0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let (signed_in, dev_len, _) = OBS.lock().unwrap().clone().unwrap();
         assert!(!signed_in);
         assert_eq!(dev_len, 0, "stale refresh_devices must not repopulate after sign_out");
 
-        *mode.lock().unwrap() = 1;
+        // 2. HTTP 401 clears token & devices automatically and emits session-expired toast.
         app.press("reauth-401").unwrap();
-        std::thread::sleep(Duration::from_millis(120));
-        app.wait_for("reauth-401").unwrap();
-        let (signed_in2, dev_len2, _) = OBS.lock().unwrap().clone().unwrap();
+        app.wait_for("登录已过期，请重新登录中继服务器")
+            .unwrap_or_else(|_| panic!("expected 401 expired toast; obs={:?}", *OBS.lock().unwrap()));
+        let (signed_in2, dev_len2, toast2) = OBS.lock().unwrap().clone().unwrap();
         assert!(!signed_in2, "HTTP 401 must clear auth_token");
         assert_eq!(dev_len2, 0);
+        assert_eq!(toast2.as_deref(), Some("登录已过期，请重新登录中继服务器"));
 
         let _ = srv_handle.join();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2046,10 +2095,8 @@ mod tests {
         use nsh_testing::Headless;
         use std::sync::Mutex;
 
-        let dir = std::env::temp_dir().join(format!("relaydesk-settings-val-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        AppConfig::set_app_data_dir_override(dir.clone());
+        let _guard = crate::tests::test_config_lock();
+        let dir = crate::tests::reset_isolated_test_config_dir("settings-val");
         let cfg_path = dir.join("config.json");
 
         static PATH_SLOT: Mutex<Option<String>> = Mutex::new(None);

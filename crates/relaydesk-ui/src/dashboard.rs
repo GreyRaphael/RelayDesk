@@ -10,7 +10,7 @@ use relaydesk_core::{HostStatus, config::SavedDeviceKind};
 /// Cross-platform modal prompt state for LAN peer PIN entry and local host PIN editing
 /// (replaces `alert_dialog().input(...)`, which Linux GTK 4 does not render).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PinPrompt {
+pub(crate) enum PinPrompt {
     ConnectLan {
         ip: String,
         port: u16,
@@ -20,7 +20,7 @@ enum PinPrompt {
 }
 
 #[derive(Clone)]
-struct PinPromptState {
+pub(crate) struct PinPromptState {
     prompt: Signal<Option<PinPrompt>>,
     open_sig: Signal<bool>,
     input: Signal<String>,
@@ -28,12 +28,21 @@ struct PinPromptState {
 }
 
 impl PinPromptState {
-    fn new(open_sig: Signal<bool>) -> Self {
+    pub(crate) fn new(open_sig: Signal<bool>) -> Self {
         Self {
             prompt: signal(None),
             open_sig,
             input: signal(String::new()),
             error: signal(None),
+        }
+    }
+
+    pub(crate) fn dismiss(&self) -> bool {
+        if self.prompt.get_untracked().is_some() {
+            self.close();
+            true
+        } else {
+            false
         }
     }
 
@@ -364,31 +373,7 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
     let mobile = is_mobile();
     let dark = st.dark_mode;
     let lang = st.language;
-    let pin_prompt = PinPromptState::new(st.pin_prompt_open);
-
-    let ps_clear = pin_prompt.clone();
-    effect(move || {
-        if !ps_clear.input.get().trim().is_empty() && ps_clear.error.get_untracked().is_some() {
-            ps_clear.error.set(None);
-        }
-    });
-
-    // Expose modal dismissal to Android hardware Back handler while dashboard is mounted.
-    let ps_back = pin_prompt.clone();
-    *st.pin_prompt_dismisser.borrow_mut() = Some(std::rc::Rc::new(move || {
-        if ps_back.prompt.get_untracked().is_some() {
-            ps_back.close();
-            true
-        } else {
-            false
-        }
-    }));
-    let dismisser_cleanup = std::rc::Rc::clone(&st.pin_prompt_dismisser);
-    let open_cleanup = st.pin_prompt_open;
-    cleanup(move || {
-        *dismisser_cleanup.borrow_mut() = None;
-        open_cleanup.set(false);
-    });
+    let pin_prompt = st.pin_prompt.clone();
 
     let st_host = st.clone();
     let ps_host = pin_prompt.clone();
@@ -396,11 +381,7 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
     let st_dir_cond = st.clone();
     let st_dir_bar = st.clone();
     let st_lists = st.clone();
-    let ps_lists = pin_prompt.clone();
-    let st_modal = st.clone();
-    let ps_modal = pin_prompt.clone();
-    let pin_open_dis = st.pin_prompt_open;
-    let pin_open_a11y = st.pin_prompt_open;
+    let ps_lists = pin_prompt;
 
     view()
         .flex_1()
@@ -408,8 +389,6 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
         .child(
             scroll()
                 .flex_1()
-                .disabled(move || pin_open_dis.get())
-                .accessibility_elements_hidden(move || pin_open_a11y.get())
                 .bg(move || Palette::for_dark(dark.get()).bg)
                 .child(
                     view()
@@ -564,7 +543,6 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                 })),
         ),
         )
-        .child(pin_prompt_modal(st_modal, ps_modal))
 }
 
 fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> impl IntoElement {
@@ -887,10 +865,17 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
         }))
 }
 
-fn pin_prompt_modal(st: AppState, state: PinPromptState) -> impl IntoElement {
+pub(crate) fn pin_prompt_modal(st: AppState) -> impl IntoElement {
     let mobile = is_mobile();
     let dark = st.dark_mode;
     let lang = st.language;
+    let state = st.pin_prompt.clone();
+    let ps_clear = state.clone();
+    effect(move || {
+        if !ps_clear.input.get().trim().is_empty() && ps_clear.error.get_untracked().is_some() {
+            ps_clear.error.set(None);
+        }
+    });
     let ps_cond = state.clone();
     let ps_body = state.clone();
 
@@ -903,6 +888,7 @@ fn pin_prompt_modal(st: AppState, state: PinPromptState) -> impl IntoElement {
             );
             let ps_backdrop = ps_body.clone();
             let ps_esc = ps_body.clone();
+            let ps_inp_esc = ps_body.clone();
             let ps_title = ps_body.clone();
             let ps_desc = ps_body.clone();
             let ps_submit = ps_body.clone();
@@ -927,6 +913,7 @@ fn pin_prompt_modal(st: AppState, state: PinPromptState) -> impl IntoElement {
                 // Dimmed backdrop is a sibling behind the card so clicks inside the card never dismiss it.
                 .child(
                     view()
+                        .test_id("pin-modal-backdrop")
                         .absolute()
                         .inset_0()
                         .bg(rgba(0x00000077))
@@ -945,7 +932,7 @@ fn pin_prompt_modal(st: AppState, state: PinPromptState) -> impl IntoElement {
                         .border_color(move || Palette::for_dark(dark.get()).border)
                         .shadow_2xl()
                         .on_key_down(move |ev: &KeyEvent| {
-                            if ev.key.as_ref() == "Escape" {
+                            if ev.key.as_ref() == "Escape" && !ev.is_composing {
                                 ps_esc.close();
                             }
                         })
@@ -1009,6 +996,11 @@ fn pin_prompt_modal(st: AppState, state: PinPromptState) -> impl IntoElement {
                                     tr.direct_pin_placeholder().to_string()
                                 } else {
                                     tr.lan_pin_placeholder().to_string()
+                                }
+                            })
+                            .on_key_press(move |k: &str| {
+                                if k == "Escape" {
+                                    ps_inp_esc.close();
                                 }
                             })
                             .on_submit(move |_: &str| ps_submit.submit(&st_submit)),
@@ -1475,22 +1467,12 @@ mod tests {
     static EDIT_OBS: Mutex<Option<String>> = Mutex::new(None);
 
     fn isolated_config_path(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "relaydesk-dashboard-test-{}-{}",
-            std::process::id(),
-            name
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-        AppConfig::set_app_data_dir_override(dir.clone());
-        dir.join("config.json")
+        crate::tests::reset_isolated_test_config_dir(name).join("config.json")
     }
 
     #[component]
     fn TestConnectLanDashboard() -> impl IntoElement {
         let st = AppState::init();
-        let cfg_path = isolated_config_path("connect_lan_pin");
-        st.config_path.set(cfg_path);
         st.set_config(AppConfig::default());
         st.lan_peers.set(vec![DiscoveredLanPeer {
             device_id: "peer-1".to_string(),
@@ -1518,14 +1500,17 @@ mod tests {
                 g.remembered_pin = remembered;
             }
         });
-        devices_dashboard(st)
+        let st_modal = st.clone();
+        view()
+            .flex_1()
+            .relative()
+            .child(devices_dashboard(st))
+            .child(pin_prompt_modal(st_modal))
     }
 
     #[component]
     fn TestEditLocalPinHarness() -> impl IntoElement {
         let st = AppState::init();
-        let cfg_path = isolated_config_path("edit_local_pin");
-        st.config_path.set(cfg_path);
         let mut cfg = AppConfig::default();
         cfg.direct_token = Some("111222".to_string());
         st.set_config(cfg);
@@ -1536,11 +1521,9 @@ mod tests {
                 *g = pin;
             }
         });
-        let pin_prompt = PinPromptState::new(st.pin_prompt_open);
-        let ps_card = pin_prompt.clone();
+        let ps_card = st.pin_prompt.clone();
         let st_card = st.clone();
         let st_modal = st.clone();
-        let ps_modal = pin_prompt.clone();
         view()
             .flex_1()
             .relative()
@@ -1548,11 +1531,13 @@ mod tests {
                 let pal = Palette::for_dark(st_card.dark_mode.get());
                 host_hero_card(st_card.clone(), ps_card.clone(), pal)
             }))
-            .child(pin_prompt_modal(st_modal, ps_modal))
+            .child(pin_prompt_modal(st_modal))
     }
 
     #[test]
     fn headless_connect_lan_pin_modal_validates_cancels_and_connects() {
+        let _guard = crate::tests::test_config_lock();
+        let _ = isolated_config_path("dashboard-connect-lan-pin");
         if let Ok(mut g) = CONNECT_OBS.lock() {
             *g = ConnectObs::default();
         }
@@ -1565,6 +1550,21 @@ mod tests {
         app.wait_for("输入 Office PC 的访问 PIN")
             .expect("shows cross-platform PIN modal title");
         app.wait_for("127.0.0.1:1").expect("shows peer address");
+
+        // Escape while the PIN input is focused closes the modal cleanly.
+        app.press_key("Escape").expect("presses Escape in focused PIN input");
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "输入 Office PC 的访问 PIN"),
+            "Escape while PIN input is focused must close modal"
+        );
+
+        // Re-open and test empty submit validation.
+        app.press("连接").expect("re-opens LAN PIN modal");
+        app.wait_for("输入 Office PC 的访问 PIN")
+            .expect("shows cross-platform PIN modal title");
 
         // Empty submit stays open with inline validation error.
         app.press("立即连接").expect("submits empty PIN");
@@ -1614,6 +1614,8 @@ mod tests {
 
     #[test]
     fn headless_edit_local_pin_modal_cancels_saves_and_clears() {
+        let _guard = crate::tests::test_config_lock();
+        let _ = isolated_config_path("dashboard-edit-local-pin");
         *EDIT_OBS.lock().unwrap() = None;
         let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<TestEditLocalPinHarness>());
         cfg.environment.os = Os::Linux;
@@ -1650,59 +1652,167 @@ mod tests {
     }
 
     #[test]
-    fn headless_pin_prompt_dismisses_on_tab_switch_and_auto_connect() {
-        static DISMISS_OBS: Mutex<Option<bool>> = Mutex::new(None);
+    fn headless_pin_prompt_covers_root_handles_escape_backdrop_and_dismisses() {
+        let _guard = crate::tests::test_config_lock();
+        let cfg_path = isolated_config_path("pin-modal-root");
+        let mut init_cfg = AppConfig::default();
+        init_cfg.record_connection(
+            "lan:127.0.0.1:1".into(),
+            "Lab PC".into(),
+            "linux".into(),
+            SavedDeviceKind::DirectLan {
+                ip: "127.0.0.1".into(),
+                port: 1,
+                pin: String::new(),
+            },
+        );
+        init_cfg.save(&cfg_path).expect("writes seeded config");
+
+        let mut cfg = EngineConfig::new(nsh_engine::Root::of::<crate::RelayDeskApp>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("real RelayDeskApp starts");
+        app.wait_for("Lab PC").expect("seeded saved device visible");
+
+        // 1. Open PIN modal; Escape closes it even with input auto-focused.
+        app.press("连接").expect("opens PIN prompt");
+        app.wait_for("输入 Lab PC 的访问 PIN").expect("modal open");
+        app.press_key("Escape").expect("presses Escape");
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "输入 Lab PC 的访问 PIN"),
+            "Escape must dismiss root_shell PIN modal"
+        );
+
+        // 2. Re-open; top-bar Settings button must be physically occluded by the lifted
+        //    `root_shell` modal backdrop, and clicking the backdrop over the top bar dismisses
+        //    the modal without opening Settings.
+        app.press("连接").expect("re-opens PIN prompt");
+        app.wait_for("输入 Lab PC 的访问 PIN").expect("modal re-opened");
+        let err = app
+            .press("设置")
+            .expect_err("top-bar Settings behind lifted PIN modal must be physically covered");
+        assert!(
+            err.contains("covered") || err.contains("pin-modal-backdrop"),
+            "expected Settings press to be blocked by modal backdrop, got: {err}"
+        );
+        app.press_at("id:pin-modal-backdrop", point(px(10.0), px(10.0)))
+            .expect("clicks dimmed modal backdrop over top chrome bar");
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "输入 Lab PC 的访问 PIN"),
+            "clicking dimmed backdrop over top bar must dismiss PIN modal"
+        );
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "应用设置"),
+            "top-bar Settings behind lifted PIN modal must not receive clicks"
+        );
+
+        // 3. On the real `root_shell`, both switching to a session tab and calling
+        //    `apply_auto_connect` dismiss an open PIN modal so returning to Devices never pops it
+        //    back up.
+        static DISMISS_OBS: Mutex<Option<(bool, bool)>> = Mutex::new(None);
+        *DISMISS_OBS.lock().unwrap() = None;
 
         #[component]
-        fn PinDismissHarness() -> impl IntoElement {
+        fn RealRootDismissHarness() -> impl IntoElement {
             let st = AppState::init();
-            st.config_path.set(isolated_config_path("pin_dismiss"));
-            st.set_config(AppConfig::default());
-            st.lan_peers.set(vec![DiscoveredLanPeer {
-                device_id: "peer-d".to_string(),
-                name: "Lab PC".to_string(),
-                os: "linux".to_string(),
-                ip: "127.0.0.1".to_string(),
-                direct_port: 1,
-                pin_configured: true,
-            }]);
             let st_obs = st.clone();
             effect(move || {
-                *DISMISS_OBS.lock().unwrap() = Some(st_obs.pin_prompt_open.get());
+                *DISMISS_OBS.lock().unwrap() = Some((
+                    st_obs.active_tab.get().is_some(),
+                    st_obs.pin_prompt_open.get(),
+                ));
             });
             let st_tab = st.clone();
-            effect(move || {
-                if st_tab.active_tab.get().is_some() {
-                    st_tab.dismiss_pin_prompt();
-                }
-            });
             let st_auto = st.clone();
+            let st_home = st.clone();
             view()
                 .flex_1()
-                .child(devices_dashboard(st))
+                .child(crate::root_shell(st))
                 .child(
                     view()
-                        .role(AccessibilityRole::Button)
-                        .on_press(move |_: &PressEvent| {
-                            st_auto.apply_auto_connect(crate::bridge::AutoConnectRequest::Lan {
-                                ip: "127.0.0.1".into(),
-                                port: 2,
-                                pin: "111".into(),
-                            });
-                        })
-                        .child(text("trigger-auto")),
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            view()
+                                .role(AccessibilityRole::Button)
+                                .on_press(move |_: &PressEvent| {
+                                    st_tab.connect_lan("127.0.0.1".into(), 2, "111".into(), None);
+                                })
+                                .child(text("trigger-tab-switch")),
+                        )
+                        .child(
+                            view()
+                                .role(AccessibilityRole::Button)
+                                .on_press(move |_: &PressEvent| {
+                                    st_auto.apply_auto_connect(
+                                        crate::bridge::AutoConnectRequest::Lan {
+                                            ip: "127.0.0.1".into(),
+                                            port: 3,
+                                            pin: "222".into(),
+                                        },
+                                    );
+                                })
+                                .child(text("trigger-auto-connect")),
+                        )
+                        .child(
+                            view()
+                                .role(AccessibilityRole::Button)
+                                .on_press(move |_: &PressEvent| {
+                                    st_home.active_tab.set(None);
+                                })
+                                .child(text("back-to-devices")),
+                        ),
                 )
         }
 
-        *DISMISS_OBS.lock().unwrap() = None;
-        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<PinDismissHarness>());
-        cfg.environment.os = Os::Linux;
-        let mut app = Headless::start(cfg).expect("headless starts");
-        app.wait_for("Lab PC").expect("peer visible");
-        app.press("连接").expect("opens PIN prompt");
-        app.wait_for("输入 Lab PC 的访问 PIN").expect("modal open");
-        assert_eq!(*DISMISS_OBS.lock().unwrap(), Some(true));
-        app.press("trigger-auto").expect("triggers auto-connect");
-        assert_eq!(*DISMISS_OBS.lock().unwrap(), Some(false));
+        let mut cfg2 = EngineConfig::new(nsh_testing::windowed_root::<RealRootDismissHarness>());
+        cfg2.environment.os = Os::Linux;
+        let mut app2 = Headless::start(cfg2).expect("real root_shell harness starts");
+        app2.wait_for("Lab PC").expect("seeded saved device visible in root_shell");
+
+        // Tab switch dismisses modal.
+        app2.press("连接").expect("opens PIN prompt in root_shell");
+        app2.wait_for("输入 Lab PC 的访问 PIN").expect("modal open before tab switch");
+        assert_eq!(
+            *DISMISS_OBS.lock().unwrap(),
+            Some((false, true)),
+            "pin_prompt_open must share PinPromptState signal"
+        );
+        app2.press("trigger-tab-switch").expect("opens session tab");
+        app2.wait_for("127.0.0.1:2").expect("switched to session tab");
+        assert_eq!(
+            *DISMISS_OBS.lock().unwrap(),
+            Some((true, false)),
+            "tab switch must dismiss PIN prompt"
+        );
+        app2.press("back-to-devices").expect("returns to Devices dashboard");
+        app2.wait_for("Lab PC").expect("returned to Devices dashboard");
+        assert!(
+            !app2.screen().texts().iter().any(|t| *t == "输入 Lab PC 的访问 PIN"),
+            "dismissed PIN modal must not reappear when returning from session tab"
+        );
+
+        // `apply_auto_connect` dismisses modal.
+        app2.press("连接").expect("re-opens PIN prompt before auto-connect");
+        app2.wait_for("输入 Lab PC 的访问 PIN").expect("modal open before auto-connect");
+        assert_eq!(*DISMISS_OBS.lock().unwrap(), Some((false, true)));
+        app2.press("trigger-auto-connect").expect("triggers auto-connect");
+        app2.wait_for("127.0.0.1:3").expect("auto-connect opened session tab");
+        assert_eq!(
+            *DISMISS_OBS.lock().unwrap(),
+            Some((true, false)),
+            "apply_auto_connect must dismiss PIN prompt"
+        );
+        app2.press("back-to-devices").expect("returns to Devices dashboard after auto-connect");
+        app2.wait_for("Lab PC").expect("returned to Devices dashboard after auto-connect");
+        assert!(
+            !app2.screen().texts().iter().any(|t| *t == "输入 Lab PC 的访问 PIN"),
+            "dismissed PIN modal must not reappear after returning from auto-connect tab"
+        );
     }
 }
