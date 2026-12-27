@@ -77,6 +77,12 @@ struct ClipboardBatch {
     staged_paths: Vec<PathBuf>,
 }
 
+fn clipboard_batch_dir(batch_id: u64) -> PathBuf {
+    std::env::temp_dir()
+        .join("relaydesk-clip")
+        .join(format!("batch-{batch_id}"))
+}
+
 fn has_zero_normalized_depth(rest: &str) -> bool {
     let mut depth: usize = 0;
     for seg in rest.split(['/', '\\']) {
@@ -560,11 +566,10 @@ impl FileTransferEngine {
         if let Some(out) = self.outgoing.remove(&id) {
             meta = Some((out.name, out.is_upload));
         }
-        if let Some(pos) = self.pending_outgoing.iter().position(|p| p.id == id) {
-            if let Some(removed) = self.pending_outgoing.remove(pos) {
+        if let Some(pos) = self.pending_outgoing.iter().position(|p| p.id == id)
+            && let Some(removed) = self.pending_outgoing.remove(pos) {
                 meta.get_or_insert((removed.remote_name, removed.is_upload));
             }
-        }
         let _ = self.download_dest_overrides.remove(&id);
         let pending_dl_name = self.download_pending_names.remove(&id);
         if let Some(inc) = self.incoming.remove(&id) {
@@ -645,11 +650,10 @@ impl FileTransferEngine {
                 }
                 let res = fs::rename(&src, &dst);
                 let mut resp = list_directory(&parent);
-                if let Err(e) = res {
-                    if let ControlMsg::FileListResponse { error, .. } = &mut resp {
+                if let Err(e) = res
+                    && let ControlMsg::FileListResponse { error, .. } = &mut resp {
                         *error = Some(format!("rename failed: {e}"));
                     }
-                }
                 (vec![resp], Vec::new())
             }
             ControlMsg::FileDeleteRequest { path } => {
@@ -672,11 +676,10 @@ impl FileTransferEngine {
                     .unwrap_or_default();
                 let res = remove_path_clearing_readonly(&target);
                 let mut resp = list_directory(&parent);
-                if let Err(e) = res {
-                    if let ControlMsg::FileListResponse { error, .. } = &mut resp {
+                if let Err(e) = res
+                    && let ControlMsg::FileListResponse { error, .. } = &mut resp {
                         *error = Some(format!("delete failed: {e}"));
                     }
-                }
                 (vec![resp], Vec::new())
             }
             ControlMsg::FileDownloadRequest {
@@ -835,9 +838,7 @@ impl FileTransferEngine {
             FileTransferPurpose::ClipboardStage { batch_id, .. } => {
                 let safe_name = sanitize_filename(&raw_name);
                 (
-                    std::env::temp_dir()
-                        .join("relaydesk-clip")
-                        .join(format!("batch-{batch_id}")),
+                    clipboard_batch_dir(batch_id),
                     PathBuf::from(&safe_name),
                     safe_name,
                 )
@@ -869,8 +870,8 @@ impl FileTransferEngine {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "file.bin".to_string());
 
-        if let FileTransferPurpose::ClipboardStage { batch_id, .. } = purpose {
-            if self
+        if let FileTransferPurpose::ClipboardStage { batch_id, .. } = purpose
+            && self
                 .clipboard_batches
                 .get(&batch_id)
                 .is_some_and(|b| b.aborted)
@@ -891,7 +892,6 @@ impl FileTransferEngine {
                     }],
                 );
             }
-        }
 
         if let Err(e) = fs::create_dir_all(&parent_dir) {
             self.abort_clipboard_stage(purpose);
@@ -1336,6 +1336,7 @@ impl FileTransferEngine {
                 let _ = fs::remove_dir(parent);
             }
         }
+        let _ = fs::remove_dir(clipboard_batch_dir(batch_id));
         if entry.received >= entry.expected {
             self.clipboard_batches.remove(&batch_id);
         }
@@ -1348,13 +1349,14 @@ impl Drop for FileTransferEngine {
             drop(inc.file);
             let _ = fs::remove_file(&inc.part_path);
         }
-        for (_, batch) in self.clipboard_batches.drain() {
+        for (batch_id, batch) in self.clipboard_batches.drain() {
             for staged in batch.staged_paths {
                 let _ = fs::remove_file(&staged);
                 if let Some(parent) = staged.parent() {
                     let _ = fs::remove_dir(parent);
                 }
             }
+            let _ = fs::remove_dir(clipboard_batch_dir(batch_id));
         }
     }
 }

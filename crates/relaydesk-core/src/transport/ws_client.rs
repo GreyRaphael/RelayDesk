@@ -96,7 +96,8 @@ pub fn parse_sha256_pin(raw: &str) -> Result<[u8; 32]> {
         );
     }
     let mut out = [0u8; 32];
-    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    let (chunks, _) = hex.as_bytes().as_chunks::<2>();
+    for (idx, chunk) in chunks.iter().enumerate() {
         let s = std::str::from_utf8(chunk)
             .map_err(|_| anyhow!("invalid non-ASCII character in SHA-256 fingerprint"))?;
         out[idx] = u8::from_str_radix(s, 16)

@@ -33,29 +33,33 @@ pub struct VideoViewportRect {
     pub h: f32,
 }
 
+/// Input geometry and transform parameters for computing a [`VideoViewportRect`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportParams {
+    pub canvas_w: f32,
+    pub canvas_h: f32,
+    pub scale: f32,
+    pub remote_w: u32,
+    pub remote_h: u32,
+    pub mode: ScaleMode,
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
 impl VideoViewportRect {
     /// Compute the destination rectangle of a `remote_w x remote_h` frame inside a
     /// `canvas_w x canvas_h` viewport (in logical points at `scale` pixels/point),
     /// applying [`ScaleMode`] plus user zoom & pan offsets.
-    pub fn compute(
-        canvas_w: f32,
-        canvas_h: f32,
-        scale: f32,
-        remote_w: u32,
-        remote_h: u32,
-        mode: ScaleMode,
-        zoom: f32,
-        pan_x: f32,
-        pan_y: f32,
-    ) -> Self {
-        let cw = canvas_w.max(1.0);
-        let ch = canvas_h.max(1.0);
-        let rw = remote_w.max(1) as f32;
-        let rh = remote_h.max(1) as f32;
-        let scale = scale.max(0.5);
-        let zoom = zoom.clamp(1.0, 5.0);
+    pub fn compute(p: ViewportParams) -> Self {
+        let cw = p.canvas_w.max(1.0);
+        let ch = p.canvas_h.max(1.0);
+        let rw = p.remote_w.max(1) as f32;
+        let rh = p.remote_h.max(1) as f32;
+        let scale = p.scale.max(0.5);
+        let zoom = p.zoom.clamp(1.0, 5.0);
 
-        let (base_w, base_h) = match mode {
+        let (base_w, base_h) = match p.mode {
             ScaleMode::Fit => {
                 let s = (cw / rw).min(ch / rh);
                 (rw * s, rh * s)
@@ -67,32 +71,22 @@ impl VideoViewportRect {
         let h = base_h * zoom;
         let max_pan_x = (w - cw).abs() * 0.5;
         let max_pan_y = (h - ch).abs() * 0.5;
-        let clamped_px = pan_x.clamp(-max_pan_x, max_pan_x);
-        let clamped_py = pan_y.clamp(-max_pan_y, max_pan_y);
+        let clamped_px = p.pan_x.clamp(-max_pan_x, max_pan_x);
+        let clamped_py = p.pan_y.clamp(-max_pan_y, max_pan_y);
         let x = (cw - w) * 0.5 + clamped_px;
         let y = (ch - h) * 0.5 + clamped_py;
         Self { x, y, w, h }
     }
 
     /// Clamp `(pan_x, pan_y)` to the valid viewport panning range for the current scale & zoom.
-    pub fn clamp_pan(
-        canvas_w: f32,
-        canvas_h: f32,
-        scale: f32,
-        remote_w: u32,
-        remote_h: u32,
-        mode: ScaleMode,
-        zoom: f32,
-        pan_x: f32,
-        pan_y: f32,
-    ) -> (f32, f32) {
-        let cw = canvas_w.max(1.0);
-        let ch = canvas_h.max(1.0);
-        let rw = remote_w.max(1) as f32;
-        let rh = remote_h.max(1) as f32;
-        let scale = scale.max(0.5);
-        let zoom = zoom.clamp(1.0, 5.0);
-        let (base_w, base_h) = match mode {
+    pub fn clamp_pan(p: ViewportParams) -> (f32, f32) {
+        let cw = p.canvas_w.max(1.0);
+        let ch = p.canvas_h.max(1.0);
+        let rw = p.remote_w.max(1) as f32;
+        let rh = p.remote_h.max(1) as f32;
+        let scale = p.scale.max(0.5);
+        let zoom = p.zoom.clamp(1.0, 5.0);
+        let (base_w, base_h) = match p.mode {
             ScaleMode::Fit => {
                 let s = (cw / rw).min(ch / rh);
                 (rw * s, rh * s)
@@ -102,8 +96,8 @@ impl VideoViewportRect {
         let max_pan_x = (base_w * zoom - cw).abs() * 0.5;
         let max_pan_y = (base_h * zoom - ch).abs() * 0.5;
         (
-            pan_x.clamp(-max_pan_x, max_pan_x),
-            pan_y.clamp(-max_pan_y, max_pan_y),
+            p.pan_x.clamp(-max_pan_x, max_pan_x),
+            p.pan_y.clamp(-max_pan_y, max_pan_y),
         )
     }
 
@@ -623,8 +617,8 @@ impl GpuRenderer for RemoteVideoRenderer {
 
         let mut need_rebind = false;
 
-        if let Some((generation, bgra)) = pending_frame {
-            if bgra.width > 0 && bgra.height > 0 && bgra.stride >= (bgra.width as usize) * 4 {
+        if let Some((generation, bgra)) = pending_frame
+            && bgra.width > 0 && bgra.height > 0 && bgra.stride >= (bgra.width as usize) * 4 {
                 let realloc = self
                     .video_tex
                     .as_ref()
@@ -677,7 +671,6 @@ impl GpuRenderer for RemoteVideoRenderer {
                 }
                 self.uploaded_frame_gen = generation;
             }
-        }
 
         if let Some((generation, cur)) = pending_cursor {
             let realloc = self
@@ -728,17 +721,17 @@ impl GpuRenderer for RemoteVideoRenderer {
             .map(|(w, h, _, _)| (*w, *h))
             .unwrap_or((1, 1));
         let size = frame.size();
-        let vp = VideoViewportRect::compute(
-            size.width.0,
-            size.height.0,
-            frame.scale(),
-            rw,
-            rh,
-            scale_mode,
+        let vp = VideoViewportRect::compute(ViewportParams {
+            canvas_w: size.width.0,
+            canvas_h: size.height.0,
+            scale: frame.scale(),
+            remote_w: rw,
+            remote_h: rh,
+            mode: scale_mode,
             zoom,
             pan_x,
             pan_y,
-        );
+        });
         let cw = size.width.0.max(1.0);
         let ch = size.height.0.max(1.0);
 
@@ -851,7 +844,17 @@ mod tests {
     #[test]
     fn viewport_fit_and_norm_mapping_are_exact() {
         // 16:9 remote inside 16:10 viewport -> letterboxed top/bottom
-        let r = VideoViewportRect::compute(1600.0, 1000.0, 1.0, 1920, 1080, ScaleMode::Fit, 1.0, 0.0, 0.0);
+        let r = VideoViewportRect::compute(ViewportParams {
+            canvas_w: 1600.0,
+            canvas_h: 1000.0,
+            scale: 1.0,
+            remote_w: 1920,
+            remote_h: 1080,
+            mode: ScaleMode::Fit,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        });
         assert!((r.w - 1600.0).abs() < 0.01);
         assert!((r.h - 900.0).abs() < 0.01);
         assert!((r.y - 50.0).abs() < 0.01);

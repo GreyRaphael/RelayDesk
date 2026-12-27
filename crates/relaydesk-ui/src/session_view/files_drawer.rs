@@ -759,11 +759,10 @@ pub(super) fn handle_file_drop(st: &AppState, tab: &SessionTab, uris: &[String],
     let conflict = tab.files.conflict_policy.get_untracked();
     let mut uploaded = 0usize;
     for uri in uris {
-        if let Some(path) = file_uri_to_path(uri) {
-            if tab.handle.upload_path(path, dest.clone(), conflict) {
+        if let Some(path) = file_uri_to_path(uri)
+            && tab.handle.upload_path(path, dest.clone(), conflict) {
                 uploaded += 1;
             }
-        }
     }
     if uploaded > 0 {
         if from_canvas {
@@ -897,11 +896,10 @@ fn join_remote_sibling(old_path: &str, new_name: &str) -> String {
 }
 
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    if let Ok(parsed) = url::Url::parse(uri) {
-        if parsed.scheme() == "file" {
+    if let Ok(parsed) = url::Url::parse(uri)
+        && parsed.scheme() == "file" {
             return parsed.to_file_path().ok();
         }
-    }
     let p = PathBuf::from(uri);
     p.exists().then_some(p)
 }

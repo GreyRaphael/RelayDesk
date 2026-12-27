@@ -218,12 +218,12 @@ fn try_create_hw_encoder(
     #[cfg(target_os = "linux")]
     {
         let enc = VaapiH264Encoder::new(cfg)?;
-        return Ok((Box::new(enc), CodecBackend::Vaapi));
+        Ok((Box::new(enc), CodecBackend::Vaapi))
     }
     #[cfg(target_os = "windows")]
     {
         let enc = MfH264Encoder::new(cfg)?;
-        return Ok((Box::new(enc), CodecBackend::MediaFoundation));
+        Ok((Box::new(enc), CodecBackend::MediaFoundation))
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     Err(CodecError::HardwareUnavailable(
@@ -235,12 +235,12 @@ fn try_create_hw_decoder() -> Result<(Box<dyn VideoDecoder>, CodecBackend), Code
     #[cfg(target_os = "linux")]
     {
         let dec = VaapiH264Decoder::new()?;
-        return Ok((Box::new(dec), CodecBackend::Vaapi));
+        Ok((Box::new(dec), CodecBackend::Vaapi))
     }
     #[cfg(target_os = "windows")]
     {
         let dec = MfH264Decoder::new()?;
-        return Ok((Box::new(dec), CodecBackend::MediaFoundation));
+        Ok((Box::new(dec), CodecBackend::MediaFoundation))
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     Err(CodecError::HardwareUnavailable(

@@ -108,11 +108,10 @@ fn compute_directed_broadcast(
     netmask: Ipv4Addr,
     reported: Option<Ipv4Addr>,
 ) -> Ipv4Addr {
-    if let Some(b) = reported {
-        if !b.is_unspecified() && !b.is_loopback() && b != ip {
+    if let Some(b) = reported
+        && !b.is_unspecified() && !b.is_loopback() && b != ip {
             return b;
         }
-    }
     let mask = u32::from(netmask);
     if mask != 0 && mask != u32::MAX {
         Ipv4Addr::from(u32::from(ip) | !mask)
@@ -652,14 +651,13 @@ async fn scan_lan_peers_on(
         }
     }
 
-    if include_loopback {
-        if let Ok(sock) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await {
+    if include_loopback
+        && let Ok(sock) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await {
             probe_sockets.push((
                 Arc::new(sock),
                 vec![SocketAddr::from((Ipv4Addr::LOCALHOST, discovery_port))],
             ));
         }
-    }
 
     if probe_sockets.is_empty() {
         let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
@@ -684,14 +682,9 @@ async fn scan_lan_peers_on(
         // Reader task for this interface socket.
         tasks.spawn(async move {
             let mut buf = [0u8; 1024];
-            loop {
-                match sock.recv_from(&mut buf).await {
-                    Ok((n, from)) => {
-                        if tx.send((buf[..n].to_vec(), from)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                if tx.send((buf[..n].to_vec(), from)).await.is_err() {
+                    break;
                 }
             }
         });

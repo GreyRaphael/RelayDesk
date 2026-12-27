@@ -136,12 +136,12 @@ fn enumerate_x11_displays(
 ) -> Vec<X11DisplayEntry> {
     let mut raw_entries: Vec<(MonitorRect, Option<randr::Crtc>, Vec<randr::Output>, randr::Rotation)> =
         Vec::new();
-    if let Ok(cookie) = randr::get_screen_resources_current(conn, root) {
-        if let Ok(res) = cookie.reply() {
+    if let Ok(cookie) = randr::get_screen_resources_current(conn, root)
+        && let Ok(res) = cookie.reply() {
             for &crtc in &res.crtcs {
-                if let Ok(ci_cookie) = randr::get_crtc_info(conn, crtc, res.config_timestamp) {
-                    if let Ok(ci) = ci_cookie.reply() {
-                        if ci.width > 0 && ci.height > 0 && !ci.outputs.is_empty() {
+                if let Ok(ci_cookie) = randr::get_crtc_info(conn, crtc, res.config_timestamp)
+                    && let Ok(ci) = ci_cookie.reply()
+                        && ci.width > 0 && ci.height > 0 && !ci.outputs.is_empty() {
                             raw_entries.push((
                                 MonitorRect {
                                     left: ci.x as i32,
@@ -154,11 +154,8 @@ fn enumerate_x11_displays(
                                 ci.rotation,
                             ));
                         }
-                    }
-                }
             }
         }
-    }
 
     if raw_entries.is_empty() {
         raw_entries.push((
@@ -246,9 +243,9 @@ impl X11Capturer {
     fn poll_cursor(&mut self, rect: MonitorRect) {
         let w = rect.width().max(1) as f32;
         let h = rect.height().max(1) as f32;
-        if self.xfixes_available {
-            if let Ok(cookie) = xfixes::get_cursor_image(&self.conn) {
-                if let Ok(cur) = cookie.reply() {
+        if self.xfixes_available
+            && let Ok(cookie) = xfixes::get_cursor_image(&self.conn)
+                && let Ok(cur) = cookie.reply() {
                     if cur.cursor_serial != self.last_cursor_serial
                         && cur.width > 0
                         && cur.height > 0
@@ -284,11 +281,9 @@ impl X11Capturer {
                     }
                     return;
                 }
-            }
-        }
 
-        if let Ok(cookie) = xproto::query_pointer(&self.conn, self.root) {
-            if let Ok(ptr) = cookie.reply() {
+        if let Ok(cookie) = xproto::query_pointer(&self.conn, self.root)
+            && let Ok(ptr) = cookie.reply() {
                 let pos = (ptr.root_x, ptr.root_y);
                 if self.last_cursor_pos != Some(pos) {
                     self.last_cursor_pos = Some(pos);
@@ -302,7 +297,6 @@ impl X11Capturer {
                     });
                 }
             }
-        }
     }
 }
 
@@ -338,30 +332,25 @@ impl ScreenCapturer for X11Capturer {
     fn available_resolutions(&self) -> Vec<DisplayResolution> {
         let mut set: BTreeSet<(u32, u32)> = BTreeSet::new();
         let entry = &self.displays[self.active_index];
-        if let Ok(res_cookie) = randr::get_screen_resources_current(&self.conn, self.root) {
-            if let Ok(res) = res_cookie.reply() {
+        if let Ok(res_cookie) = randr::get_screen_resources_current(&self.conn, self.root)
+            && let Ok(res) = res_cookie.reply() {
                 let mode_map: HashMap<u32, (u32, u32)> = res
                     .modes
                     .iter()
                     .map(|m| (m.id, (m.width as u32, m.height as u32)))
                     .collect();
-                if let Some(&first_out) = entry.outputs.first() {
-                    if let Ok(oi_cookie) =
+                if let Some(&first_out) = entry.outputs.first()
+                    && let Ok(oi_cookie) =
                         randr::get_output_info(&self.conn, first_out, res.config_timestamp)
-                    {
-                        if let Ok(oi) = oi_cookie.reply() {
+                        && let Ok(oi) = oi_cookie.reply() {
                             for mid in oi.modes {
-                                if let Some(&(mw, mh)) = mode_map.get(&mid) {
-                                    if mw >= 640 && mh >= 480 {
+                                if let Some(&(mw, mh)) = mode_map.get(&mid)
+                                    && mw >= 640 && mh >= 480 {
                                         set.insert((mw, mh));
                                     }
-                                }
                             }
                         }
-                    }
-                }
             }
-        }
         let (cw, ch) = self.dimensions();
         if cw > 0 && ch > 0 {
             set.insert((cw, ch));
@@ -397,13 +386,11 @@ impl ScreenCapturer for X11Capturer {
 
         let mut best_mode: Option<(u32, u32)> = None;
         for &mid in &oi.modes {
-            if let Some(mi) = res.modes.iter().find(|m| m.id == mid) {
-                if mi.width as u32 == width && mi.height as u32 == height {
-                    if best_mode.is_none_or(|(_, clk)| mi.dot_clock > clk) {
+            if let Some(mi) = res.modes.iter().find(|m| m.id == mid)
+                && mi.width as u32 == width && mi.height as u32 == height
+                    && best_mode.is_none_or(|(_, clk)| mi.dot_clock > clk) {
                         best_mode = Some((mi.id, mi.dot_clock));
                     }
-                }
-            }
         }
         let (mode_id, _) = best_mode.with_context(|| {
             format!("XRandR output does not advertise {width}x{height} mode")
@@ -501,10 +488,9 @@ impl ScreenCapturer for X11Capturer {
             bgra.copy_from_slice(&reply.data[..total_bytes]);
         } else if reply.data.len() >= (w as usize) * (h as usize) * 3 {
             // Packed 24-bit BGR fallback (rare Xvfb configurations).
-            for (dst, src) in bgra
-                .chunks_exact_mut(4)
-                .zip(reply.data.chunks_exact(3))
-            {
+            let (dst_pixels, _) = bgra.as_chunks_mut::<4>();
+            let (src_pixels, _) = reply.data.as_chunks::<3>();
+            for (dst, src) in dst_pixels.iter_mut().zip(src_pixels.iter()) {
                 dst[0] = src[0];
                 dst[1] = src[1];
                 dst[2] = src[2];
@@ -650,8 +636,8 @@ impl InputInjector for X11Injector {
         if text.is_empty() {
             return Ok(());
         }
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            if cb.set_text(text.to_owned()).is_ok() {
+        if let Ok(mut cb) = arboard::Clipboard::new()
+            && cb.set_text(text.to_owned()).is_ok() {
                 std::thread::sleep(std::time::Duration::from_millis(12));
                 if let Err(e) = self.key_event(UnifiedKeyCode::ControlLeft, true) {
                     debug!(error = %e, "X11 text paste Ctrl down failed");
@@ -660,7 +646,6 @@ impl InputInjector for X11Injector {
                 let _ = self.key_event(UnifiedKeyCode::KeyV, false);
                 let _ = self.key_event(UnifiedKeyCode::ControlLeft, false);
             }
-        }
         Ok(())
     }
 }

@@ -20,7 +20,7 @@ use relaydesk_core::{
 };
 use relaydesk_proto::{MouseButton as ProtoMouseButton, UnifiedKeyCode};
 use relaydesk_ui::bridge::{AutoConnectRequest, PlatformBridge, register_platform_bridge};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::info;
 
@@ -83,7 +83,7 @@ struct Cli {
     _nsh_unregister: bool,
 }
 
-fn effective_startup_config_path(fallback: &PathBuf) -> PathBuf {
+fn effective_startup_config_path(fallback: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(svc_path) =
@@ -92,7 +92,7 @@ fn effective_startup_config_path(fallback: &PathBuf) -> PathBuf {
             return svc_path;
         }
     }
-    fallback.clone()
+    fallback.to_path_buf()
 }
 
 /// In Windows release builds (`windows_subsystem = "windows"`), launching from Explorer

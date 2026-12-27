@@ -103,8 +103,8 @@ fn root_shell(st: AppState) -> impl IntoElement {
                     .is_some_and(|s| s.mode == WindowMode::FullScreen);
             if current_is_fs {
                 last_fs_q.set(false);
-                if let Some(id) = st_q.active_tab.get_untracked() {
-                    if let Some(tab) = st_q
+                if let Some(id) = st_q.active_tab.get_untracked()
+                    && let Some(tab) = st_q
                         .sessions
                         .get_untracked()
                         .into_iter()
@@ -112,7 +112,6 @@ fn root_shell(st: AppState) -> impl IntoElement {
                     {
                         tab.fullscreen.set(false);
                     }
-                }
                 win_q.set_mode(pre_fs_q.get());
                 st_q.shutdown_all();
                 st_q.app_owner.run(|| {
@@ -242,7 +241,7 @@ fn root_shell(st: AppState) -> impl IntoElement {
         let st_grab = st.clone();
         let last_grab_id = Rc::new(Cell::new(None::<u64>));
         effect(move || {
-            let focused = win_grab.state().map_or(true, |s| s.focused);
+            let focused = win_grab.state().is_none_or(|s| s.focused);
             let settings_open = st_grab.settings_open.get();
             let active_id = st_grab.active_tab.get();
             let next_target = active_id.and_then(|id| {
@@ -308,8 +307,8 @@ fn root_shell(st: AppState) -> impl IntoElement {
                 pre_fs_mode.set(mode);
                 if prev == Some(WindowMode::FullScreen) && last_fs_mode.get() {
                     last_fs_mode.set(false);
-                    if let Some(id) = st_mode.active_tab.get_untracked() {
-                        if let Some(tab) = st_mode
+                    if let Some(id) = st_mode.active_tab.get_untracked()
+                        && let Some(tab) = st_mode
                             .sessions
                             .get_untracked()
                             .into_iter()
@@ -317,7 +316,6 @@ fn root_shell(st: AppState) -> impl IntoElement {
                         {
                             tab.fullscreen.set(false);
                         }
-                    }
                 }
             }
         });
@@ -340,11 +338,10 @@ fn root_shell(st: AppState) -> impl IntoElement {
             });
             if last_fs_drive.get() != desired {
                 if desired {
-                    if let Some(ws) = win_fs.state() {
-                        if ws.mode != WindowMode::FullScreen {
+                    if let Some(ws) = win_fs.state()
+                        && ws.mode != WindowMode::FullScreen {
                             pre_fs_drive.set(ws.mode);
                         }
-                    }
                     last_fs_drive.set(true);
                     win_fs.set_mode(WindowMode::FullScreen);
                 } else {

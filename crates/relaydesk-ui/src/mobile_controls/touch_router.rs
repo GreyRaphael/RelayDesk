@@ -488,15 +488,17 @@ impl MobileTouchUiState {
         let (rw, rh) = tab.video_hub.remote_dimensions();
         let (mode, zoom, pan_x, pan_y) = tab.video_hub.view_transform();
         let vp = crate::video_renderer::VideoViewportRect::compute(
-            cw,
-            ch,
-            pixel_ratio().max(1.0),
-            rw,
-            rh,
-            mode,
-            zoom,
-            pan_x,
-            pan_y,
+            crate::video_renderer::ViewportParams {
+                canvas_w: cw,
+                canvas_h: ch,
+                scale: pixel_ratio().max(1.0),
+                remote_w: rw,
+                remote_h: rh,
+                mode,
+                zoom,
+                pan_x,
+                pan_y,
+            },
         );
         let fx = self
             .router
@@ -531,15 +533,17 @@ pub fn apply_mobile_gesture_actions(t: &SessionTab, actions: &[MobileGestureActi
                 let (rw, rh) = t.video_hub.remote_dimensions();
                 let mode = t.scale_mode.get_untracked();
                 let (clamped_x, clamped_y) = crate::video_renderer::VideoViewportRect::clamp_pan(
-                    cw,
-                    ch,
-                    pixel_ratio().max(1.0),
-                    rw,
-                    rh,
-                    mode,
-                    new_zoom,
-                    t.pan_x.get_untracked() + pan_dx,
-                    t.pan_y.get_untracked() + pan_dy,
+                    crate::video_renderer::ViewportParams {
+                        canvas_w: cw,
+                        canvas_h: ch,
+                        scale: pixel_ratio().max(1.0),
+                        remote_w: rw,
+                        remote_h: rh,
+                        mode,
+                        zoom: new_zoom,
+                        pan_x: t.pan_x.get_untracked() + pan_dx,
+                        pan_y: t.pan_y.get_untracked() + pan_dy,
+                    },
                 );
                 t.zoom.set(new_zoom);
                 t.pan_x.set(clamped_x);

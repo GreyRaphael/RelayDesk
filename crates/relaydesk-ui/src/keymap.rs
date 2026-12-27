@@ -16,11 +16,10 @@ pub fn map_key_event_for_platform(ev: &KeyEvent, is_mobile: bool) -> Option<Unif
     if is_mobile && ev.is_composing {
         return None;
     }
-    if !ev.code.is_empty() {
-        if let Some(k) = map_dom_code(ev.code.as_ref()) {
+    if !ev.code.is_empty()
+        && let Some(k) = map_dom_code(ev.code.as_ref()) {
             return Some(k);
         }
-    }
     if ev.is_composing {
         return None;
     }

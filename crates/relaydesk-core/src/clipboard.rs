@@ -121,11 +121,10 @@ impl ClipboardSync {
         if h == self.last_hash {
             return;
         }
-        if let Some(cb) = self.inner.as_mut() {
-            if cb.set_text(text.to_owned()).is_ok() {
+        if let Some(cb) = self.inner.as_mut()
+            && cb.set_text(text.to_owned()).is_ok() {
                 self.last_hash = h;
             }
-        }
     }
 
     /// Apply a PNG-encoded image received from the remote peer onto the local OS clipboard.
@@ -160,12 +159,11 @@ impl ClipboardSync {
         if hash == self.last_hash {
             return false;
         }
-        if let Some(cb) = self.inner.as_mut() {
-            if cb.set().file_list(paths).is_ok() {
+        if let Some(cb) = self.inner.as_mut()
+            && cb.set().file_list(paths).is_ok() {
                 self.last_hash = hash;
                 return true;
             }
-        }
         false
     }
 
@@ -204,8 +202,8 @@ impl ClipboardSync {
         }
 
         // 2. Check plain text.
-        if let Ok(text) = cb.get_text() {
-            if !text.is_empty() {
+        if let Ok(text) = cb.get_text()
+            && !text.is_empty() {
                 let h = hash_tagged(1, text.as_bytes());
                 if h != self.last_hash {
                     self.last_hash = h;
@@ -220,22 +218,19 @@ impl ClipboardSync {
                 }
                 return None;
             }
-        }
 
         // 3. Check image data and compress to PNG.
-        if let Ok(img) = cb.get_image() {
-            if img.width > 0 && img.height > 0 && !img.bytes.is_empty() {
+        if let Ok(img) = cb.get_image()
+            && img.width > 0 && img.height > 0 && !img.bytes.is_empty() {
                 let h = hash_image(img.width, img.height, img.bytes.as_ref());
                 if h != self.last_hash {
                     self.last_hash = h;
-                    if let Ok(png) = encode_rgba_to_png(img.width, img.height, img.bytes.as_ref()) {
-                        if png.len() <= MAX_CLIPBOARD_IMAGE_PNG_BYTES {
+                    if let Ok(png) = encode_rgba_to_png(img.width, img.height, img.bytes.as_ref())
+                        && png.len() <= MAX_CLIPBOARD_IMAGE_PNG_BYTES {
                             return Some(ClipboardChange::ImagePng(png));
                         }
-                    }
                 }
             }
-        }
 
         None
     }
@@ -268,16 +263,14 @@ fn snapshot_current_hash(cb: &mut arboard::Clipboard) -> Option<u64> {
             return Some(hash_files(&regular));
         }
     }
-    if let Ok(text) = cb.get_text() {
-        if !text.is_empty() {
+    if let Ok(text) = cb.get_text()
+        && !text.is_empty() {
             return Some(hash_tagged(1, text.as_bytes()));
         }
-    }
-    if let Ok(img) = cb.get_image() {
-        if img.width > 0 && img.height > 0 {
+    if let Ok(img) = cb.get_image()
+        && img.width > 0 && img.height > 0 {
             return Some(hash_image(img.width, img.height, img.bytes.as_ref()));
         }
-    }
     None
 }
 
@@ -350,13 +343,12 @@ impl ClipboardWorker {
                                 if stop_bg.load(Ordering::Acquire) {
                                     break;
                                 }
-                                if let Some(change) = sync.poll_local_change() {
-                                    if stop_bg.load(Ordering::Acquire)
-                                        || local_tx.blocking_send(change).is_err()
+                                if let Some(change) = sync.poll_local_change()
+                                    && (stop_bg.load(Ordering::Acquire)
+                                        || local_tx.blocking_send(change).is_err())
                                     {
                                         break;
                                     }
-                                }
                             }
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
@@ -450,11 +442,10 @@ fn hash_files(paths: &[PathBuf]) -> u64 {
         p.hash(&mut hasher);
         if let Ok(meta) = std::fs::metadata(p) {
             meta.len().hash(&mut hasher);
-            if let Ok(mtime) = meta.modified() {
-                if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
+            if let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
                     dur.as_secs().hash(&mut hasher);
                 }
-            }
         }
     }
     hasher.finish()

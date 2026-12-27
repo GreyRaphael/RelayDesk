@@ -1193,7 +1193,7 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                             pal.fg,
                             Some(pal.border),
                             move || {
-                                let _ = set_clipboard_text(copy_addr.clone());
+                                drop(set_clipboard_text(copy_addr.clone()));
                                 flash_copied(&st_copy, st_copy.copied_lan, &st_copy.copied_lan_gen);
                             },
                         )),
@@ -1240,7 +1240,7 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                                 pal.fg,
                                 Some(pal.border),
                                 move || {
-                                    let _ = set_clipboard_text(pin_copy.clone());
+                                    drop(set_clipboard_text(pin_copy.clone()));
                                     flash_copied(
                                         &st_cpin,
                                         st_cpin.copied_pin,
@@ -1427,7 +1427,7 @@ fn device_row(
                         },
                         pal.surface_alt,
                         Some(tr.tip_favorite()),
-                        move || cb(),
+                        cb,
                     )
                 }))
                 .children(on_remove.map(|cb| {
@@ -1437,7 +1437,7 @@ fn device_row(
                         pal.muted,
                         pal.danger_bg,
                         Some(tr.tip_remove_history()),
-                        move || cb(),
+                        cb,
                     )
                 }))
                 .child(action_btn(

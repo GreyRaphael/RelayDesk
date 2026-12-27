@@ -308,13 +308,12 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).with_context(|| {
                     format!("failed to create config dir {}", parent.display())
                 })?;
             }
-        }
         let json = serde_json::to_string_pretty(self)?;
         std::fs::write(path, json)
             .with_context(|| format!("failed to write config to {}", path.display()))?;
@@ -436,17 +435,14 @@ fn is_cargo_test_exe(exe_path: &Path) -> bool {
     if parent_name.eq_ignore_ascii_case("deps") {
         return true;
     }
-    if parent_name.eq_ignore_ascii_case("out") {
-        if let Some(gp_name) = parent
+    if parent_name.eq_ignore_ascii_case("out")
+        && let Some(gp_name) = parent
             .parent()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
-        {
-            if has_16_hex(gp_name) {
+            && has_16_hex(gp_name) {
                 return true;
             }
-        }
-    }
     false
 }
 
@@ -528,7 +524,6 @@ fn is_portable_config_writable(dir: &Path) -> bool {
     let candidate = dir.join(CONFIG_FILE_NAME);
     if candidate.is_file() {
         return std::fs::OpenOptions::new()
-            .write(true)
             .append(true)
             .open(&candidate)
             .is_ok();

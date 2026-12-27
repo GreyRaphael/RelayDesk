@@ -62,14 +62,13 @@ impl PrivacyCoordinator {
     }
 
     fn acquire(self: &Arc<Self>) -> SessionPrivacyGuard {
-        if self.enabled {
-            if let Ok(mut g) = self.state.lock() {
+        if self.enabled
+            && let Ok(mut g) = self.state.lock() {
                 g.0 += 1;
                 if g.0 == 1 && g.1.is_none() {
                     g.1 = Some(PrivacyBlackoutGuard::activate());
                 }
             }
-        }
         SessionPrivacyGuard {
             coord: Arc::clone(self),
         }
@@ -82,14 +81,13 @@ struct SessionPrivacyGuard {
 
 impl Drop for SessionPrivacyGuard {
     fn drop(&mut self) {
-        if self.coord.enabled {
-            if let Ok(mut g) = self.coord.state.lock() {
+        if self.coord.enabled
+            && let Ok(mut g) = self.coord.state.lock() {
                 g.0 = g.0.saturating_sub(1);
                 if g.0 == 0 {
                     g.1 = None;
                 }
             }
-        }
     }
 }
 
@@ -715,8 +713,8 @@ async fn run_host_session_with_shutdown(
                             // Async HW encoders may buffer the first keyframe until 1–3 more frames
                             // are fed; prime using the cached frame even on a static desktop.
                             prime_frames_left = 4;
-                        } else if prime_frames_left > 0 {
-                            prime_frames_left -= 1;
+                        } else {
+                            prime_frames_left = prime_frames_left.saturating_sub(1);
                         }
                     }
                     Err(e) => {

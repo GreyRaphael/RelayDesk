@@ -98,6 +98,8 @@ pub struct MobileState {
 }
 
 /// Active remote viewer session state (one tab per connected device).
+type MouseUpHook = Rc<dyn Fn(MouseButton)>;
+
 #[derive(Clone)]
 pub struct SessionTab {
     pub owner: Owner,
@@ -147,7 +149,7 @@ pub struct SessionTab {
     pub canvas_bounds: Signal<(f32, f32)>,
     pub has_remote_cursor: Signal<bool>,
     pub last_local_mouse_at: Rc<Cell<Option<Instant>>>,
-    pub desktop_mouse_up_hook: Rc<RefCell<Option<Rc<dyn Fn(MouseButton)>>>>,
+    pub desktop_mouse_up_hook: Rc<RefCell<Option<MouseUpHook>>>,
     pub closing: Arc<AtomicBool>,
 
     // Cohesive subsystem state
@@ -951,12 +953,11 @@ impl AppState {
             return;
         };
 
-        if !cert_pin.is_empty() {
-            if let Err(e) = relaydesk_core::transport::ws_client::parse_sha256_pin(&cert_pin) {
+        if !cert_pin.is_empty()
+            && let Err(e) = relaydesk_core::transport::ws_client::parse_sha256_pin(&cert_pin) {
                 self.show_toast(e.to_string());
                 return;
             }
-        }
 
         let (norm_host, tls) = parsed_server;
         let prev_cfg = self.get_config_untracked();
@@ -1027,12 +1028,11 @@ impl AppState {
             ));
             return;
         }
-        if !cert_pin.is_empty() {
-            if let Err(e) = relaydesk_core::transport::ws_client::parse_sha256_pin(&cert_pin) {
+        if !cert_pin.is_empty()
+            && let Err(e) = relaydesk_core::transport::ws_client::parse_sha256_pin(&cert_pin) {
                 self.login_error.set(Some(e.to_string()));
                 return;
             }
-        }
 
         let proxy_opt = if proxy.is_empty() { None } else { Some(proxy) };
         let sni_opt = if sni.is_empty() { None } else { Some(sni) };
@@ -1608,11 +1608,10 @@ impl AppState {
                             let target_h = (ch * scale).round() as u32;
                             if rw > 0 && rw <= 1280 && rh <= 800 && target_w >= 1440 {
                                 tab_ev.auto_res_tried.set(true);
-                                if let Some(best) = choose_best_resolution(&modes, target_w, target_h) {
-                                    if best.width > rw || best.height > rh {
+                                if let Some(best) = choose_best_resolution(&modes, target_w, target_h)
+                                    && (best.width > rw || best.height > rh) {
                                         tab_ev.handle.set_resolution(best.width, best.height);
                                     }
-                                }
                             }
                         }
                     }
@@ -1640,7 +1639,7 @@ impl AppState {
                     }
                     ViewerEvent::Clipboard(text) => {
                         // Sync remote clipboard text directly into NSH's cross-platform clipboard (works on Android too!).
-                        let _ = set_clipboard_text(text);
+                        drop(set_clipboard_text(text));
                     }
                     ViewerEvent::FileList {
                         path,
@@ -1809,8 +1808,8 @@ impl AppState {
                             crate::mobile_controls::clear_mobile_overlays_on_disconnect(&tab_ev);
                         }
                         tab_ev.handle_reconnect_transfers(&reason, st.language.get_untracked());
-                        if let Some(pk) = &lan_pin_key {
-                            if reason.contains("PIN") {
+                        if let Some(pk) = &lan_pin_key
+                            && reason.contains("PIN") {
                                 st.remembered_lan_pins.borrow_mut().remove(pk);
                                 let mut cleared = false;
                                 st.update_config(|c| {
@@ -1820,7 +1819,6 @@ impl AppState {
                                     st.save_config();
                                 }
                             }
-                        }
                         break;
                     }
                 }
@@ -1922,9 +1920,9 @@ pub(crate) fn sweep_stale_upload_dirs(base_dir: &Path, max_age: Duration) -> usi
 
 fn sweep_stale_upload_dirs_async(base_dir: PathBuf, max_age: Duration) {
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
-        let _ = rt.spawn_blocking(move || {
+        drop(rt.spawn_blocking(move || {
             let _ = sweep_stale_upload_dirs(&base_dir, max_age);
-        });
+        }));
     } else {
         let _ = std::thread::spawn(move || {
             let _ = sweep_stale_upload_dirs(&base_dir, max_age);
@@ -1961,11 +1959,11 @@ pub fn remove_temp_upload_async(path: PathBuf) {
 
 fn remove_temp_uploads_async(paths: Vec<PathBuf>) {
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
-        let _ = rt.spawn_blocking(move || {
+        drop(rt.spawn_blocking(move || {
             for p in paths {
                 remove_temp_upload(&p);
             }
-        });
+        }));
     } else {
         let _ = std::thread::spawn(move || {
             for p in paths {
@@ -2009,14 +2007,12 @@ pub(crate) fn is_http_unauthorized_error(err: &anyhow::Error) -> bool {
 pub(crate) fn clear_saved_lan_pin(cfg: &mut AppConfig, key: &str) -> bool {
     let mut changed = false;
     for dev in &mut cfg.saved_devices {
-        if dev.key == key {
-            if let SavedDeviceKind::DirectLan { pin, .. } = &mut dev.kind {
-                if !pin.is_empty() {
+        if dev.key == key
+            && let SavedDeviceKind::DirectLan { pin, .. } = &mut dev.kind
+                && !pin.is_empty() {
                     pin.clear();
                     changed = true;
                 }
-            }
-        }
     }
     changed
 }

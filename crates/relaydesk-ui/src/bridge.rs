@@ -102,20 +102,18 @@ pub fn parse_auto_connect_args(args: &[String]) -> Option<AutoConnectRequest> {
             }
         } else if let Some(val) = arg.strip_prefix("--pin=") {
             pin = val.to_string();
-        } else if arg == "--pin" {
-            if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with("--")) {
+        } else if arg == "--pin"
+            && let Some(val) = args.get(i + 1).filter(|v| !v.starts_with("--")) {
                 pin = val.clone();
                 i += 1;
             }
-        }
         i += 1;
     }
 
-    if let Some(raw) = connect_lan {
-        if let Ok((ip, port)) = parse_host_port(&raw, 21121) {
+    if let Some(raw) = connect_lan
+        && let Ok((ip, port)) = parse_host_port(&raw, 21121) {
             return Some(AutoConnectRequest::Lan { ip, port, pin });
         }
-    }
     connect_relay.map(|device_id| AutoConnectRequest::Relay { device_id })
 }
 

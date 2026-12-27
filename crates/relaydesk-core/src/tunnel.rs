@@ -39,14 +39,13 @@ fn remove_host_stream_if_token(
     stream_id: u32,
     token: &Arc<()>,
 ) {
-    if let Ok(mut guard) = streams.lock() {
-        if guard
+    if let Ok(mut guard) = streams.lock()
+        && guard
             .get(&stream_id)
             .is_some_and(|cur| Arc::ptr_eq(&cur.token, token))
         {
             guard.remove(&stream_id);
         }
-    }
 }
 
 fn format_target_addr(host: &str, port: u16) -> String {

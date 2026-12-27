@@ -275,15 +275,14 @@ impl ViewerHandle {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
-        if let ControlMsg::ClipboardText { ref text } = msg {
-            if !is_clipboard_text_within_limit(text) {
+        if let ControlMsg::ClipboardText { ref text } = msg
+            && !is_clipboard_text_within_limit(text) {
                 warn!(
                     bytes = text.len(),
                     "skipping oversized or empty ClipboardText frame"
                 );
                 return;
             }
-        }
         // Coalesce high-frequency pointer moves (e.g. 500–1000 Hz mice) into a single
         // latest-coordinate slot so the control channel never backs up with stale moves.
         if let ControlMsg::MouseMove { x_norm, y_norm } = msg {
@@ -298,22 +297,20 @@ impl ViewerHandle {
             Ok(()) => {
                 // If a new press succeeded in entering `cmd_tx`, drop any older deferred release
                 // for the same key/button so it cannot drain later and cut off the new press.
-                if let Some(rel) = stale_release {
-                    if let Ok(mut q) = self.pending_releases.lock() {
+                if let Some(rel) = stale_release
+                    && let Ok(mut q) = self.pending_releases.lock() {
                         q.retain(|item| item != &rel);
                     }
-                }
             }
             Err(mpsc::error::TrySendError::Full(ViewerCommand::SendControl(msg)))
                 if is_release_event(&msg) =>
             {
                 // Never drop key-up / mouse-button-up events under transient backpressure; queue
                 // deduplicated fallback releases and drain once `cmd_rx` catches up (preserving order).
-                if let Ok(mut q) = self.pending_releases.lock() {
-                    if !q.contains(&msg) {
+                if let Ok(mut q) = self.pending_releases.lock()
+                    && !q.contains(&msg) {
                         q.push_back(msg);
                     }
-                }
                 self.release_wake.notify_one();
             }
             Err(_) => {}
@@ -868,13 +865,12 @@ async fn run_viewer_transport(
                 *consecutive_errors = 0;
                 *silent_packets = 0;
                 let _ = event_tx_dec.try_send(ViewerEvent::DecoderChanged(backend.label()));
-                if let Some(nal) = replay_nal {
-                    if let Ok(Some(bgra)) = decoder.decode(nal) {
+                if let Some(nal) = replay_nal
+                    && let Ok(Some(bgra)) = decoder.decode(nal) {
                         *decoded_any = true;
                         frames_dec.fetch_add(1, Ordering::Relaxed);
                         let _ = event_tx_dec.try_send(ViewerEvent::Frame(bgra));
                     }
-                }
                 let _ = cmd_tx_dec.try_send(ViewerCommand::SendControl(
                     ControlMsg::RequestKeyframe,
                 ));
@@ -1075,8 +1071,8 @@ async fn run_viewer_transport(
             }
             _ = abr_tick.tick() => {
                 let dropped = frames_dropped.swap(0, Ordering::Relaxed);
-                if *quality_preset == QualityPreset::AutoAbr {
-                    if let Some(next_bps) = abr.on_sample(rtt_ms.load(Ordering::Relaxed), dropped) {
+                if *quality_preset == QualityPreset::AutoAbr
+                    && let Some(next_bps) = abr.on_sample(rtt_ms.load(Ordering::Relaxed), dropped) {
                         let _ = ctrl_tx
                             .send(&WireFrame::Control(ControlMsg::SetQuality {
                                 bitrate_bps: next_bps,
@@ -1084,7 +1080,6 @@ async fn run_viewer_transport(
                             }))
                             .await;
                     }
-                }
             }
             maybe_change = clip_rx.recv(), if clip_open => {
                 let Some(change) = maybe_change else {
@@ -1163,8 +1158,8 @@ async fn run_viewer_transport(
                         if matches!(
                             out_msg,
                             ControlMsg::MouseButton { .. } | ControlMsg::MouseWheel { .. }
-                        ) {
-                            if let Some((x_norm, y_norm)) =
+                        )
+                            && let Some((x_norm, y_norm)) =
                                 latest_mouse.lock().ok().and_then(|mut g| g.take())
                             {
                                 last_mouse_sent = Instant::now();
@@ -1179,7 +1174,6 @@ async fn run_viewer_transport(
                                     break "control send failed".to_string();
                                 }
                             }
-                        }
                         if ctrl_tx.send(&WireFrame::Control(out_msg)).await.is_err() {
                             break "control send failed".to_string();
                         }
@@ -1605,15 +1599,14 @@ fn record_silent_mkdir(pending: &mut HashMap<String, usize>, dir_path: &str) {
 
 fn consume_silent_mkdir(pending: &mut HashMap<String, usize>, response_path: &str) -> bool {
     let key = normalize_remote_parent_key(response_path);
-    if let Some(count) = pending.get_mut(&key) {
-        if *count > 0 {
+    if let Some(count) = pending.get_mut(&key)
+        && *count > 0 {
             *count -= 1;
             if *count == 0 {
                 pending.remove(&key);
             }
             return true;
         }
-    }
     false
 }
 

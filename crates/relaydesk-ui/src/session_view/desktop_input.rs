@@ -100,11 +100,10 @@ impl DesktopInputState {
 
     fn on_mouse_enter(&mut self, pressed: Option<MouseButton>) {
         self.left_canvas = false;
-        if let Some(btn) = pressed.map(Self::to_proto) {
-            if !self.is_down(btn) {
+        if let Some(btn) = pressed.map(Self::to_proto)
+            && !self.is_down(btn) {
                 self.ignored_external_mask |= Self::bit(btn);
             }
-        }
     }
 
     fn on_mouse_leave(&mut self) {
@@ -161,11 +160,10 @@ impl DesktopInputState {
         let proto = pressed.map(Self::to_proto);
         if self.left_canvas {
             self.left_canvas = false;
-            if let Some(btn) = proto {
-                if !self.is_down(btn) {
+            if let Some(btn) = proto
+                && !self.is_down(btn) {
                     self.ignored_external_mask |= Self::bit(btn);
                 }
-            }
         }
         self.reconcile_pressed_buttons(proto, out);
         out.push(ControlMsg::MouseMove { x_norm: nx, y_norm: ny });
@@ -381,17 +379,17 @@ pub(super) fn video_surface(
             let (cw, ch) = t.canvas_bounds.get_untracked();
             let (rw, rh) = t.video_hub.remote_dimensions();
             let (mode, zoom, pan_x, pan_y) = t.video_hub.view_transform();
-            let vp = VideoViewportRect::compute(
-                cw,
-                ch,
-                pixel_ratio().max(1.0),
-                rw,
-                rh,
+            let vp = VideoViewportRect::compute(crate::video_renderer::ViewportParams {
+                canvas_w: cw,
+                canvas_h: ch,
+                scale: pixel_ratio().max(1.0),
+                remote_w: rw,
+                remote_h: rh,
                 mode,
                 zoom,
                 pan_x,
                 pan_y,
-            );
+            });
             vp.point_to_norm(px_x, px_y)
         }
     };
@@ -454,17 +452,17 @@ pub(super) fn video_surface(
             let zoom = t_layout.zoom.get_untracked();
             let px_cur = t_layout.pan_x.get_untracked();
             let py_cur = t_layout.pan_y.get_untracked();
-            let (cx, cy) = VideoViewportRect::clamp_pan(
-                w,
-                h,
-                pixel_ratio().max(1.0),
-                rw,
-                rh,
+            let (cx, cy) = VideoViewportRect::clamp_pan(crate::video_renderer::ViewportParams {
+                canvas_w: w,
+                canvas_h: h,
+                scale: pixel_ratio().max(1.0),
+                remote_w: rw,
+                remote_h: rh,
                 mode,
                 zoom,
-                px_cur,
-                py_cur,
-            );
+                pan_x: px_cur,
+                pan_y: py_cur,
+            });
             if (cx - px_cur).abs() > 0.5 || (cy - py_cur).abs() > 0.5 {
                 t_layout.pan_x.set(cx);
                 t_layout.pan_y.set(cy);
