@@ -126,9 +126,8 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                 .on_press(move |_: &PressEvent| {
                                     st_close_btn.settings_open.set(false);
                                 })
-                                .child(dynamic(move || {
-                                    let pal = Palette::for_dark(dark.get());
-                                    icon_view(Icon::Close, 16.0, pal.fg)
+                                .child(icon_view(Icon::Close, 16.0, move || {
+                                    Palette::for_dark(dark.get()).fg
                                 })),
                         ),
                 )
@@ -449,42 +448,49 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                             ),
                     ),
                 )
-                // Sticky bottom save footer: always visible regardless of which text field was edited
-                .child(dynamic(move || {
-                    let pal = Palette::for_dark(st_footer.dark_mode.get());
-                    let tr = st_footer.tr();
-                    let dirty = st_footer.has_unsaved_settings();
-                    let st_save = st_footer.clone();
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .px(px(16.0))
-                        .pt(px(12.0))
-                        .when(mobile, |v| v.pb_safe_area_plus(px(12.0)))
-                        .when(!mobile, |v| v.pb(px(12.0)))
-                        .bg(pal.surface)
-                        .border_t_1()
-                        .border_color(pal.border)
-                        .child(
-                            text(if dirty {
-                                tr.settings_unsaved_hint()
-                            } else {
-                                tr.settings_autosave_hint()
-                            })
-                            .flex_1()
-                            .text_size(px(12.0))
-                            .text_color(if dirty { pal.warning } else { pal.muted }),
-                        )
-                        .child(action_btn(
-                            tr.save_apply(),
-                            if dirty { pal.primary } else { pal.surface_alt },
-                            if dirty { pal.primary_fg } else { pal.fg },
-                            if dirty { None } else { Some(pal.border) },
-                            move || st_save.save_settings_inputs(),
-                        ))
-                })),
+                // Sticky bottom save footer: memoize `has_unsaved_settings()` so typing in fields
+                // only rebuilds the footer when dirty state flips between clean and unsaved.
+                .child({
+                    let st_dirty = st_footer.clone();
+                    let is_dirty = nsh_core::element::reactive::computed(move || {
+                        st_dirty.has_unsaved_settings()
+                    });
+                    dynamic(move || {
+                        let pal = Palette::for_dark(st_footer.dark_mode.get());
+                        let tr = st_footer.tr();
+                        let dirty = is_dirty.get();
+                        let st_save = st_footer.clone();
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px(px(16.0))
+                            .pt(px(12.0))
+                            .when(mobile, |v| v.pb_safe_area_plus(px(12.0)))
+                            .when(!mobile, |v| v.pb(px(12.0)))
+                            .bg(pal.surface)
+                            .border_t_1()
+                            .border_color(pal.border)
+                            .child(
+                                text(if dirty {
+                                    tr.settings_unsaved_hint()
+                                } else {
+                                    tr.settings_autosave_hint()
+                                })
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .text_color(if dirty { pal.warning } else { pal.muted }),
+                            )
+                            .child(action_btn(
+                                tr.save_apply(),
+                                if dirty { pal.primary } else { pal.surface_alt },
+                                if dirty { pal.primary_fg } else { pal.fg },
+                                if dirty { None } else { Some(pal.border) },
+                                move || st_save.save_settings_inputs(),
+                            ))
+                    })
+                }),
         )
 }
 
