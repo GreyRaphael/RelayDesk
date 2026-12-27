@@ -128,7 +128,8 @@ fn pcwstr_or_null(name: &[u16]) -> PCWSTR {
 }
 
 fn find_primary_display_device_name() -> Vec<u16> {
-    let mut fallback = Vec::new();
+    let mut attached_fallback = Vec::new();
+    let mut any_fallback = Vec::new();
     unsafe {
         for idx in 0u32..16 {
             let mut dd = DISPLAY_DEVICEW {
@@ -146,14 +147,19 @@ fn find_primary_display_device_name() -> Vec<u16> {
             if (flags & DISPLAY_DEVICE_PRIMARY_DEVICE.0) != 0 {
                 return dev;
             }
-            if fallback.is_empty() && (flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP.0) != 0 {
-                fallback = dev;
-            } else if fallback.is_empty() {
-                fallback = dev;
+            if attached_fallback.is_empty() && (flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP.0) != 0
+            {
+                attached_fallback = dev;
+            } else if any_fallback.is_empty() {
+                any_fallback = dev;
             }
         }
     }
-    fallback
+    if !attached_fallback.is_empty() {
+        attached_fallback
+    } else {
+        any_fallback
+    }
 }
 
 fn describe_disp_change(code: DISP_CHANGE) -> &'static str {
@@ -170,11 +176,60 @@ fn describe_disp_change(code: DISP_CHANGE) -> &'static str {
     }
 }
 
+unsafe fn cds_test_mode(
+    dev: PCWSTR,
+    width: u32,
+    height: u32,
+    bpp: u32,
+    freq: u32,
+    allow_null_fallback: bool,
+) -> bool {
+    let bits = if bpp == 0 { 32 } else { bpp };
+    if freq > 0 {
+        let dm = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            dmBitsPerPel: bits,
+            dmPelsWidth: width,
+            dmPelsHeight: height,
+            dmDisplayFrequency: freq,
+            dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY,
+            ..Default::default()
+        };
+        if unsafe { ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TEST, None) }
+            == DISP_CHANGE_SUCCESSFUL
+        {
+            return true;
+        }
+    }
+    // Retry with a clean DEVMODEW omitting refresh rate (many headless/virtual drivers reject
+    // an explicit refresh rate or stale driver fields from EDS_RAWMODE).
+    let clean = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        dmBitsPerPel: bits,
+        dmPelsWidth: width,
+        dmPelsHeight: height,
+        dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL,
+        ..Default::default()
+    };
+    if unsafe { ChangeDisplaySettingsExW(dev, Some(&clean), None, CDS_TEST, None) }
+        == DISP_CHANGE_SUCCESSFUL
+    {
+        return true;
+    }
+    if allow_null_fallback && !dev.is_null() {
+        return unsafe {
+            ChangeDisplaySettingsExW(PCWSTR::null(), Some(&clean), None, CDS_TEST, None)
+        } == DISP_CHANGE_SUCCESSFUL;
+    }
+    false
+}
+
 fn enumerate_windows_display_modes(
     device_name: &[u16],
     cur_w: u32,
     cur_h: u32,
     is_headless: bool,
+    allow_null_fallback: bool,
 ) -> Vec<DisplayResolution> {
     let dev = pcwstr_or_null(device_name);
     let mut modes_32: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -210,14 +265,14 @@ fn enumerate_windows_display_modes(
     // from standard `EnumDisplaySettingsW`. Probe `EDS_RAWMODE` and standard desktop presets,
     // verifying each candidate via `CDS_TEST` so we only advertise modes the driver accepts.
     if is_headless || set.len() <= 1 {
-        unsafe {
+        let mut probe_raw = |target_dev: PCWSTR| unsafe {
             for i in 0u32..2048 {
                 let mut dm = DEVMODEW {
                     dmSize: size_of::<DEVMODEW>() as u16,
                     ..Default::default()
                 };
                 if !EnumDisplaySettingsExW(
-                    dev,
+                    target_dev,
                     ENUM_DISPLAY_SETTINGS_MODE(i),
                     &mut dm,
                     EDS_RAWMODE,
@@ -233,47 +288,44 @@ fn enumerate_windows_display_modes(
                     && pair.1 <= 2160
                     && (dm.dmBitsPerPel == 32 || dm.dmBitsPerPel == 0)
                     && !set.contains(&pair)
+                    && cds_test_mode(
+                        target_dev,
+                        pair.0,
+                        pair.1,
+                        dm.dmBitsPerPel,
+                        dm.dmDisplayFrequency,
+                        allow_null_fallback,
+                    )
                 {
-                    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
-                    if dm.dmDisplayFrequency > 0 {
-                        dm.dmFields = dm.dmFields | DM_DISPLAYFREQUENCY;
-                    }
-                    if ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TEST, None)
-                        == DISP_CHANGE_SUCCESSFUL
-                    {
-                        set.insert(pair);
-                    }
+                    set.insert(pair);
                 }
             }
+        };
+        probe_raw(dev);
+        if allow_null_fallback && !dev.is_null() && set.len() <= 1 {
+            probe_raw(PCWSTR::null());
+        }
 
-            const STANDARD_PRESETS: &[(u32, u32)] = &[
-                (2560, 1440),
-                (1920, 1200),
-                (1920, 1080),
-                (1680, 1050),
-                (1600, 900),
-                (1440, 900),
-                (1366, 768),
-                (1280, 800),
-                (1280, 720),
-            ];
-            for &(pw, ph) in STANDARD_PRESETS {
-                if set.contains(&(pw, ph)) {
-                    continue;
-                }
-                let dm = DEVMODEW {
-                    dmSize: size_of::<DEVMODEW>() as u16,
-                    dmBitsPerPel: 32,
-                    dmPelsWidth: pw,
-                    dmPelsHeight: ph,
-                    dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL,
-                    ..Default::default()
-                };
-                if ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TEST, None)
-                    == DISP_CHANGE_SUCCESSFUL
-                {
-                    set.insert((pw, ph));
-                }
+        const STANDARD_PRESETS: &[(u32, u32)] = &[
+            (2560, 1440),
+            (1920, 1200),
+            (1920, 1080),
+            (1680, 1050),
+            (1600, 900),
+            (1440, 900),
+            (1366, 768),
+            (1280, 1024),
+            (1280, 800),
+            (1280, 720),
+            (1024, 768),
+            (800, 600),
+        ];
+        for &(pw, ph) in STANDARD_PRESETS {
+            if set.contains(&(pw, ph)) {
+                continue;
+            }
+            if unsafe { cds_test_mode(dev, pw, ph, 32, 0, allow_null_fallback) } {
+                set.insert((pw, ph));
             }
         }
     }
@@ -360,18 +412,27 @@ fn apply_windows_display_resolution(device_name: &[u16], width: u32, height: u32
         dm.dmFields = dm.dmFields | DM_DISPLAYFREQUENCY;
     }
 
+    let clean = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        dmBitsPerPel: dm.dmBitsPerPel,
+        dmPelsWidth: width,
+        dmPelsHeight: height,
+        dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL,
+        ..Default::default()
+    };
+
     unsafe {
         let mut res = ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TYPE(0), None);
         if res != DISP_CHANGE_SUCCESSFUL {
-            // Some drivers reject an explicit refresh rate; retry with width/height/bpp only.
-            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
-            res = ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TYPE(0), None);
+            // Some drivers reject an explicit refresh rate or stale EDS_RAWMODE fields;
+            // retry with a clean width/height/bpp DEVMODEW.
+            res = ChangeDisplaySettingsExW(dev, Some(&clean), None, CDS_TYPE(0), None);
         }
         if res != DISP_CHANGE_SUCCESSFUL {
-            res = ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_UPDATEREGISTRY, None);
+            res = ChangeDisplaySettingsExW(dev, Some(&clean), None, CDS_UPDATEREGISTRY, None);
         }
         if res != DISP_CHANGE_SUCCESSFUL && !dev.is_null() {
-            let fallback = ChangeDisplaySettingsW(Some(&dm), CDS_TYPE(0));
+            let fallback = ChangeDisplaySettingsW(Some(&clean), CDS_TYPE(0));
             if fallback == DISP_CHANGE_SUCCESSFUL {
                 res = fallback;
             }
@@ -1002,7 +1063,7 @@ impl WindowsDxgiCapturer {
                 warn!(error = %vdd_err, "failed to auto-plug virtual monitor");
             } else {
                 plugged_vdd_for_session = true;
-                for _ in 0..15 {
+                for _ in 0..25 {
                     std::thread::sleep(Duration::from_millis(120));
                     init_res = init_duplication(0);
                     if init_res.is_ok() {
@@ -1354,7 +1415,14 @@ impl ScreenCapturer for WindowsDxgiCapturer {
 
     fn available_resolutions(&self) -> Vec<DisplayResolution> {
         let (w, h) = self.last_dims;
-        enumerate_windows_display_modes(self.active_device_name(), w, h, self.gdi_fallback_active)
+        let allow_null_fallback = self.gdi_fallback_active && self.displays.len() <= 1;
+        enumerate_windows_display_modes(
+            self.active_device_name(),
+            w,
+            h,
+            self.gdi_fallback_active,
+            allow_null_fallback,
+        )
     }
 
     fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {

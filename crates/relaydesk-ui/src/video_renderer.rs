@@ -836,6 +836,96 @@ pub fn choose_best_resolution(
         })
 }
 
+/// Resolve the viewer's physical display size `(width, height)` from desktop monitor metadata
+/// (preferring the window's active display, then the primary display, then the first display),
+/// falling back to `canvas_bounds * scale_factor` on mobile or headless test environments.
+pub fn resolve_viewer_physical_display_size(
+    displays: &[nsh_core::desktop::Display],
+    active_display: Option<nsh_core::desktop::DisplayId>,
+    canvas_bounds: (f32, f32),
+    scale_factor: f32,
+) -> (u32, u32) {
+    let pick = active_display
+        .and_then(|id| displays.iter().find(|d| d.id == id))
+        .or_else(|| displays.iter().find(|d| d.primary))
+        .or_else(|| displays.first());
+    if let Some(d) = pick {
+        let sf = d.scale_factor.max(1.0);
+        let w = (d.bounds.size.width.0 * sf).round();
+        let h = (d.bounds.size.height.0 * sf).round();
+        if w >= 320.0 && h >= 240.0 {
+            return (w as u32, h as u32);
+        }
+    }
+    let sf = scale_factor.max(1.0);
+    let cw = (canvas_bounds.0 * sf).round().max(1.0) as u32;
+    let ch = (canvas_bounds.1 * sf).round().max(1.0) as u32;
+    (cw, ch)
+}
+
+/// Query the viewer's physical display size without subscribing (safe inside async event loops).
+pub fn viewer_physical_display_size_untracked(canvas_bounds: (f32, f32)) -> (u32, u32) {
+    nsh_core::element::reactive::untracked(|| {
+        let displays = nsh_core::element::desktop::displays();
+        let active_id = nsh_core::element::desktop::window_state().and_then(|s| s.display);
+        let sf = nsh_core::prelude::pixel_ratio().max(1.0);
+        resolve_viewer_physical_display_size(&displays, active_id, canvas_bounds, sf)
+    })
+}
+
+/// Reactive query for the viewer's physical display size (updates UI if monitor layout changes).
+pub fn viewer_physical_display_size(canvas_bounds: (f32, f32)) -> (u32, u32) {
+    let displays = nsh_core::element::desktop::displays();
+    let active_id = nsh_core::element::desktop::window_state().and_then(|s| s.display);
+    let sf = nsh_core::prelude::pixel_ratio().max(1.0);
+    resolve_viewer_physical_display_size(&displays, active_id, canvas_bounds, sf)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadlessAutoResAction {
+    None,
+    Switch(relaydesk_proto::DisplayResolution),
+    WarnOnly,
+}
+
+/// Decide whether a headless remote session should auto-upgrade its resolution or warn that the
+/// host GPU driver only exposes a tiny mode (such as `640x480`).
+pub fn decide_headless_auto_res(
+    is_headless: bool,
+    cur: (u32, u32),
+    target: (u32, u32),
+    modes: &[relaydesk_proto::DisplayResolution],
+    already_switched: bool,
+    already_warned: bool,
+) -> HeadlessAutoResAction {
+    let (cur_w, cur_h) = cur;
+    let (target_w, target_h) = target;
+    if !is_headless
+        || cur_w == 0
+        || cur_h == 0
+        || (cur_w > 1280 && cur_h > 800)
+        || target_w < 1440
+        || target_h < 900
+    {
+        return HeadlessAutoResAction::None;
+    }
+    let cur_area = (cur_w as u64) * (cur_h as u64);
+    if let Some(best) = choose_best_resolution(modes, target_w, target_h)
+        && (best.width as u64) * (best.height as u64) > cur_area
+    {
+        return if already_switched {
+            HeadlessAutoResAction::None
+        } else {
+            HeadlessAutoResAction::Switch(best)
+        };
+    }
+    if already_warned {
+        HeadlessAutoResAction::None
+    } else {
+        HeadlessAutoResAction::WarnOnly
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,5 +991,76 @@ mod tests {
         assert_eq!(hub.remote_dimensions(), (4, 2));
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(Arc::strong_count(&first), 3); // hub + first + second
+    }
+
+    #[test]
+    fn resolve_viewer_display_prefers_active_then_primary_over_window_size() {
+        use nsh_core::desktop::{Display, DisplayId};
+        use nsh_core::geometry::{Bounds, point, px, size};
+
+        let mut primary = Display::new(
+            DisplayId(1),
+            Bounds::new(point(px(0.0), px(0.0)), size(px(1536.0), px(864.0))),
+            Bounds::new(point(px(0.0), px(0.0)), size(px(1536.0), px(824.0))),
+            true,
+        );
+        primary.scale_factor = 1.25; // 1920x1080 physical
+
+        let mut secondary = Display::new(
+            DisplayId(2),
+            Bounds::new(point(px(1536.0), px(0.0)), size(px(2560.0), px(1440.0))),
+            Bounds::new(point(px(1536.0), px(0.0)), size(px(2560.0), px(1400.0))),
+            false,
+        );
+        secondary.scale_factor = 1.0;
+
+        // Default small window (1160x740) must NOT suppress real monitor size.
+        assert_eq!(
+            resolve_viewer_physical_display_size(&[primary.clone(), secondary.clone()], None, (1160.0, 740.0), 1.0),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_viewer_physical_display_size(&[primary, secondary], Some(DisplayId(2)), (1160.0, 740.0), 1.25),
+            (2560, 1440)
+        );
+        // Empty displays list (mobile/headless) falls back to canvas_bounds * scale_factor.
+        assert_eq!(
+            resolve_viewer_physical_display_size(&[], None, (1160.0, 740.0), 1.25),
+            (1450, 925)
+        );
+    }
+
+    #[test]
+    fn decide_headless_auto_res_warns_at_640x480_and_upgrades_once_modes_appear() {
+        let only_640 = [DisplayResolution { width: 640, height: 480 }];
+        assert_eq!(
+            decide_headless_auto_res(true, (640, 480), (1920, 1080), &only_640, false, false),
+            HeadlessAutoResAction::WarnOnly
+        );
+        // Repeated DisplayList with same 640x480 must not re-warn.
+        assert_eq!(
+            decide_headless_auto_res(true, (640, 480), (1920, 1080), &only_640, false, true),
+            HeadlessAutoResAction::None
+        );
+        // Once host exposes 1080p (e.g. VDD plugged in), auto-switch still fires because
+        // `already_switched` was not burned by the earlier 640x480 warning.
+        let with_1080 = [
+            DisplayResolution { width: 1920, height: 1080 },
+            DisplayResolution { width: 640, height: 480 },
+        ];
+        assert_eq!(
+            decide_headless_auto_res(true, (640, 480), (1920, 1080), &with_1080, false, true),
+            HeadlessAutoResAction::Switch(DisplayResolution { width: 1920, height: 1080 })
+        );
+        // After switching once, subsequent DisplayList updates do not loop.
+        assert_eq!(
+            decide_headless_auto_res(true, (640, 480), (1920, 1080), &with_1080, true, true),
+            HeadlessAutoResAction::None
+        );
+        // Non-headless hosts are untouched.
+        assert_eq!(
+            decide_headless_auto_res(false, (640, 480), (1920, 1080), &with_1080, false, false),
+            HeadlessAutoResAction::None
+        );
     }
 }

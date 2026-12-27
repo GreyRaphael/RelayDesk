@@ -4,7 +4,7 @@ use crate::theme::{
     Palette, WEIGHT_HEADING, WEIGHT_REGULAR, action_btn, icon_btn, styled_input, tip, toolbar_btn,
     toolbar_icon_btn, toolbar_square_icon_btn,
 };
-use crate::video_renderer::{ScaleMode, choose_best_resolution};
+use crate::video_renderer::{ScaleMode, choose_best_resolution, viewer_physical_display_size};
 use nsh_core::prelude::*;
 use relaydesk_proto::{ControlMsg, UnifiedKeyCode};
 
@@ -362,9 +362,7 @@ pub(super) fn resolution_popover(
     let cur_preset = tab.quality_preset.get();
     let cur_scale = tab.scale_mode.get();
     let (cw, ch) = tab.canvas_bounds.get();
-    let scale = pixel_ratio().max(1.0);
-    let local_w = (cw * scale).round() as u32;
-    let local_h = (ch * scale).round() as u32;
+    let (local_w, local_h) = viewer_physical_display_size((cw, ch));
     let best_match = choose_best_resolution(&modes, local_w, local_h);
 
     let t_close = tab.clone();

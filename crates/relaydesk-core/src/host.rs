@@ -493,6 +493,10 @@ async fn run_host_session_with_shutdown(
     let (init_w, init_h) = capturer.dimensions();
     let init_headless = capturer.is_headless();
     let init_display_list = build_display_list(capturer.as_ref());
+    let init_display_count = match &init_display_list {
+        ControlMsg::DisplayList { displays, .. } => displays.len(),
+        _ => 0,
+    };
 
     transport
         .ctrl
@@ -556,6 +560,9 @@ async fn run_host_session_with_shutdown(
         let mut consecutive_encode_errors: u32 = 0;
         let mut prime_frames_left: u8 = 0;
         let mut last_headless = init_headless;
+        let mut last_dims = (init_w, init_h);
+        let mut last_display_count = init_display_count;
+        let mut last_display_count_check = Instant::now();
 
         while !stop_cap.load(Ordering::Relaxed) {
             if paused_cap.load(Ordering::Acquire) {
@@ -581,7 +588,13 @@ async fn run_host_session_with_shutdown(
                     }
                     force_idr_cap.store(true, Ordering::Release);
                     last_headless = capturer.is_headless();
-                    let _ = cap_ctrl_tx.try_send(build_display_list(capturer.as_ref()));
+                    last_dims = capturer.dimensions();
+                    let dl = build_display_list(capturer.as_ref());
+                    if let ControlMsg::DisplayList { displays, .. } = &dl {
+                        last_display_count = displays.len();
+                    }
+                    last_display_count_check = Instant::now();
+                    let _ = cap_ctrl_tx.try_send(dl);
                 }
             }
 
@@ -595,7 +608,13 @@ async fn run_host_session_with_shutdown(
                         force_idr_cap.store(true, Ordering::Release);
                         let (cw, ch) = capturer.dimensions();
                         last_headless = capturer.is_headless();
-                        let _ = cap_ctrl_tx.try_send(build_display_list(capturer.as_ref()));
+                        last_dims = (cw, ch);
+                        let dl = build_display_list(capturer.as_ref());
+                        if let ControlMsg::DisplayList { displays, .. } = &dl {
+                            last_display_count = displays.len();
+                        }
+                        last_display_count_check = Instant::now();
+                        let _ = cap_ctrl_tx.try_send(dl);
                         let _ = cap_ctrl_tx.try_send(ControlMsg::ResolutionChanged {
                             ok: true,
                             width: cw,
@@ -640,8 +659,20 @@ async fn run_host_session_with_shutdown(
             };
 
             let cur_headless = capturer.is_headless();
-            if cur_headless != last_headless {
+            let cur_dims = capturer.dimensions();
+            let mut display_changed = cur_headless != last_headless || cur_dims != last_dims;
+            let mut cur_display_count = last_display_count;
+            if display_changed || last_display_count_check.elapsed() >= Duration::from_secs(1) {
+                last_display_count_check = Instant::now();
+                cur_display_count = capturer.displays().len();
+                if cur_display_count != last_display_count {
+                    display_changed = true;
+                }
+            }
+            if display_changed {
                 last_headless = cur_headless;
+                last_dims = cur_dims;
+                last_display_count = cur_display_count;
                 let _ = cap_ctrl_tx.try_send(build_display_list(capturer.as_ref()));
             }
 

@@ -1,6 +1,9 @@
 use crate::bridge::{AutoConnectRequest, PlatformBridge, platform_bridge};
 use crate::i18n::Tr;
-use crate::video_renderer::{ScaleMode, VideoFrameHub, choose_best_resolution};
+use crate::video_renderer::{
+    HeadlessAutoResAction, ScaleMode, VideoFrameHub, decide_headless_auto_res,
+    viewer_physical_display_size_untracked,
+};
 use nsh_base::{Terminal, TerminalApi};
 use nsh_core::prelude::*;
 use relaydesk_core::{
@@ -1498,6 +1501,7 @@ impl AppState {
                 // so spawning the viewer network/decode driver here never panics when triggered
                 // from synchronous UI `on_press` handlers or `AppState::init`.
                 tokio::spawn(driver_fut);
+                let mut headless_warned = false;
                 while let Some(ev) = event_rx.recv().await {
                 if tab_ev.closing.load(Ordering::Acquire) {
                     break;
@@ -1524,6 +1528,8 @@ impl AppState {
                         if tab_ev.initial_res.get_untracked().is_none() && width > 0 && height > 0 {
                             tab_ev.initial_res.set(Some((width, height)));
                         }
+                        tab_ev.auto_res_tried.set(false);
+                        headless_warned = false;
                         tab_ev.reconnecting.set(None);
                         tab_ev.disconnected.set(None);
                         let pause = should_pause_stream_for(
@@ -1594,25 +1600,52 @@ impl AppState {
                         modes,
                         is_headless,
                     } => {
+                        let (cur_w, cur_h) = displays
+                            .iter()
+                            .find(|d| d.index == active_index)
+                            .map(|d| (d.width, d.height))
+                            .filter(|&(w, h)| w > 0 && h > 0)
+                            .unwrap_or_else(|| tab_ev.remote_size.get_untracked());
                         tab_ev.displays.set(displays);
                         tab_ev.active_display.set(active_index);
                         tab_ev.modes.set(modes.clone());
                         tab_ev.is_headless.set(is_headless);
+                        if tab_ev.initial_res.get_untracked().is_none() && cur_w > 0 && cur_h > 0 {
+                            tab_ev.initial_res.set(Some((cur_w, cur_h)));
+                        }
 
-                        // Auto-upgrade tiny headless resolution on high-res viewers once per session.
-                        if is_headless && !tab_ev.auto_res_tried.get_untracked() {
-                            let (rw, rh) = tab_ev.remote_size.get_untracked();
-                            let (cw, ch) = tab_ev.canvas_bounds.get_untracked();
-                            let scale = pixel_ratio().max(1.0);
-                            let target_w = (cw * scale).round() as u32;
-                            let target_h = (ch * scale).round() as u32;
-                            if rw > 0 && rw <= 1280 && rh <= 800 && target_w >= 1440 {
+                        // Auto-upgrade tiny headless resolution using the viewer's physical monitor
+                        // size (not the default 1160x740 window bounds), and warn once when the host
+                        // driver only exposes low modes such as 640x480.
+                        let target = viewer_physical_display_size_untracked(
+                            tab_ev.canvas_bounds.get_untracked(),
+                        );
+                        match decide_headless_auto_res(
+                            is_headless,
+                            (cur_w, cur_h),
+                            target,
+                            &modes,
+                            tab_ev.auto_res_tried.get_untracked(),
+                            headless_warned,
+                        ) {
+                            HeadlessAutoResAction::Switch(best) => {
                                 tab_ev.auto_res_tried.set(true);
-                                if let Some(best) = choose_best_resolution(&modes, target_w, target_h)
-                                    && (best.width > rw || best.height > rh) {
-                                        tab_ev.handle.set_resolution(best.width, best.height);
-                                    }
+                                tab_ev.handle.set_resolution(best.width, best.height);
                             }
+                            HeadlessAutoResAction::WarnOnly => {
+                                headless_warned = true;
+                                let tr = Tr(st.language.get_untracked());
+                                tab_ev.notice.set(Some(if tr.is_zh() {
+                                    format!(
+                                        "远端无头主机驱动仅提供 {cur_w}×{cur_h}，请在远端安装虚拟显示器驱动或插入 HDMI 欺骗器以解锁 1080P/2K"
+                                    )
+                                } else {
+                                    format!(
+                                        "Headless host driver only exposes {cur_w}×{cur_h}; install the Virtual Display Driver or plug in an HDMI dummy plug for 1080p/2K"
+                                    )
+                                }));
+                            }
+                            HeadlessAutoResAction::None => {}
                         }
                     }
                     ViewerEvent::ResolutionChanged {
