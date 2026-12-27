@@ -5,9 +5,11 @@
 use crate::icons::{Icon, icon_view};
 use crate::state::{AppState, SessionTab, TerminalMode};
 use crate::theme::{Palette, WEIGHT_HEADING, WEIGHT_REGULAR, action_btn};
-use nsh_core::{TouchEvent, TouchPhase, prelude::*};
+use nsh_core::{
+    KeyboardDismissMode, KeyboardTaps, TouchEvent, TouchPhase, element::Selection, prelude::*,
+};
 use relaydesk_proto::{ControlMsg, MouseButton as ProtoMouseButton, UnifiedKeyCode};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{
     Arc,
@@ -49,6 +51,7 @@ pub enum MobileGestureAction {
 }
 
 const TAP_MOVE_SLOP: f32 = 7.5;
+const CURSOR_MICRO_DEADZONE: f32 = 0.35;
 const DOUBLE_TAP_MAX_MS: f64 = 320.0;
 const DOUBLE_TAP_MAX_DIST: f32 = 30.0;
 const LONG_PRESS_MIN_MS: f64 = 420.0;
@@ -56,7 +59,9 @@ const TWO_FINGER_TAP_MAX_MS: f64 = 340.0;
 const THREE_FINGER_SCROLL_STEP: f32 = 12.0;
 
 /// Pure RustDesk-style Android **Mouse Mode** gesture recognizer:
-/// - 1-finger slide -> relative cursor move (zoom-aware sensitivity; never teleports cursor)
+/// - 1-finger slide -> smooth isotropic relative cursor move mapped to the actual rendered
+///   remote viewport `(viewport_w, viewport_h)` with primary pointer-ID locking (zero cross-finger
+///   jumps, zero X/Y aspect distortion, automatic precision scaling on pinch-zoom)
 /// - 1-finger tap -> left click at current virtual cursor
 /// - 1-finger long press -> right click at current virtual cursor
 /// - Double-tap & drag -> left button hold-drag (text selection / window drag)
@@ -66,6 +71,7 @@ const THREE_FINGER_SCROLL_STEP: f32 = 12.0;
 /// - 3-finger vertical drag -> remote mouse wheel scroll
 pub struct MobileMouseGestureState {
     pub virtual_cursor: (f32, f32),
+    primary_pointer_id: Option<u32>,
     active_count: usize,
     max_fingers: usize,
     down_pos: (f32, f32),
@@ -92,6 +98,7 @@ impl Default for MobileMouseGestureState {
     fn default() -> Self {
         Self {
             virtual_cursor: (0.5, 0.5),
+            primary_pointer_id: None,
             active_count: 0,
             max_fingers: 0,
             down_pos: (0.0, 0.0),
@@ -115,13 +122,15 @@ impl Default for MobileMouseGestureState {
 }
 
 impl MobileMouseGestureState {
+    /// Process a touch event.
+    /// `viewport_size` is the rendered remote desktop rectangle `(vp.w, vp.h)` in points
+    /// (which already reflects zoom & aspect ratio so X and Y track identically 1:1).
     pub fn on_touch(
         &mut self,
         phase: TouchPhase,
         timestamp_ms: f64,
         points: &[TouchSample],
-        canvas_size: (f32, f32),
-        zoom: f32,
+        viewport_size: (f32, f32),
         out: &mut Vec<MobileGestureAction>,
     ) {
         match phase {
@@ -132,7 +141,9 @@ impl MobileMouseGestureState {
                     self.max_fingers = count;
                 }
                 if count == 1 {
-                    let p = (points[0].x, points[0].y);
+                    let pt = points[0];
+                    let p = (pt.x, pt.y);
+                    self.primary_pointer_id = Some(pt.id);
                     self.down_pos = p;
                     self.last_pos = p;
                     self.down_ts = timestamp_ms;
@@ -146,6 +157,7 @@ impl MobileMouseGestureState {
                                 && (p.0 - prev_pos.0).hypot(p.1 - prev_pos.1) <= DOUBLE_TAP_MAX_DIST
                         });
                 } else if count == 2 {
+                    self.primary_pointer_id = None;
                     self.release_hold_drag_if_active(out);
                     self.last_single_tap = None;
                     let (center, dist) = two_finger_metrics(points[0], points[1]);
@@ -156,6 +168,7 @@ impl MobileMouseGestureState {
                     self.last_two_dist = dist;
                     self.two_moved = false;
                 } else if count >= 3 {
+                    self.primary_pointer_id = None;
                     self.release_hold_drag_if_active(out);
                     self.last_single_tap = None;
                     self.last_three_y = avg_y(points);
@@ -200,13 +213,37 @@ impl MobileMouseGestureState {
                     self.last_two_center = center;
                     self.last_two_dist = dist;
                 } else if count == 1 && self.max_fingers == 1 && !self.long_press_fired {
-                    let p = (points[0].x, points[0].y);
+                    // Lock strictly to `primary_pointer_id` so pointer array reordering or an
+                    // unexpected finger swap can never cause a cursor jump.
+                    let pt = if let Some(pid) = self.primary_pointer_id {
+                        match points.iter().find(|s| s.id == pid) {
+                            Some(found) => *found,
+                            None => {
+                                let fallback = points[0];
+                                self.primary_pointer_id = Some(fallback.id);
+                                self.last_pos = (fallback.x, fallback.y);
+                                return;
+                            }
+                        }
+                    } else {
+                        let first = points[0];
+                        self.primary_pointer_id = Some(first.id);
+                        self.last_pos = (first.x, first.y);
+                        return;
+                    };
+
+                    let p = (pt.x, pt.y);
                     let dx = p.0 - self.last_pos.0;
                     let dy = p.1 - self.last_pos.1;
+                    let step = dx.hypot(dy);
+
                     if !self.moved
                         && (p.0 - self.down_pos.0).hypot(p.1 - self.down_pos.1) > TAP_MOVE_SLOP
                     {
                         self.moved = true;
+                        // Re-anchor on transition out of tap-slop so the cursor begins moving
+                        // smoothly from 0 instead of lurching forward by 7.5dp!
+                        self.last_pos = p;
                         if self.pending_double_tap && !self.hold_drag_active {
                             self.hold_drag_active = true;
                             out.push(MobileGestureAction::MoveCursor {
@@ -218,19 +255,33 @@ impl MobileMouseGestureState {
                                 down: true,
                             });
                         }
+                        return;
                     }
                     if self.moved {
-                        let (cw, ch) = (canvas_size.0.max(1.0), canvas_size.1.max(1.0));
-                        let sens = 1.35 / zoom.max(1.0);
-                        let nx = (self.virtual_cursor.0 + dx / cw * sens).clamp(0.0, 1.0);
-                        let ny = (self.virtual_cursor.1 + dy / ch * sens).clamp(0.0, 1.0);
+                        // Filter sub-pixel capacitive tremor when holding finger steady on a button.
+                        if step < CURSOR_MICRO_DEADZONE {
+                            return;
+                        }
+                        // Adaptive precision gain: fine 0.72x when aiming slowly, 1.0x normal,
+                        // up to 1.35x on brisk cross-screen swipes. Dividing by rendered viewport
+                        // `(vp_w, vp_h)` gives exact 1:1 isotropic X/Y tracking at any zoom.
+                        let gain = if step <= 3.0 {
+                            0.72 + (step / 3.0) * 0.28
+                        } else if step <= 14.0 {
+                            1.0 + ((step - 3.0) / 11.0) * 0.25
+                        } else {
+                            1.35
+                        };
+                        let (vw, vh) = (viewport_size.0.max(1.0), viewport_size.1.max(1.0));
+                        let nx = (self.virtual_cursor.0 + (dx * gain) / vw).clamp(0.0, 1.0);
+                        let ny = (self.virtual_cursor.1 + (dy * gain) / vh).clamp(0.0, 1.0);
                         self.virtual_cursor = (nx, ny);
                         out.push(MobileGestureAction::MoveCursor {
                             x_norm: nx,
                             y_norm: ny,
                         });
+                        self.last_pos = p;
                     }
-                    self.last_pos = p;
                 }
             }
             TouchPhase::End => {
@@ -322,6 +373,7 @@ impl MobileMouseGestureState {
     }
 
     fn reset_gesture_cycle(&mut self) {
+        self.primary_pointer_id = None;
         self.active_count = 0;
         self.max_fingers = 0;
         self.moved = false;
@@ -347,10 +399,18 @@ fn avg_y(points: &[TouchSample]) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Pure Rust Live Android IME Engine (Active Input State)
+// 2. Pure Rust 3-Line Sentinel Grid Live Android IME Engine (Active Input State)
 // ---------------------------------------------------------------------------
 
-pub const IME_SENTINEL: &str = "1";
+/// 3-line sentinel grid (`"  \n  \n  "`) with the caret centered at UTF-16 index 4:
+/// - 1 space before the caret so Backspace always edits text and never stalls on an empty field.
+/// - 1 space after the caret + 1 line above + 1 line below so Android soft keyboard built-in
+///   Left / Right / Up / Down arrow keys (and Gboard spacebar cursor drag) always produce
+///   detectable caret movements via `on_selection_change`.
+pub const IME_GRID: &str = "  \n  \n  ";
+const IME_PREFIX: &str = "  \n ";
+const IME_SUFFIX: &str = " \n  ";
+pub const IME_CENTER: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveImeAction {
@@ -358,23 +418,37 @@ pub enum LiveImeAction {
     KeyCombo(Vec<UnifiedKeyCode>),
 }
 
-/// Sentinel-based live IME text diff engine for Android soft keyboards:
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveImeResult {
+    pub actions: Vec<LiveImeAction>,
+    /// When `Some(utf16_len)`, caller should immediately replace `0..utf16_len` in the native
+    /// `EditText` with `IME_GRID` via `set_selection + insert_text` and place caret at `IME_CENTER`.
+    pub reset_utf16_len: Option<u32>,
+}
+
+/// 3-line sentinel-grid live IME engine for Android soft keyboards:
 /// - Buffers Pinyin/CJK pre-edit while `composing == true` and flushes committed text
 ///   the moment composition finishes (`on_composition_change(composing = false)`).
-/// - Sends Backspace reliably on every Android IME by keeping sentinel `"1"` in the input.
-/// - Combines single ASCII keystrokes with any active virtual modifiers (`Ctrl`/`Alt`/`Shift`/`Win`).
+/// - Sends Backspace reliably on every Android IME without ever re-sending/pasting old buffer text.
+/// - Detects Left / Right / Up / Down arrow keys from Android soft keyboards via deferred
+///   `on_selection_change` (ignoring selection shifts caused by text edits or composition).
+/// - Combines single ASCII keystrokes and arrows with any latched virtual modifiers (`Ctrl`/`Alt`/`Shift`/`Win`).
 pub struct MobileLiveImeState {
     composing: bool,
-    last_committed: String,
+    last_middle: String,
     latest_text: String,
+    pending_reset: bool,
+    edit_gen: u64,
 }
 
 impl Default for MobileLiveImeState {
     fn default() -> Self {
         Self {
             composing: false,
-            last_committed: IME_SENTINEL.to_string(),
-            latest_text: IME_SENTINEL.to_string(),
+            last_middle: String::new(),
+            latest_text: IME_GRID.to_string(),
+            pending_reset: false,
+            edit_gen: 0,
         }
     }
 }
@@ -382,19 +456,29 @@ impl Default for MobileLiveImeState {
 impl MobileLiveImeState {
     pub fn reset(&mut self) {
         self.composing = false;
-        self.last_committed = IME_SENTINEL.to_string();
-        self.latest_text = IME_SENTINEL.to_string();
+        self.last_middle.clear();
+        self.latest_text = IME_GRID.to_string();
+        self.pending_reset = false;
+        self.edit_gen = self.edit_gen.wrapping_add(1);
     }
 
-    /// Returns `(actions, optional_new_input_value_to_reset_sentinel)`.
+    pub fn edit_gen(&self) -> u64 {
+        self.edit_gen
+    }
+
+    pub fn expected_caret(&self) -> u32 {
+        (IME_PREFIX.encode_utf16().count() + self.last_middle.encode_utf16().count()) as u32
+    }
+
     pub fn on_change(
         &mut self,
         new_text: &str,
         active_mods: &[UnifiedKeyCode],
-    ) -> (Vec<LiveImeAction>, Option<String>) {
+    ) -> LiveImeResult {
+        self.edit_gen = self.edit_gen.wrapping_add(1);
         self.latest_text = new_text.to_string();
         if self.composing {
-            return (Vec::new(), None);
+            return LiveImeResult::default();
         }
         self.flush_diff(new_text, active_mods)
     }
@@ -406,16 +490,17 @@ impl MobileLiveImeState {
         &mut self,
         composing: bool,
         active_mods: &[UnifiedKeyCode],
-    ) -> (Vec<LiveImeAction>, Option<String>) {
+    ) -> LiveImeResult {
+        self.edit_gen = self.edit_gen.wrapping_add(1);
         self.composing = composing;
         if !composing {
             let latest = self.latest_text.clone();
             return self.flush_diff(&latest, active_mods);
         }
-        (Vec::new(), None)
+        LiveImeResult::default()
     }
 
-    /// Invoked on hardware/soft `on_key_press` (`"Enter"`, `"Backspace"`).
+    /// Invoked on hardware/soft `on_key_press`.
     pub fn on_key_press(
         &mut self,
         key: &str,
@@ -424,86 +509,211 @@ impl MobileLiveImeState {
         if self.composing {
             return Vec::new();
         }
-        match key {
-            "Enter" => {
-                let mut chord = active_mods.to_vec();
-                chord.push(UnifiedKeyCode::Enter);
-                vec![LiveImeAction::KeyCombo(chord)]
-            }
-            "Backspace" if self.latest_text.is_empty() => {
-                let mut chord = active_mods.to_vec();
-                chord.push(UnifiedKeyCode::Backspace);
-                vec![LiveImeAction::KeyCombo(chord)]
-            }
-            _ => Vec::new(),
+        let code = match key {
+            "Enter" => Some(UnifiedKeyCode::Enter),
+            "Backspace" if self.latest_text.is_empty() => Some(UnifiedKeyCode::Backspace),
+            "Delete" if self.latest_text.is_empty() => Some(UnifiedKeyCode::Delete),
+            "ArrowLeft" => Some(UnifiedKeyCode::ArrowLeft),
+            "ArrowRight" => Some(UnifiedKeyCode::ArrowRight),
+            "ArrowUp" => Some(UnifiedKeyCode::ArrowUp),
+            "ArrowDown" => Some(UnifiedKeyCode::ArrowDown),
+            _ => None,
+        };
+        if let Some(c) = code {
+            self.edit_gen = self.edit_gen.wrapping_add(1);
+            let mut chord = active_mods.to_vec();
+            chord.push(c);
+            vec![LiveImeAction::KeyCombo(chord)]
+        } else {
+            Vec::new()
         }
+    }
+
+    /// Resolve a deferred `on_selection_change` (fired only when `edit_gen` did not advance,
+    /// proving the caret moved without any text edit or IME composition).
+    /// Returns `Some((action, recenter_caret_utf16))` if an arrow key was detected.
+    pub fn resolve_selection_arrow(
+        &mut self,
+        captured_gen: u64,
+        sel: Selection,
+        active_mods: &[UnifiedKeyCode],
+    ) -> Option<(LiveImeAction, u32)> {
+        if captured_gen != self.edit_gen || self.composing || self.pending_reset {
+            return None;
+        }
+        let expected = self.expected_caret();
+        if sel.start == expected && sel.end == expected {
+            return None;
+        }
+        let pos = if sel.end != expected { sel.end } else { sel.start };
+        let expected_line = utf16_line_index(&self.latest_text, expected);
+        let actual_line = utf16_line_index(&self.latest_text, pos);
+        let arrow = if actual_line < expected_line {
+            UnifiedKeyCode::ArrowUp
+        } else if actual_line > expected_line {
+            UnifiedKeyCode::ArrowDown
+        } else if pos < expected {
+            UnifiedKeyCode::ArrowLeft
+        } else if pos > expected {
+            UnifiedKeyCode::ArrowRight
+        } else {
+            return None;
+        };
+        let mut chord = active_mods.to_vec();
+        chord.push(arrow);
+        Some((LiveImeAction::KeyCombo(chord), expected))
     }
 
     fn flush_diff(
         &mut self,
         new_text: &str,
         active_mods: &[UnifiedKeyCode],
-    ) -> (Vec<LiveImeAction>, Option<String>) {
-        if new_text == self.last_committed {
-            return (Vec::new(), None);
+    ) -> LiveImeResult {
+        if self.pending_reset {
+            if new_text == IME_GRID {
+                self.pending_reset = false;
+                self.last_middle.clear();
+                self.latest_text = IME_GRID.to_string();
+                return LiveImeResult::default();
+            }
+            if new_text.is_empty() {
+                return LiveImeResult::default();
+            }
+            self.pending_reset = false;
         }
-        let old_chars: Vec<char> = self.last_committed.chars().collect();
-        let new_chars: Vec<char> = new_text.chars().collect();
 
-        // If the IME replaced our leading sentinel entirely (e.g. clipboard paste), treat old as empty.
-        let (deletes, added): (usize, String) = if old_chars.first() == Some(&'1')
-            && !new_chars.is_empty()
-            && new_chars.first() != Some(&'1')
+        let expected_full = format!("{IME_PREFIX}{}{IME_SUFFIX}", self.last_middle);
+        if new_text == expected_full {
+            return LiveImeResult::default();
+        }
+
+        // Case A: 3-line sentinel prefix & suffix are intact (standard typing & in-word Backspace).
+        if new_text.len() >= IME_PREFIX.len() + IME_SUFFIX.len()
+            && new_text.starts_with(IME_PREFIX)
+            && new_text.ends_with(IME_SUFFIX)
         {
-            (0, new_text.to_string())
-        } else {
-            let common = old_chars
-                .iter()
-                .zip(new_chars.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let del = old_chars.len().saturating_sub(common);
-            let add: String = new_chars[common..].iter().collect();
-            (del, add)
-        };
+            let new_middle = &new_text[IME_PREFIX.len()..new_text.len() - IME_SUFFIX.len()];
+            let actions = diff_segment(&self.last_middle, new_middle, active_mods);
+            if new_middle.chars().count() > 16 {
+                self.pending_reset = true;
+                self.last_middle.clear();
+                return LiveImeResult {
+                    actions,
+                    reset_utf16_len: Some(new_text.encode_utf16().count() as u32),
+                };
+            }
+            self.last_middle = new_middle.to_string();
+            return LiveImeResult {
+                actions,
+                reset_utf16_len: None,
+            };
+        }
 
+        // Case B: Edit crossed a grid boundary (Backspace ate leading sentinel space, Delete ate
+        // trailing sentinel space, or a keyboard replaced the field). Never re-emit old text!
         let mut actions = Vec::new();
-        for _ in 0..deletes {
+        if let Some(before_suffix) = new_text.strip_suffix(IME_SUFFIX) {
+            let old_before_suffix = format!("{IME_PREFIX}{}", self.last_middle);
+            actions = diff_segment(&old_before_suffix, before_suffix, active_mods);
+        } else if let Some(after_prefix) = new_text.strip_prefix(IME_PREFIX) {
+            let old_after_prefix = format!("{}{IME_SUFFIX}", self.last_middle);
+            if after_prefix.chars().count() < old_after_prefix.chars().count()
+                && old_after_prefix.starts_with(after_prefix)
+            {
+                let mut chord = active_mods.to_vec();
+                chord.push(UnifiedKeyCode::Delete);
+                actions.push(LiveImeAction::KeyCombo(chord));
+            } else {
+                let cleaned = after_prefix.trim_end_matches([' ', '\n']);
+                actions = diff_segment(&self.last_middle, cleaned, active_mods);
+            }
+        } else if new_text.is_empty() {
             let mut chord = active_mods.to_vec();
             chord.push(UnifiedKeyCode::Backspace);
             actions.push(LiveImeAction::KeyCombo(chord));
-        }
-
-        if !added.is_empty() {
-            if added == "\n" || added == "\r\n" {
+        } else if new_text.chars().count() < expected_full.chars().count() {
+            // Shortened outside prefix/suffix (e.g. rapid multi-backspace across newline).
+            let del = expected_full
+                .chars()
+                .count()
+                .saturating_sub(new_text.chars().count())
+                .min(4);
+            for _ in 0..del {
                 let mut chord = active_mods.to_vec();
-                chord.push(UnifiedKeyCode::Enter);
+                chord.push(UnifiedKeyCode::Backspace);
                 actions.push(LiveImeAction::KeyCombo(chord));
-            } else if !active_mods.is_empty()
-                && added.chars().count() == 1
-                && let Some(code) = ascii_char_to_key(added.chars().next().unwrap())
-            {
-                let mut chord = active_mods.to_vec();
-                chord.push(code);
-                actions.push(LiveImeAction::KeyCombo(chord));
-            } else {
-                actions.push(LiveImeAction::Text(added));
+            }
+        } else {
+            // Whole-field replacement (e.g. direct IME paste).
+            let trimmed = new_text.trim_matches('\n');
+            if !trimmed.is_empty() && trimmed != IME_GRID.trim_matches('\n') {
+                actions.push(LiveImeAction::Text(trimmed.to_string()));
             }
         }
 
-        // Keep buffer short with sentinel `"1"` so Backspace always has a character to delete.
-        let need_reset = new_text.is_empty()
-            || !new_text.starts_with(IME_SENTINEL)
-            || new_text.chars().count() > 12;
-        if need_reset {
-            self.last_committed = IME_SENTINEL.to_string();
-            self.latest_text = IME_SENTINEL.to_string();
-            (actions, Some(IME_SENTINEL.to_string()))
-        } else {
-            self.last_committed = new_text.to_string();
-            (actions, None)
+        self.pending_reset = true;
+        self.last_middle.clear();
+        LiveImeResult {
+            actions,
+            reset_utf16_len: Some(new_text.encode_utf16().count() as u32),
         }
     }
+}
+
+fn diff_segment(
+    old_seg: &str,
+    new_seg: &str,
+    active_mods: &[UnifiedKeyCode],
+) -> Vec<LiveImeAction> {
+    let old_chars: Vec<char> = old_seg.chars().collect();
+    let new_chars: Vec<char> = new_seg.chars().collect();
+    let common = old_chars
+        .iter()
+        .zip(new_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let deletes = old_chars.len().saturating_sub(common);
+    let added: String = new_chars[common..].iter().collect();
+
+    let mut actions = Vec::new();
+    for _ in 0..deletes {
+        let mut chord = active_mods.to_vec();
+        chord.push(UnifiedKeyCode::Backspace);
+        actions.push(LiveImeAction::KeyCombo(chord));
+    }
+
+    if !added.is_empty() {
+        if added == "\n" || added == "\r\n" {
+            let mut chord = active_mods.to_vec();
+            chord.push(UnifiedKeyCode::Enter);
+            actions.push(LiveImeAction::KeyCombo(chord));
+        } else if !active_mods.is_empty()
+            && added.chars().count() == 1
+            && let Some(code) = ascii_char_to_key(added.chars().next().unwrap())
+        {
+            let mut chord = active_mods.to_vec();
+            chord.push(code);
+            actions.push(LiveImeAction::KeyCombo(chord));
+        } else {
+            actions.push(LiveImeAction::Text(added));
+        }
+    }
+    actions
+}
+
+fn utf16_line_index(text: &str, utf16_offset: u32) -> usize {
+    let mut units = 0u32;
+    let mut line = 0usize;
+    for ch in text.chars() {
+        if units >= utf16_offset {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    line
 }
 
 fn ascii_char_to_key(ch: char) -> Option<UnifiedKeyCode> {
@@ -588,27 +798,32 @@ fn send_with_virtual_mods(tab: &SessionTab, key: UnifiedKeyCode) {
 pub fn activate_mobile_input(tab: &SessionTab) {
     tab.mobile_gesture_help.set(false);
     tab.mobile_more_menu.set(false);
-    tab.mobile_ime_buf.set(IME_SENTINEL.to_string());
     tab.mobile_input_active.set(true);
 }
 
 pub fn deactivate_mobile_input(tab: &SessionTab) {
     tab.mobile_input_active.set(false);
+    tab.mobile_keys_fn.set(false);
+    clear_virtual_mods(tab);
     dismiss_keyboard();
 }
 
 // ---------------------------------------------------------------------------
-// 4. Top Shortcut Bar + Live Android IME Strip (Input Active / Pinned)
+// 4. Top Shortcut Bar + Live Android IME Strip (RustDesk-style Input Active)
 // ---------------------------------------------------------------------------
 
-/// Top dark translucent shortcut bar (matches RustDesk `img02.jpg`):
-/// - Shown whenever **Input Active** (`mobile_input_active == true`) OR pinned (`📌`).
-/// - When `mobile_input_active == true`, mounts an auto-focused live Android `input()`
-///   so Gboard/Chinese IME streams directly into Windows without a "Send" button,
-///   alongside a clear status pill (`输入已激活 · 键盘直输`) and one-tap `结束输入`.
+/// Top dark translucent shortcut bar (Input Active):
+/// - Mounts an auto-focused 3-line multiline hidden Android `input()` so Gboard / Chinese IME
+///   streams live, Backspace works reliably without pasting, and Android keyboard built-in
+///   Left / Right / Up / Down arrow keys work seamlessly via caret tracking.
+/// - Every horizontal scroll row uses `KeyboardTaps::Always` + `focusable(false)` pills so
+///   tapping `Ctrl`, `Alt`, `Shift`, `Win`, `Fn`, etc. NEVER dismisses the keyboard or exits
+///   input mode!
 pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
     let input_ref = element_ref();
     let ime_engine = Rc::new(RefCell::new(MobileLiveImeState::default()));
+    let sel_timer_seq = Rc::new(Cell::new(0u64));
+    let app_owner = st.app_owner;
 
     let t_input_active = tab.clone();
     let t_bar = tab.clone();
@@ -620,6 +835,9 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
     let t_comp = tab.clone();
     let ime_key = Rc::clone(&ime_engine);
     let t_key = tab.clone();
+    let ime_sel = Rc::clone(&ime_engine);
+    let seq_sel = Rc::clone(&sel_timer_seq);
+    let t_sel = tab.clone();
     let t_sub = tab.clone();
     let ime_reset_eff = Rc::clone(&ime_engine);
     let t_eff = tab.clone();
@@ -628,14 +846,13 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
     effect(move || {
         if t_eff.mobile_input_active.get() {
             ime_reset_eff.borrow_mut().reset();
-            t_eff.mobile_ime_buf.set(IME_SENTINEL.to_string());
             input_ref.focus();
         }
     });
 
-    let apply_actions = |tab: &SessionTab, actions: Vec<LiveImeAction>, reset: Option<String>| {
+    let apply_actions = move |tab: &SessionTab, res: LiveImeResult| {
         let mut consumed_mods = false;
-        for act in actions {
+        for act in res.actions {
             match act {
                 LiveImeAction::Text(s) => tab.handle.send_text(s),
                 LiveImeAction::KeyCombo(chord) => {
@@ -649,21 +866,26 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
         if consumed_mods {
             clear_virtual_mods(tab);
         }
-        if let Some(val) = reset {
-            tab.mobile_ime_buf.set(val);
+        if let Some(utf16_len) = res.reset_utf16_len {
+            // Directly rewrite the native EditText via `set_selection + insert_text` so it
+            // always resets even when the reactive prop value hasn't changed, and recenter caret.
+            input_ref.set_selection(0, utf16_len);
+            input_ref.insert_text(IME_GRID);
+            input_ref.set_selection(IME_CENTER, IME_CENTER);
         }
     };
 
     view()
         .w_full()
+        .relative()
         .pt_safe_area_plus(px(4.0))
         .pb(px(6.0))
         .px(px(6.0))
         .bg(rgba(0x090d16e0))
         .border_b_1()
         .border_color(rgba(0xffffff1a))
-        // Live hidden/1pt Android soft-keyboard input (mounted ONLY in Input Active state so
-        // keyboard automatically pops up on activate and dismisses cleanly on deactivate!)
+        // Live hidden 3-line multiline Android soft-keyboard input (mounted ONLY in Input Active
+        // state, wide enough so the 3 sentinel lines never wrap, click-through & nearly invisible).
         .child(when(
             move || t_input_active.mobile_input_active.get(),
             move || {
@@ -673,37 +895,81 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                 let icp = Rc::clone(&ime_comp);
                 let t_k = t_key.clone();
                 let ik = Rc::clone(&ime_key);
+                let t_sl = t_sel.clone();
+                let isl = Rc::clone(&ime_sel);
+                let ssl = Rc::clone(&seq_sel);
                 let t_s = t_sub.clone();
-                let buf_sig = t_change.mobile_ime_buf;
                 view()
-                    .w(px(1.0))
-                    .h(px(1.0))
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .w(px(140.0))
+                    .h(px(72.0))
                     .opacity(0.01)
                     .overflow_hidden()
+                    .pointer_events(PointerEvents::None)
                     .child(
                         nsh_core::element::input()
                             .element_ref(&input_ref)
-                            .w(px(1.0))
-                            .h(px(1.0))
-                            .value(move || buf_sig.get())
-                            .selected_range((1, 1))
+                            .w(px(140.0))
+                            .h(px(72.0))
+                            .multiline(true)
+                            .auto_correct(false)
+                            .auto_capitalize(AutoCapitalize::None)
+                            .value(IME_GRID.to_string())
+                            .selected_range((IME_CENTER, IME_CENTER))
                             .auto_focus(true)
                             .submit_behavior(SubmitBehavior::Submit)
                             .on_change(move |txt: &str| {
                                 let mods = active_virtual_mods(&t_c);
-                                let (acts, reset) = ic.borrow_mut().on_change(txt, &mods);
-                                apply_actions(&t_c, acts, reset);
+                                let res = ic.borrow_mut().on_change(txt, &mods);
+                                apply_actions(&t_c, res);
                             })
                             .on_composition_change(move |c: &Composition| {
                                 let mods = active_virtual_mods(&t_cp);
-                                let (acts, reset) =
-                                    icp.borrow_mut().on_composition_change(c.composing, &mods);
-                                apply_actions(&t_cp, acts, reset);
+                                let res = icp.borrow_mut().on_composition_change(c.composing, &mods);
+                                apply_actions(&t_cp, res);
                             })
                             .on_key_press(move |k: &str| {
                                 let mods = active_virtual_mods(&t_k);
                                 let acts = ik.borrow_mut().on_key_press(k, &mods);
-                                apply_actions(&t_k, acts, None);
+                                apply_actions(
+                                    &t_k,
+                                    LiveImeResult {
+                                        actions: acts,
+                                        reset_utf16_len: None,
+                                    },
+                                );
+                            })
+                            .on_selection_change(move |sel: &Selection| {
+                                let sel_val = *sel;
+                                let captured_gen = isl.borrow().edit_gen();
+                                let next_seq = ssl.get().wrapping_add(1);
+                                ssl.set(next_seq);
+                                let isl_t = Rc::clone(&isl);
+                                let ssl_t = Rc::clone(&ssl);
+                                let t_t = t_sl.clone();
+                                app_owner.run(|| {
+                                    set_timeout(Duration::from_millis(16), move || {
+                                        if ssl_t.get() != next_seq {
+                                            return;
+                                        }
+                                        let mods = active_virtual_mods(&t_t);
+                                        if let Some((act, recenter)) = isl_t
+                                            .borrow_mut()
+                                            .resolve_selection_arrow(captured_gen, sel_val, &mods)
+                                        {
+                                            apply_actions(
+                                                &t_t,
+                                                LiveImeResult {
+                                                    actions: vec![act],
+                                                    reset_utf16_len: None,
+                                                },
+                                            );
+                                            input_ref.set_selection(recenter, recenter);
+                                        }
+                                    });
+                                });
                             })
                             .on_submit(move |_: &str| {
                                 send_with_virtual_mods(&t_s, UnifiedKeyCode::Enter);
@@ -720,32 +986,31 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
             let shift = t_bar.virtual_shift.get();
             let meta = t_bar.virtual_meta.get();
             let fn_open = t_bar.mobile_keys_fn.get();
-            let pinned = t_bar.mobile_keys_pinned.get();
-            let more_open = t_bar.mobile_keys_more.get();
 
             let t_ctrl = t_bar.clone();
             let t_alt = t_bar.clone();
             let t_shift = t_bar.clone();
             let t_meta = t_bar.clone();
             let t_fn = t_bar.clone();
-            let t_pin = t_bar.clone();
-            let t_more = t_bar.clone();
             let t_exit = t_bar.clone();
             let t_clip = t_bar.clone();
             let app_owner = st_bar.app_owner;
 
             let key_pill = |label: &'static str, active: bool, on_tap: Box<dyn Fn()>| {
                 view()
+                    .focusable(false)
                     .px(px(10.0))
                     .h(px(32.0))
                     .rounded(px(7.0))
                     .bg(if active { rgb(0x2563eb) } else { rgba(0xffffff16) })
                     .items_center()
                     .justify_center()
+                    .active(|s| s.opacity(0.75))
+                    .role(AccessibilityRole::Button)
                     .on_press(move |_: &PressEvent| on_tap())
                     .child(
                         text(label)
-                            .text_size(px(13.0))
+                            .text_size(px(12.5))
                             .font_weight(WEIGHT_REGULAR)
                             .text_color(rgb(0xf8fafc)),
                     )
@@ -757,8 +1022,11 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
             };
 
             let send_combo = |keys: Vec<UnifiedKeyCode>| -> Box<dyn Fn()> {
-                let h = t_bar.handle.clone();
-                Box::new(move || h.send_key_combo(keys.clone()))
+                let t = t_bar.clone();
+                Box::new(move || {
+                    t.handle.send_key_combo(keys.clone());
+                    clear_virtual_mods(&t);
+                })
             };
 
             let ref_reopen = input_ref;
@@ -775,6 +1043,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                         .px(px(4.0))
                         .child(
                             view()
+                                .focusable(false)
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
@@ -800,6 +1069,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                                 .gap_1()
                                 .child(
                                     view()
+                                        .focusable(false)
                                         .flex_row()
                                         .items_center()
                                         .gap_1()
@@ -827,6 +1097,7 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                                 )
                                 .child(
                                     view()
+                                        .focusable(false)
                                         .px(px(10.0))
                                         .h(px(26.0))
                                         .rounded(px(6.0))
@@ -845,157 +1116,83 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                                 ),
                         )
                 }))
-                // Row 1 (single horizontally scrollable strip — stays compact in landscape!)
-                // Everyday keys immediately accessible without expanding anything:
-                // Ctrl | Alt | Shift | Win | Esc | Tab | ← ↑ ↓ → | Ctrl+C | Ctrl+V | Del | Enter | Fn | Pin | ...
+                // Row 1: exact focused shortcut strip with `KeyboardTaps::Always` so tapping any
+                // modifier or shortcut key NEVER dismisses the Android soft keyboard!
+                // Ctrl | Alt | Shift | Win | Esc | Tab | Home | End | PageUp | PageDown | Ctrl+A | Ctrl+C | Ctrl+V | Fn
                 .child(
-                    scroll().horizontal().child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(key_pill(
-                                "Ctrl",
-                                ctrl,
-                                Box::new(move || t_ctrl.virtual_ctrl.update(|v| *v = !*v)),
-                            ))
-                            .child(key_pill(
-                                "Alt",
-                                alt,
-                                Box::new(move || t_alt.virtual_alt.update(|v| *v = !*v)),
-                            ))
-                            .child(key_pill(
-                                "Shift",
-                                shift,
-                                Box::new(move || t_shift.virtual_shift.update(|v| *v = !*v)),
-                            ))
-                            .child(key_pill(
-                                "Win",
-                                meta,
-                                Box::new(move || t_meta.virtual_meta.update(|v| *v = !*v)),
-                            ))
-                            .child(key_pill("Esc", false, send_key(UnifiedKeyCode::Escape)))
-                            .child(key_pill("Tab", false, send_key(UnifiedKeyCode::Tab)))
-                            .child(
-                                view()
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded(px(7.0))
-                                    .bg(rgba(0xffffff16))
-                                    .items_center()
-                                    .justify_center()
-                                    .on_press({
-                                        let t = t_bar.clone();
-                                        move |_: &PressEvent| {
-                                            send_with_virtual_mods(&t, UnifiedKeyCode::ArrowLeft)
-                                        }
-                                    })
-                                    .child(icon_view(Icon::ChevronLeft, 15.0, "#f8fafc")),
-                            )
-                            .child(
-                                view()
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded(px(7.0))
-                                    .bg(rgba(0xffffff16))
-                                    .items_center()
-                                    .justify_center()
-                                    .on_press({
-                                        let t = t_bar.clone();
-                                        move |_: &PressEvent| {
-                                            send_with_virtual_mods(&t, UnifiedKeyCode::ArrowUp)
-                                        }
-                                    })
-                                    .child(icon_view(Icon::ChevronUp, 15.0, "#f8fafc")),
-                            )
-                            .child(
-                                view()
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded(px(7.0))
-                                    .bg(rgba(0xffffff16))
-                                    .items_center()
-                                    .justify_center()
-                                    .on_press({
-                                        let t = t_bar.clone();
-                                        move |_: &PressEvent| {
-                                            send_with_virtual_mods(&t, UnifiedKeyCode::ArrowDown)
-                                        }
-                                    })
-                                    .child(icon_view(Icon::ChevronDown, 15.0, "#f8fafc")),
-                            )
-                            .child(
-                                view()
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded(px(7.0))
-                                    .bg(rgba(0xffffff16))
-                                    .items_center()
-                                    .justify_center()
-                                    .on_press({
-                                        let t = t_bar.clone();
-                                        move |_: &PressEvent| {
-                                            send_with_virtual_mods(&t, UnifiedKeyCode::ArrowRight)
-                                        }
-                                    })
-                                    .child(icon_view(Icon::ChevronRight, 15.0, "#f8fafc")),
-                            )
-                            .child(key_pill(
-                                "Ctrl+C",
-                                false,
-                                send_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyC]),
-                            ))
-                            .child(key_pill(
-                                "Ctrl+V",
-                                false,
-                                send_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyV]),
-                            ))
-                            .child(key_pill("Del", false, send_key(UnifiedKeyCode::Delete)))
-                            .child(key_pill("Enter", false, send_key(UnifiedKeyCode::Enter)))
-                            .child(key_pill(
-                                "Fn",
-                                fn_open,
-                                Box::new(move || {
-                                    let next = !t_fn.mobile_keys_fn.get_untracked();
-                                    t_fn.mobile_keys_fn.set(next);
-                                    if next {
-                                        t_fn.mobile_keys_more.set(false);
-                                    }
-                                }),
-                            ))
-                            .child(
-                                view()
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded(px(7.0))
-                                    .bg(if pinned {
-                                        rgb(0x2563eb)
-                                    } else {
-                                        rgba(0xffffff16)
-                                    })
-                                    .items_center()
-                                    .justify_center()
-                                    .role(AccessibilityRole::Button)
-                                    .label("固定快捷键栏")
-                                    .on_press(move |_: &PressEvent| {
-                                        t_pin.mobile_keys_pinned.update(|v| *v = !*v);
-                                    })
-                                    .child(icon_view(Icon::Pin, 14.0, "#f8fafc")),
-                            )
-                            .child(key_pill(
-                                "...",
-                                more_open,
-                                Box::new(move || {
-                                    let next = !t_more.mobile_keys_more.get_untracked();
-                                    t_more.mobile_keys_more.set(next);
-                                    if next {
-                                        t_more.mobile_keys_fn.set(false);
-                                    }
-                                }),
-                            )),
-                    ),
+                    scroll()
+                        .horizontal()
+                        .keyboard_taps(KeyboardTaps::Always)
+                        .keyboard_dismiss_mode(KeyboardDismissMode::None)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(key_pill(
+                                    "Ctrl",
+                                    ctrl,
+                                    Box::new(move || t_ctrl.virtual_ctrl.update(|v| *v = !*v)),
+                                ))
+                                .child(key_pill(
+                                    "Alt",
+                                    alt,
+                                    Box::new(move || t_alt.virtual_alt.update(|v| *v = !*v)),
+                                ))
+                                .child(key_pill(
+                                    "Shift",
+                                    shift,
+                                    Box::new(move || t_shift.virtual_shift.update(|v| *v = !*v)),
+                                ))
+                                .child(key_pill(
+                                    "Win",
+                                    meta,
+                                    Box::new(move || t_meta.virtual_meta.update(|v| *v = !*v)),
+                                ))
+                                .child(key_pill("Esc", false, send_key(UnifiedKeyCode::Escape)))
+                                .child(key_pill("Tab", false, send_key(UnifiedKeyCode::Tab)))
+                                .child(key_pill("Home", false, send_key(UnifiedKeyCode::Home)))
+                                .child(key_pill("End", false, send_key(UnifiedKeyCode::End)))
+                                .child(key_pill("PageUp", false, send_key(UnifiedKeyCode::PageUp)))
+                                .child(key_pill(
+                                    "PageDown",
+                                    false,
+                                    send_key(UnifiedKeyCode::PageDown),
+                                ))
+                                .child(key_pill(
+                                    "Ctrl+A",
+                                    false,
+                                    send_combo(vec![
+                                        UnifiedKeyCode::ControlLeft,
+                                        UnifiedKeyCode::KeyA,
+                                    ]),
+                                ))
+                                .child(key_pill(
+                                    "Ctrl+C",
+                                    false,
+                                    send_combo(vec![
+                                        UnifiedKeyCode::ControlLeft,
+                                        UnifiedKeyCode::KeyC,
+                                    ]),
+                                ))
+                                .child(key_pill(
+                                    "Ctrl+V",
+                                    false,
+                                    send_combo(vec![
+                                        UnifiedKeyCode::ControlLeft,
+                                        UnifiedKeyCode::KeyV,
+                                    ]),
+                                ))
+                                .child(key_pill(
+                                    "Fn",
+                                    fn_open,
+                                    Box::new(move || {
+                                        t_fn.mobile_keys_fn.update(|v| *v = !*v);
+                                    }),
+                                )),
+                        ),
                 )
-                // Optional Row 2a (1 single horizontal row): F1..F12
+                // Optional Row 2 (RustDesk-style Fn toggle): F1..F12
                 .children(fn_open.then(|| {
                     let fkeys = [
                         ("F1", UnifiedKeyCode::F1),
@@ -1011,69 +1208,19 @@ pub fn mobile_shortcut_and_ime_bar(st: AppState, tab: SessionTab) -> impl IntoEl
                         ("F11", UnifiedKeyCode::F11),
                         ("F12", UnifiedKeyCode::F12),
                     ];
-                    scroll().horizontal().child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .children(fkeys.into_iter().map(|(lbl, code)| {
-                                key_pill(lbl, false, send_key(code))
-                            })),
-                    )
-                }))
-                // Optional Row 2b (1 single horizontal row so landscape remote screen stays visible!)
-                .children(more_open.then(|| {
-                    scroll().horizontal().child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(key_pill(
-                                tr.mobile_key_home(),
-                                false,
-                                send_key(UnifiedKeyCode::Home),
-                            ))
-                            .child(key_pill("End", false, send_key(UnifiedKeyCode::End)))
-                            .child(key_pill("Ins", false, send_key(UnifiedKeyCode::Insert)))
-                            .child(key_pill("PgUp", false, send_key(UnifiedKeyCode::PageUp)))
-                            .child(key_pill("PgDn", false, send_key(UnifiedKeyCode::PageDown)))
-                            .child(key_pill(
-                                "Ctrl+S",
-                                false,
-                                send_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyS]),
-                            ))
-                            .child(key_pill(
-                                "Ctrl+A",
-                                false,
-                                send_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyA]),
-                            ))
-                            .child(key_pill(
-                                "Ctrl+Z",
-                                false,
-                                send_combo(vec![UnifiedKeyCode::ControlLeft, UnifiedKeyCode::KeyZ]),
-                            ))
-                            .child(key_pill(
-                                "Alt+Tab",
-                                false,
-                                send_combo(vec![UnifiedKeyCode::AltLeft, UnifiedKeyCode::Tab]),
-                            ))
-                            .child(key_pill(
-                                "PrtScr",
-                                false,
-                                send_key(UnifiedKeyCode::PrintScreen),
-                            ))
-                            .child(key_pill(
-                                "ScrollLock",
-                                false,
-                                send_key(UnifiedKeyCode::ScrollLock),
-                            ))
-                            .child(key_pill("Pause", false, send_key(UnifiedKeyCode::Pause)))
-                            .child(key_pill(
-                                "Menu",
-                                false,
-                                send_key(UnifiedKeyCode::ContextMenu),
-                            )),
-                    )
+                    scroll()
+                        .horizontal()
+                        .keyboard_taps(KeyboardTaps::Always)
+                        .keyboard_dismiss_mode(KeyboardDismissMode::None)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .children(fkeys.into_iter().map(|(lbl, code)| {
+                                    key_pill(lbl, false, send_key(code))
+                                })),
+                        )
                 }))
         }))
 }
@@ -1622,7 +1769,6 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
     let t_info = tab.clone();
     let t_res = tab.clone();
     let t_qual = tab.clone();
-    let t_tun = tab.clone();
     let t_idr = tab.clone();
     let t_cad = tab.clone();
     let t_zoom = tab.clone();
@@ -1702,16 +1848,6 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     move || {
                         t_info.mobile_more_menu.set(false);
                         t_info.show_conn_info.update(|v| *v = !*v);
-                    },
-                ))
-                .child(action_btn(
-                    tr.viewer_tunnels(),
-                    pal.surface_alt,
-                    pal.fg,
-                    Some(pal.border),
-                    move || {
-                        t_tun.mobile_more_menu.set(false);
-                        t_tun.show_tunnels.update(|v| *v = !*v);
                     },
                 ))
                 .child(action_btn(
@@ -1950,22 +2086,37 @@ mod tests {
     fn mouse_mode_single_finger_slide_and_tap_left_click() {
         let mut g = MobileMouseGestureState::default();
         let mut out = Vec::new();
-        let size = (400.0, 800.0);
+        let viewport = (400.0, 225.0);
 
-        // 1-finger slide moves cursor relatively (never teleports to touch point)
-        g.on_touch(TouchPhase::Start, 100.0, &[pt(1, 50.0, 50.0, true)], size, 1.0, &mut out);
+        // 1-finger slide moves cursor smoothly & isotropically (never teleports or lurches on slop exit)
+        g.on_touch(TouchPhase::Start, 100.0, &[pt(1, 50.0, 50.0, true)], viewport, &mut out);
         assert!(out.is_empty());
-        g.on_touch(TouchPhase::Move, 120.0, &[pt(1, 90.0, 130.0, true)], size, 1.0, &mut out);
+        // First move exits tap-slop and re-anchors without a sudden jump
+        g.on_touch(TouchPhase::Move, 110.0, &[pt(1, 60.0, 50.0, true)], viewport, &mut out);
+        assert!(out.is_empty());
+        // Subsequent move slides smoothly in both axes
+        g.on_touch(TouchPhase::Move, 120.0, &[pt(1, 100.0, 90.0, true)], viewport, &mut out);
         assert!(matches!(out.as_slice(), [MobileGestureAction::MoveCursor { x_norm, y_norm }] if *x_norm > 0.5 && *y_norm > 0.5));
+        // Verify isotropic motion: equal dp delta along X and Y produces equal visual pixel displacement
+        // (so dy/vh is scaled properly relative to dx/vw for a 16:9 viewport!)
+        let (x1, y1) = g.virtual_cursor;
+        let dx_screen = (x1 - 0.5) * viewport.0;
+        let dy_screen = (y1 - 0.5) * viewport.1;
+        assert!((dx_screen - dy_screen).abs() < 0.01, "X and Y must move isotropically on screen");
         let moved_pos = g.virtual_cursor;
         out.clear();
 
-        g.on_touch(TouchPhase::End, 150.0, &[pt(1, 90.0, 130.0, true)], size, 1.0, &mut out);
+        // Unexpected pointer ID swap mid-drag must re-anchor instead of jumping!
+        g.on_touch(TouchPhase::Move, 130.0, &[pt(99, 300.0, 10.0, true)], viewport, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(g.virtual_cursor, moved_pos);
+
+        g.on_touch(TouchPhase::End, 150.0, &[pt(99, 300.0, 10.0, true)], viewport, &mut out);
         assert!(out.is_empty(), "slide end must not click");
 
         // 1-finger tap clicks Left at current virtual cursor (not at (10, 10))
-        g.on_touch(TouchPhase::Start, 600.0, &[pt(2, 10.0, 10.0, true)], size, 1.0, &mut out);
-        g.on_touch(TouchPhase::End, 660.0, &[pt(2, 11.0, 11.0, true)], size, 1.0, &mut out);
+        g.on_touch(TouchPhase::Start, 600.0, &[pt(2, 10.0, 10.0, true)], viewport, &mut out);
+        g.on_touch(TouchPhase::End, 660.0, &[pt(2, 11.0, 11.0, true)], viewport, &mut out);
         assert_eq!(
             out,
             vec![
@@ -1990,9 +2141,9 @@ mod tests {
         let mut g = MobileMouseGestureState::default();
         g.virtual_cursor = (0.3, 0.7);
         let mut out = Vec::new();
-        let size = (400.0, 800.0);
+        let viewport = (400.0, 225.0);
 
-        g.on_touch(TouchPhase::Start, 100.0, &[pt(1, 350.0, 50.0, true)], size, 1.0, &mut out);
+        g.on_touch(TouchPhase::Start, 100.0, &[pt(1, 350.0, 50.0, true)], viewport, &mut out);
         g.on_long_press(&mut out);
         assert_eq!(
             out,
@@ -2014,7 +2165,7 @@ mod tests {
 
         // Lifting finger after long press must NOT emit a trailing Left click.
         out.clear();
-        g.on_touch(TouchPhase::End, 600.0, &[pt(1, 350.0, 50.0, true)], size, 1.0, &mut out);
+        g.on_touch(TouchPhase::End, 600.0, &[pt(1, 350.0, 50.0, true)], viewport, &mut out);
         assert!(out.is_empty());
     }
 
@@ -2022,30 +2173,35 @@ mod tests {
     fn mouse_mode_double_tap_and_drag_holds_left_button_for_selection() {
         let mut g = MobileMouseGestureState::default();
         let mut out = Vec::new();
-        let size = (400.0, 800.0);
+        let viewport = (400.0, 225.0);
 
         // First quick tap
-        g.on_touch(TouchPhase::Start, 100.0, &[pt(1, 200.0, 300.0, true)], size, 1.0, &mut out);
-        g.on_touch(TouchPhase::End, 150.0, &[pt(1, 200.0, 300.0, true)], size, 1.0, &mut out);
+        g.on_touch(TouchPhase::Start, 100.0, &[pt(1, 200.0, 300.0, true)], viewport, &mut out);
+        g.on_touch(TouchPhase::End, 150.0, &[pt(1, 200.0, 300.0, true)], viewport, &mut out);
         out.clear();
 
-        // Second tap within 320ms followed by drag -> Left down + MoveCursor + Left up
-        g.on_touch(TouchPhase::Start, 280.0, &[pt(2, 202.0, 301.0, true)], size, 1.0, &mut out);
-        g.on_touch(TouchPhase::Move, 310.0, &[pt(2, 240.0, 301.0, true)], size, 1.0, &mut out);
-        assert!(matches!(
-            out.as_slice(),
-            [
-                MobileGestureAction::MoveCursor { .. },
+        // Second tap within 320ms followed by drag -> Left down on slop exit, then MoveCursor, then Left up
+        g.on_touch(TouchPhase::Start, 280.0, &[pt(2, 202.0, 301.0, true)], viewport, &mut out);
+        g.on_touch(TouchPhase::Move, 300.0, &[pt(2, 215.0, 301.0, true)], viewport, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                MobileGestureAction::MoveCursor { x_norm: 0.5, y_norm: 0.5 },
                 MobileGestureAction::MouseButton {
                     button: ProtoMouseButton::Left,
-                    down: true
+                    down: true,
                 },
-                MobileGestureAction::MoveCursor { x_norm, .. }
-            ] if *x_norm > 0.5
+            ]
+        );
+        out.clear();
+        g.on_touch(TouchPhase::Move, 315.0, &[pt(2, 255.0, 301.0, true)], viewport, &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [MobileGestureAction::MoveCursor { x_norm, .. }] if *x_norm > 0.5
         ));
 
         out.clear();
-        g.on_touch(TouchPhase::End, 400.0, &[pt(2, 240.0, 301.0, true)], size, 1.0, &mut out);
+        g.on_touch(TouchPhase::End, 400.0, &[pt(2, 255.0, 301.0, true)], viewport, &mut out);
         assert_eq!(
             out,
             vec![MobileGestureAction::MouseButton {
@@ -2059,24 +2215,22 @@ mod tests {
     fn mouse_mode_two_finger_zoom_pan_and_three_finger_wheel() {
         let mut g = MobileMouseGestureState::default();
         let mut out = Vec::new();
-        let size = (400.0, 800.0);
+        let viewport = (400.0, 225.0);
 
         // 2-finger pinch + pan
-        g.on_touch(TouchPhase::Start, 100.0, &[pt(1, 100.0, 200.0, true)], size, 1.0, &mut out);
+        g.on_touch(TouchPhase::Start, 100.0, &[pt(1, 100.0, 200.0, true)], viewport, &mut out);
         g.on_touch(
             TouchPhase::Start,
             110.0,
             &[pt(1, 100.0, 200.0, false), pt(2, 200.0, 200.0, true)],
-            size,
-            1.0,
+            viewport,
             &mut out,
         );
         g.on_touch(
             TouchPhase::Move,
             130.0,
             &[pt(1, 80.0, 220.0, true), pt(2, 240.0, 220.0, true)],
-            size,
-            1.0,
+            viewport,
             &mut out,
         );
         assert!(matches!(
@@ -2090,21 +2244,19 @@ mod tests {
             TouchPhase::End,
             150.0,
             &[pt(1, 80.0, 220.0, false), pt(2, 240.0, 220.0, true)],
-            size,
-            1.0,
+            viewport,
             &mut out,
         );
-        g.on_touch(TouchPhase::End, 160.0, &[pt(1, 80.0, 220.0, true)], size, 1.0, &mut out);
+        g.on_touch(TouchPhase::End, 160.0, &[pt(1, 80.0, 220.0, true)], viewport, &mut out);
         assert!(out.is_empty(), "zoom/pan release must not trigger click");
 
         // 3-finger vertical drag -> mouse wheel
-        g.on_touch(TouchPhase::Start, 500.0, &[pt(3, 100.0, 300.0, true)], size, 1.0, &mut out);
+        g.on_touch(TouchPhase::Start, 500.0, &[pt(3, 100.0, 300.0, true)], viewport, &mut out);
         g.on_touch(
             TouchPhase::Start,
             505.0,
             &[pt(3, 100.0, 300.0, false), pt(4, 180.0, 300.0, true)],
-            size,
-            1.0,
+            viewport,
             &mut out,
         );
         g.on_touch(
@@ -2115,8 +2267,7 @@ mod tests {
                 pt(4, 180.0, 300.0, false),
                 pt(5, 260.0, 300.0, true),
             ],
-            size,
-            1.0,
+            viewport,
             &mut out,
         );
         g.on_touch(
@@ -2127,8 +2278,7 @@ mod tests {
                 pt(4, 180.0, 270.0, true),
                 pt(5, 260.0, 270.0, true),
             ],
-            size,
-            1.0,
+            viewport,
             &mut out,
         );
         assert!(matches!(
@@ -2138,44 +2288,108 @@ mod tests {
     }
 
     #[test]
-    fn live_ime_handles_cjk_composition_backspace_and_ctrl_chords() {
+    fn live_ime_handles_cjk_composition_backspace_without_paste_and_keyboard_arrows() {
         let mut ime = MobileLiveImeState::default();
 
-        // Direct English typing
-        let (acts, reset) = ime.on_change("1a", &[]);
-        assert_eq!(acts, vec![LiveImeAction::Text("a".into())]);
-        assert_eq!(reset, None);
+        // Direct English typing inside the 3-line sentinel grid
+        let r = ime.on_change("  \n a \n  ", &[]);
+        assert_eq!(r.actions, vec![LiveImeAction::Text("a".into())]);
+        assert_eq!(r.reset_utf16_len, None);
+        assert_eq!(ime.expected_caret(), 5);
 
-        // Backspace deletes last char
-        let (acts, _) = ime.on_change("1", &[]);
+        // Backspace deletes 'a'
+        let r = ime.on_change("  \n  \n  ", &[]);
         assert_eq!(
-            acts,
+            r.actions,
             vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Backspace])]
         );
+        assert_eq!(r.reset_utf16_len, None);
+        assert_eq!(ime.expected_caret(), 4);
 
-        // Backspace on sentinel deletes `"1"` -> sends Backspace AND resets sentinel to `"1"`
-        let (acts, reset) = ime.on_change("", &[]);
+        // Repeated Backspace eats into leading sentinel space -> emits Backspace + requests grid reset
+        let r = ime.on_change("  \n \n  ", &[]);
         assert_eq!(
-            acts,
+            r.actions,
             vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Backspace])]
         );
-        assert_eq!(reset, Some("1".into()));
+        assert_eq!(r.reset_utf16_len, Some(7));
+        // Native `insert_text(IME_GRID)` reports `on_change(IME_GRID)` -> clears reset with ZERO paste!
+        let r = ime.on_change(IME_GRID, &[]);
+        assert!(r.actions.is_empty(), "grid reset must never re-send/paste text");
+
+        // Long text > 16 chars resets cleanly and subsequent Backspace NEVER pastes!
+        let r = ime.on_change("  \n abcdefghijklmnopq \n  ", &[]);
+        assert_eq!(
+            r.actions,
+            vec![LiveImeAction::Text("abcdefghijklmnopq".into())]
+        );
+        assert!(r.reset_utf16_len.is_some());
+        let r = ime.on_change(IME_GRID, &[]);
+        assert!(r.actions.is_empty());
+        let r = ime.on_change("  \n \n  ", &[]);
+        assert_eq!(
+            r.actions,
+            vec![LiveImeAction::KeyCombo(vec![UnifiedKeyCode::Backspace])]
+        );
+        let _ = ime.on_change(IME_GRID, &[]);
+
+        // Built-in Android keyboard Left / Right / Up / Down arrow detection via selection change
+        let g = ime.edit_gen();
+        assert_eq!(
+            ime.resolve_selection_arrow(g, Selection { start: 3, end: 3 }, &[]),
+            Some((LiveImeAction::KeyCombo(vec![UnifiedKeyCode::ArrowLeft]), 4))
+        );
+        assert_eq!(
+            ime.resolve_selection_arrow(g, Selection { start: 5, end: 5 }, &[]),
+            Some((LiveImeAction::KeyCombo(vec![UnifiedKeyCode::ArrowRight]), 4))
+        );
+        assert_eq!(
+            ime.resolve_selection_arrow(g, Selection { start: 1, end: 1 }, &[]),
+            Some((LiveImeAction::KeyCombo(vec![UnifiedKeyCode::ArrowUp]), 4))
+        );
+        assert_eq!(
+            ime.resolve_selection_arrow(g, Selection { start: 7, end: 7 }, &[]),
+            Some((LiveImeAction::KeyCombo(vec![UnifiedKeyCode::ArrowDown]), 4))
+        );
+        // Shift + ArrowLeft preserves latched modifier!
+        assert_eq!(
+            ime.resolve_selection_arrow(
+                g,
+                Selection { start: 3, end: 3 },
+                &[UnifiedKeyCode::ShiftLeft]
+            ),
+            Some((
+                LiveImeAction::KeyCombo(vec![
+                    UnifiedKeyCode::ShiftLeft,
+                    UnifiedKeyCode::ArrowLeft,
+                ]),
+                4
+            ))
+        );
+
+        // Selection change superseded by a text edit (`edit_gen` advanced) must NOT emit a stray arrow!
+        let stale_gen = ime.edit_gen();
+        let _ = ime.on_change("  \n x \n  ", &[]);
+        assert_eq!(
+            ime.resolve_selection_arrow(stale_gen, Selection { start: 5, end: 5 }, &[]),
+            None
+        );
+        let _ = ime.on_change("  \n  \n  ", &[]);
 
         // Chinese Pinyin composition: buffered while composing, flushed cleanly on commit!
-        let (acts, _) = ime.on_composition_change(true, &[]);
-        assert!(acts.is_empty());
-        let (acts, _) = ime.on_change("1nihao", &[]);
-        assert!(acts.is_empty(), "must not send intermediate Pinyin");
-        // Android InputBox fires on_change with committed Chinese BEFORE composition ends:
-        let (acts, _) = ime.on_change("1你好", &[]);
-        assert!(acts.is_empty());
-        let (acts, _) = ime.on_composition_change(false, &[]);
-        assert_eq!(acts, vec![LiveImeAction::Text("你好".into())]);
+        let r = ime.on_composition_change(true, &[]);
+        assert!(r.actions.is_empty());
+        let r = ime.on_change("  \n nihao \n  ", &[]);
+        assert!(r.actions.is_empty(), "must not send intermediate Pinyin");
+        let r = ime.on_change("  \n 你好 \n  ", &[]);
+        assert!(r.actions.is_empty());
+        let r = ime.on_composition_change(false, &[]);
+        assert_eq!(r.actions, vec![LiveImeAction::Text("你好".into())]);
 
         // Active virtual Ctrl modifier + typing 'c' sends Ctrl+C!
-        let (acts, _) = ime.on_change("1你好c", &[UnifiedKeyCode::ControlLeft]);
+        let r = ime.on_change("  \n 你好c \n  ", &[UnifiedKeyCode::ControlLeft]);
         assert_eq!(
-            acts,
+            r.actions,
             vec![LiveImeAction::KeyCombo(vec![
                 UnifiedKeyCode::ControlLeft,
                 UnifiedKeyCode::KeyC,

@@ -15,7 +15,7 @@ use crate::video_renderer::{
 };
 use nsh_base::{AlertDialogInput, TerminalEvent, alert_dialog};
 use nsh_core::{
-    TouchEvent,
+    KeyboardDismissMode, KeyboardTaps, TouchEvent,
     desktop::WindowMode,
     element::desktop::current_window,
     geometry::Percentage,
@@ -269,13 +269,12 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 })
             },
         ))
-        // 3. Mobile Input-Active (or pinned) top shortcut & live Android IME bar (img02.jpg top)
+        // 3. Mobile Input-Active top shortcut & live Android IME bar
         .child(when(
             move || {
                 mobile
                     && t_mtop_cond.terminal_mode.get() != TerminalMode::Full
-                    && (t_mtop_cond.mobile_input_active.get()
-                        || t_mtop_cond.mobile_keys_pinned.get())
+                    && t_mtop_cond.mobile_input_active.get()
             },
             move || mobile_shortcut_and_ime_bar(st_mtop.clone(), t_mtop.clone()),
         ))
@@ -283,8 +282,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
         .child(dynamic(move || {
             let tr = st_rec.tr();
             let t = t_rec.clone();
-            let top_bar_shown =
-                t.mobile_input_active.get() || t.mobile_keys_pinned.get();
+            let top_bar_shown = t.mobile_input_active.get();
             t_rec.reconnecting.get().map(|(attempt, delay_secs, reason)| {
                 view()
                     .flex_row()
@@ -311,9 +309,8 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
         // 5. Session notice bar
         .child(dynamic(move || {
             let t = t_notice.clone();
-            let top_occupied = t.mobile_input_active.get()
-                || t.mobile_keys_pinned.get()
-                || t.reconnecting.get().is_some();
+            let top_occupied =
+                t.mobile_input_active.get() || t.reconnecting.get().is_some();
             t_notice.notice.get().map(|msg| {
                 view()
                     .flex_row()
@@ -575,9 +572,9 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                         })
                     },
                 ))
-                // TCP Tunnels popover (inputs mounted ONCE; rules list updates locally)
+                // Desktop-only TCP Tunnels popover (Android omits local TCP port forwarding)
                 .child(when(
-                    move || t_tun_cond.show_tunnels.get(),
+                    move || !mobile && t_tun_cond.show_tunnels.get(),
                     move || tunnels_popover(st_tun.clone(), t_tun.clone(), mobile),
                 ))
                 // Remote Files Drawer (mkdir input mounted ONCE; entries & transfers update locally)
@@ -1114,23 +1111,38 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
             if !mobile {
                 return;
             }
+            // Use stable `page` coordinates so top-bar / keyboard height changes never inject
+            // synthetic jumps into relative cursor deltas.
             let samples: Vec<TouchSample> = ev
                 .points
                 .iter()
                 .map(|p| TouchSample {
                     id: p.id,
-                    x: p.location.x.0,
-                    y: p.location.y.0,
+                    x: p.page.x.0,
+                    y: p.page.y.0,
                     changed: p.changed,
                 })
                 .collect();
+            let (cw, ch) = t_touch.canvas_bounds.get_untracked();
+            let (rw, rh) = t_touch.video_hub.remote_dimensions();
+            let (mode, zoom, pan_x, pan_y) = t_touch.video_hub.view_transform();
+            let vp = VideoViewportRect::compute(
+                cw,
+                ch,
+                pixel_ratio().max(1.0),
+                rw,
+                rh,
+                mode,
+                zoom,
+                pan_x,
+                pan_y,
+            );
             let mut actions = Vec::with_capacity(4);
             trk_touch.borrow_mut().on_touch(
                 ev.phase,
                 ev.timestamp,
                 &samples,
-                t_touch.canvas_bounds.get_untracked(),
-                t_touch.zoom.get_untracked(),
+                (vp.w, vp.h),
                 &mut actions,
             );
             apply_mobile_actions(&t_touch, &actions);
@@ -1326,7 +1338,13 @@ fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
                     }
                 })
                 .child(
-                    scroll().horizontal().px(px(8.0)).py(px(6.0)).child(
+                    scroll()
+                        .horizontal()
+                        .keyboard_taps(KeyboardTaps::Always)
+                        .keyboard_dismiss_mode(KeyboardDismissMode::None)
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .child(
                         view()
                             .flex_row()
                             .items_center()
@@ -2114,129 +2132,137 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                         let ename_rn = entry.name.clone();
                         let ename_del = entry.name.clone();
                         let is_dir = entry.is_dir;
+                        let size_label = (!is_dir).then(|| format_file_size(entry.size));
+
+                        let name_row = view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .when(is_dir, |v| v.cursor(Cursor::Pointer))
+                            .on_press(move |_: &PressEvent| {
+                                if is_dir {
+                                    t_open.files_loading.set(true);
+                                    t_open.handle.list_files(ep.clone());
+                                }
+                            })
+                            .child(icon_view(
+                                if is_dir { Icon::Folder } else { Icon::File },
+                                15.0,
+                                if is_dir { "#f59e0b" } else { pal.muted_hex },
+                            ))
+                            .child(
+                                text(ename)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(12.5))
+                                    .text_color(pal.fg),
+                            )
+                            .children(size_label.map(|sz| {
+                                text(sz).text_size(px(11.0)).text_color(pal.muted)
+                            }));
+
+                        let actions_row = view()
+                            .flex_row()
+                            .flex_shrink(0.0)
+                            .gap_1()
+                            .child(action_btn(
+                                tr.download(),
+                                pal.surface,
+                                pal.fg,
+                                Some(pal.border),
+                                move || {
+                                    let dst = t_dl.local_download_dir.get_untracked();
+                                    let pol = t_dl.conflict_policy.get_untracked();
+                                    t_dl.handle.download_path(ep_dl.clone(), dst, pol);
+                                },
+                            ))
+                            .child(action_btn(
+                                tr.rename(),
+                                pal.surface,
+                                pal.muted,
+                                Some(pal.border),
+                                move || {
+                                    let t = t_rn.clone();
+                                    let old_path = ep_rn.clone();
+                                    let answer = alert_dialog()
+                                        .title(tr.rename())
+                                        .input(
+                                            AlertDialogInput::new()
+                                                .default_value(ename_rn.clone())
+                                                .select_text_on_focus(true)
+                                                .required(true),
+                                        )
+                                        .cancel("cancel", tr.cancel())
+                                        .action("rename", tr.rename())
+                                        .show();
+                                    app_owner.run(|| {
+                                        spawn(async move {
+                                            if let Ok(res) = answer.await {
+                                                if res.action.as_deref() == Some("rename") {
+                                                    if let Some(new_name) = res
+                                                        .value
+                                                        .map(|s| s.trim().to_string())
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        let new_path = join_remote_sibling(
+                                                            &old_path, &new_name,
+                                                        );
+                                                        t.files_loading.set(true);
+                                                        t.handle.rename_remote(
+                                                            old_path, new_path,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    });
+                                },
+                            ))
+                            .child(action_btn(
+                                tr.delete(),
+                                pal.danger_bg,
+                                pal.danger,
+                                None,
+                                move || {
+                                    let t = t_del.clone();
+                                    let target_path = ep_del.clone();
+                                    let answer = alert_dialog()
+                                        .title(tr.confirm_delete())
+                                        .description(ename_del.clone())
+                                        .cancel("cancel", tr.cancel())
+                                        .destructive("delete", tr.delete())
+                                        .show();
+                                    app_owner.run(|| {
+                                        spawn(async move {
+                                            if answer.await.is_ok_and(|r| {
+                                                r.action.as_deref() == Some("delete")
+                                            }) {
+                                                // Host replies to `FileDeleteRequest` with a fresh
+                                                // `FileListResponse` (including any error); do NOT
+                                                // follow up with a redundant `list_files` that would
+                                                // overwrite error feedback.
+                                                t.files_loading.set(true);
+                                                t.handle.delete_remote(target_path);
+                                            }
+                                        });
+                                    });
+                                },
+                            ));
 
                         view()
                             .p(px(8.0))
                             .rounded(px(8.0))
                             .bg(pal.surface_alt)
                             .hover(move |s| s.bg(pal.hover_surface))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .when(is_dir, |v| v.cursor(Cursor::Pointer))
-                                    .on_press(move |_: &PressEvent| {
-                                        if is_dir {
-                                            t_open.files_loading.set(true);
-                                            t_open.handle.list_files(ep.clone());
-                                        }
-                                    })
-                                    .child(icon_view(
-                                        if is_dir { Icon::Folder } else { Icon::File },
-                                        15.0,
-                                        if is_dir { "#f59e0b" } else { pal.muted_hex },
-                                    ))
-                                    .child(
-                                        text(ename)
-                                            .flex_1()
-                                            .text_size(px(12.5))
-                                            .text_color(pal.fg),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap_1()
-                                    .child(action_btn(
-                                        tr.download(),
-                                        pal.surface,
-                                        pal.fg,
-                                        Some(pal.border),
-                                        move || {
-                                            let dst = t_dl.local_download_dir.get_untracked();
-                                            let pol = t_dl.conflict_policy.get_untracked();
-                                            t_dl.handle.download_path(ep_dl.clone(), dst, pol);
-                                        },
-                                    ))
-                                    .child(action_btn(
-                                        tr.rename(),
-                                        pal.surface,
-                                        pal.muted,
-                                        Some(pal.border),
-                                        move || {
-                                            let t = t_rn.clone();
-                                            let old_path = ep_rn.clone();
-                                            let answer = alert_dialog()
-                                                .title(tr.rename())
-                                                .input(
-                                                    AlertDialogInput::new()
-                                                        .default_value(ename_rn.clone())
-                                                        .select_text_on_focus(true)
-                                                        .required(true),
-                                                )
-                                                .cancel("cancel", tr.cancel())
-                                                .action("rename", tr.rename())
-                                                .show();
-                                            app_owner.run(|| {
-                                                spawn(async move {
-                                                    if let Ok(res) = answer.await {
-                                                        if res.action.as_deref() == Some("rename") {
-                                                            if let Some(new_name) = res
-                                                                .value
-                                                                .map(|s| s.trim().to_string())
-                                                                .filter(|s| !s.is_empty())
-                                                            {
-                                                                let new_path = join_remote_sibling(
-                                                                    &old_path, &new_name,
-                                                                );
-                                                                t.handle.rename_remote(
-                                                                    old_path, new_path,
-                                                                );
-                                                                t.handle.list_files(
-                                                                    t.remote_path.get_untracked(),
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                });
-                                            });
-                                        },
-                                    ))
-                                    .child(action_btn(
-                                        tr.delete(),
-                                        pal.danger_bg,
-                                        pal.danger,
-                                        None,
-                                        move || {
-                                            let t = t_del.clone();
-                                            let target_path = ep_del.clone();
-                                            let answer = alert_dialog()
-                                                .title(tr.confirm_delete())
-                                                .description(ename_del.clone())
-                                                .cancel("cancel", tr.cancel())
-                                                .destructive("delete", tr.delete())
-                                                .show();
-                                            app_owner.run(|| {
-                                                spawn(async move {
-                                                    if answer.await.is_ok_and(|r| {
-                                                        r.action.as_deref() == Some("delete")
-                                                    }) {
-                                                        t.handle.delete_remote(target_path);
-                                                        t.handle.list_files(
-                                                            t.remote_path.get_untracked(),
-                                                        );
-                                                    }
-                                                });
-                                            });
-                                        },
-                                    )),
-                            )
+                            .when(mobile, |v| v.gap(px(6.0)))
+                            .when(!mobile, |v| {
+                                v.flex_row().items_center().justify_between().gap_2()
+                            })
+                            .child(name_row)
+                            .child(actions_row)
                     }))
             })),
         )
@@ -2333,9 +2359,25 @@ fn do_mkdir(tab: &SessionTab) {
     }
     let cur = tab.remote_path.get_untracked();
     let full = join_remote_child(&cur, &name);
+    tab.files_loading.set(true);
     tab.handle.mkdir(full);
     tab.mkdir_text.set(String::new());
-    tab.handle.list_files(cur);
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn join_remote_child(base: &str, child: &str) -> String {

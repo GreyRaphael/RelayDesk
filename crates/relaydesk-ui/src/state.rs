@@ -96,16 +96,13 @@ pub struct SessionTab {
     pub pan_x: Signal<f32>,
     pub pan_y: Signal<f32>,
     pub mobile_input_active: Signal<bool>,
-    pub mobile_keys_pinned: Signal<bool>,
     pub mobile_keys_fn: Signal<bool>,
-    pub mobile_keys_more: Signal<bool>,
     pub mobile_show_virtual_mouse: Signal<bool>,
     pub mobile_show_lr_buttons: Signal<bool>,
     pub mobile_gesture_help: Signal<bool>,
     pub mobile_toolbar_expanded: Signal<bool>,
     pub mobile_more_menu: Signal<bool>,
     pub mobile_wheel_offset_y: Signal<f32>,
-    pub mobile_ime_buf: Signal<String>,
     pub virtual_ctrl: Signal<bool>,
     pub virtual_alt: Signal<bool>,
     pub virtual_shift: Signal<bool>,
@@ -998,16 +995,13 @@ impl AppState {
             pan_x: signal(0.0),
             pan_y: signal(0.0),
             mobile_input_active: signal(false),
-            mobile_keys_pinned: signal(false),
             mobile_keys_fn: signal(false),
-            mobile_keys_more: signal(false),
             mobile_show_virtual_mouse: signal(true),
             mobile_show_lr_buttons: signal(false),
             mobile_gesture_help: signal(false),
             mobile_toolbar_expanded: signal(true),
             mobile_more_menu: signal(false),
             mobile_wheel_offset_y: signal(0.0),
-            mobile_ime_buf: signal("1".to_string()),
             virtual_ctrl: signal(false),
             virtual_alt: signal(false),
             virtual_shift: signal(false),
@@ -1108,7 +1102,12 @@ impl AppState {
                         y_norm,
                         visible,
                     } => {
-                        tab_ev.video_hub.set_cursor_pos(x_norm, y_norm, visible);
+                        // On mobile Mouse Mode, the local touch gesture engine is the single
+                        // authoritative owner of the blue pointer cursor so delayed remote
+                        // cursor echoes never cause backward snapping or jitter.
+                        if !crate::theme::is_mobile() {
+                            tab_ev.video_hub.set_cursor_pos(x_norm, y_norm, visible);
+                        }
                     }
                     ViewerEvent::Displays {
                         displays,
@@ -1214,11 +1213,11 @@ impl AppState {
                                     0,
                                     TransferItem {
                                         id: tid,
-                                        name,
+                                        name: name.clone(),
                                         done_bytes: if ok { 1 } else { 0 },
                                         total_bytes: 1,
                                         is_upload,
-                                        finished: Some((ok, detail)),
+                                        finished: Some((ok, detail.clone())),
                                     },
                                 );
                                 list.truncate(20);
@@ -1228,6 +1227,13 @@ impl AppState {
                             tab_ev
                                 .handle
                                 .list_files(tab_ev.remote_path.get_untracked());
+                        } else if !is_upload {
+                            let msg = if ok {
+                                format!("下载完成：{name} ({detail})")
+                            } else {
+                                format!("下载失败：{name} ({detail})")
+                            };
+                            tab_ev.notice.set(Some(msg));
                         }
                     }
                     ViewerEvent::TerminalOutput { id: tid, data } => {

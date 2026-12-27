@@ -568,20 +568,34 @@ mod tests {
         app.wait_for("L")
             .expect("shows floating L button once enabled in Mouse Mode settings");
 
-        // Switch to Input-Active state: compact 1-row top shortcut bar + live Android IME
+        // Switch to Input-Active state: focused shortcut strip + live Android IME + Fn -> F1..F12
         app.press("激活输入").expect("activates mobile input mode");
         app.wait_for("输入已激活 · 点此唤起键盘")
             .expect("shows tappable Input Active badge");
-        app.wait_for("Ctrl").expect("shows Row 1 modifier keys");
-        app.wait_for("Ctrl+C")
-            .expect("shows high-frequency Ctrl+C directly on Row 1");
-        app.press("...").expect("expands compact single-row extra keys");
-        app.wait_for("主页").expect("shows Home key in extra row");
+        app.wait_for("Ctrl").expect("shows Ctrl modifier");
+        app.wait_for("Win").expect("shows Win modifier");
+        app.wait_for("PageUp").expect("shows PageUp key");
+        app.wait_for("PageDown").expect("shows PageDown key");
+        app.wait_for("Ctrl+A").expect("shows Ctrl+A shortcut");
+        app.wait_for("Ctrl+C").expect("shows Ctrl+C shortcut");
+        app.wait_for("Ctrl+V").expect("shows Ctrl+V shortcut");
+        app.press("Fn").expect("expands F1..F12 row");
+        app.wait_for("F1").expect("shows F1 key");
+        app.wait_for("F12").expect("shows F12 key");
 
         // Exit Input-Active state back to Input-Inactive Mouse Mode
         app.press("结束输入").expect("exits Input Active state");
         app.wait_for("L")
             .expect("returns to Input-Inactive Mouse Mode with enabled virtual buttons");
+
+        // Verify Android More menu omits desktop-only TCP Tunnels
+        app.press("更多操作").expect("opens mobile More sheet");
+        app.wait_for("Ctrl+Alt+Del").expect("shows Ctrl+Alt+Del in More sheet");
+        assert!(
+            !app.screen().texts().iter().any(|t| *t == "隧道" || *t == "Tunnels"),
+            "Android More sheet must omit desktop-only TCP Tunnels"
+        );
+        app.press("更多操作").expect("closes mobile More sheet");
 
         // Open mobile native remote terminal: full-screen (no Split/Full toggle) + quick-key strip
         app.press("远程终端").expect("opens full-screen mobile terminal");
