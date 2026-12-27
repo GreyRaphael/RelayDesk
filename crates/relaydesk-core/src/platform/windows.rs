@@ -1004,7 +1004,7 @@ pub fn open_windows_host_session() -> Result<(WindowsDxgiCapturer, WindowsInputI
 /// display wake/keep-awake, and automatic secure-desktop switching (UAC / Winlogon).
 pub const NO_ATTACHED_OUTPUTS_ERR: &str = "no attached display output found";
 
-struct WindowsDxgiCapturer {
+pub struct WindowsDxgiCapturer {
     state: Option<DuplicationState>,
     gdi: Option<GdiCaptureSurface>,
     gdi_fallback_active: bool,
