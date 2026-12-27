@@ -36,7 +36,13 @@ pub enum FrameSender {
 
 pub enum FrameReceiver {
     Ws(SplitStream<WebSocketStream<TransportStream>>),
-    Tcp(OwnedReadHalf),
+    /// Buffered TCP frame reader that is 100% cancel-safe across `tokio::select!`.
+    /// Partial header/payload bytes stay preserved in `buf` if `recv()` is dropped mid-frame
+    /// (crucial for 64 KiB `FileTransferChunk` frames racing against timers or mouse events).
+    Tcp {
+        reader: OwnedReadHalf,
+        buf: BytesMut,
+    },
 }
 
 impl FrameSender {
@@ -106,27 +112,40 @@ impl FrameReceiver {
                     Some(Err(e)) => return Err(e).context("ws recv failed"),
                 }
             },
-            Self::Tcp(reader) => {
-                let mut hdr = [0u8; FRAME_HEADER_LEN];
-                match reader.read_exact(&mut hdr).await {
+            Self::Tcp { reader, buf } => loop {
+                if buf.len() >= FRAME_HEADER_LEN {
+                    let frame_type = FrameType::try_from(buf[0])?;
+                    let payload_len =
+                        u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                    if payload_len > MAX_FRAME_PAYLOAD {
+                        bail!("incoming TCP frame exceeds max payload: {payload_len}");
+                    }
+                    let total_len = FRAME_HEADER_LEN + payload_len;
+                    if buf.len() >= total_len {
+                        let _ = buf.split_to(FRAME_HEADER_LEN);
+                        let payload = buf.split_to(payload_len).freeze();
+                        let frame = WireFrame::decode_payload(frame_type, payload)?;
+                        return Ok(Some(frame));
+                    }
+                    let needed = total_len - buf.len();
+                    if buf.capacity() < total_len {
+                        buf.reserve(needed);
+                    }
+                }
+
+                // Single cancel-safe `read_buf` call: dropping `recv()` inside `tokio::select!`
+                // preserves every already-read byte inside `self.buf`.
+                match reader.read_buf(buf).await {
+                    Ok(0) => {
+                        if buf.is_empty() {
+                            return Ok(None);
+                        }
+                        bail!("tcp connection closed mid-frame ({} trailing bytes)", buf.len());
+                    }
                     Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-                    Err(e) => return Err(e).context("tcp read header failed"),
+                    Err(e) => return Err(e).context("tcp read failed"),
                 }
-                let frame_type = FrameType::try_from(hdr[0])?;
-                let payload_len =
-                    u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-                if payload_len > MAX_FRAME_PAYLOAD {
-                    bail!("incoming TCP frame exceeds max payload: {payload_len}");
-                }
-                let mut payload = BytesMut::zeroed(payload_len);
-                reader
-                    .read_exact(&mut payload)
-                    .await
-                    .context("tcp read payload failed")?;
-                let frame = WireFrame::decode_payload(frame_type, payload.freeze())?;
-                Ok(Some(frame))
-            }
+            },
         }
     }
 }
@@ -150,7 +169,10 @@ impl FrameChannel {
         let (rx, tx) = stream.into_split();
         Self {
             tx: FrameSender::Tcp(tx),
-            rx: FrameReceiver::Tcp(rx),
+            rx: FrameReceiver::Tcp {
+                reader: rx,
+                buf: BytesMut::with_capacity(8192),
+            },
         }
     }
 }
@@ -161,4 +183,63 @@ pub struct DualSessionTransport {
     pub kind: TransportKind,
     pub video: FrameChannel,
     pub ctrl: FrameChannel,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relaydesk_proto::ControlMsg;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn tcp_frame_receiver_is_cancel_safe_across_select_for_large_file_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_fut = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ch = FrameChannel::from_tcp(sock);
+            // Send 8 x 64 KiB file chunks with tiny pauses to guarantee multi-segment TCP reads.
+            for idx in 0..8u64 {
+                let data = vec![(idx as u8).wrapping_mul(37).wrapping_add(11); 64 * 1024];
+                ch.tx
+                    .send(&WireFrame::Control(ControlMsg::FileTransferChunk {
+                        id: 42,
+                        offset: idx * 65536,
+                        data,
+                    }))
+                    .await
+                    .unwrap();
+            }
+            ch.tx.close().await;
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut ch = FrameChannel::from_tcp(client);
+        let mut ticker = tokio::time::interval(std::time::Duration::from_micros(200));
+        let mut received = 0u64;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = ticker.tick() => {
+                    // Repeatedly cancels `ch.rx.recv()` mid-frame!
+                }
+                res = ch.rx.recv() => {
+                    match res.expect("TCP recv must stay aligned after select cancellations") {
+                        Some(WireFrame::Control(ControlMsg::FileTransferChunk { id, offset, data })) => {
+                            assert_eq!(id, 42);
+                            assert_eq!(offset, received * 65536);
+                            assert_eq!(data.len(), 65536);
+                            assert_eq!(data[0], (received as u8).wrapping_mul(37).wrapping_add(11));
+                            received += 1;
+                        }
+                        Some(other) => panic!("unexpected frame: {other:?}"),
+                        None => break,
+                    }
+                }
+            }
+        }
+        server_fut.await.unwrap();
+        assert_eq!(received, 8);
+    }
 }

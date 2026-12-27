@@ -755,7 +755,8 @@ thread_local! {
 /// when running as a `LocalSystem` service worker.
 /// Returns `true` if the thread switched desktops.
 pub fn sync_thread_to_input_desktop() -> bool {
-    let access = DESKTOP_ACCESS_FLAGS(
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let fallback_access = DESKTOP_ACCESS_FLAGS(
         DESKTOP_CREATEMENU.0
             | DESKTOP_CREATEWINDOW.0
             | DESKTOP_ENUMERATE.0
@@ -765,8 +766,15 @@ pub fn sync_thread_to_input_desktop() -> bool {
             | DESKTOP_SWITCHDESKTOP.0,
     );
     unsafe {
-        let Ok(input) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access) else {
-            return false;
+        let input = match OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(MAXIMUM_ALLOWED),
+        )
+        .or_else(|_| OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, fallback_access))
+        {
+            Ok(h) => h,
+            Err(_) => return false,
         };
         let Ok(current) = GetThreadDesktop(GetCurrentThreadId()) else {
             let _ = CloseDesktop(input);
@@ -794,6 +802,26 @@ pub fn sync_thread_to_input_desktop() -> bool {
         } else {
             let _ = CloseDesktop(input);
             false
+        }
+    }
+}
+
+/// Check whether `OpenInputDesktop` is currently denied (classic sign that Windows switched
+/// to the `Winlogon` lock screen or UAC secure desktop while the host is running without
+/// `LocalSystem` privileges).
+fn is_input_desktop_inaccessible() -> bool {
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    unsafe {
+        match OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(MAXIMUM_ALLOWED),
+        ) {
+            Ok(h) => {
+                let _ = CloseDesktop(h);
+                false
+            }
+            Err(_) => true,
         }
     }
 }
@@ -1677,20 +1705,27 @@ fn send_input_batch(inputs: &[INPUT]) -> Result<()> {
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if sent == 0 {
         let err = unsafe { GetLastError().0 };
+        let secure_desk = is_input_desktop_inaccessible();
         warn!(
             win32_err = err,
+            secure_desk,
             count = inputs.len(),
-            "SendInput returned 0 (blocked by UIPI or desktop restriction)"
+            "SendInput returned 0 (blocked by UIPI or secure desktop restriction)"
         );
+        if secure_desk {
+            anyhow::bail!(
+                "被控端处于锁屏或 UAC 安全桌面，普通权限无法注入键鼠；请在 Win10 被控端「设置 → 安装系统服务」后即可直接控制和解锁锁屏"
+            );
+        }
         anyhow::bail!(
-            "被控端 Windows 拦截了模拟按键（当前可能聚焦在管理员权限窗口；建议在被控端安装 RelayDesk 服务或以管理员身份运行）"
+            "被控端 Windows 拦截了键鼠输入（当前可能聚焦在管理员权限窗口或安全桌面；建议在被控端安装 RelayDesk 系统服务或以管理员身份运行）"
         );
     }
     if (sent as usize) < inputs.len() {
         warn!(
             sent,
             expected = inputs.len(),
-            "SendInput injected fewer keyboard events than requested"
+            "SendInput injected fewer input events than requested"
         );
     }
     Ok(())
@@ -1878,12 +1913,189 @@ fn trigger_start_menu_shell_fallback() -> Result<()> {
     }
 }
 
-/// Windows input injector backed by Win32 `SendInput`, with multi-monitor virtual desktop
-/// coordinate mapping, automatic secure-desktop switching (`Winlogon` / UAC), native OS
-/// shortcut handling (`LockWorkStation`, Explorer Shell CLSIDs, `taskmgr.exe`), and `SendSAS`.
+enum WinInputTask {
+    MouseMove {
+        x_norm: f32,
+        y_norm: f32,
+        mon: MonitorRect,
+    },
+    MouseRaw {
+        flags: MOUSE_EVENT_FLAGS,
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+    },
+    KeyEvent {
+        code: UnifiedKeyCode,
+        down: bool,
+    },
+    KeyChord {
+        keys: Vec<UnifiedKeyCode>,
+    },
+    TextInput {
+        text: String,
+    },
+}
+
+/// Dedicated windowless Win32 OS thread for `SetThreadDesktop` + `SendInput`.
+/// Running on a pure OS thread (never a Tokio worker thread that might own COM or a hidden
+/// message queue) ensures `SetThreadDesktop(Winlogon)` always succeeds when running as
+/// `RelayDeskService` (`LocalSystem`), enabling live mouse/keyboard control on Win10 lock screen
+/// and UAC prompts.
+struct DedicatedWinInputWorker {
+    tx: std::sync::mpsc::SyncSender<(WinInputTask, std::sync::mpsc::SyncSender<Result<()>>)>,
+}
+
+impl DedicatedWinInputWorker {
+    fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(
+            WinInputTask,
+            std::sync::mpsc::SyncSender<Result<()>>,
+        )>(64);
+        let _ = std::thread::Builder::new()
+            .name("relaydesk-win-input".into())
+            .spawn(move || {
+                enable_per_monitor_dpi_awareness();
+                let _ = sync_thread_to_input_desktop();
+                while let Ok((task, reply)) = rx.recv() {
+                    let res = execute_win_input_task(task);
+                    let _ = reply.send(res);
+                }
+            });
+        Self { tx }
+    }
+
+    fn exec(&self, task: WinInputTask) -> Result<()> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send((task, reply_tx))
+            .map_err(|_| anyhow::anyhow!("Windows input worker stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("Windows input worker dropped reply"))?
+    }
+}
+
+fn execute_win_input_task(task: WinInputTask) -> Result<()> {
+    // Always sync this pure windowless thread to the active input desktop (`Default` or `Winlogon`)
+    // BEFORE querying virtual screen metrics or calling `SendInput`.
+    let _ = sync_thread_to_input_desktop();
+    match task {
+        WinInputTask::MouseMove {
+            x_norm,
+            y_norm,
+            mon,
+        } => {
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            let (flags, dx, dy) = if vw > 0 && vh > 0 {
+                let virtual_desk = MonitorRect {
+                    left: vx,
+                    top: vy,
+                    right: vx + vw,
+                    bottom: vy + vh,
+                };
+                let (dx, dy) = monitor_norm_to_virtual_abs(x_norm, y_norm, mon, virtual_desk);
+                (
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dx,
+                    dy,
+                )
+            } else {
+                (
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    norm_to_win32_abs(x_norm),
+                    norm_to_win32_abs(y_norm),
+                )
+            };
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy,
+                        mouseData: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            send_input_batch(&[input])
+        }
+        WinInputTask::MouseRaw {
+            flags,
+            dx,
+            dy,
+            mouse_data,
+        } => {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy,
+                        mouseData: mouse_data,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            send_input_batch(&[input])
+        }
+        WinInputTask::KeyEvent { code, down } => {
+            let (vk, scan, is_extended) = resolve_vk_and_scan(code);
+            send_input_batch(&[make_keyboard_input(vk, scan, is_extended, down)])
+        }
+        WinInputTask::KeyChord { keys } => send_key_chord_atomic(&keys),
+        WinInputTask::TextInput { text } => {
+            let mut batch: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+            for unit in text.encode_utf16() {
+                batch.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+                batch.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+            send_input_batch(&batch)
+        }
+    }
+}
+
+/// Windows input injector backed by Win32 `SendInput` on a dedicated windowless OS thread,
+/// with multi-monitor virtual desktop coordinate mapping, automatic secure-desktop switching
+/// (`Winlogon` / UAC), native OS shortcut handling (`LockWorkStation`, Explorer Shell CLSIDs,
+/// `taskmgr.exe`), and `SendSAS`.
 pub struct WindowsInputInjector {
     active_monitor: ActiveMonitorShared,
     held_mods: HeldWindowsModifiers,
+    worker: DedicatedWinInputWorker,
 }
 
 impl WindowsInputInjector {
@@ -1897,59 +2109,20 @@ impl WindowsInputInjector {
     }
 
     fn with_shared_monitor(active_monitor: ActiveMonitorShared) -> Self {
-        let _ = sync_thread_to_input_desktop();
         Self {
             active_monitor,
             held_mods: HeldWindowsModifiers::default(),
+            worker: DedicatedWinInputWorker::spawn(),
         }
     }
 
-    fn send_mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, mouse_data: u32) {
-        let _ = sync_thread_to_input_desktop();
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    mouseData: mouse_data,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        unsafe {
-            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
-        }
-    }
-
-    fn send_unicode_unit(unit: u16) -> Result<()> {
-        let down = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: unit,
-                    dwFlags: KEYEVENTF_UNICODE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let up = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: unit,
-                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        send_input_batch(&[down, up])
+    fn send_mouse(&self, flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, mouse_data: u32) -> Result<()> {
+        self.worker.exec(WinInputTask::MouseRaw {
+            flags,
+            dx,
+            dy,
+            mouse_data,
+        })
     }
 }
 
@@ -1971,34 +2144,11 @@ impl InputInjector for WindowsInputInjector {
                 right: 1920,
                 bottom: 1080,
             });
-        let (vx, vy, vw, vh) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            )
-        };
-        if vw > 0 && vh > 0 {
-            let virtual_desk = MonitorRect {
-                left: vx,
-                top: vy,
-                right: vx + vw,
-                bottom: vy + vh,
-            };
-            let (dx, dy) = monitor_norm_to_virtual_abs(x_norm, y_norm, mon, virtual_desk);
-            Self::send_mouse(
-                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                dx,
-                dy,
-                0,
-            );
-        } else {
-            let dx = norm_to_win32_abs(x_norm);
-            let dy = norm_to_win32_abs(y_norm);
-            Self::send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx, dy, 0);
-        }
-        Ok(())
+        self.worker.exec(WinInputTask::MouseMove {
+            x_norm,
+            y_norm,
+            mon,
+        })
     }
 
     fn mouse_button(&mut self, button: MouseButton, down: bool) -> Result<()> {
@@ -2014,18 +2164,17 @@ impl InputInjector for WindowsInputInjector {
             (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, XBUTTON2_DATA),
             (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, XBUTTON2_DATA),
         };
-        Self::send_mouse(flags, 0, 0, data);
-        Ok(())
+        self.send_mouse(flags, 0, 0, data)
     }
 
     fn mouse_wheel(&mut self, dx: f32, dy: f32) -> Result<()> {
         if dy.abs() > f32::EPSILON {
             let delta = (dy * WHEEL_DELTA).round() as i32;
-            Self::send_mouse(MOUSEEVENTF_WHEEL, 0, 0, delta as u32);
+            self.send_mouse(MOUSEEVENTF_WHEEL, 0, 0, delta as u32)?;
         }
         if dx.abs() > f32::EPSILON {
             let delta = (dx * WHEEL_DELTA).round() as i32;
-            Self::send_mouse(MOUSEEVENTF_HWHEEL, 0, 0, delta as u32);
+            self.send_mouse(MOUSEEVENTF_HWHEEL, 0, 0, delta as u32)?;
         }
         Ok(())
     }
@@ -2033,14 +2182,12 @@ impl InputInjector for WindowsInputInjector {
     fn key_event(&mut self, code: UnifiedKeyCode, down: bool) -> Result<()> {
         let is_system = is_running_as_local_system();
         if let Some((shortcut, to_release)) = self.held_mods.on_key_event(code, down, is_system) {
-            let ups: Vec<INPUT> = to_release
-                .into_iter()
-                .map(|m| {
-                    let (vk, scan, ext) = resolve_vk_and_scan(m);
-                    make_keyboard_input(vk, scan, ext, false)
-                })
-                .collect();
-            let _ = send_input_batch(&ups);
+            for m in to_release {
+                let _ = self.worker.exec(WinInputTask::KeyEvent {
+                    code: m,
+                    down: false,
+                });
+            }
             return match shortcut {
                 WindowsSystemShortcut::LockScreen => lock_windows_workstation(),
                 WindowsSystemShortcut::SwitchWindows => launch_user_shell_action(
@@ -2055,8 +2202,7 @@ impl InputInjector for WindowsInputInjector {
             };
         }
 
-        let (vk, scan, is_extended) = resolve_vk_and_scan(code);
-        send_input_batch(&[make_keyboard_input(vk, scan, is_extended, down)])
+        self.worker.exec(WinInputTask::KeyEvent { code, down })
     }
 
     fn send_key_combo(&mut self, keys: &[UnifiedKeyCode]) -> Result<()> {
@@ -2078,7 +2224,9 @@ impl InputInjector for WindowsInputInjector {
                 )
                 .or_else(|e| {
                     warn!(error = %e, "Task View shell launch failed; falling back to SendInput");
-                    send_key_chord_atomic(keys)
+                    self.worker.exec(WinInputTask::KeyChord {
+                        keys: keys.to_vec(),
+                    })
                 })
             }
             Some(WindowsSystemShortcut::ShowDesktop) => {
@@ -2091,14 +2239,18 @@ impl InputInjector for WindowsInputInjector {
                 )
                 .or_else(|e| {
                     warn!(error = %e, "Show Desktop shell launch failed; falling back to SendInput");
-                    send_key_chord_atomic(keys)
+                    self.worker.exec(WinInputTask::KeyChord {
+                        keys: keys.to_vec(),
+                    })
                 })
             }
             Some(WindowsSystemShortcut::FileExplorer) => {
                 info!("executing Windows FileExplorer shortcut via explorer.exe");
                 launch_user_shell_action("explorer.exe", None, false).or_else(|e| {
                     warn!(error = %e, "explorer.exe launch failed; falling back to SendInput");
-                    send_key_chord_atomic(keys)
+                    self.worker.exec(WinInputTask::KeyChord {
+                        keys: keys.to_vec(),
+                    })
                 })
             }
             Some(WindowsSystemShortcut::RunDialog) => {
@@ -2110,7 +2262,9 @@ impl InputInjector for WindowsInputInjector {
                 )
                 .or_else(|e| {
                     warn!(error = %e, "Run dialog shell launch failed; falling back to SendInput");
-                    send_key_chord_atomic(keys)
+                    self.worker.exec(WinInputTask::KeyChord {
+                        keys: keys.to_vec(),
+                    })
                 })
             }
             Some(WindowsSystemShortcut::TaskManager) => {
@@ -2119,33 +2273,49 @@ impl InputInjector for WindowsInputInjector {
                 // when running as LocalSystem.
                 info!("executing Windows TaskManager shortcut");
                 if is_running_as_local_system() {
-                    send_key_chord_atomic(keys).or_else(|e| {
-                        warn!(error = %e, "SYSTEM SendInput(Ctrl+Shift+Esc) failed; launching taskmgr.exe");
-                        launch_user_shell_action(r"System32\taskmgr.exe", None, false)
-                    })
+                    self.worker
+                        .exec(WinInputTask::KeyChord {
+                            keys: keys.to_vec(),
+                        })
+                        .or_else(|e| {
+                            warn!(error = %e, "SYSTEM SendInput(Ctrl+Shift+Esc) failed; launching taskmgr.exe");
+                            launch_user_shell_action(r"System32\taskmgr.exe", None, false)
+                        })
                 } else {
                     launch_user_shell_action(r"System32\taskmgr.exe", None, false).or_else(|e| {
                         warn!(error = %e, "taskmgr.exe launch failed; falling back to SendInput");
-                        send_key_chord_atomic(keys)
+                        self.worker.exec(WinInputTask::KeyChord {
+                            keys: keys.to_vec(),
+                        })
                     })
                 }
             }
             Some(WindowsSystemShortcut::StartMenu) => {
                 info!("executing Windows StartMenu shortcut");
-                send_key_chord_atomic(keys).or_else(|e| {
-                    warn!(error = %e, "SendInput(Win) blocked; trying Shell_TrayWnd SC_TASKLIST fallback");
-                    trigger_start_menu_shell_fallback().map_err(|_| e)
+                self.worker
+                    .exec(WinInputTask::KeyChord {
+                        keys: keys.to_vec(),
+                    })
+                    .or_else(|e| {
+                        warn!(error = %e, "SendInput(Win) blocked; trying Shell_TrayWnd SC_TASKLIST fallback");
+                        trigger_start_menu_shell_fallback().map_err(|_| e)
+                    })
+            }
+            Some(WindowsSystemShortcut::PrintScreen) | None => {
+                self.worker.exec(WinInputTask::KeyChord {
+                    keys: keys.to_vec(),
                 })
             }
-            Some(WindowsSystemShortcut::PrintScreen) | None => send_key_chord_atomic(keys),
         }
     }
 
     fn text_input(&mut self, text: &str) -> Result<()> {
-        for unit in text.encode_utf16() {
-            Self::send_unicode_unit(unit)?;
+        if text.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        self.worker.exec(WinInputTask::TextInput {
+            text: text.to_string(),
+        })
     }
 
     fn send_ctrl_alt_del(&mut self) -> Result<()> {

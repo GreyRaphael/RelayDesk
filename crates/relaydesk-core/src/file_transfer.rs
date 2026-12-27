@@ -474,11 +474,7 @@ impl FileTransferEngine {
                     .parent()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
-                let res = if target.is_dir() {
-                    fs::remove_dir_all(&target)
-                } else {
-                    fs::remove_file(&target)
-                };
+                let res = remove_path_clearing_readonly(&target);
                 let mut resp = list_directory(&parent);
                 if let Err(e) = res {
                     if let ControlMsg::FileListResponse { error, .. } = &mut resp {
@@ -938,6 +934,71 @@ impl FileTransferEngine {
     }
 }
 
+/// Remove a file or directory, clearing any read-only permissions (common on Windows) on retry.
+fn remove_path_clearing_readonly(target: &Path) -> std::io::Result<()> {
+    if target.is_dir() {
+        match fs::remove_dir_all(target) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                clear_readonly_recursive(target);
+                fs::remove_dir_all(target)
+            }
+        }
+    } else {
+        match fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                clear_readonly_file(target);
+                fs::remove_file(target)
+            }
+        }
+    }
+}
+
+fn clear_readonly_file(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn clear_readonly_recursive(dir: &Path) {
+    clear_readonly_file(dir);
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                clear_readonly_recursive(&p);
+            } else {
+                clear_readonly_file(&p);
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn is_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".relaydesk_probe_{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 pub fn default_browse_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -951,21 +1012,26 @@ pub fn default_browse_dir() -> PathBuf {
     }
     #[cfg(target_os = "android")]
     {
+        // Android 11-16 Scoped Storage: `/storage/emulated/0/Download` may exist (`is_dir()`)
+        // yet deny direct POSIX `open(O_CREAT)` with EACCES. Verify actual writability before
+        // picking it, falling back cleanly to the app's writable downloads directory.
         for candidate in [
             PathBuf::from("/storage/emulated/0/Download"),
             PathBuf::from("/storage/emulated/0"),
         ] {
-            if candidate.is_dir() {
+            if is_dir_writable(&candidate) {
                 return candidate;
             }
         }
         if let Some(dir) = crate::config::AppConfig::app_data_dir_override() {
             let dl = dir.join("downloads");
             let _ = std::fs::create_dir_all(&dl);
-            if dl.is_dir() {
+            if is_dir_writable(&dl) {
                 return dl;
             }
-            return dir;
+            if is_dir_writable(&dir) {
+                return dir;
+            }
         }
         std::env::temp_dir()
     }
@@ -982,11 +1048,18 @@ pub fn default_browse_dir() -> PathBuf {
 }
 
 pub fn default_downloads_dir() -> PathBuf {
-    let dl = default_browse_dir().join("Downloads");
-    if dl.is_dir() {
-        dl
-    } else {
+    #[cfg(target_os = "android")]
+    {
         default_browse_dir()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let dl = default_browse_dir().join("Downloads");
+        if dl.is_dir() {
+            dl
+        } else {
+            default_browse_dir()
+        }
     }
 }
 
@@ -1394,6 +1467,19 @@ mod tests {
         assert!(!old_p.exists() && new_p.exists());
         assert!(matches!(
             replies.first(),
+            Some(ControlMsg::FileListResponse { error: None, .. })
+        ));
+
+        // 4. Remote delete removes regular files and read-only files/directories cleanly.
+        let mut perms = fs::metadata(&new_p).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&new_p, perms).unwrap();
+        let (del_replies, _) = receiver.handle_message(ControlMsg::FileDeleteRequest {
+            path: new_p.to_string_lossy().to_string(),
+        });
+        assert!(!new_p.exists(), "read-only file should be deleted");
+        assert!(matches!(
+            del_replies.first(),
             Some(ControlMsg::FileListResponse { error: None, .. })
         ));
 

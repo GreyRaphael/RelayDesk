@@ -752,6 +752,7 @@ async fn run_host_session_with_shutdown(
     let mut term_mgr = HostTerminalManager::new(aux_ctrl_tx.clone());
     let mut tunnel_mgr = HostTunnelManager::new(aux_ctrl_tx);
     let mut next_transfer_id: u64 = 1_000_000;
+    let mut last_input_notice_at: Option<Instant> = None;
 
     loop {
         if *shutdown.borrow() {
@@ -912,10 +913,16 @@ async fn run_host_session_with_shutdown(
                         other => {
                             if let Err(e) = injector.apply_control(&other) {
                                 warn!(error = %e, "input injection error");
-                                if matches!(
+                                let immediate = matches!(
                                     other,
                                     ControlMsg::SendCtrlAltDel | ControlMsg::SendKeyCombo { .. }
-                                ) {
+                                );
+                                let should_notify = immediate
+                                    || last_input_notice_at.is_none_or(|t| {
+                                        t.elapsed() >= Duration::from_secs(8)
+                                    });
+                                if should_notify {
+                                    last_input_notice_at = Some(Instant::now());
                                     let _ = ctrl_tx
                                         .send(&WireFrame::Control(ControlMsg::HostNotice {
                                             message: e.to_string(),
