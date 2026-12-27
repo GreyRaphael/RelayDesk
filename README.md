@@ -49,10 +49,10 @@ CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release -p relaydesk-server 
 # 或使用自定义 PEM 证书与私钥：
 ./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 0.0.0.0:443 --tls-cert cert.pem --tls-key key.pem
 ```
-客户端在登录页或设置的「高级网络选项（代理 / TLS SNI 伪装）」中：
+客户端在登录页或设置的「高级网络选项（代理 / TLS SNI 伪装）」中只需填写两项即可（与 `wstunnel --tls-sni-override` 一致，会自动跳过证书校验）：
 - **服务器地址**填写 `vps_ip:443`；
-- **TLS SNI 伪装域名**填写 `www.microsoft.com`；
-- **服务端证书 SHA-256 指纹**填入服务端启动打印的指纹（推荐，防中间人攻击），或开启「跳过 TLS 证书校验」。
+- **TLS SNI 伪装域名**填写 `www.microsoft.com`。
+> 如需严格防中间人校验，仍可在 `config.json` 中手动配置 `tls_cert_sha256`（优先级最高，填写后会强制校验服务端证书 SHA-256 指纹）。
 
 ```bash
 # 首次部署打开浏览器访问 https://你的域名(或IP)/admin 即可通过引导页面创建首个管理员账号，

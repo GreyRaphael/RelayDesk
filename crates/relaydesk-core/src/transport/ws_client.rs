@@ -30,11 +30,12 @@ pub struct ServerEndpoint {
     /// Optional HTTP CONNECT proxy URL, e.g. `http://127.0.0.1:1080`.
     pub http_proxy: Option<String>,
     /// Optional TLS ClientHello SNI override (e.g. `www.microsoft.com`), independent of TCP dial host.
+    /// When set without `tls_cert_sha256`, CA/hostname verification is skipped automatically (wstunnel-style).
     pub tls_sni_override: Option<String>,
     /// Optional server certificate SHA-256 fingerprint pin (64 hex chars, `:` / spaces allowed).
-    /// Takes precedence over `tls_insecure_skip_verify` and public CA roots.
+    /// Takes precedence over `tls_sni_override` auto-skip, `tls_insecure_skip_verify`, and public CA roots.
     pub tls_cert_sha256: Option<String>,
-    /// Skip TLS CA/hostname certificate verification (e.g. self-signed cert / SNI override).
+    /// Skip TLS CA/hostname certificate verification (e.g. self-signed cert without SNI override).
     pub tls_insecure_skip_verify: bool,
 }
 
@@ -283,6 +284,12 @@ pub(crate) async fn connect_transport(
             .map(parse_sha256_pin)
             .transpose()?;
 
+        let sni_override = endpoint
+            .tls_sni_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let mut tls_cfg = if let Some(expected_sha256) = pin {
             ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
@@ -293,7 +300,7 @@ pub(crate) async fn connect_transport(
                     algs,
                 )))
                 .with_no_client_auth()
-        } else if endpoint.tls_insecure_skip_verify {
+        } else if endpoint.tls_insecure_skip_verify || sni_override.is_some() {
             ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .context("invalid TLS protocol versions")?
@@ -313,12 +320,7 @@ pub(crate) async fn connect_transport(
         };
         tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
 
-        let sni_target = endpoint
-            .tls_sni_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(connect_host);
+        let sni_target = sni_override.unwrap_or(connect_host);
         let server_name = ServerName::try_from(sni_target.to_owned())
             .map_err(|_| anyhow!("invalid TLS SNI server name: '{sni_target}'"))?;
         let connector = TlsConnector::from(Arc::new(tls_cfg));

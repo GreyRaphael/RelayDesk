@@ -1014,11 +1014,10 @@ async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
         .unwrap();
     });
 
-    // 1. Default strict verification MUST reject self-signed server with disguised SNI.
+    // 1. Default strict verification (without SNI override) MUST reject self-signed server.
     let strict_ep = ServerEndpoint {
         host: addr.to_string(),
         use_tls: true,
-        tls_sni_override: Some("www.microsoft.com".into()),
         ..Default::default()
     };
     let strict_api = RelayApiClient::new(strict_ep).unwrap();
@@ -1111,17 +1110,27 @@ async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
     }
     assert!(got_frame, "did not receive H.264 video frame over TLS SNI-override WSS");
 
-    // 4. Skip-verify mode (wstunnel-compatible) + SNI override also succeeds without pin.
-    let insecure_ep = ServerEndpoint {
+    // 4. wstunnel-style SNI override alone (without pin or explicit skip flag) succeeds automatically.
+    let sni_auto_ep = ServerEndpoint {
         host: addr.to_string(),
         use_tls: true,
         tls_sni_override: Some("www.microsoft.com".into()),
+        ..Default::default()
+    };
+    let sni_auto_api = RelayApiClient::new(sni_auto_ep).unwrap();
+    let login2 = sni_auto_api.login("gewei", "pass1234").await.unwrap();
+    assert_eq!(login2.username, "gewei");
+
+    // 5. Explicit skip-verify mode without SNI override also succeeds.
+    let insecure_ep = ServerEndpoint {
+        host: addr.to_string(),
+        use_tls: true,
         tls_insecure_skip_verify: true,
         ..Default::default()
     };
     let insecure_api = RelayApiClient::new(insecure_ep).unwrap();
-    let login2 = insecure_api.login("gewei", "pass1234").await.unwrap();
-    assert_eq!(login2.username, "gewei");
+    let login3 = insecure_api.login("gewei", "pass1234").await.unwrap();
+    assert_eq!(login3.username, "gewei");
 
     handle.disconnect();
     host.stop();

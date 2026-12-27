@@ -834,10 +834,15 @@ pub(crate) mod tests {
             .expect("expands advanced network options");
         app.wait_for("TLS SNI 伪装域名（可选）")
             .expect("shows TLS SNI override input");
-        app.wait_for("服务端证书 SHA-256 指纹（可选，防中间人）")
-            .expect("shows SHA-256 cert pin input");
-        app.wait_for("跳过 TLS 证书校验（自签证书 / SNI 伪装）")
-            .expect("shows TLS skip-verify toggle");
+        let adv_texts = app.screen().texts();
+        assert!(
+            !adv_texts.iter().any(|t| t.contains("SHA-256")),
+            "cert pin input should be hidden from GUI, got: {adv_texts:?}"
+        );
+        assert!(
+            !adv_texts.iter().any(|t| t.contains("跳过 TLS 证书校验")),
+            "skip-verify toggle should be hidden from GUI, got: {adv_texts:?}"
+        );
         app.press("返回设备列表（局域网直连）")
             .expect("returns to devices dashboard");
         app.wait_for("局域网直连").expect("back on dashboard");

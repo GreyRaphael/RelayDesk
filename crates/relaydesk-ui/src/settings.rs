@@ -25,7 +25,6 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
     let st_server_meta = st.clone();
     let st_server_adv = st.clone();
     let st_server_adv_toggle = st.clone();
-    let st_server_insec = st.clone();
     let st_server_btns = st.clone();
     let st_video = st.clone();
     let st_win_svc = st.clone();
@@ -248,7 +247,6 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                     .child(when(
                                         move || st_server_adv.show_proxy.get(),
                                         move || {
-                                            let st_insec = st_server_insec.clone();
                                             view()
                                                 .gap_3()
                                                 .child(labeled_field(
@@ -281,36 +279,6 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                     )),
                                                     dark,
                                                 ))
-                                                .child(labeled_field(
-                                                    move || {
-                                                        crate::i18n::Tr(lang.get()).tls_pin_label()
-                                                    },
-                                                    esc_input(styled_input(
-                                                        st.tls_pin_input,
-                                                        move || {
-                                                            crate::i18n::Tr(lang.get())
-                                                                .tls_pin_placeholder()
-                                                                .to_string()
-                                                        },
-                                                        false,
-                                                        dark,
-                                                    )),
-                                                    dark,
-                                                ))
-                                                .child(dynamic(move || {
-                                                    let pal = Palette::for_dark(dark.get());
-                                                    let tr = crate::i18n::Tr(lang.get());
-                                                    let checked =
-                                                        st_insec.tls_insecure_input.get();
-                                                    let sig = st_insec.tls_insecure_input;
-                                                    toggle_row(
-                                                        tr.tls_insecure_label(),
-                                                        Some(tr.tls_insecure_desc().into()),
-                                                        checked,
-                                                        pal,
-                                                        move |next| sig.set(next),
-                                                    )
-                                                }))
                                         },
                                     ))
                                     .child(dynamic(move || {

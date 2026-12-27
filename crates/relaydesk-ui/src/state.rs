@@ -480,8 +480,6 @@ pub struct AppState {
     pub password_input: Signal<String>,
     pub proxy_input: Signal<String>,
     pub tls_sni_input: Signal<String>,
-    pub tls_pin_input: Signal<String>,
-    pub tls_insecure_input: Signal<bool>,
     pub show_proxy: Signal<bool>,
     pub signing_in: Signal<bool>,
     pub login_error: Signal<Option<String>>,
@@ -554,14 +552,7 @@ impl AppState {
             password_input: signal(String::new()),
             proxy_input: signal(cfg.http_proxy.clone().unwrap_or_default()),
             tls_sni_input: signal(cfg.tls_sni_override.clone().unwrap_or_default()),
-            tls_pin_input: signal(cfg.tls_cert_sha256.clone().unwrap_or_default()),
-            tls_insecure_input: signal(cfg.tls_insecure_skip_verify),
-            show_proxy: signal(
-                cfg.http_proxy.is_some()
-                    || cfg.tls_sni_override.is_some()
-                    || cfg.tls_cert_sha256.is_some()
-                    || cfg.tls_insecure_skip_verify,
-            ),
+            show_proxy: signal(cfg.http_proxy.is_some() || cfg.tls_sni_override.is_some()),
             signing_in: signal(false),
             login_error: signal(None),
             device_name_input: signal(cfg.device_name.clone()),
@@ -744,15 +735,8 @@ impl AppState {
             .set(cfg.http_proxy.clone().unwrap_or_default());
         self.tls_sni_input
             .set(cfg.tls_sni_override.clone().unwrap_or_default());
-        self.tls_pin_input
-            .set(cfg.tls_cert_sha256.clone().unwrap_or_default());
-        self.tls_insecure_input.set(cfg.tls_insecure_skip_verify);
-        self.show_proxy.set(
-            cfg.http_proxy.is_some()
-                || cfg.tls_sni_override.is_some()
-                || cfg.tls_cert_sha256.is_some()
-                || cfg.tls_insecure_skip_verify,
-        );
+        self.show_proxy
+            .set(cfg.http_proxy.is_some() || cfg.tls_sni_override.is_some());
         self.dark_mode.set(cfg.dark_mode);
         self.language.set(cfg.language);
     }
@@ -865,19 +849,14 @@ impl AppState {
         let server = self.server_input.get();
         let proxy = self.proxy_input.get();
         let sni = self.tls_sni_input.get();
-        let cert_pin = self.tls_pin_input.get();
-        let insecure = self.tls_insecure_input.get();
         let saved_pin = cfg.direct_token.as_deref().unwrap_or("");
         let saved_proxy = cfg.http_proxy.as_deref().unwrap_or("");
         let saved_sni = cfg.tls_sni_override.as_deref().unwrap_or("");
-        let saved_cert_pin = cfg.tls_cert_sha256.as_deref().unwrap_or("");
         name.trim() != cfg.device_name.trim()
             || pin.trim() != saved_pin.trim()
             || server.trim() != cfg.server_host.trim()
             || proxy.trim() != saved_proxy.trim()
             || sni.trim() != saved_sni.trim()
-            || cert_pin.trim() != saved_cert_pin.trim()
-            || insecure != cfg.tls_insecure_skip_verify
     }
 
     pub fn has_unsaved_settings_untracked(&self) -> bool {
@@ -887,19 +866,14 @@ impl AppState {
         let server = self.server_input.get_untracked();
         let proxy = self.proxy_input.get_untracked();
         let sni = self.tls_sni_input.get_untracked();
-        let cert_pin = self.tls_pin_input.get_untracked();
-        let insecure = self.tls_insecure_input.get_untracked();
         let saved_pin = cfg.direct_token.as_deref().unwrap_or("");
         let saved_proxy = cfg.http_proxy.as_deref().unwrap_or("");
         let saved_sni = cfg.tls_sni_override.as_deref().unwrap_or("");
-        let saved_cert_pin = cfg.tls_cert_sha256.as_deref().unwrap_or("");
         name.trim() != cfg.device_name.trim()
             || pin.trim() != saved_pin.trim()
             || server.trim() != cfg.server_host.trim()
             || proxy.trim() != saved_proxy.trim()
             || sni.trim() != saved_sni.trim()
-            || cert_pin.trim() != saved_cert_pin.trim()
-            || insecure != cfg.tls_insecure_skip_verify
     }
 
     pub fn set_lan_pin(&self, pin: String) -> bool {
@@ -938,8 +912,6 @@ impl AppState {
         let server = self.server_input.get_untracked().trim().to_string();
         let proxy = self.proxy_input.get_untracked().trim().to_string();
         let sni = self.tls_sni_input.get_untracked().trim().to_string();
-        let cert_pin = self.tls_pin_input.get_untracked().trim().to_string();
-        let insecure = self.tls_insecure_input.get_untracked();
         let tr = Tr(self.language.get_untracked());
 
         if self.is_host_capable() && name.is_empty() {
@@ -955,12 +927,6 @@ impl AppState {
             self.show_toast(tr.pick("无效的服务器地址", "Invalid server address"));
             return;
         };
-
-        if !cert_pin.is_empty()
-            && let Err(e) = relaydesk_core::transport::ws_client::parse_sha256_pin(&cert_pin) {
-                self.show_toast(e.to_string());
-                return;
-            }
 
         let (norm_host, tls) = parsed_server;
         let prev_cfg = self.get_config_untracked();
@@ -988,12 +954,6 @@ impl AppState {
             }
             c.http_proxy = if proxy.is_empty() { None } else { Some(proxy) };
             c.tls_sni_override = if sni.is_empty() { None } else { Some(sni) };
-            c.tls_cert_sha256 = if cert_pin.is_empty() {
-                None
-            } else {
-                Some(cert_pin)
-            };
-            c.tls_insecure_skip_verify = insecure;
         });
         if !self.save_config() {
             return;
@@ -1020,8 +980,6 @@ impl AppState {
         let pass = self.password_input.get_untracked();
         let proxy = self.proxy_input.get_untracked().trim().to_string();
         let sni = self.tls_sni_input.get_untracked().trim().to_string();
-        let cert_pin = self.tls_pin_input.get_untracked().trim().to_string();
-        let insecure = self.tls_insecure_input.get_untracked();
         let tr = Tr(self.language.get_untracked());
 
         if server.is_empty() || user.is_empty() || pass.is_empty() {
@@ -1031,30 +989,22 @@ impl AppState {
             ));
             return;
         }
-        if !cert_pin.is_empty()
-            && let Err(e) = relaydesk_core::transport::ws_client::parse_sha256_pin(&cert_pin) {
-                self.login_error.set(Some(e.to_string()));
-                return;
-            }
 
         let proxy_opt = if proxy.is_empty() { None } else { Some(proxy) };
         let sni_opt = if sni.is_empty() { None } else { Some(sni) };
-        let cert_pin_opt = if cert_pin.is_empty() {
-            None
-        } else {
-            Some(cert_pin)
-        };
         let Some((norm_host, use_tls)) = ServerEndpoint::parse_user_input(&server) else {
             self.login_error.set(Some(tr.pick("无效的服务器地址", "Invalid server address").to_string()));
             return;
         };
+        let prev_cfg = self.get_config_untracked();
         let endpoint = ServerEndpoint {
             host: norm_host.clone(),
             use_tls,
             http_proxy: proxy_opt.clone(),
             tls_sni_override: sni_opt.clone(),
-            tls_cert_sha256: cert_pin_opt.clone(),
-            tls_insecure_skip_verify: insecure,
+            // Preserve advanced config.json-only overrides if manually configured.
+            tls_cert_sha256: prev_cfg.tls_cert_sha256.clone(),
+            tls_insecure_skip_verify: prev_cfg.tls_insecure_skip_verify,
         };
 
         let start_gen = self.auth_gen.get();
@@ -1090,8 +1040,6 @@ impl AppState {
                             c.auth_token = Some(token);
                             c.http_proxy = proxy_opt;
                             c.tls_sni_override = sni_opt;
-                            c.tls_cert_sha256 = cert_pin_opt;
-                            c.tls_insecure_skip_verify = insecure;
                         });
                         st.password_input.set(String::new());
                         st.show_login.set(false);

@@ -109,13 +109,15 @@ pub struct AppConfig {
     /// Optional corporate HTTP proxy URL, e.g. `http://127.0.0.1:1080`.
     pub http_proxy: Option<String>,
     /// Optional TLS SNI hostname override (like `wstunnel --tls-sni-override www.microsoft.com`).
+    /// When set without `tls_cert_sha256`, CA/hostname verification is skipped automatically.
     #[serde(default)]
     pub tls_sni_override: Option<String>,
     /// Optional server certificate SHA-256 fingerprint pin (64 hex chars, colons allowed).
-    /// When set, validates the exact server cert fingerprint instead of public CA roots.
+    /// Advanced config.json-only override: validates the exact server cert fingerprint instead of
+    /// public CA roots or SNI auto-skip.
     #[serde(default)]
     pub tls_cert_sha256: Option<String>,
-    /// Skip TLS CA/hostname verification (for self-signed certs or SNI override without pinning).
+    /// Skip TLS CA/hostname verification (for self-signed certs without SNI override).
     #[serde(default)]
     pub tls_insecure_skip_verify: bool,
     /// Stable unique ID for this machine.
