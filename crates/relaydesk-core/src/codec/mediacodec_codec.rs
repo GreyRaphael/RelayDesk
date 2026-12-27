@@ -162,7 +162,10 @@ impl<'a> BitReader<'a> {
         for _ in 0..size {
             if next_scale != 0 {
                 let delta = self.read_se()?;
-                next_scale = (last_scale + delta + 256) % 256;
+                if !(-128..=127).contains(&delta) {
+                    return None;
+                }
+                next_scale = (last_scale + delta).rem_euclid(256);
             }
             if next_scale != 0 {
                 last_scale = next_scale;
@@ -304,8 +307,8 @@ pub(crate) fn resolve_output_geometry(fmt: &OutputFormatInfo) -> Result<Resolved
     let (vx, vy, vw, vh) = if let Some((l, t, r, b)) = fmt.crop
         && r >= l
         && b >= t
-        && r < fmt.width
-        && b < fmt.height
+        && (r as usize) < stride
+        && (b as usize) < slice_height
     {
         (l, t, r - l + 1, b - t + 1)
     } else {
@@ -398,16 +401,25 @@ pub(crate) fn unpack_mediacodec_yuv_to_bgra(
         "Y",
     )?;
 
-    let bgra_stride = (rect.width as usize) * 4;
-    let mut bgra = vec![0u8; bgra_stride * (rect.height as usize)];
+    let bgra_stride = (rect.width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| CodecError::H264("MediaCodec BGRA stride overflow".into()))?;
+    let bgra_bytes = bgra_stride
+        .checked_mul(rect.height as usize)
+        .ok_or_else(|| CodecError::H264("MediaCodec BGRA buffer overflow".into()))?;
+    let mut bgra = vec![0u8; bgra_bytes];
     let chroma_h = (rect.height as usize) / 2;
 
     match fmt.color_format {
         COLOR_FORMAT_YUV420_SEMI_PLANAR
         | COLOR_FORMAT_YUV420_PACKED_SEMI_PLANAR
         | QOMX_COLOR_FORMAT_YUV420_PACKED_SEMI_PLANAR_32M => {
+            let uv_row_off = (rect.y / 2)
+                .checked_mul(rect.stride)
+                .and_then(|v| v.checked_add(rect.x))
+                .ok_or_else(|| CodecError::H264("MediaCodec UV offset overflow".into()))?;
             let uv_off = y_plane_bytes
-                .checked_add((rect.y / 2) * rect.stride + rect.x)
+                .checked_add(uv_row_off)
                 .ok_or_else(|| CodecError::H264("MediaCodec UV offset overflow".into()))?;
             let (uv_plane, uv_stride) = slice_strided_plane(
                 buf,
@@ -442,7 +454,10 @@ pub(crate) fn unpack_mediacodec_yuv_to_bgra(
                 .checked_mul(c_slice_h)
                 .ok_or_else(|| CodecError::H264("MediaCodec chroma plane overflow".into()))?;
             let c_w = (rect.width as usize) / 2;
-            let c_crop_off = (rect.y / 2) * c_stride + (rect.x / 2);
+            let c_crop_off = (rect.y / 2)
+                .checked_mul(c_stride)
+                .and_then(|v| v.checked_add(rect.x / 2))
+                .ok_or_else(|| CodecError::H264("MediaCodec chroma crop overflow".into()))?;
 
             let u_off = y_plane_bytes.checked_add(c_crop_off).ok_or_else(|| {
                 CodecError::H264("MediaCodec U offset overflow".into())
@@ -507,11 +522,33 @@ mod imp {
         media_status_t,
     };
     use std::ffi::CStr;
+    use std::time::{Duration, Instant};
     use tracing::{debug, info};
 
     const FIRST_OUTPUT_TIMEOUT_US: i64 = 150_000;
     const STEADY_OUTPUT_TIMEOUT_US: i64 = 15_000;
     const INPUT_TIMEOUT_US: i64 = 20_000;
+
+    struct OutputBufferGuard {
+        codec: *mut AMediaCodec,
+        idx: Option<usize>,
+    }
+
+    impl OutputBufferGuard {
+        fn release_now(&mut self) {
+            if let Some(idx) = self.idx.take() {
+                unsafe {
+                    let _ = AMediaCodec_releaseOutputBuffer(self.codec, idx, false);
+                }
+            }
+        }
+    }
+
+    impl Drop for OutputBufferGuard {
+        fn drop(&mut self) {
+            self.release_now();
+        }
+    }
 
     fn read_i32(fmt: *mut AMediaFormat, key: &CStr) -> Option<i32> {
         let mut val = 0i32;
@@ -603,6 +640,7 @@ mod imp {
             self.started = false;
             self.configured_size = None;
             self.output_format = None;
+            self.emitted_any = false;
         }
 
         fn configure_and_start(&mut self, sps: &[u8], pps: &[u8]) -> Result<(), CodecError> {
@@ -628,10 +666,12 @@ mod imp {
             if fmt.is_null() {
                 return Err(CodecError::H264("AMediaFormat_new returned null".into()));
             }
+            let max_input = width.saturating_mul(height).max(512 * 1024).min(i32::MAX as u32) as i32;
             unsafe {
                 AMediaFormat_setString(fmt, c"mime".as_ptr(), c"video/avc".as_ptr());
                 AMediaFormat_setInt32(fmt, c"width".as_ptr(), width as i32);
                 AMediaFormat_setInt32(fmt, c"height".as_ptr(), height as i32);
+                AMediaFormat_setInt32(fmt, c"max-input-size".as_ptr(), max_input);
                 AMediaFormat_setBuffer(
                     fmt,
                     c"csd-0".as_ptr(),
@@ -674,6 +714,7 @@ mod imp {
             self.started = true;
             self.configured_size = Some((width, height));
             self.output_format = None;
+            self.emitted_any = false;
             self.last_sps = Some(sps.to_vec());
             self.last_pps = Some(pps.to_vec());
             info!(width, height, "Android MediaCodec H.264 decoder started");
@@ -707,10 +748,23 @@ mod imp {
             codec: *mut AMediaCodec,
             first_timeout_us: i64,
         ) -> Result<Option<BgraFrame>, CodecError> {
-            let mut latest_idx: Option<(usize, AMediaCodecBufferInfo)> = None;
-            let mut timeout_us = first_timeout_us;
+            let deadline = (first_timeout_us > 0)
+                .then(|| Instant::now() + Duration::from_micros(first_timeout_us as u64));
+            let mut latest_guard = OutputBufferGuard { codec, idx: None };
+            let mut latest_info: Option<AMediaCodecBufferInfo> = None;
 
             loop {
+                // Only switch to non-blocking draining once we already hold a decoded frame;
+                // format/buffer-changed notifications keep waiting against the original deadline.
+                let timeout_us = if latest_guard.idx.is_some() {
+                    0
+                } else if let Some(dl) = deadline {
+                    dl.saturating_duration_since(Instant::now())
+                        .as_micros()
+                        .min(i64::MAX as u128) as i64
+                } else {
+                    0
+                };
                 let mut info = AMediaCodecBufferInfo {
                     offset: 0,
                     size: 0,
@@ -722,36 +776,34 @@ mod imp {
                     break;
                 }
                 if status == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED as isize {
+                    // Release any frame queued under the previous format before refreshing geometry.
+                    latest_guard.release_now();
+                    latest_info = None;
                     self.refresh_output_format(codec)?;
-                    timeout_us = 0;
                     continue;
                 }
                 if status == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED as isize {
-                    timeout_us = 0;
                     continue;
                 }
                 if status < 0 {
-                    if let Some((prev_idx, _)) = latest_idx.take() {
-                        unsafe {
-                            let _ = AMediaCodec_releaseOutputBuffer(codec, prev_idx, false);
-                        }
-                    }
                     return Err(CodecError::H264(format!(
                         "AMediaCodec_dequeueOutputBuffer failed: status={status}"
                     )));
                 }
 
                 let idx = status as usize;
-                if let Some((prev_idx, _)) = latest_idx.replace((idx, info)) {
+                if info.size <= 0 {
                     unsafe {
-                        let _ = AMediaCodec_releaseOutputBuffer(codec, prev_idx, false);
+                        let _ = AMediaCodec_releaseOutputBuffer(codec, idx, false);
                     }
+                    continue;
                 }
-                // Keep draining any already-ready frames without blocking so only the newest renders.
-                timeout_us = 0;
+                latest_guard.release_now();
+                latest_guard.idx = Some(idx);
+                latest_info = Some(info);
             }
 
-            let Some((idx, info)) = latest_idx else {
+            let (Some(idx), Some(info)) = (latest_guard.idx, latest_info) else {
                 return Ok(None);
             };
             let fmt = match self.output_format {
@@ -759,35 +811,29 @@ mod imp {
                 None => self.refresh_output_format(codec)?,
             };
 
-            let convert_res = (|| -> Result<BgraFrame, CodecError> {
-                let mut out_cap = 0usize;
-                let ptr = unsafe { AMediaCodec_getOutputBuffer(codec, idx, &mut out_cap) };
-                if ptr.is_null() || info.size <= 0 || info.offset < 0 {
-                    return Err(CodecError::H264(format!(
-                        "invalid MediaCodec output buffer (null={}, offset={}, size={})",
-                        ptr.is_null(),
-                        info.offset,
-                        info.size
-                    )));
-                }
-                let start = info.offset as usize;
-                let len = info.size as usize;
-                let end = start.checked_add(len).ok_or_else(|| {
-                    CodecError::H264("MediaCodec output span overflow".into())
-                })?;
-                if end > out_cap {
-                    return Err(CodecError::H264(format!(
-                        "MediaCodec output span [{start}..{end}] exceeds cap {out_cap}"
-                    )));
-                }
-                let bytes = unsafe { std::slice::from_raw_parts(ptr.add(start), len) };
-                unpack_mediacodec_yuv_to_bgra(bytes, &fmt)
-            })();
-
-            unsafe {
-                let _ = AMediaCodec_releaseOutputBuffer(codec, idx, false);
+            let mut out_cap = 0usize;
+            let ptr = unsafe { AMediaCodec_getOutputBuffer(codec, idx, &mut out_cap) };
+            if ptr.is_null() || info.size <= 0 || info.offset < 0 {
+                return Err(CodecError::H264(format!(
+                    "invalid MediaCodec output buffer (null={}, offset={}, size={})",
+                    ptr.is_null(),
+                    info.offset,
+                    info.size
+                )));
             }
-            let frame = convert_res?;
+            let start = info.offset as usize;
+            let len = info.size as usize;
+            let end = start.checked_add(len).ok_or_else(|| {
+                CodecError::H264("MediaCodec output span overflow".into())
+            })?;
+            if end > out_cap {
+                return Err(CodecError::H264(format!(
+                    "MediaCodec output span [{start}..{end}] exceeds cap {out_cap}"
+                )));
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(ptr.add(start), len) };
+            let frame = unpack_mediacodec_yuv_to_bgra(bytes, &fmt)?;
+            latest_guard.release_now();
             self.emitted_any = true;
             Ok(Some(frame))
         }
@@ -803,13 +849,23 @@ mod imp {
                 let sps_size = parse_sps_dimensions(sps);
                 let size_changed = sps_size.is_some() && sps_size != self.configured_size;
                 if !self.started || size_changed {
-                    let pps_opt = pkt.pps.as_deref().or(self.last_pps.as_deref());
+                    // Require a fresh PPS when resizing so we never mix new SPS with old stream PPS.
+                    let pps_opt = if size_changed && self.started {
+                        pkt.pps.as_deref()
+                    } else {
+                        pkt.pps.as_deref().or(self.last_pps.as_deref())
+                    };
                     if let Some(pps) = pps_opt {
                         let sps_copy = sps.clone();
                         let pps_copy = pps.to_vec();
                         self.configure_and_start(&sps_copy, &pps_copy)?;
                     } else {
+                        if size_changed && self.started {
+                            self.teardown();
+                            self.last_pps = None;
+                        }
                         self.last_sps = Some(sps.clone());
+                        return Ok(None);
                     }
                 }
             } else if let Some(pps) = pkt.pps.as_ref() {
@@ -832,51 +888,66 @@ mod imp {
                 .codec
                 .ok_or_else(|| CodecError::H264("MediaCodec handle missing".into()))?;
 
-            let in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec, INPUT_TIMEOUT_US) };
-            if in_idx >= 0 {
-                let mut cap = 0usize;
-                let ptr = unsafe { AMediaCodec_getInputBuffer(codec, in_idx as usize, &mut cap) };
-                if ptr.is_null() {
-                    return Err(CodecError::H264(
-                        "AMediaCodec_getInputBuffer returned null".into(),
-                    ));
-                }
-                if nal_annex_b.len() > cap {
-                    let _ = unsafe {
-                        AMediaCodec_queueInputBuffer(codec, in_idx as usize, 0, 0, self.pts_us, 0)
-                    };
-                    return Err(CodecError::H264(format!(
-                        "H.264 packet ({} bytes) exceeds MediaCodec input buffer ({cap} bytes)",
-                        nal_annex_b.len()
-                    )));
-                }
-                unsafe {
-                    std::ptr::copy_nonoverlapping(nal_annex_b.as_ptr(), ptr, nal_annex_b.len());
-                }
-                let flags = if pkt.has_idr {
-                    AMEDIACODEC_BUFFER_FLAG_KEY_FRAME
-                } else if !pkt.has_slice && (pkt.sps.is_some() || pkt.pps.is_some()) {
-                    AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG
-                } else {
-                    0
+            let mut drained_frame = None;
+            let mut in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec, INPUT_TIMEOUT_US) };
+            if in_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER as isize {
+                drained_frame = self.drain_latest_output(codec, 0)?;
+                in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec, INPUT_TIMEOUT_US) };
+            }
+            if in_idx < 0 {
+                return Err(CodecError::H264(format!(
+                    "AMediaCodec_dequeueInputBuffer failed: status={in_idx}"
+                )));
+            }
+            let mut cap = 0usize;
+            let ptr = unsafe { AMediaCodec_getInputBuffer(codec, in_idx as usize, &mut cap) };
+            if ptr.is_null() {
+                let _ = unsafe {
+                    AMediaCodec_queueInputBuffer(codec, in_idx as usize, 0, 0, self.pts_us, 0)
                 };
-                self.pts_us = self.pts_us.wrapping_add(16_667);
-                let q_status = unsafe {
-                    AMediaCodec_queueInputBuffer(
-                        codec,
-                        in_idx as usize,
-                        0,
-                        nal_annex_b.len(),
-                        self.pts_us,
-                        flags,
-                    )
+                return Err(CodecError::H264(
+                    "AMediaCodec_getInputBuffer returned null".into(),
+                ));
+            }
+            if nal_annex_b.len() > cap {
+                let _ = unsafe {
+                    AMediaCodec_queueInputBuffer(codec, in_idx as usize, 0, 0, self.pts_us, 0)
                 };
-                if q_status != media_status_t::AMEDIA_OK {
-                    return Err(CodecError::H264(format!(
-                        "AMediaCodec_queueInputBuffer failed: status={}",
-                        q_status.0
-                    )));
-                }
+                return Err(CodecError::H264(format!(
+                    "H.264 packet ({} bytes) exceeds MediaCodec input buffer ({cap} bytes)",
+                    nal_annex_b.len()
+                )));
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(nal_annex_b.as_ptr(), ptr, nal_annex_b.len());
+            }
+            let flags = if pkt.has_idr {
+                AMEDIACODEC_BUFFER_FLAG_KEY_FRAME
+            } else if !pkt.has_slice && (pkt.sps.is_some() || pkt.pps.is_some()) {
+                AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG
+            } else {
+                0
+            };
+            self.pts_us = self.pts_us.wrapping_add(16_667);
+            let q_status = unsafe {
+                AMediaCodec_queueInputBuffer(
+                    codec,
+                    in_idx as usize,
+                    0,
+                    nal_annex_b.len(),
+                    self.pts_us,
+                    flags,
+                )
+            };
+            if q_status != media_status_t::AMEDIA_OK {
+                return Err(CodecError::H264(format!(
+                    "AMediaCodec_queueInputBuffer failed: status={}",
+                    q_status.0
+                )));
+            }
+
+            if !pkt.has_slice {
+                return Ok(None);
             }
 
             let wait_us = if self.emitted_any {
@@ -884,7 +955,7 @@ mod imp {
             } else {
                 FIRST_OUTPUT_TIMEOUT_US
             };
-            self.drain_latest_output(codec, wait_us)
+            Ok(self.drain_latest_output(codec, wait_us)?.or(drained_frame))
         }
 
         fn poll_output(&mut self) -> Result<Option<BgraFrame>, CodecError> {
