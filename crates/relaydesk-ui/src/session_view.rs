@@ -290,7 +290,7 @@ fn release_all_held_inputs(tab: &SessionTab, input_state: &Rc<RefCell<DesktopInp
 pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
     let mobile = is_mobile();
     let dark = st.dark_mode;
-    let mobile_touch = MobileTouchUiState::new(st.app_owner);
+    let mobile_touch = mobile.then(|| MobileTouchUiState::new(Owner::current()));
 
     // On mobile, sync Android system soft-keyboard dismissal back to Input-Inactive state:
     // if the user dismisses the keyboard via system Back / hide arrow, exit Input Active cleanly
@@ -537,11 +537,16 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                                     && t_mvm_cond.disconnected.get().is_none()
                             },
                             move || {
-                                mobile_floating_virtual_mouse(
-                                    st_mvm.clone(),
-                                    t_mvm.clone(),
-                                    mt_mvm.clone(),
-                                )
+                                dynamic({
+                                    let s = st_mvm.clone();
+                                    let t = t_mvm.clone();
+                                    let mt_opt = mt_mvm.clone();
+                                    move || {
+                                        mt_opt.clone().map(|mt| {
+                                            mobile_floating_virtual_mouse(s.clone(), t.clone(), mt)
+                                        })
+                                    }
+                                })
                             },
                         ))
                         // Mobile floating dark-glass expand pill when dock is collapsed
@@ -1056,7 +1061,7 @@ fn video_surface(
     st: AppState,
     tab: SessionTab,
     mobile: bool,
-    mobile_touch: MobileTouchUiState,
+    mobile_touch: Option<MobileTouchUiState>,
 ) -> impl IntoElement {
     let hub = tab.video_hub.clone();
     let canvas_ref = element_ref();
@@ -1435,8 +1440,11 @@ fn video_surface(
             if !mobile {
                 return;
             }
+            let Some(mt) = &mt_long else {
+                return;
+            };
             let mut actions = Vec::with_capacity(3);
-            mt_long.router.borrow_mut().on_long_press(&mut actions);
+            mt.router.borrow_mut().on_long_press(&mut actions);
             apply_mobile_gesture_actions(&t_long, &actions);
         })
         // Mobile Mouse Mode multi-touch (matches RustDesk Mouse Mode in img02.jpg):
@@ -1450,7 +1458,9 @@ fn video_surface(
             if !mobile {
                 return;
             }
-            mt_touch.dispatch_touch(&t_touch, None, ev);
+            if let Some(mt) = &mt_touch {
+                mt.dispatch_touch(&t_touch, None, ev);
+            }
         })
         // Underlying wgpu zero-readback GPU surface
         .child(
@@ -3182,9 +3192,7 @@ fn validate_picked_file_status(f: &nsh_core::picker::PickedFile) -> Result<(), P
 }
 
 fn picked_upload_base_dir() -> PathBuf {
-    data_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("relaydesk-upload")
+    crate::state::picked_upload_base_dir()
 }
 
 fn sanitize_upload_filename(raw: &str) -> String {

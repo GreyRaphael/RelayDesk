@@ -368,6 +368,20 @@ fn root_shell(st: AppState) -> impl IntoElement {
         }
     });
 
+    // Pause host video capture/streaming for background keepalive tabs and `TerminalMode::Full`,
+    // and resume immediately when a tab becomes active with terminal not in Full mode.
+    let st_pause = st.clone();
+    effect(move || {
+        let active_id = st_pause.active_tab.get();
+        let sessions = st_pause.sessions.get();
+        for tab in sessions {
+            let _ = tab.terminal_mode.get();
+            if tab.connected.get() {
+                tab.sync_stream_paused(active_id);
+            }
+        }
+    });
+
     // Fine-grained root layout: Dashboard and every open session stay mounted (hidden via
     // `display: none` when inactive) so switching tabs never tears down `gpu_view()` (`wgpu`
     // pipeline/textures & mobile virtual cursor) or `nsh_base::terminal()` scrollback/alt-screen.
@@ -503,7 +517,7 @@ fn handle_android_back(st: &AppState) -> bool {
 
     let Some(active_id) = st.active_tab.get_untracked() else {
         if !st.is_signed_in() && st.show_login.get_untracked() {
-            st.show_login.set(false);
+            st.dismiss_login();
             return true;
         }
         return st.dismiss_pin_prompt();

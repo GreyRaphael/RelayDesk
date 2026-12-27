@@ -342,6 +342,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                     pal.primary,
                                                     Some(pal.border),
                                                     move || {
+                                                        st_signin.active_tab.set(None);
                                                         st_signin.show_login.set(true);
                                                         st_signin.settings_open.set(false);
                                                     },

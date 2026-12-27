@@ -88,11 +88,12 @@ impl PinPromptState {
             PinPrompt::EditLocal => {
                 let val = self.input.get_untracked();
                 self.close();
-                st.set_lan_pin(val.clone());
-                if val.trim().is_empty() {
-                    st.show_toast(tr.pick("已清空局域网 PIN", "LAN PIN cleared"));
-                } else {
-                    st.show_toast(tr.pick("局域网 PIN 已保存", "LAN PIN saved"));
+                if st.set_lan_pin(val.clone()) {
+                    if val.trim().is_empty() {
+                        st.show_toast(tr.pick("已清空局域网 PIN", "LAN PIN cleared"));
+                    } else {
+                        st.show_toast(tr.pick("局域网 PIN 已保存", "LAN PIN saved"));
+                    }
                 }
             }
         }
@@ -351,7 +352,7 @@ fn login_card(st: AppState) -> impl IntoElement {
                                         .active(|s| s.opacity(0.75))
                                         .role(AccessibilityRole::Button)
                                         .on_press(move |_: &PressEvent| {
-                                            st_skip.show_login.set(false);
+                                            st_skip.dismiss_login();
                                             st_skip.scan_lan();
                                         })
                                         .child(
@@ -924,18 +925,21 @@ pub(crate) fn pin_prompt_modal(st: AppState) -> impl IntoElement {
                         .relative()
                         .w_full()
                         .max_w(px(380.0))
-                        .p(px(20.0))
-                        .gap_3()
+                        .max_h_full()
                         .rounded(px(14.0))
                         .bg(move || Palette::for_dark(dark.get()).surface)
                         .border_1()
                         .border_color(move || Palette::for_dark(dark.get()).border)
                         .shadow_2xl()
+                        .overflow_hidden()
                         .on_key_down(move |ev: &KeyEvent| {
                             if ev.key.as_ref() == "Escape" && !ev.is_composing {
                                 ps_esc.close();
                             }
                         })
+                        .child(
+                            scroll().max_h_full().child(
+                                view().p(px(20.0)).gap_3()
                         .child(
                             view()
                                 .gap_1()
@@ -1045,6 +1049,8 @@ pub(crate) fn pin_prompt_modal(st: AppState) -> impl IntoElement {
                                     move || ps_ok.submit(&st_ok),
                                 ))
                         })),
+                            ),
+                        ),
                 )
         },
     )
@@ -1188,19 +1194,7 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                             Some(pal.border),
                             move || {
                                 let _ = set_clipboard_text(copy_addr.clone());
-                                let seq = st_copy.copied_lan_gen.get().wrapping_add(1);
-                                st_copy.copied_lan_gen.set(seq);
-                                st_copy.copied_lan.set(true);
-                                let sig = st_copy.copied_lan;
-                                let gen_cell = std::rc::Rc::clone(&st_copy.copied_lan_gen);
-                                st_copy.app_owner.run(|| {
-                                    spawn(async move {
-                                        timer(std::time::Duration::from_secs(2)).await;
-                                        if gen_cell.get() == seq {
-                                            sig.set(false);
-                                        }
-                                    });
-                                });
+                                flash_copied(&st_copy, st_copy.copied_lan, &st_copy.copied_lan_gen);
                             },
                         )),
                 )
@@ -1247,19 +1241,11 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                                 Some(pal.border),
                                 move || {
                                     let _ = set_clipboard_text(pin_copy.clone());
-                                    let seq = st_cpin.copied_pin_gen.get().wrapping_add(1);
-                                    st_cpin.copied_pin_gen.set(seq);
-                                    st_cpin.copied_pin.set(true);
-                                    let sig = st_cpin.copied_pin;
-                                    let gen_cell = std::rc::Rc::clone(&st_cpin.copied_pin_gen);
-                                    st_cpin.app_owner.run(|| {
-                                        spawn(async move {
-                                            timer(std::time::Duration::from_secs(2)).await;
-                                            if gen_cell.get() == seq {
-                                                sig.set(false);
-                                            }
-                                        });
-                                    });
+                                    flash_copied(
+                                        &st_cpin,
+                                        st_cpin.copied_pin,
+                                        &st_cpin.copied_pin_gen,
+                                    );
                                 },
                             ))
                             .child(action_btn(
@@ -1277,13 +1263,15 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                                 pal.muted,
                                 Some(pal.border),
                                 move || {
-                                    let pin = st_regen.generate_random_lan_pin();
-                                    let tr = st_regen.tr();
-                                    st_regen.show_toast(if tr.is_zh() {
-                                        format!("已更新局域网访问 PIN：{pin}")
-                                    } else {
-                                        format!("LAN PIN updated: {pin}")
-                                    });
+                                    let (pin, ok) = st_regen.generate_random_lan_pin_checked();
+                                    if ok {
+                                        let tr = st_regen.tr();
+                                        st_regen.show_toast(if tr.is_zh() {
+                                            format!("已更新局域网访问 PIN：{pin}")
+                                        } else {
+                                            format!("LAN PIN updated: {pin}")
+                                        });
+                                    }
                                 },
                             ))
                     }
@@ -1310,13 +1298,15 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                                 pal.primary,
                                 Some(pal.border),
                                 move || {
-                                    let pin = st_gen.generate_random_lan_pin();
-                                    let tr = st_gen.tr();
-                                    st_gen.show_toast(if tr.is_zh() {
-                                        format!("已生成局域网访问 PIN：{pin}")
-                                    } else {
-                                        format!("Generated LAN PIN: {pin}")
-                                    });
+                                    let (pin, ok) = st_gen.generate_random_lan_pin_checked();
+                                    if ok {
+                                        let tr = st_gen.tr();
+                                        st_gen.show_toast(if tr.is_zh() {
+                                            format!("已生成局域网访问 PIN：{pin}")
+                                        } else {
+                                            format!("Generated LAN PIN: {pin}")
+                                        });
+                                    }
                                 },
                             ))
                             .child(action_btn(
@@ -1331,6 +1321,25 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                     }
                 }),
         )
+}
+
+fn flash_copied(
+    st: &AppState,
+    sig: Signal<bool>,
+    gen_cell: &std::rc::Rc<std::cell::Cell<u64>>,
+) {
+    let seq = gen_cell.get().wrapping_add(1);
+    gen_cell.set(seq);
+    sig.set(true);
+    let gen_clone = std::rc::Rc::clone(gen_cell);
+    st.app_owner.run(|| {
+        spawn(async move {
+            timer(std::time::Duration::from_secs(2)).await;
+            if gen_clone.get() == seq {
+                sig.set(false);
+            }
+        });
+    });
 }
 
 fn section_block(

@@ -83,7 +83,7 @@ struct Cli {
     _nsh_unregister: bool,
 }
 
-fn default_effective_config_path() -> PathBuf {
+fn effective_startup_config_path(fallback: &PathBuf) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(svc_path) =
@@ -92,7 +92,7 @@ fn default_effective_config_path() -> PathBuf {
             return svc_path;
         }
     }
-    AppConfig::default_path()
+    fallback.clone()
 }
 
 /// In Windows release builds (`windows_subsystem = "windows"`), launching from Explorer
@@ -134,6 +134,14 @@ fn enable_per_monitor_dpi_awareness() {
     }
 }
 
+struct HostRuntimeSlot {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    is_service: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    ipc_direct_port: u16,
+    runtime: Box<dyn HostRuntime + Send>,
+}
+
 /// Desktop platform bridge plugging native host capture, Windows Service, Windows VDD,
 /// and Windows `WH_KEYBOARD_LL` system key grabbing into the shared `relaydesk-ui` crate.
 struct DesktopPlatformBridge {
@@ -142,9 +150,10 @@ struct DesktopPlatformBridge {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     backend: Arc<dyn HostBackendFactory>,
     wayland_restore_token: Arc<Mutex<Option<String>>>,
+    /// Non-service fallback config path (`--config` or `AppConfig::default_path()`).
     config_path: PathBuf,
     auto_connect: Option<AutoConnectRequest>,
-    host_runtime: Mutex<(bool, Box<dyn HostRuntime + Send>)>,
+    host_runtime: Mutex<HostRuntimeSlot>,
     key_grabber: Mutex<Option<SystemKeyGrabber>>,
 }
 
@@ -154,8 +163,9 @@ impl DesktopPlatformBridge {
         config_path: PathBuf,
         auto_connect: Option<AutoConnectRequest>,
     ) -> Self {
+        let effective_path = effective_startup_config_path(&config_path);
         let save_path = config_path.clone();
-        let initial_cfg = AppConfig::load_or_default(&config_path);
+        let initial_cfg = AppConfig::load_or_default(&effective_path);
         let wayland_restore_token = Arc::new(Mutex::new(initial_cfg.wayland_restore_token.clone()));
         let token_cb = Arc::clone(&wayland_restore_token);
         let backend: Arc<dyn HostBackendFactory> = Arc::new(PlatformHostBackendFactory::new(
@@ -172,10 +182,11 @@ impl DesktopPlatformBridge {
         ));
 
         #[cfg(target_os = "windows")]
-        let (is_svc, runtime): (bool, Box<dyn HostRuntime + Send>) =
+        let (is_service, ipc_direct_port, runtime): (bool, u16, Box<dyn HostRuntime + Send>) =
             if relaydesk_core::platform::windows_service::IpcHostRuntime::is_service_running() {
                 (
                     true,
+                    initial_cfg.direct_port,
                     Box::new(relaydesk_core::platform::windows_service::IpcHostRuntime::new(
                         initial_cfg.direct_port,
                     )),
@@ -183,13 +194,21 @@ impl DesktopPlatformBridge {
             } else {
                 (
                     false,
-                    Box::new(InProcessHostRuntime::new(rt.handle().clone(), Arc::clone(&backend))),
+                    initial_cfg.direct_port,
+                    Box::new(InProcessHostRuntime::new(
+                        rt.handle().clone(),
+                        Arc::clone(&backend),
+                    )),
                 )
             };
         #[cfg(not(target_os = "windows"))]
-        let (is_svc, runtime): (bool, Box<dyn HostRuntime + Send>) = (
+        let (is_service, ipc_direct_port, runtime): (bool, u16, Box<dyn HostRuntime + Send>) = (
             false,
-            Box::new(InProcessHostRuntime::new(rt.handle().clone(), Arc::clone(&backend))),
+            initial_cfg.direct_port,
+            Box::new(InProcessHostRuntime::new(
+                rt.handle().clone(),
+                Arc::clone(&backend),
+            )),
         );
 
         Self {
@@ -198,38 +217,47 @@ impl DesktopPlatformBridge {
             wayland_restore_token,
             config_path,
             auto_connect,
-            host_runtime: Mutex::new((is_svc, runtime)),
+            host_runtime: Mutex::new(HostRuntimeSlot {
+                is_service,
+                ipc_direct_port,
+                runtime,
+            }),
             key_grabber: Mutex::new(None),
         }
     }
 
     /// Dynamically switch between `InProcessHostRuntime` and `IpcHostRuntime` when
-    /// `RelayDeskService` is installed/started or stopped/uninstalled after launch.
+    /// `RelayDeskService` is installed/started or stopped/uninstalled after launch, and keep
+    /// `IpcHostRuntime.direct_port` in sync with the service config.
     fn sync_runtime_mode_locked(
         &self,
-        guard: &mut (bool, Box<dyn HostRuntime + Send>),
+        slot: &mut HostRuntimeSlot,
         service_running: bool,
         direct_port: u16,
     ) {
         #[cfg(target_os = "windows")]
         {
-            if service_running && !guard.0 {
-                guard.1.stop();
-                guard.1 = Box::new(relaydesk_core::platform::windows_service::IpcHostRuntime::new(
-                    direct_port,
-                ));
-                guard.0 = true;
-            } else if !service_running && guard.0 {
-                guard.1 = Box::new(InProcessHostRuntime::new(
+            if service_running && (!slot.is_service || slot.ipc_direct_port != direct_port) {
+                if !slot.is_service {
+                    slot.runtime.stop();
+                }
+                slot.runtime = Box::new(
+                    relaydesk_core::platform::windows_service::IpcHostRuntime::new(direct_port),
+                );
+                slot.is_service = true;
+                slot.ipc_direct_port = direct_port;
+            } else if !service_running && slot.is_service {
+                slot.runtime = Box::new(InProcessHostRuntime::new(
                     self.rt.handle().clone(),
                     Arc::clone(&self.backend),
                 ));
-                guard.0 = false;
+                slot.is_service = false;
+                slot.ipc_direct_port = direct_port;
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (guard, service_running, direct_port);
+            let _ = (slot, service_running, direct_port);
         }
     }
 }
@@ -254,19 +282,19 @@ impl PlatformBridge for DesktopPlatformBridge {
             .lock()
             .map_err(|_| anyhow::anyhow!("host runtime mutex poisoned"))?;
         self.sync_runtime_mode_locked(&mut guard, svc_running, cfg.direct_port);
-        guard.1.start(cfg.to_host_config())
+        guard.runtime.start(cfg.to_host_config())
     }
 
     fn stop_host(&self) {
         if let Ok(mut guard) = self.host_runtime.lock() {
-            guard.1.stop();
+            guard.runtime.stop();
         }
     }
 
     fn host_status(&self) -> HostStatus {
         self.host_runtime
             .lock()
-            .map(|g| g.1.status())
+            .map(|g| g.runtime.status())
             .unwrap_or(HostStatus::Stopped)
     }
 
@@ -278,19 +306,51 @@ impl PlatformBridge for DesktopPlatformBridge {
     }
 
     fn poll_host_state(&self) -> (HostStatus, bool, Option<PathBuf>) {
-        let svc_cfg = self.running_windows_service_config_path();
-        let svc_running = svc_cfg.is_some();
-        let direct_port = svc_cfg
-            .as_deref()
-            .map(|p| AppConfig::load_or_default(p).direct_port)
-            .unwrap_or(21121);
-        let status = if let Ok(mut guard) = self.host_runtime.lock() {
-            self.sync_runtime_mode_locked(&mut guard, svc_running, direct_port);
-            guard.1.status()
-        } else {
-            HostStatus::Stopped
-        };
-        (status, svc_running, svc_cfg)
+        #[cfg(target_os = "windows")]
+        {
+            use relaydesk_core::platform::windows_service::{ServiceResponse, query_service_status};
+            // Single IPC snapshot instead of querying status, config path, and host status separately.
+            let (svc_running, svc_cfg, worker_pid) = match query_service_status() {
+                Some(ServiceResponse::Status {
+                    running: true,
+                    worker_pid,
+                    config_path,
+                }) => {
+                    let trimmed = config_path.trim();
+                    let path = if trimmed.is_empty() {
+                        AppConfig::shared_service_path()
+                    } else {
+                        PathBuf::from(trimmed)
+                    };
+                    (true, Some(path), worker_pid)
+                }
+                _ => (false, None, None),
+            };
+            let direct_port = svc_cfg
+                .as_deref()
+                .map(|p| AppConfig::load_or_default(p).direct_port)
+                .unwrap_or(21121);
+            let status = if let Ok(mut guard) = self.host_runtime.lock() {
+                self.sync_runtime_mode_locked(&mut guard, svc_running, direct_port);
+                if svc_running {
+                    HostStatus::Running {
+                        direct_port,
+                        relay_connected: worker_pid.is_some(),
+                        active_sessions: 0,
+                    }
+                } else {
+                    guard.runtime.status()
+                }
+            } else {
+                HostStatus::Stopped
+            };
+            (status, svc_running, svc_cfg)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let status = self.host_status();
+            (status, false, None)
+        }
     }
 
     fn supports_key_grab(&self) -> bool {
@@ -476,11 +536,11 @@ fn main() -> Result<()> {
         }
     }
 
-    let config_path = cli.config.unwrap_or_else(default_effective_config_path);
+    let config_path = cli.config.unwrap_or_else(AppConfig::default_path);
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
 
     if cli.host_only || cli.service_worker {
-        return run_host_only(rt, config_path, cli.test_pattern);
+        return run_host_only(rt, effective_startup_config_path(&config_path), cli.test_pattern);
     }
 
     let auto_connect = if let Some(raw) = cli.connect_lan {
@@ -498,7 +558,8 @@ fn main() -> Result<()> {
             .map(|device_id| AutoConnectRequest::Relay { device_id })
     };
 
-    let initial_cfg = AppConfig::load_or_default(&config_path);
+    let startup_cfg_path = effective_startup_config_path(&config_path);
+    let initial_cfg = AppConfig::load_or_default(&startup_cfg_path);
     let initial_dark = initial_cfg.dark_mode;
 
     let bridge = Arc::new(DesktopPlatformBridge::new(
