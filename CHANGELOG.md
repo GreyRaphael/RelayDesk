@@ -1,5 +1,28 @@
 # 更新日志 (Changelog)
 
+## v0.6.10
+
+发布 **RelayDesk v0.6.10**（2026-12-27）—— 为 Android 控制端补齐 **多显示器切换入口** 与 **`MediaCodec` H.264 硬件解码（自动回落 OpenH264）**，并修复 **Win10 无头 `640×480` 分辨率探测与控制端自动升级/提示**。
+
+### 新增与优化
+
+- **Android 移动端多显示器切换入口（`8cd3aa1`）**：在移动端「更多」面板（`mobile_more_sheet`）与「远端分辨率」弹窗（`resolution_popover`）中，当远端显示器数量 `> 1` 时展示 `屏1 / 屏2 …` 切换按钮（点击即调用 `select_display` 并收起浮层），单屏不占位；补齐无头 Android 自动化测试。
+- **Android `MediaCodec` H.264 硬解（`3bdb43d`）**：新增 `crates/relaydesk-core/src/codec/mediacodec_codec.rs`（基于 NDK `libmediandk.so` / `ndk-sys`，无额外 `.so` 打包），支持 Annex-B 3/4 字节起始码与 SPS/PPS 提取、Exp-Golomb SPS 分辨率解析与分辨率变更自动重配置、包含式 `crop-*` 裁剪、`low-latency` / `priority` 实时解码提示、NV12（含 `0x7FA30C04` 线性格式）与 I420 转换；规避 `yuvutils-rs 0.8.3` 在 `stride > width` 时的上游尺寸校验 bug（`stride == row_width` 零拷贝，`stride > row_width` 自动紧密重排）；遇到不支持的色彩格式或异常时自动回落 `OpenH264Decoder`。
+- **Win10 无头 `640×480` 分辨率探测与控制端自动升级/提示修复（`e56445c`）**：
+  - 被控端 `windows.rs` 修复 `find_primary_display_device_name()` 优先选取 `ATTACHED_TO_DESKTOP` 设备；`enumerate_windows_display_modes()` / `apply_windows_display_resolution()` 使用干净 `DEVMODEW` 先测原刷新率再去掉 `DM_DISPLAYFREQUENCY` 重试，单屏无头回落时追加 `PCWSTR::null()` 探测并补充 `1280×1024` / `1024×768` / `800×600` 预设；自动挂载虚拟屏后等待次数提升至 `25 × 120ms`。
+  - `host.rs` 改为监听 `(is_headless, dimensions, displays.len())` 变化，远端中途挂载虚拟屏/HDMI 欺骗器后无需重连即可推送新的 `DisplayList`。
+  - 控制端新增 `viewer_physical_display_size*()` 读取本地显示器真实物理分辨率（`displays()`），修复默认 `1160×740` 窗口挡死 `target_w >= 1440` 的退化，并同步修复「匹配本地」按钮；仅暴露 `640×480` 时弹一次提示（不消耗 `auto_res_tried`），远端后续暴露更高模式时可立即自动升级。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.10-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.10-windows-x86_64.zip` | Windows 10/11 客户端（加固无头分辨率探测、`DisplayList` 动态刷新与控制端物理分辨率匹配，含 `usbmmidd_v2` 虚拟显示器驱动与 Windows 服务） |
+| `relaydesk-app-v0.6.10-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含分辨率匹配与 `DisplayList` 刷新修复） |
+| `relaydesk-app-v0.6.10-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（新增多显示器切换与 `MediaCodec` H.264 硬解自动回落 `OpenH264`） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.9
 
 发布 **RelayDesk v0.6.9**（2026-12-27）—— 修复 **`v0.6.8` Windows 平台 CI / Release 编译失败**（因 `v0.6.8` 的 `Build (windows-x86_64)` 未通过，远端未生成 `v0.6.8` Release 产物；本版本包含 `v0.6.8` 全部 P0/P1/P2 修复与重构内容，并恢复三端发布）。
