@@ -20,7 +20,6 @@ pub(super) fn desktop_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> im
     let tunnels_open = tab.show_tunnels.get();
     let shortcuts_open = tab.show_shortcuts.get();
     let is_full = tab.fullscreen.get();
-    let active_xfers = tab.active_transfer_count();
 
     let t_info = tab.clone();
     let t_disp = tab.clone();
@@ -141,26 +140,37 @@ pub(super) fn desktop_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> im
                         t_keys.show_shortcuts.update(|v| *v = !*v);
                     },
                 ))
-                .child(toolbar_icon_btn(
-                    Icon::Folder,
-                    if active_xfers > 0 {
-                        format!("{} ({active_xfers})", tr.viewer_files())
-                    } else {
-                        tr.viewer_files().to_string()
-                    },
-                    files_open,
-                    false,
+                .child(dynamic({
+                    let t_files_btn = t_files.clone();
+                    let lang_btn = st.language;
                     move || {
-                        let opening = !t_files.files.show_files.get_untracked();
-                        t_files.files.show_files.set(opening);
-                        if opening && t_files.files.remote_entries.get_untracked().is_empty() {
-                            t_files.files.files_loading.set(true);
-                            t_files
-                                .handle
-                                .list_files(t_files.files.remote_path.get_untracked());
-                        }
-                    },
-                ))
+                        let active_xfers = t_files_btn.active_transfer_count();
+                        let tr_btn = crate::i18n::Tr(lang_btn.get());
+                        let t_click = t_files_btn.clone();
+                        toolbar_icon_btn(
+                            Icon::Folder,
+                            if active_xfers > 0 {
+                                format!("{} ({active_xfers})", tr_btn.viewer_files())
+                            } else {
+                                tr_btn.viewer_files().to_string()
+                            },
+                            files_open,
+                            false,
+                            move || {
+                                let opening = !t_click.files.show_files.get_untracked();
+                                t_click.files.show_files.set(opening);
+                                if opening
+                                    && t_click.files.remote_entries.get_untracked().is_empty()
+                                {
+                                    t_click.files.files_loading.set(true);
+                                    t_click
+                                        .handle
+                                        .list_files(t_click.files.remote_path.get_untracked());
+                                }
+                            },
+                        )
+                    }
+                }))
                 .child(toolbar_icon_btn(
                     Icon::Terminal,
                     tr.viewer_terminal(),
@@ -381,17 +391,20 @@ pub(super) fn resolution_popover(
         QualityPreset::High,
     ];
 
-    let card = view()
+    let card = scroll()
         .when(!mobile, |v| v.w(px(310.0)))
         .when(mobile, |v| v.w_full())
         .max_h(px(480.0))
+        .max_h_full()
         .p(px(14.0))
         .rounded(px(12.0))
         .bg(pal.surface)
         .border_1()
         .border_color(pal.border)
         .shadow_xl()
-        .gap_3()
+        .child(
+            view()
+                .gap_3()
         .child(popover_header(
             if mobile {
                 tr.resolution_title()
@@ -607,15 +620,18 @@ pub(super) fn resolution_popover(
                         t_idr.show_res_menu.set(false);
                     },
                 ))
-        }));
+        }))
+        );
 
     view()
         .absolute()
         .when(mobile, |v| {
             v.top_0()
+                .bottom_0()
                 .left(px(12.0))
                 .right(px(12.0))
                 .pt_safe_area_plus(px(8.0))
+                .pb_safe_area_plus(px(8.0))
                 .pointer_events(PointerEvents::BoxNone)
         })
         .when(!mobile, |v| v.top(px(8.0)).right(px(12.0)))

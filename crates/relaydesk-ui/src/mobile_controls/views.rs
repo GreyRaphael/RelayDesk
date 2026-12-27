@@ -992,16 +992,20 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
     let t_zoom = tab.clone();
     let t_close = tab.clone();
 
-    view()
+    scroll()
         .w_full()
-        .px(px(14.0))
-        .py(px(12.0))
+        .max_h(px(320.0))
         .rounded(px(16.0))
         .bg(pal.surface)
         .border_1()
         .border_color(pal.border)
         .shadow_xl()
-        .gap_2()
+        .child(
+            view()
+                .w_full()
+                .px(px(14.0))
+                .py(px(12.0))
+                .gap_2()
         .child(
             view()
                 .flex_row()
@@ -1139,6 +1143,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     None,
                     move || st_disc.close_session(disc_id),
                 )),
+        )
         )
 }
 

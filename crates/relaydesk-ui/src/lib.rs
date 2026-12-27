@@ -103,20 +103,21 @@ fn root_shell(st: AppState) -> impl IntoElement {
                     .is_some_and(|s| s.mode == WindowMode::FullScreen);
             if current_is_fs {
                 last_fs_q.set(false);
-                if let Some(id) = st_q.active_tab.get_untracked()
-                    && let Some(tab) = st_q
-                        .sessions
-                        .get_untracked()
-                        .into_iter()
-                        .find(|s| s.id == id)
-                    {
-                        tab.fullscreen.set(false);
-                    }
                 win_q.set_mode(pre_fs_q.get());
                 st_q.shutdown_all();
+                let win_wait = win_q.clone();
                 st_q.app_owner.run(|| {
                     spawn(async move {
-                        next_frame().await;
+                        for _ in 0..12 {
+                            next_frame().await;
+                            if win_wait
+                                .state()
+                                .is_none_or(|s| s.mode != WindowMode::FullScreen)
+                            {
+                                break;
+                            }
+                            timer(std::time::Duration::from_millis(16)).await;
+                        }
                         quit();
                     });
                 });
@@ -509,12 +510,14 @@ fn root_shell(st: AppState) -> impl IntoElement {
 fn handle_android_back(st: &AppState) -> bool {
     if st.settings_open.get_untracked() {
         st.settings_open.set(false);
+        dismiss_keyboard();
         return true;
     }
 
     let Some(active_id) = st.active_tab.get_untracked() else {
         if !st.is_signed_in() && st.show_login.get_untracked() {
             st.dismiss_login();
+            dismiss_keyboard();
             return true;
         }
         if st.dismiss_pin_prompt() {

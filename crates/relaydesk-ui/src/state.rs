@@ -204,8 +204,9 @@ impl SessionTab {
         match next {
             TerminalMode::Closed => {
                 if prev == TerminalMode::Full {
+                    // Only unpause if no other condition keeps this tab paused (e.g. background tab).
+                    // The root effect in `lib.rs` also enforces this reactively.
                     self.stream_paused_sent.set(false);
-                    self.handle.set_stream_paused(false);
                 }
             }
             TerminalMode::Split => {
@@ -743,9 +744,26 @@ impl AppState {
         if new_path == self.config_path.get_untracked() {
             return;
         }
+        let prev_cfg = self.get_config_untracked();
+        let auth_changed = prev_cfg.auth_token != new_cfg.auth_token
+            || !prev_cfg
+                .server_host
+                .trim()
+                .eq_ignore_ascii_case(new_cfg.server_host.trim())
+            || prev_cfg.use_tls != new_cfg.use_tls;
         let dirty = self.has_unsaved_settings_untracked();
         self.config_path.set(new_path);
         self.set_config(new_cfg.clone());
+        if auth_changed {
+            self.auth_gen.set(self.auth_gen.get().wrapping_add(1));
+            self.devices_req_gen
+                .set(self.devices_req_gen.get().wrapping_add(1));
+            self.devices_loading.set(false);
+            self.devices.set(Vec::new());
+            if new_cfg.auth_token.is_some() {
+                self.refresh_devices();
+            }
+        }
         if dirty {
             let tr = Tr(self.language.get_untracked());
             self.show_toast(tr.pick(
@@ -874,6 +892,7 @@ impl AppState {
 
     pub fn set_lan_pin(&self, pin: String) -> bool {
         let trimmed = pin.trim().to_string();
+        let prev_token = self.get_config_untracked().direct_token;
         self.update_config(|c| {
             c.direct_token = if trimmed.is_empty() {
                 None
@@ -881,13 +900,15 @@ impl AppState {
                 Some(trimmed.clone())
             };
         });
-        let saved = self.save_config();
-        let reloaded = if self.is_host_capable() && self.host_running.get_untracked() {
+        if !self.save_config() {
+            self.update_config(|c| c.direct_token = prev_token);
+            return false;
+        }
+        if self.is_host_capable() && self.host_running.get_untracked() {
             self.reload_running_host()
         } else {
             true
-        };
-        saved && reloaded
+        }
     }
 
     pub fn generate_random_lan_pin_checked(&self) -> (String, bool) {
@@ -1069,10 +1090,12 @@ impl AppState {
         self.update_config(|c| c.auth_token = None);
         self.devices.set(Vec::new());
         self.show_login.set(false);
-        self.save_config();
-        self.reload_running_host();
-        let tr = Tr(self.language.get_untracked());
-        self.show_toast(tr.pick("已退出中继账号", "Signed out of relay server"));
+        let saved = self.save_config();
+        let reloaded = self.reload_running_host();
+        if saved && reloaded {
+            let tr = Tr(self.language.get_untracked());
+            self.show_toast(tr.pick("已退出中继账号", "Signed out of relay server"));
+        }
     }
 
     pub fn refresh_devices(&self) {
@@ -1164,7 +1187,10 @@ impl AppState {
                     .as_deref()
                     .is_some_and(|t| !t.trim().is_empty());
                 if !has_pin {
-                    auto_pin = Some(self.generate_random_lan_pin());
+                    let (pin, ok) = self.generate_random_lan_pin_checked();
+                    if ok {
+                        auto_pin = Some(pin);
+                    }
                 }
             }
             let cfg = self.get_config_untracked();
@@ -1195,8 +1221,8 @@ impl AppState {
             if self.service_running.get_untracked() {
                 let tr = Tr(self.language.get_untracked());
                 self.show_toast(tr.pick(
-                    "Windows 系统服务需在「设置 → 系统服务」中停止或卸载",
-                    "Stop or uninstall the Windows Service in Settings",
+                    "Windows 系统服务需在「设置 → Windows 增强功能」中卸载",
+                    "Uninstall the Windows Service in Settings → Windows Integration",
                 ));
                 return;
             }
@@ -1245,6 +1271,7 @@ impl AppState {
 
     /// Briefly polls Windows Service / VDD state after launching an elevated UAC helper so the
     /// Settings UI updates automatically without requiring a manual refresh button.
+    /// Uses stepped backoff (1s * 15 + 3s * 15 = 60s) and stops early when Settings closes.
     pub fn poll_windows_admin_status_after_uac(
         &self,
         expect_service: Option<bool>,
@@ -1255,17 +1282,28 @@ impl AppState {
         let st = self.clone();
         self.app_owner.run(|| {
             spawn(async move {
-                for _ in 0..20 {
-                    timer(Duration::from_secs(1)).await;
-                    if st.win_poll_gen.get() != next_gen {
+                let mut wait_svc = expect_service;
+                let mut wait_vdd = expect_vdd;
+                for step in 0..30 {
+                    let delay = if step < 15 {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_secs(3)
+                    };
+                    timer(delay).await;
+                    if st.win_poll_gen.get() != next_gen || !st.settings_open.get_untracked() {
                         return;
                     }
                     if let Some((svc_running, vdd_installed)) =
                         st.poll_windows_admin_status_once().await
                     {
-                        let svc_done = expect_service.is_some_and(|e| svc_running == e);
-                        let vdd_done = expect_vdd.is_some_and(|e| vdd_installed == e);
-                        if svc_done || vdd_done {
+                        if wait_svc.is_some_and(|e| svc_running == e) {
+                            wait_svc = None;
+                        }
+                        if wait_vdd.is_some_and(|e| vdd_installed == e) {
+                            wait_vdd = None;
+                        }
+                        if wait_svc.is_none() && wait_vdd.is_none() {
                             return;
                         }
                     }
@@ -1546,6 +1584,20 @@ impl AppState {
                         }
                         if !os.is_empty() {
                             tab_ev.remote_os.set(os.clone());
+                        }
+                        if !os.is_empty() || !hostname.is_empty() {
+                            let mut changed = false;
+                            st.update_config(|c| {
+                                changed = backfill_saved_device_meta(
+                                    &mut c.saved_devices,
+                                    &tab_ev.target_key,
+                                    &os,
+                                    &hostname,
+                                );
+                            });
+                            if changed {
+                                st.save_config();
+                            }
                         }
                         tab_ev.remote_size.set((width, height));
                         if tab_ev.initial_res.get_untracked().is_none() && width > 0 && height > 0 {
@@ -1912,14 +1964,25 @@ impl AppState {
 
     pub fn shutdown_all(&self) {
         self.bridge.set_key_grab(None);
+        self.active_tab.set(None);
         let all = self.sessions.get_untracked();
         self.sessions.set(Vec::new());
+        let mut owners = Vec::with_capacity(all.len());
         for s in all {
-            let owner = s.owner;
+            owners.push(s.owner);
             s.close_and_disconnect();
-            if owner.is_live() {
-                owner.dispose();
-            }
+        }
+        if !owners.is_empty() {
+            self.app_owner.run(|| {
+                spawn(async move {
+                    next_frame().await;
+                    for owner in owners {
+                        if owner.is_live() {
+                            owner.dispose();
+                        }
+                    }
+                });
+            });
         }
         if self.is_host_capable() {
             self.bridge.stop_host();
@@ -2057,6 +2120,33 @@ pub(crate) fn is_http_unauthorized_error(err: &anyhow::Error) -> bool {
         let s = cause.to_string();
         s == "HTTP 401" || s.starts_with("HTTP 401:")
     })
+}
+
+/// Backfill missing `os` and placeholder `ip:port` name on saved records from `ViewerEvent::Connected`.
+pub(crate) fn backfill_saved_device_meta(
+    saved: &mut [relaydesk_core::config::SavedDevice],
+    target_key: &str,
+    os: &str,
+    hostname: &str,
+) -> bool {
+    let mut changed = false;
+    for dev in saved {
+        if dev.key != target_key {
+            continue;
+        }
+        if dev.os.trim().is_empty() && !os.trim().is_empty() {
+            dev.os = os.trim().to_string();
+            changed = true;
+        }
+        if !hostname.trim().is_empty()
+            && let SavedDeviceKind::DirectLan { ip, port, .. } = &dev.kind
+            && (dev.name.trim().is_empty() || dev.name == format!("{ip}:{port}"))
+        {
+            dev.name = hostname.trim().to_string();
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Backfill missing `os` on saved LAN direct records from newly discovered LAN peers.

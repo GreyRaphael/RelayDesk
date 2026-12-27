@@ -38,11 +38,13 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
         let was_interactive = Rc::new(Cell::new(
             st.active_tab.get_untracked() == Some(tab.id)
                 && !st.settings_open.get_untracked()
+                && !tab.files.show_files.get_untracked()
                 && tab.term.terminal_mode.get_untracked() != TerminalMode::Full,
         ));
         effect(move || {
             let interactive = st_mt.active_tab.get() == Some(t_mt.id)
                 && !st_mt.settings_open.get()
+                && !t_mt.files.show_files.get()
                 && t_mt.term.terminal_mode.get() != TerminalMode::Full;
             if was_interactive.replace(interactive) && !interactive {
                 mt.cancel_all(&t_mt);

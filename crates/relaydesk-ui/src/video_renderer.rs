@@ -900,16 +900,18 @@ pub fn decide_headless_auto_res(
 ) -> HeadlessAutoResAction {
     let (cur_w, cur_h) = cur;
     let (target_w, target_h) = target;
+    let cur_area = (cur_w as u64) * (cur_h as u64);
+    let target_area = (target_w as u64) * (target_h as u64);
     if !is_headless
         || cur_w == 0
         || cur_h == 0
-        || (cur_w > 1280 && cur_h > 800)
-        || target_w < 1440
-        || target_h < 900
+        || cur_w > 1280
+        || cur_h > 800
+        || target_w.max(target_h) < 1024
+        || target_area <= cur_area
     {
         return HeadlessAutoResAction::None;
     }
-    let cur_area = (cur_w as u64) * (cur_h as u64);
     if let Some(best) = choose_best_resolution(modes, target_w, target_h)
         && (best.width as u64) * (best.height as u64) > cur_area
     {
@@ -919,7 +921,7 @@ pub fn decide_headless_auto_res(
             HeadlessAutoResAction::Switch(best)
         };
     }
-    if already_warned {
+    if already_warned || cur_w > 800 || cur_h > 600 {
         HeadlessAutoResAction::None
     } else {
         HeadlessAutoResAction::WarnOnly
@@ -1061,6 +1063,26 @@ mod tests {
         assert_eq!(
             decide_headless_auto_res(false, (640, 480), (1920, 1080), &with_1080, false, false),
             HeadlessAutoResAction::None
+        );
+        // 1280x1024 and 1366x768 hosts must not trigger a false low-res warning (De Morgan bug).
+        let only_1280x1024 = [DisplayResolution { width: 1280, height: 1024 }];
+        assert_eq!(
+            decide_headless_auto_res(true, (1280, 1024), (1920, 1080), &only_1280x1024, false, false),
+            HeadlessAutoResAction::None
+        );
+        let only_1366 = [DisplayResolution { width: 1366, height: 768 }];
+        assert_eq!(
+            decide_headless_auto_res(true, (1366, 768), (1920, 1080), &only_1366, false, false),
+            HeadlessAutoResAction::None
+        );
+        // 1366x768 laptops and portrait phones (1080x2400) should still upgrade/warn at 640x480.
+        assert_eq!(
+            decide_headless_auto_res(true, (640, 480), (1366, 768), &with_1080, false, false),
+            HeadlessAutoResAction::Switch(DisplayResolution { width: 1920, height: 1080 })
+        );
+        assert_eq!(
+            decide_headless_auto_res(true, (640, 480), (1080, 2400), &only_640, false, false),
+            HeadlessAutoResAction::WarnOnly
         );
     }
 }

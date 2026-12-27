@@ -915,6 +915,13 @@ pub(crate) fn pin_prompt_modal(st: AppState) -> impl IntoElement {
             let ps_btns = ps_body.clone();
             let st_btns = st.clone();
 
+            if !mobile {
+                let ps_key_esc = ps_body.clone();
+                nsh_core::element::on_key("escape", move |_| {
+                    ps_key_esc.close();
+                });
+            }
+
             view()
                 .absolute()
                 .inset_0()

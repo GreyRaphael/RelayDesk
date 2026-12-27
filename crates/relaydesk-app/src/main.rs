@@ -401,7 +401,14 @@ impl PlatformBridge for DesktopPlatformBridge {
     fn reload_windows_service(&self) -> Result<()> {
         #[cfg(target_os = "windows")]
         {
-            relaydesk_core::platform::windows_service::request_service_reload()
+            relaydesk_core::platform::windows_service::request_service_reload()?;
+            let cfg = AppConfig::load_or_default(&effective_startup_config_path(&self.config_path));
+            if let Ok(mut slot) = self.host_runtime.lock()
+                && slot.is_service
+            {
+                slot.ipc_direct_port = cfg.direct_port;
+            }
+            Ok(())
         }
         #[cfg(not(target_os = "windows"))]
         {
