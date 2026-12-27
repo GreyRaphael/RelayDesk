@@ -36,6 +36,9 @@ yuvutils-rs.workspace = true
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-sys = { version = "=0.6.0", features = ["media"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 # Use `async-io` backend for XDG Desktop Portal communication on Linux Wayland.

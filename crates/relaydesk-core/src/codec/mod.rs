@@ -1,9 +1,13 @@
+#[cfg(any(target_os = "android", test))]
+mod mediacodec_codec;
 #[cfg(target_os = "windows")]
 mod mf_codec;
 mod openh264_codec;
 #[cfg(target_os = "linux")]
 mod vaapi_codec;
 
+#[cfg(target_os = "android")]
+pub use mediacodec_codec::MediaCodecH264Decoder;
 #[cfg(target_os = "windows")]
 pub use mf_codec::{MfH264Decoder, MfH264Encoder};
 pub use openh264_codec::{OpenH264Decoder, OpenH264Encoder};
@@ -73,6 +77,7 @@ pub enum CodecBackend {
     OpenH264,
     Vaapi,
     MediaFoundation,
+    MediaCodec,
 }
 
 impl CodecBackend {
@@ -81,6 +86,7 @@ impl CodecBackend {
             Self::OpenH264 => "SW: OpenH264",
             Self::Vaapi => "HW: VA-API",
             Self::MediaFoundation => "HW: MediaFoundation",
+            Self::MediaCodec => "HW: MediaCodec",
         }
     }
 }
@@ -232,6 +238,11 @@ fn try_create_hw_encoder(
 }
 
 fn try_create_hw_decoder() -> Result<(Box<dyn VideoDecoder>, CodecBackend), CodecError> {
+    #[cfg(target_os = "android")]
+    {
+        let dec = MediaCodecH264Decoder::new()?;
+        Ok((Box::new(dec), CodecBackend::MediaCodec))
+    }
     #[cfg(target_os = "linux")]
     {
         let dec = VaapiH264Decoder::new()?;
@@ -242,7 +253,7 @@ fn try_create_hw_decoder() -> Result<(Box<dyn VideoDecoder>, CodecBackend), Code
         let dec = MfH264Decoder::new()?;
         Ok((Box::new(dec), CodecBackend::MediaFoundation))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
     Err(CodecError::HardwareUnavailable(
         "no hardware H.264 decoder registered for this platform".into(),
     ))
@@ -445,7 +456,10 @@ mod tests {
         ));
         assert!(matches!(
             auto_dec,
-            CodecBackend::OpenH264 | CodecBackend::Vaapi | CodecBackend::MediaFoundation
+            CodecBackend::OpenH264
+                | CodecBackend::Vaapi
+                | CodecBackend::MediaFoundation
+                | CodecBackend::MediaCodec
         ));
     }
 }
