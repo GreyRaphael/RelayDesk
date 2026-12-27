@@ -6,6 +6,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -54,6 +55,70 @@ pub fn set_auto_virtual_display(enabled: bool) {
 
 pub fn auto_virtual_display_enabled() -> bool {
     AUTO_VDD_ON_HEADLESS.load(Ordering::Acquire)
+}
+
+#[derive(Default)]
+struct AutoVddState {
+    refcount: usize,
+    plugged_by_us: bool,
+}
+
+fn auto_vdd_state() -> &'static Mutex<AutoVddState> {
+    static STATE: OnceLock<Mutex<AutoVddState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(AutoVddState::default()))
+}
+
+/// Process-wide reference-counted lease for an auto-plugged headless virtual monitor.
+/// Ensures concurrent viewer sessions share one virtual display and never unplug it prematurely.
+pub struct AutoVddLease {
+    active: bool,
+}
+
+impl AutoVddLease {
+    pub fn acquire() -> Result<Option<Self>> {
+        if !auto_virtual_display_enabled() || !is_vdd_driver_installed() {
+            return Ok(None);
+        }
+        let mut guard = auto_vdd_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.refcount > 0 {
+            guard.refcount += 1;
+            return Ok(Some(Self { active: true }));
+        }
+        if active_virtual_monitor_count() > 0 {
+            return Ok(None);
+        }
+        plug_in_virtual_monitor()?;
+        guard.refcount = 1;
+        guard.plugged_by_us = true;
+        Ok(Some(Self { active: true }))
+    }
+}
+
+impl Drop for AutoVddLease {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let should_unplug = {
+            let mut guard = auto_vdd_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.refcount = guard.refcount.saturating_sub(1);
+            if guard.refcount == 0 && guard.plugged_by_us {
+                guard.plugged_by_us = false;
+                true
+            } else {
+                false
+            }
+        };
+        if should_unplug {
+            if let Err(e) = plug_out_virtual_monitor() {
+                warn!(error = %e, "failed to unplug auto virtual monitor on last lease drop");
+            }
+        }
+    }
 }
 
 struct DevInfoSet(HDEVINFO);
@@ -177,14 +242,34 @@ pub fn install_vdd_driver() -> Result<()> {
             .context("SetupDiCallClassInstaller(DIF_REGISTERDEVICE) failed")?;
 
         let mut reboot_required = BOOL(0);
-        UpdateDriverForPlugAndPlayDevicesW(
+        if let Err(e) = UpdateDriverForPlugAndPlayDevicesW(
             None,
             PCWSTR::from_raw(hw_id_z.as_ptr()),
             PCWSTR::from_raw(inf_wide.as_ptr()),
             INSTALLFLAG_FORCE,
             Some(&mut reboot_required),
-        )
-        .context("UpdateDriverForPlugAndPlayDevicesW failed (Administrator privileges required)")?;
+        ) {
+            // Roll back the newly registered root-enumerated device node so failed installs
+            // do not leave an orphan broken device behind in Device Manager.
+            let remove_params = SP_REMOVEDEVICE_PARAMS {
+                ClassInstallHeader: SP_CLASSINSTALL_HEADER {
+                    cbSize: size_of::<SP_CLASSINSTALL_HEADER>() as u32,
+                    InstallFunction: DIF_REMOVE,
+                },
+                Scope: DI_REMOVEDEVICE_GLOBAL,
+                HwProfile: 0,
+            };
+            let _ = SetupDiSetClassInstallParamsW(
+                dev_set.0,
+                Some(&dev_data),
+                Some(&remove_params.ClassInstallHeader),
+                size_of::<SP_REMOVEDEVICE_PARAMS>() as u32,
+            );
+            let _ = SetupDiCallClassInstaller(DIF_REMOVE, dev_set.0, Some(&dev_data));
+            return Err(e).context(
+                "UpdateDriverForPlugAndPlayDevicesW failed (Administrator privileges required)",
+            );
+        }
     }
 
     info!("Amyuni Windows virtual display driver installed");
@@ -408,7 +493,10 @@ unsafe fn open_vdd_device_path() -> Result<Vec<u16>> {
         bail!("invalid SetupDi device interface detail size {required}");
     }
 
-    let mut storage = vec![0u8; required as usize];
+    // Allocate u32-backed storage so casting to `*mut SP_DEVICE_INTERFACE_DETAIL_DATA_W`
+    // satisfies 4-byte alignment (avoiding UB from casting a 1-byte-aligned `Vec<u8>`).
+    let mut storage = vec![0u32; (required as usize).div_ceil(size_of::<u32>())];
+    let storage_bytes = storage.len() * size_of::<u32>();
     let detail_ptr = storage.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
     unsafe {
         (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
@@ -424,7 +512,7 @@ unsafe fn open_vdd_device_path() -> Result<Vec<u16>> {
 
         let path_ptr = std::ptr::addr_of!((*detail_ptr).DevicePath) as *const u16;
         let offset = (path_ptr as usize) - (storage.as_ptr() as usize);
-        let max_u16 = (storage.len().saturating_sub(offset)) / size_of::<u16>();
+        let max_u16 = (storage_bytes.saturating_sub(offset)) / size_of::<u16>();
         let mut out = Vec::with_capacity(max_u16);
         for i in 0..max_u16 {
             let c = *path_ptr.add(i);

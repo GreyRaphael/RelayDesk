@@ -389,7 +389,12 @@ fn find_matching_devmode(device_name: &[u16], width: u32, height: u32) -> Option
     best
 }
 
-fn apply_windows_display_resolution(device_name: &[u16], width: u32, height: u32) -> Result<()> {
+fn apply_windows_display_resolution(
+    device_name: &[u16],
+    width: u32,
+    height: u32,
+    allow_null_fallback: bool,
+) -> Result<()> {
     if width < 640 || height < 480 {
         anyhow::bail!("resolution {width}x{height} is below minimum supported size (640x480)");
     }
@@ -431,7 +436,7 @@ fn apply_windows_display_resolution(device_name: &[u16], width: u32, height: u32
         if res != DISP_CHANGE_SUCCESSFUL {
             res = ChangeDisplaySettingsExW(dev, Some(&clean), None, CDS_UPDATEREGISTRY, None);
         }
-        if res != DISP_CHANGE_SUCCESSFUL && !dev.is_null() {
+        if res != DISP_CHANGE_SUCCESSFUL && allow_null_fallback && !dev.is_null() {
             let fallback = ChangeDisplaySettingsW(Some(&clean), CDS_TYPE(0));
             if fallback == DISP_CHANGE_SUCCESSFUL {
                 res = fallback;
@@ -997,7 +1002,9 @@ pub fn open_windows_host_session() -> Result<(WindowsDxgiCapturer, WindowsInputI
 /// Win32 GDI `BitBlt` fallback for headless hosts (no physical monitor) or sleeping displays.
 /// Supports multi-monitor enumeration/switching, hardware cursor shape & position capture,
 /// display wake/keep-awake, and automatic secure-desktop switching (UAC / Winlogon).
-pub struct WindowsDxgiCapturer {
+pub const NO_ATTACHED_OUTPUTS_ERR: &str = "no attached display output found";
+
+struct WindowsDxgiCapturer {
     state: Option<DuplicationState>,
     gdi: Option<GdiCaptureSurface>,
     gdi_fallback_active: bool,
@@ -1012,7 +1019,8 @@ pub struct WindowsDxgiCapturer {
     dxgi_wait_started_at: Instant,
     last_dxgi_reprobe_at: Instant,
     awake_applied_on_thread: bool,
-    plugged_vdd_for_session: bool,
+    vdd_lease: Option<windows_vdd::AutoVddLease>,
+    tried_auto_vdd: bool,
     pointer_buf: Vec<u8>,
     cursor_updates: Vec<CursorUpdate>,
     recycled_bgra: Option<Vec<u8>>,
@@ -1023,11 +1031,7 @@ unsafe impl Send for WindowsDxgiCapturer {}
 
 impl Drop for WindowsDxgiCapturer {
     fn drop(&mut self) {
-        if self.plugged_vdd_for_session {
-            if let Err(e) = windows_vdd::plug_out_virtual_monitor() {
-                warn!(error = %e, "failed to unplug session virtual monitor on drop");
-            }
-        }
+        self.vdd_lease = None;
         if self.awake_applied_on_thread {
             release_display_awake();
         }
@@ -1051,24 +1055,33 @@ impl WindowsDxgiCapturer {
         wake_windows_display();
         let now = Instant::now();
 
-        let mut plugged_vdd_for_session = false;
+        let mut vdd_lease = None;
+        let mut tried_auto_vdd = false;
         let mut init_res = init_duplication(0);
-        if init_res.is_err()
+        // Only auto-plug a virtual monitor when DXGI confirms zero attached outputs — never
+        // on lock-screen `E_ACCESSDENIED` or RDP `DXGI_ERROR_UNSUPPORTED`.
+        if init_res
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains(NO_ATTACHED_OUTPUTS_ERR))
             && windows_vdd::auto_virtual_display_enabled()
             && windows_vdd::is_vdd_driver_installed()
-            && windows_vdd::active_virtual_monitor_count() == 0
         {
+            tried_auto_vdd = true;
             info!("no physical display detected on Windows host; auto-plugging virtual monitor");
-            if let Err(vdd_err) = windows_vdd::plug_in_virtual_monitor() {
-                warn!(error = %vdd_err, "failed to auto-plug virtual monitor");
-            } else {
-                plugged_vdd_for_session = true;
-                for _ in 0..25 {
-                    std::thread::sleep(Duration::from_millis(120));
-                    init_res = init_duplication(0);
-                    if init_res.is_ok() {
-                        break;
+            match windows_vdd::AutoVddLease::acquire() {
+                Ok(Some(lease)) => {
+                    vdd_lease = Some(lease);
+                    for _ in 0..25 {
+                        std::thread::sleep(Duration::from_millis(120));
+                        init_res = init_duplication(0);
+                        if init_res.is_ok() {
+                            break;
+                        }
                     }
+                }
+                Ok(None) => {}
+                Err(vdd_err) => {
+                    warn!(error = %vdd_err, "failed to auto-plug virtual monitor");
                 }
             }
         }
@@ -1098,7 +1111,8 @@ impl WindowsDxgiCapturer {
                     dxgi_wait_started_at: now,
                     last_dxgi_reprobe_at: now,
                     awake_applied_on_thread: false,
-                    plugged_vdd_for_session,
+                    vdd_lease,
+                    tried_auto_vdd,
                     pointer_buf: Vec::new(),
                     cursor_updates: Vec::new(),
                     recycled_bgra: None,
@@ -1134,7 +1148,8 @@ impl WindowsDxgiCapturer {
                     dxgi_wait_started_at: now,
                     last_dxgi_reprobe_at: now,
                     awake_applied_on_thread: false,
-                    plugged_vdd_for_session,
+                    vdd_lease,
+                    tried_auto_vdd,
                     pointer_buf: Vec::new(),
                     cursor_updates: Vec::new(),
                     recycled_bgra: None,
@@ -1212,6 +1227,27 @@ impl WindowsDxgiCapturer {
                 y_norm: 0.0,
                 visible: false,
             });
+            // Headless Win10 sometimes exposes a 640x480/800x600 Basic Display pseudo-output
+            // that lets DXGI initialize briefly before falling back to GDI; try auto-VDD once.
+            if !self.tried_auto_vdd
+                && self.vdd_lease.is_none()
+                && self.displays.len() <= 1
+                && self.last_dims.0 <= 800
+                && self.last_dims.1 <= 600
+                && windows_vdd::auto_virtual_display_enabled()
+                && windows_vdd::is_vdd_driver_installed()
+            {
+                self.tried_auto_vdd = true;
+                match windows_vdd::AutoVddLease::acquire() {
+                    Ok(Some(lease)) => {
+                        info!("auto-plugged virtual monitor after headless low-res GDI fallback");
+                        self.vdd_lease = Some(lease);
+                        self.last_dxgi_reprobe_at = Instant::now() - DXGI_REPROBE_INTERVAL;
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!(error = %e, "failed to auto-plug virtual monitor on GDI fallback"),
+                }
+            }
         }
     }
 
@@ -1313,7 +1349,7 @@ fn init_duplication(requested_index: u32) -> Result<DuplicationState> {
         }
 
         if outputs.is_empty() {
-            anyhow::bail!("no attached display output found");
+            anyhow::bail!("{NO_ATTACHED_OUTPUTS_ERR}");
         }
 
         let active_index = (requested_index as usize).min(outputs.len() - 1) as u32;
@@ -1428,7 +1464,8 @@ impl ScreenCapturer for WindowsDxgiCapturer {
     fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
         let _ = sync_thread_to_input_desktop();
         let dev = self.active_device_name().to_vec();
-        apply_windows_display_resolution(&dev, width, height)?;
+        let allow_null_fallback = self.gdi_fallback_active && self.displays.len() <= 1;
+        apply_windows_display_resolution(&dev, width, height, allow_null_fallback)?;
 
         // Give DWM/GDI a brief moment to commit the new desktop geometry before re-initializing.
         std::thread::sleep(Duration::from_millis(60));
