@@ -807,6 +807,10 @@ impl AppState {
                 true
             }
             Err(e) => {
+                let status = self.bridge.host_status();
+                self.host_running
+                    .set(matches!(status, HostStatus::Running { .. }));
+                self.host_status.set(status);
                 let tr = Tr(self.language.get_untracked());
                 self.show_toast(if tr.is_zh() {
                     format!("重载被控端失败：{e}")

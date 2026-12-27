@@ -227,6 +227,12 @@ impl HostEngine {
         let _ = self.shutdown_tx.send(true);
         self.direct_listener.shutdown();
     }
+
+    /// Stop the engine and wait until its direct LAN TCP listener socket has actually closed.
+    pub async fn stop_and_wait(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.direct_listener.shutdown_and_wait().await;
+    }
 }
 
 impl Drop for HostEngine {
@@ -254,9 +260,14 @@ impl InProcessHostRuntime {
 
 impl HostRuntime for InProcessHostRuntime {
     fn start(&mut self, cfg: HostConfig) -> Result<()> {
-        self.stop();
+        let old = self.engine.take();
         let backend = Arc::clone(&self.backend);
-        let engine = self.rt.block_on(HostEngine::start(cfg, backend))?;
+        let engine = self.rt.block_on(async move {
+            if let Some(old) = old {
+                old.stop_and_wait().await;
+            }
+            HostEngine::start(cfg, backend).await
+        })?;
         self.engine = Some(engine);
         Ok(())
     }

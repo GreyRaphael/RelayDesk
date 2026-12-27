@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
 /// Structured error returned when a host explicitly rejects a direct LAN connection during handshake.
@@ -183,12 +183,27 @@ struct DirectRegistry {
     static_token: Option<String>,
 }
 
+/// Ensures the listening socket is explicitly dropped before notifying `shutdown_and_wait`
+/// callers, even when the accept task is aborted asynchronously.
+struct AcceptSocketGuard {
+    listener: Option<TcpListener>,
+    closed_tx: watch::Sender<bool>,
+}
+
+impl Drop for AcceptSocketGuard {
+    fn drop(&mut self) {
+        drop(self.listener.take());
+        let _ = self.closed_tx.send(true);
+    }
+}
+
 /// Local TCP listener accepting LAN direct `(video, ctrl)` connections.
 #[derive(Clone)]
 pub struct DirectTcpListener {
     local_addr: SocketAddr,
     registry: Arc<Mutex<DirectRegistry>>,
     accept_abort: tokio::task::AbortHandle,
+    accept_closed_rx: watch::Receiver<bool>,
 }
 
 impl DirectTcpListener {
@@ -208,9 +223,17 @@ impl DirectTcpListener {
             static_token,
         }));
         let (standalone_tx, standalone_rx) = mpsc::channel(8);
+        let (closed_tx, accept_closed_rx) = watch::channel(false);
 
         let reg_clone = Arc::clone(&registry);
         let handle = tokio::spawn(async move {
+            let guard = AcceptSocketGuard {
+                listener: Some(listener),
+                closed_tx,
+            };
+            let Some(listener) = guard.listener.as_ref() else {
+                return;
+            };
             loop {
                 let Ok((stream, peer)) = listener.accept().await else {
                     break;
@@ -230,14 +253,26 @@ impl DirectTcpListener {
                 local_addr,
                 registry,
                 accept_abort: handle.abort_handle(),
+                accept_closed_rx,
             },
             standalone_rx,
         ))
     }
 
-    /// Stop accepting new LAN connections and release the bound TCP port immediately.
+    /// Stop accepting new LAN connections (non-blocking).
     pub fn shutdown(&self) {
         self.accept_abort.abort();
+    }
+
+    /// Stop accepting new LAN connections and wait until the underlying TCP socket is dropped
+    /// so an immediate re-bind on the same port cannot race with asynchronous task cancellation.
+    pub async fn shutdown_and_wait(&self) {
+        self.accept_abort.abort();
+        let mut rx = self.accept_closed_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|&closed| closed)).await;
     }
 
     pub fn port(&self) -> u16 {
@@ -872,5 +907,19 @@ mod tests {
             .expect("should return structured DirectConnectError");
         assert_eq!(typed2.reason(), DirectRejectReason::InvalidPin);
         listener_pin.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rapid_rebind_after_shutdown_and_wait_never_hits_eaddrinuse() {
+        let (first, _rx) = DirectTcpListener::bind(0, None).await.unwrap();
+        let port = first.port();
+        first.shutdown_and_wait().await;
+
+        for iter in 0..30 {
+            let (listener, _rx) = DirectTcpListener::bind(port, None)
+                .await
+                .unwrap_or_else(|e| panic!("rebind failed on iteration {iter}: {e:#}"));
+            listener.shutdown_and_wait().await;
+        }
     }
 }
