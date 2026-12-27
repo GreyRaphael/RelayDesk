@@ -1,5 +1,35 @@
 # 更新日志 (Changelog)
 
+## v0.6.12
+
+发布 **RelayDesk v0.6.12**（2026-12-27）—— 修复 **Android `MediaCodec` 静止桌面误回落 OpenH264** 与 **Win10 防偷窥黑屏遮罩 `0x80070008` 激活失败**，简化 **TLS SNI 伪装配置（对齐 `wstunnel`）**，默认开启 **无头主机自动插入虚拟屏**，移除设置页重复的局域网 PIN 配置，并补充中继服务器部署文档。
+
+### 修复
+
+- **修复 Win10 防偷窥黑屏遮罩 `0x80070008` 激活失败（`79a087b`）**：针对 Win10 21H2（`19044`）上对未初始化 `WS_EX_LAYERED` 窗口调用 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 报 `ERROR_NOT_ENOUGH_MEMORY (0x80070008)` 的问题，新增 3 级安全回退策略（`layered-init-first` → `non-layered-then-layer` → `minimal-popup-then-style`），全程保持窗口隐藏直至通过 `GetWindowDisplayAffinity` 二次校验后才显示；补充显式 `WM_ERASEBKGND` / `WM_PAINT` / `UpdateWindow` 确保纯黑绘制，并打印实际命中策略与各策略真实 Win32 错误码。
+- **修复无头静止桌面下 Android `MediaCodec` 误回落 `OpenH264`（`9d68773`）**：为 `VideoDecoder` 增加 `poll_output()` 轮询接口并在 `viewer.rs` 中将盲等改为 `50ms` 非阻塞轮询（首次输出超时 `150ms`、回落等待 `1500ms`），避免远端静止桌面只发 1 帧 IDR 时误判硬解失败。
+
+### 新增与优化
+
+- **简化 TLS SNI 伪装配置（`5f04820`）**：登录页与设置页「高级网络选项」移除「服务端证书 SHA-256 指纹」和「跳过 TLS 证书校验」，仅保留 HTTP 代理与 TLS SNI 伪装域名；填写 `tls_sni_override` 且未手动配置 `tls_cert_sha256` 时自动跳过 CA/域名校验（对齐 `wstunnel`），未填 SNI 的普通域名仍走严格 CA 校验；`config.json` 手动配置的 `tls_cert_sha256` 仍保留最高优先级。
+- **默认开启「无头主机连接自动插入虚拟屏」（`39faefc`）**：`AppConfig::virtual_display`（含缺省反序列化）与 `AUTO_VDD_ON_HEADLESS` 初始值同步改为 `true`（仅在无物理显示器且已安装 `usbmmidd_v2` 时生效；旧配置显式为 `false` 时保留原值）。
+- **移除设置页重复的「局域网直连 PIN 码」输入（`b7ad53d`）**：统一在首页维护本机 PIN 码，清理冗余 `lan_pin_input` 信号与脏检查，并同步更新局域网握手未设置 PIN 时的提示文案。
+- **完善中继服务器部署文档（`b9adb4a`）**：在 `README.md` 固化四种部署模式（Caddy 反代、自签 SNI 伪装、自定义 PEM、内网 HTTP）、TLS 校验速查表、参数/环境变量、CLI 账号管理、systemd 与 `/healthz` 健康检查用法。
+
+### 其他
+
+- 自本版本起启用持久化 Android 签名 keystore（GitHub Secrets），后续升级安装 APK 无需再卸载重装（首次从旧随机签名 APK 升级需卸载一次）。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.12-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.12-windows-x86_64.zip` | Windows 10/11 客户端（含防偷窥 `0x80070008` 修复、默认开启无头自动虚拟屏与 TLS SNI 简化） |
+| `relaydesk-app-v0.6.12-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含 TLS SNI 简化与设置页精简） |
+| `relaydesk-app-v0.6.12-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含 `MediaCodec` 静止桌面轮询修复与持久签名） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.11
 
 发布 **RelayDesk v0.6.11**（2026-12-27）—— 修复 `v0.6.10` Windows 编译借用错误（`v0.6.10` 的 Linux / Android `MediaCodec` 构建与 ELF 校验均已通过，仅 Windows 因 `probe_raw` 闭包借用 `E0502` 未发布产物；本版本包含 `v0.6.10` 全部变更并恢复三端发布）。
