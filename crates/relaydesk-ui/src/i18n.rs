@@ -164,6 +164,7 @@ tr_strings! {
     advanced_network => ("高级网络选项（代理 / TLS SNI 伪装）", "Advanced Network (Proxy / TLS SNI)"),
     tls_sni_label => ("TLS SNI 伪装域名（可选）", "TLS SNI Override (Optional)"),
     tls_sni_placeholder => ("如 www.microsoft.com（搭配 IP:443 使用）", "e.g. www.microsoft.com (with IP:443)"),
+    tls_sni_warn => ("提示：SNI 伪装未配置证书指纹时将跳过证书校验，存在中间人风险（可在 config.json 中设置 tls_cert_sha256）。", "Note: SNI override skips certificate verification unless tls_cert_sha256 is set in config.json."),
     sign_in_action => ("登录并连接", "Sign In"),
     signing_in => ("正在登录...", "Signing in..."),
     use_lan_only => ("返回设备列表（局域网直连）", "Back to Devices (LAN Direct)"),

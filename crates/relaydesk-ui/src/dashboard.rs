@@ -265,6 +265,22 @@ fn login_card(st: AppState) -> impl IntoElement {
                                                 ),
                                                 dark,
                                             ))
+                                            .child(dynamic(move || {
+                                                let has_sni =
+                                                    !st_adv.tls_sni_input.get().trim().is_empty();
+                                                let has_pin = st_adv
+                                                    .get_config()
+                                                    .tls_cert_sha256
+                                                    .as_deref()
+                                                    .is_some_and(|s| !s.trim().is_empty());
+                                                (has_sni && !has_pin).then(|| {
+                                                    let pal = Palette::for_dark(dark.get());
+                                                    let tr = crate::i18n::Tr(lang.get());
+                                                    text(tr.tls_sni_warn())
+                                                        .text_size(px(11.5))
+                                                        .text_color(pal.warning)
+                                                })
+                                            }))
                                     },
                                 )),
                         )

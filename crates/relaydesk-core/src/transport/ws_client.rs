@@ -301,6 +301,11 @@ pub(crate) async fn connect_transport(
                 )))
                 .with_no_client_auth()
         } else if endpoint.tls_insecure_skip_verify || sni_override.is_some() {
+            tracing::warn!(
+                host = %connect_host,
+                sni = ?sni_override,
+                "TLS certificate verification disabled (no tls_cert_sha256 pin configured)"
+            );
             ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .context("invalid TLS protocol versions")?

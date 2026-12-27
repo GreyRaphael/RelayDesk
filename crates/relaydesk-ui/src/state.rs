@@ -947,6 +947,10 @@ impl AppState {
             }
             c.http_proxy = if proxy.is_empty() { None } else { Some(proxy) };
             c.tls_sni_override = if sni.is_empty() { None } else { Some(sni) };
+            if server_changed {
+                c.tls_cert_sha256 = None;
+                c.tls_insecure_skip_verify = false;
+            }
         });
         if !self.save_config() {
             return;
@@ -990,14 +994,21 @@ impl AppState {
             return;
         };
         let prev_cfg = self.get_config_untracked();
+        let server_changed = !prev_cfg
+            .server_host
+            .trim()
+            .eq_ignore_ascii_case(norm_host.trim())
+            || prev_cfg.use_tls != use_tls;
         let endpoint = ServerEndpoint {
             host: norm_host.clone(),
             use_tls,
             http_proxy: proxy_opt.clone(),
             tls_sni_override: sni_opt.clone(),
-            // Preserve advanced config.json-only overrides if manually configured.
-            tls_cert_sha256: prev_cfg.tls_cert_sha256.clone(),
-            tls_insecure_skip_verify: prev_cfg.tls_insecure_skip_verify,
+            // Preserve advanced config.json-only overrides only for the same server/TLS mode.
+            tls_cert_sha256: (!server_changed)
+                .then(|| prev_cfg.tls_cert_sha256.clone())
+                .flatten(),
+            tls_insecure_skip_verify: !server_changed && prev_cfg.tls_insecure_skip_verify,
         };
 
         let start_gen = self.auth_gen.get();
@@ -1033,6 +1044,10 @@ impl AppState {
                             c.auth_token = Some(token);
                             c.http_proxy = proxy_opt;
                             c.tls_sni_override = sni_opt;
+                            if server_changed {
+                                c.tls_cert_sha256 = None;
+                                c.tls_insecure_skip_verify = false;
+                            }
                         });
                         st.password_input.set(String::new());
                         st.show_login.set(false);

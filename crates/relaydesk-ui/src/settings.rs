@@ -268,6 +268,28 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                     )),
                                                     dark,
                                                 ))
+                                                .child(dynamic({
+                                                    let st_warn = st_server_adv.clone();
+                                                    move || {
+                                                        let has_sni = !st_warn
+                                                            .tls_sni_input
+                                                            .get()
+                                                            .trim()
+                                                            .is_empty();
+                                                        let has_pin = st_warn
+                                                            .get_config()
+                                                            .tls_cert_sha256
+                                                            .as_deref()
+                                                            .is_some_and(|s| !s.trim().is_empty());
+                                                        (has_sni && !has_pin).then(|| {
+                                                            let pal = Palette::for_dark(dark.get());
+                                                            let tr = crate::i18n::Tr(lang.get());
+                                                            text(tr.tls_sni_warn())
+                                                                .text_size(px(11.5))
+                                                                .text_color(pal.warning)
+                                                        })
+                                                    }
+                                                }))
                                         },
                                     ))
                                     .child(dynamic(move || {
