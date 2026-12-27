@@ -353,6 +353,15 @@ impl SessionTab {
         self.handle.disconnect();
     }
 
+    /// Close mutually exclusive transient mobile overlay sheets and popovers without
+    /// altering `show_files`, `renaming_path`, or `terminal_mode`.
+    pub fn clear_transient_overlays(&self) {
+        self.mobile_gesture_help.set(false);
+        self.mobile_more_menu.set(false);
+        self.show_conn_info.set(false);
+        self.show_res_menu.set(false);
+    }
+
     pub fn sync_video_transform(&self) {
         self.video_hub.set_view_transform(
             self.scale_mode.get_untracked(),
