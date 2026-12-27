@@ -293,15 +293,23 @@ impl ViewerHandle {
             return;
         }
         let stale_release = matching_release_for_press(&msg);
-        match self.cmd_tx.try_send(ViewerCommand::SendControl(msg)) {
-            Ok(()) => {
-                // If a new press succeeded in entering `cmd_tx`, drop any older deferred release
-                // for the same key/button so it cannot drain later and cut off the new press.
-                if let Some(rel) = stale_release
-                    && let Ok(mut q) = self.pending_releases.lock() {
-                        q.retain(|item| item != &rel);
-                    }
+        let send_res = if let Some(rel) = stale_release {
+            // Hold `pending_releases` across `try_send` so a concurrent drain cannot race
+            // an older release ahead of this new press.
+            if let Ok(mut q) = self.pending_releases.lock() {
+                let res = self.cmd_tx.try_send(ViewerCommand::SendControl(msg));
+                if res.is_ok() {
+                    q.retain(|item| item != &rel);
+                }
+                res
+            } else {
+                self.cmd_tx.try_send(ViewerCommand::SendControl(msg))
             }
+        } else {
+            self.cmd_tx.try_send(ViewerCommand::SendControl(msg))
+        };
+        match send_res {
+            Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(ViewerCommand::SendControl(msg)))
                 if is_release_event(&msg) =>
             {

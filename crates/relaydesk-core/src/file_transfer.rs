@@ -758,7 +758,9 @@ impl FileTransferEngine {
             }
             ControlMsg::FileTransferFinish { id, ok, error } => {
                 let mut events = Vec::new();
+                let mut emitted_for_id = false;
                 if let Some(out) = self.outgoing.remove(&id) {
+                    emitted_for_id = true;
                     if ok {
                         events.push(TransferEvent::Completed {
                             id,
@@ -776,6 +778,7 @@ impl FileTransferEngine {
                     }
                 }
                 if let Some(inc) = self.incoming.remove(&id) {
+                    emitted_for_id = true;
                     drop(inc.file);
                     if !ok {
                         let _ = fs::remove_file(&inc.part_path);
@@ -783,20 +786,40 @@ impl FileTransferEngine {
                         events.push(TransferEvent::Failed {
                             id,
                             name: inc.name,
-                            error: error.unwrap_or_else(|| "sender aborted".into()),
+                            error: error.clone().unwrap_or_else(|| "sender aborted".into()),
                             is_upload: false,
                         });
                     }
                 }
                 self.download_dest_overrides.remove(&id);
-                self.download_pending_names.remove(&id);
+                if let Some(name) = self.download_pending_names.remove(&id)
+                    && !emitted_for_id
+                {
+                    if ok {
+                        events.push(TransferEvent::Completed {
+                            id,
+                            name,
+                            saved_path: None,
+                            is_upload: false,
+                        });
+                    } else {
+                        events.push(TransferEvent::Failed {
+                            id,
+                            name,
+                            error: error.unwrap_or_else(|| "transfer failed".into()),
+                            is_upload: false,
+                        });
+                    }
+                }
                 let (pumped_msgs, mut pumped_evs) = self.pump_pending_outgoing();
                 events.append(&mut pumped_evs);
                 (pumped_msgs, events)
             }
             ControlMsg::FileTransferCancel { id } => {
                 let mut events = Vec::new();
+                let mut emitted_for_id = false;
                 if let Some(out) = self.outgoing.remove(&id) {
+                    emitted_for_id = true;
                     events.push(TransferEvent::Failed {
                         id,
                         name: out.name,
@@ -804,7 +827,19 @@ impl FileTransferEngine {
                         is_upload: out.is_upload,
                     });
                 }
+                if let Some(pos) = self.pending_outgoing.iter().position(|p| p.id == id)
+                    && let Some(pend) = self.pending_outgoing.remove(pos)
+                {
+                    emitted_for_id = true;
+                    events.push(TransferEvent::Failed {
+                        id,
+                        name: pend.remote_name,
+                        error: "canceled by peer".into(),
+                        is_upload: pend.is_upload,
+                    });
+                }
                 if let Some(inc) = self.incoming.remove(&id) {
+                    emitted_for_id = true;
                     drop(inc.file);
                     let _ = fs::remove_file(&inc.part_path);
                     self.abort_clipboard_stage(inc.purpose);
@@ -816,7 +851,16 @@ impl FileTransferEngine {
                     });
                 }
                 self.download_dest_overrides.remove(&id);
-                self.download_pending_names.remove(&id);
+                if let Some(name) = self.download_pending_names.remove(&id)
+                    && !emitted_for_id
+                {
+                    events.push(TransferEvent::Failed {
+                        id,
+                        name,
+                        error: "canceled by peer".into(),
+                        is_upload: false,
+                    });
+                }
                 let (pumped_msgs, mut pumped_evs) = self.pump_pending_outgoing();
                 events.append(&mut pumped_evs);
                 (pumped_msgs, events)
@@ -1348,6 +1392,9 @@ impl Drop for FileTransferEngine {
         for (_, inc) in self.incoming.drain() {
             drop(inc.file);
             let _ = fs::remove_file(&inc.part_path);
+            if let FileTransferPurpose::ClipboardStage { batch_id, .. } = inc.purpose {
+                let _ = fs::remove_dir(clipboard_batch_dir(batch_id));
+            }
         }
         for (batch_id, batch) in self.clipboard_batches.drain() {
             for staged in batch.staged_paths {
@@ -2644,5 +2691,52 @@ mod tests {
         drop(recv);
         assert!(!batch_dir2.join("keep_temp.txt").exists());
         assert!(!batch_dir2.exists());
+    }
+
+    #[test]
+    fn peer_cancel_clears_pending_outgoing_and_finish_emits_pending_download_events() {
+        // 1. Peer canceling a queued outgoing transfer removes it and emits Failed.
+        let mut host = FileTransferEngine::new();
+        host.pending_outgoing.push_back(PendingOutgoing {
+            id: 77,
+            local_path: PathBuf::from("/nonexistent"),
+            remote_name: "queued.bin".into(),
+            dest_dir: String::new(),
+            purpose: FileTransferPurpose::DirectSave,
+            conflict: FileConflictPolicy::Rename,
+            is_upload: false,
+        });
+        let (_, evs) = host.handle_message(ControlMsg::FileTransferCancel { id: 77 });
+        assert!(host.pending_outgoing.is_empty());
+        assert!(matches!(
+            evs.as_slice(),
+            [TransferEvent::Failed { id: 77, name, .. }] if name == "queued.bin"
+        ));
+
+        // 2. Viewer receiving pre-start Finish(ok=false) or Finish(ok=true) for an empty folder
+        //    emits Failed / Completed from `download_pending_names`.
+        let mut viewer = FileTransferEngine::new();
+        viewer.download_pending_names.insert(88, "secret.txt".into());
+        let (_, fail_evs) = viewer.handle_message(ControlMsg::FileTransferFinish {
+            id: 88,
+            ok: false,
+            error: Some("access denied".into()),
+        });
+        assert!(matches!(
+            fail_evs.as_slice(),
+            [TransferEvent::Failed { id: 88, name, error, .. }]
+                if name == "secret.txt" && error == "access denied"
+        ));
+
+        viewer.download_pending_names.insert(89, "empty_dir".into());
+        let (_, ok_evs) = viewer.handle_message(ControlMsg::FileTransferFinish {
+            id: 89,
+            ok: true,
+            error: None,
+        });
+        assert!(matches!(
+            ok_evs.as_slice(),
+            [TransferEvent::Completed { id: 89, name, .. }] if name == "empty_dir"
+        ));
     }
 }

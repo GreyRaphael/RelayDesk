@@ -378,8 +378,10 @@ impl ClipboardWorker {
             return false;
         }
         if let Some(tx) = &self.apply_tx {
-            let _ = tx.try_send(RemoteClipboardApply::Text(text));
-            true
+            matches!(
+                tx.try_send(RemoteClipboardApply::Text(text)),
+                Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_))
+            )
         } else {
             false
         }
