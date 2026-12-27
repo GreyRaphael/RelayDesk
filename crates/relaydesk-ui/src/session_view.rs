@@ -2894,15 +2894,26 @@ fn do_mkdir(st: &AppState, tab: &SessionTab) {
         }
     };
     let cur = tab.remote_path.get_untracked();
-    if cur.trim().is_empty()
-        || relaydesk_core::file_transfer::is_windows_drive_root_or_virtual(&cur)
-    {
+    let Some(full) = build_mkdir_target_path(&cur, &name) else {
         return;
-    }
-    let full = join_remote_child(&cur, &name);
+    };
     tab.files_loading.set(true);
     tab.handle.mkdir(full);
     tab.mkdir_text.set(String::new());
+}
+
+fn build_mkdir_target_path(cur: &str, name: &str) -> Option<String> {
+    let trimmed = cur.trim();
+    if trimmed.is_empty()
+        || trimmed == relaydesk_core::file_transfer::WINDOWS_DRIVES_VIRTUAL_PATH
+    {
+        return None;
+    }
+    let full = join_remote_child(trimmed, name);
+    if relaydesk_core::file_transfer::is_windows_drive_root_or_virtual(&full) {
+        return None;
+    }
+    Some(full)
 }
 
 fn do_rename(st: &AppState, tab: &SessionTab) {
@@ -3426,5 +3437,23 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn build_mkdir_target_path_allows_drive_root_parent_and_rejects_virtual() {
+        assert_eq!(build_mkdir_target_path("", "NewFolder"), None);
+        assert_eq!(build_mkdir_target_path("__drives__", "NewFolder"), None);
+        assert_eq!(
+            build_mkdir_target_path(r"C:\", "NewFolder"),
+            Some(r"C:\NewFolder".to_string())
+        );
+        assert_eq!(
+            build_mkdir_target_path("D:/", "Projects"),
+            Some("D:/Projects".to_string())
+        );
+        assert_eq!(
+            build_mkdir_target_path("/tmp", "sub"),
+            Some("/tmp/sub".to_string())
+        );
     }
 }

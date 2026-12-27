@@ -279,6 +279,7 @@ mod imp {
     const WM_SYSKEYDOWN: usize = 0x0104;
     const WM_SYSKEYUP: usize = 0x0105;
     const WM_QUIT: u32 = 0x0012;
+    const PM_NOREMOVE: u32 = 0x0000;
     const LLKHF_INJECTED: u32 = 0x10;
     const LLKHF_ALTDOWN: u32 = 0x20;
     const VK_MENU: i32 = 0x12;
@@ -327,6 +328,13 @@ mod imp {
             h_wnd: isize,
             w_msg_filter_min: u32,
             w_msg_filter_max: u32,
+        ) -> i32;
+        fn PeekMessageW(
+            lp_msg: *mut Msg,
+            h_wnd: isize,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
         ) -> i32;
         fn PostThreadMessageW(
             id_thread: u32,
@@ -446,8 +454,12 @@ mod imp {
                             return;
                         }
                         let tid = GetCurrentThreadId();
-                        let _ = tid_tx.send(Some(tid));
                         let mut msg: Msg = std::mem::zeroed();
+                        // Force creation of the thread message queue before publishing `tid` so
+                        // `stop()` calling `PostThreadMessageW(tid, WM_QUIT, ...)` cannot fail
+                        // with ERROR_INVALID_THREAD_ID before `GetMessageW` runs.
+                        let _ = PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
+                        let _ = tid_tx.send(Some(tid));
                         while GetMessageW(&mut msg, 0, 0, 0) > 0 {}
                         let _ = UnhookWindowsHookEx(hook);
                     });
@@ -465,10 +477,26 @@ mod imp {
         fn stop(&mut self) {
             let prev_handle = active_target().lock().ok().and_then(|mut g| g.take());
             if let Some((tid, join)) = self.hook_thread.take() {
-                unsafe {
-                    let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                let mut posted = false;
+                for _ in 0..50 {
+                    if join.is_finished() {
+                        posted = true;
+                        break;
+                    }
+                    if unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) } != 0 {
+                        posted = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                let _ = join.join();
+                if posted {
+                    let _ = join.join();
+                } else {
+                    tracing::warn!(
+                        tid,
+                        "failed to post WM_QUIT to key_grab hook thread; detaching to avoid deadlock"
+                    );
+                }
             }
             if let Some(handle) = prev_handle {
                 release_swallowed_keys(&SWALLOWED_TRACKER, |msg| handle.send_control(msg));

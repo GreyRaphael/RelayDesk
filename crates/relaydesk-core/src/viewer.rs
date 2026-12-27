@@ -1215,8 +1215,18 @@ async fn run_viewer_transport(
                     } => {
                         next_transfer_id += 1;
                         let id = next_transfer_id;
+                        let display_name = remote_path
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&remote_path)
+                            .to_string();
                         file_engine.set_download_conflict(conflict);
-                        file_engine.register_download_dest(id, local_dest_dir);
+                        file_engine.register_download_dest_with_name(
+                            id,
+                            local_dest_dir,
+                            display_name,
+                        );
                         let req = ControlMsg::FileDownloadRequest {
                             remote_path,
                             transfer_id: id,

@@ -127,6 +127,8 @@ pub struct FileTransferEngine {
     incoming: HashMap<u64, IncomingTransfer>,
     /// Optional local destination directory overrides for viewer-initiated downloads keyed by `transfer_id`.
     download_dest_overrides: HashMap<u64, PathBuf>,
+    /// Display names for viewer-initiated downloads awaiting the peer's `FileTransferStart`.
+    download_pending_names: HashMap<u64, String>,
     /// Default local directory used for incoming `DirectSave` files when `dest_dir` is empty.
     default_download_dir: Option<PathBuf>,
     /// Default conflict policy for incoming `FileDownloadRequest` initiated by the peer.
@@ -148,6 +150,7 @@ impl FileTransferEngine {
             pending_outgoing: VecDeque::new(),
             incoming: HashMap::new(),
             download_dest_overrides: HashMap::new(),
+            download_pending_names: HashMap::new(),
             default_download_dir: None,
             download_conflict: FileConflictPolicy::Rename,
             next_dir_sub_id: 100_000_000,
@@ -167,6 +170,18 @@ impl FileTransferEngine {
     pub fn register_download_dest(&mut self, transfer_id: u64, dest_dir: PathBuf) {
         self.default_download_dir = Some(dest_dir.clone());
         self.download_dest_overrides.insert(transfer_id, dest_dir);
+    }
+
+    /// Record destination directory and display name for a viewer-initiated download so
+    /// canceling before `FileTransferStart` still emits `TransferEvent::Failed`.
+    pub fn register_download_dest_with_name(
+        &mut self,
+        transfer_id: u64,
+        dest_dir: PathBuf,
+        name: String,
+    ) {
+        self.register_download_dest(transfer_id, dest_dir);
+        self.download_pending_names.insert(transfer_id, name);
     }
 
     /// Begin streaming a local file to the remote peer.
@@ -488,24 +503,46 @@ impl FileTransferEngine {
     }
 
     /// Cancel an active or queued transfer locally, clean up any `.part` temp file (never
-    /// touching a pre-existing destination file), and immediately pump `pending_outgoing`.
+    /// touching a pre-existing destination file), emit `TransferEvent::Failed` for the canceled
+    /// item, and immediately pump `pending_outgoing`.
     pub fn cancel_and_pump(&mut self, id: u64) -> (Vec<ControlMsg>, Vec<TransferEvent>) {
-        self.cancel_inner(id);
+        let mut evs = Vec::new();
+        if let Some((name, is_upload)) = self.cancel_inner(id) {
+            evs.push(TransferEvent::Failed {
+                id,
+                name,
+                error: "canceled".into(),
+                is_upload,
+            });
+        }
         let mut msgs = vec![ControlMsg::FileTransferCancel { id }];
         let (pumped_msgs, pumped_evs) = self.pump_pending_outgoing();
         msgs.extend(pumped_msgs);
-        (msgs, pumped_evs)
+        evs.extend(pumped_evs);
+        (msgs, evs)
     }
 
-    fn cancel_inner(&mut self, id: u64) {
-        self.outgoing.remove(&id);
-        self.pending_outgoing.retain(|p| p.id != id);
-        self.download_dest_overrides.remove(&id);
+    fn cancel_inner(&mut self, id: u64) -> Option<(String, bool)> {
+        let mut meta: Option<(String, bool)> = None;
+        if let Some(out) = self.outgoing.remove(&id) {
+            meta = Some((out.name, out.is_upload));
+        }
+        if let Some(pos) = self.pending_outgoing.iter().position(|p| p.id == id) {
+            if let Some(removed) = self.pending_outgoing.remove(pos) {
+                meta.get_or_insert((removed.remote_name, removed.is_upload));
+            }
+        }
+        let _ = self.download_dest_overrides.remove(&id);
+        let pending_dl_name = self.download_pending_names.remove(&id);
         if let Some(inc) = self.incoming.remove(&id) {
             drop(inc.file);
             let _ = fs::remove_file(&inc.part_path);
             self.abort_clipboard_stage(inc.purpose);
+            meta.get_or_insert((inc.name, false));
+        } else if let Some(name) = pending_dl_name {
+            meta.get_or_insert((name, false));
         }
+        meta
     }
 
     /// Process any file-browser or file-transfer `ControlMsg`, returning messages to send
@@ -713,6 +750,7 @@ impl FileTransferEngine {
                     }
                 }
                 self.download_dest_overrides.remove(&id);
+                self.download_pending_names.remove(&id);
                 let (pumped_msgs, mut pumped_evs) = self.pump_pending_outgoing();
                 events.append(&mut pumped_evs);
                 (pumped_msgs, events)
@@ -739,6 +777,7 @@ impl FileTransferEngine {
                     });
                 }
                 self.download_dest_overrides.remove(&id);
+                self.download_pending_names.remove(&id);
                 let (pumped_msgs, mut pumped_evs) = self.pump_pending_outgoing();
                 events.append(&mut pumped_evs);
                 (pumped_msgs, events)
@@ -771,6 +810,7 @@ impl FileTransferEngine {
                 let rel = sanitize_relative_path(&raw_name);
                 let display = rel.to_string_lossy().replace('\\', "/");
                 let base = if let Some(override_dir) = self.download_dest_overrides.remove(&id) {
+                    self.download_pending_names.remove(&id);
                     override_dir
                 } else if !dest_dir.trim().is_empty() && dest_dir != WINDOWS_DRIVES_VIRTUAL_PATH {
                     PathBuf::from(dest_dir)
@@ -820,6 +860,25 @@ impl FileTransferEngine {
         if let Err(e) = fs::create_dir_all(&parent_dir) {
             self.abort_clipboard_stage(purpose);
             let err = format!("cannot create {}: {e}", parent_dir.display());
+            return (
+                vec![ControlMsg::FileTransferFinish {
+                    id,
+                    ok: false,
+                    error: Some(err.clone()),
+                }],
+                vec![TransferEvent::Failed {
+                    id,
+                    name: display_name,
+                    error: err,
+                    is_upload: false,
+                }],
+            );
+        }
+
+        if conflict == FileConflictPolicy::Overwrite && is_directory_or_dir_link(&candidate_path)
+        {
+            self.abort_clipboard_stage(purpose);
+            let err = format!("cannot overwrite directory {}", candidate_path.display());
             return (
                 vec![ControlMsg::FileTransferFinish {
                     id,
@@ -1261,6 +1320,27 @@ fn make_part_path(parent_dir: &Path, id: u64) -> PathBuf {
     parent_dir.join(format!(".rd-{}-{id}-{seq}.part", std::process::id()))
 }
 
+fn is_directory_or_dir_link(path: &Path) -> bool {
+    let Ok(sym) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if sym.file_type().is_dir() {
+        return true;
+    }
+    if sym.file_type().is_symlink() {
+        return fs::metadata(path).is_ok_and(|m| m.is_dir());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if (sym.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn commit_part_file(
     part_path: &Path,
     final_path: &Path,
@@ -1277,9 +1357,22 @@ fn commit_part_file(
         final_path.to_path_buf()
     };
 
+    if conflict == FileConflictPolicy::Overwrite && is_directory_or_dir_link(&dest) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!("cannot overwrite directory {}", dest.display()),
+        ));
+    }
+
     match fs::rename(part_path, &dest) {
         Ok(()) => Ok(dest),
         Err(first_err) if conflict == FileConflictPolicy::Overwrite && dest.exists() => {
+            if is_directory_or_dir_link(&dest) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("cannot overwrite directory {}", dest.display()),
+                ));
+            }
             // Fallback for platforms/filesystems (notably Windows with read-only targets) where
             // direct rename over an existing file fails: park the original in a sibling backup,
             // rename `.part` into place, and restore the backup if commit still fails.
@@ -2101,11 +2194,42 @@ mod tests {
         assert_eq!(sender.outgoing.len(), 2);
         assert_eq!(sender.pending_outgoing.len(), 1);
 
-        // Canceling transfer 1 must immediately pump queued transfer 3.
-        let (msgs, _) = sender.cancel_and_pump(1);
+        // Canceling transfer 1 must emit Failed, send Cancel, and immediately pump queued transfer 3.
+        let (msgs, evs) = sender.cancel_and_pump(1);
         assert!(msgs.iter().any(|m| matches!(m, ControlMsg::FileTransferCancel { id: 1 })));
         assert!(msgs.iter().any(|m| matches!(m, ControlMsg::FileTransferStart { id: 3, .. })));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            TransferEvent::Failed {
+                id: 1,
+                is_upload: true,
+                error,
+                ..
+            } if error == "canceled"
+        )));
         assert!(sender.pending_outgoing.is_empty());
+
+        // Canceling a queued transfer (before it starts) must also emit Failed.
+        let f4 = root.join("f4.bin");
+        fs::write(&f4, b"queued-file").unwrap();
+        let _ = sender.enqueue_outgoing_path(
+            &mut alloc,
+            &f4,
+            root.to_string_lossy().to_string(),
+            FileTransferPurpose::DirectSave,
+            FileConflictPolicy::Rename,
+            true,
+        );
+        let (_, q_evs) = sender.cancel_and_pump(4);
+        assert!(q_evs.iter().any(|e| matches!(
+            e,
+            TransferEvent::Failed {
+                id: 4,
+                name,
+                is_upload: true,
+                error,
+            } if name == "f4.bin" && error == "canceled"
+        )));
 
         // Truncating active transfer 2 mid-read must emit Finish(ok:false), remove it, and not hang.
         fs::write(&f2, b"tiny").unwrap();
@@ -2120,6 +2244,116 @@ mod tests {
         )));
         assert!(ack_evs.iter().any(|e| matches!(e, TransferEvent::Failed { id: 2, .. })));
         assert!(!sender.outgoing.contains_key(&2));
+
+        // Canceling an active incoming transfer and a pre-start download must both emit Failed.
+        let mut recv = FileTransferEngine::new();
+        let _ = recv.handle_message(ControlMsg::FileTransferStart {
+            id: 50,
+            name: "incoming.bin".into(),
+            total_bytes: 100,
+            dest_dir: root.to_string_lossy().to_string(),
+            purpose: FileTransferPurpose::DirectSave,
+            conflict: FileConflictPolicy::Rename,
+        });
+        let (_, inc_evs) = recv.cancel_and_pump(50);
+        assert!(inc_evs.iter().any(|e| matches!(
+            e,
+            TransferEvent::Failed {
+                id: 50,
+                name,
+                is_upload: false,
+                error,
+            } if name == "incoming.bin" && error == "canceled"
+        )));
+
+        recv.register_download_dest_with_name(51, root.clone(), "pending.bin".into());
+        let (_, dl_evs) = recv.cancel_and_pump(51);
+        assert!(dl_evs.iter().any(|e| matches!(
+            e,
+            TransferEvent::Failed {
+                id: 51,
+                name,
+                is_upload: false,
+                error,
+            } if name == "pending.bin" && error == "canceled"
+        )));
+        assert!(recv.download_pending_names.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overwrite_refuses_directory_and_dir_symlink_without_bak_or_part() {
+        let root = std::env::temp_dir().join(format!("relaydesk-ft-owdir-{}", uuid::Uuid::new_v4()));
+        let target_dir = root.join("existing_dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        let sentinel = target_dir.join("keep.txt");
+        fs::write(&sentinel, b"KEEP-ME").unwrap();
+
+        let dest_dir = root.to_string_lossy().to_string();
+        let mut recv = FileTransferEngine::new();
+
+        // 1. on_incoming_start rejects overwriting an existing directory before creating `.part`.
+        let (msgs, evs) = recv.handle_message(ControlMsg::FileTransferStart {
+            id: 1,
+            name: "existing_dir".into(),
+            total_bytes: 5,
+            dest_dir: dest_dir.clone(),
+            purpose: FileTransferPurpose::DirectSave,
+            conflict: FileConflictPolicy::Overwrite,
+        });
+        assert!(matches!(
+            msgs.first(),
+            Some(ControlMsg::FileTransferFinish { id: 1, ok: false, error: Some(e) })
+                if e.contains("directory")
+        ));
+        assert!(matches!(evs.first(), Some(TransferEvent::Failed { id: 1, .. })));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"KEEP-ME");
+        let names: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["existing_dir"]);
+
+        // 2. Direct commit_part_file also refuses overwriting an existing directory (TOCTOU guard).
+        let part = make_part_path(&root, 2);
+        fs::write(&part, b"payload").unwrap();
+        assert!(commit_part_file(&part, &target_dir, FileConflictPolicy::Overwrite).is_err());
+        let _ = fs::remove_file(&part);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"KEEP-ME");
+
+        // 3. Symlink to a directory must also be rejected without hiding the link/target in `.bak`.
+        #[cfg(unix)]
+        {
+            let link_path = root.join("dir_link");
+            std::os::unix::fs::symlink(&target_dir, &link_path).unwrap();
+            let (lmsgs, levs) = recv.handle_message(ControlMsg::FileTransferStart {
+                id: 3,
+                name: "dir_link".into(),
+                total_bytes: 5,
+                dest_dir,
+                purpose: FileTransferPurpose::DirectSave,
+                conflict: FileConflictPolicy::Overwrite,
+            });
+            assert!(matches!(
+                lmsgs.first(),
+                Some(ControlMsg::FileTransferFinish { id: 3, ok: false, error: Some(e) })
+                    if e.contains("directory")
+            ));
+            assert!(matches!(levs.first(), Some(TransferEvent::Failed { id: 3, .. })));
+            let part3 = make_part_path(&root, 4);
+            fs::write(&part3, b"payload").unwrap();
+            assert!(commit_part_file(&part3, &link_path, FileConflictPolicy::Overwrite).is_err());
+            let _ = fs::remove_file(&part3);
+            assert!(fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read(&sentinel).unwrap(), b"KEEP-ME");
+            let mut after: Vec<_> = fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            after.sort();
+            assert_eq!(after, vec!["dir_link", "existing_dir"]);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
