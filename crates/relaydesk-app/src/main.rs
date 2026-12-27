@@ -308,13 +308,15 @@ impl PlatformBridge for DesktopPlatformBridge {
     fn poll_host_state(&self) -> (HostStatus, bool, Option<PathBuf>) {
         #[cfg(target_os = "windows")]
         {
-            use relaydesk_core::platform::windows_service::{ServiceResponse, query_service_status};
+            use relaydesk_core::platform::windows_service::query_service_status;
+            use relaydesk_core::service_ipc::ServiceResponse;
             // Single IPC snapshot instead of querying status, config path, and host status separately.
             let (svc_running, svc_cfg, worker_pid) = match query_service_status() {
                 Some(ServiceResponse::Status {
                     running: true,
                     worker_pid,
                     config_path,
+                    ..
                 }) => {
                     let trimmed = config_path.trim();
                     let path = if trimmed.is_empty() {

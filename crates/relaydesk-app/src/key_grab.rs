@@ -342,7 +342,6 @@ pub const fn supports_os_key_grab() -> bool {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
-    use relaydesk_proto::ControlMsg;
     use std::sync::{Mutex, OnceLock};
 
     const WH_KEYBOARD_LL: i32 = 13;
