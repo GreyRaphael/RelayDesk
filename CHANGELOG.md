@@ -1,5 +1,23 @@
 # 更新日志 (Changelog)
 
+## v0.6.11
+
+发布 **RelayDesk v0.6.11**（2026-12-27）—— 修复 `v0.6.10` Windows 编译借用错误（`v0.6.10` 的 Linux / Android `MediaCodec` 构建与 ELF 校验均已通过，仅 Windows 因 `probe_raw` 闭包借用 `E0502` 未发布产物；本版本包含 `v0.6.10` 全部变更并恢复三端发布）。
+
+### 本次修复
+
+- **修复 Windows `enumerate_windows_display_modes` 借用冲突（`crates/relaydesk-core/src/platform/windows.rs`）**：将 `probe_raw` 闭包改为显式传入 `out: &mut BTreeSet<(u32, u32)>`，消除 `set.len()` 与闭包可变借用之间的 `E0502` 编译错误。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.11-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.11-windows-x86_64.zip` | Windows 10/11 客户端（修复 `v0.6.10` Windows 借用编译问题，含 Win10 无头分辨率探测修复、`usbmmidd_v2` 与 Windows 服务） |
+| `relaydesk-app-v0.6.11-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含 `v0.6.10` 全部修复与优化） |
+| `relaydesk-app-v0.6.11-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含多显示器切换与 `MediaCodec` H.264 硬解自动回落 `OpenH264`） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.10
 
 发布 **RelayDesk v0.6.10**（2026-12-27）—— 为 Android 控制端补齐 **多显示器切换入口** 与 **`MediaCodec` H.264 硬件解码（自动回落 OpenH264）**，并修复 **Win10 无头 `640×480` 分辨率探测与控制端自动升级/提示**。
