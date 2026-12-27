@@ -1,5 +1,40 @@
 # 更新日志 (Changelog)
 
+## v0.6.5
+
+发布 **RelayDesk v0.6.5** —— 全面修复 **Android 与桌面端（Win10 / Linux）局域网控制、远程终端（PTY）、远程文件传输、锁屏控制与输入交互** 实测问题。
+
+### 远程终端（PTY）全链路修复
+
+- **Win10 被控端 ConPTY 标准句柄修复**：按微软官方 ConPTY 规范移除 `STARTUPINFOEXW` 中误传的 `STARTF_USESTDHANDLES` + `NULL` 句柄设置，并将 PowerShell UTF-8 初始化逻辑整体包裹在 `try/catch` 内，解决 Win10 被控端终端无法启动或无输出的问题。
+- **修复浅色模式下终端“黑底黑字”与首包丢失**：为 `nsh_base::terminal()` 显式指定高对比度暗色调色板（`#e2e8f0` / `#0b0f17`）；新增 64 KiB 按行裁剪历史回放缓冲与挂载后去重回放机制，修复局域网低延迟首包丢失、关闭重开空白及断线重连后终端假死问题。
+- **Android 移动端终端交互增强**：挂载后自动聚焦唤起软键盘（消除与远控 IME 关闭的竞态），开启 `.send_composing(true)` 避免英文/拼音卡字，并在底部快捷栏最前方新增 **键盘**（手动唤起软键盘）与 **↵**（回车并清理输入法缓冲）按钮，且点击快捷栏按钮不再收起软键盘。
+
+### Android 控制端深度修复与精简
+
+- **蓝点光标防抖与 1:1 等比精准追踪**：移动端由本地手势状态机独占蓝点坐标，避免 Win10 延迟回传的 `CursorPos` 造成回弹抖动；改用稳定 `page` 坐标与真实视频渲染视口尺寸 `(vp.w, vp.h)` 计算等比灵敏度，锁定主指 ID、退出防抖重锚并加入低速精调曲线与 `0.35dp` 微抖死区。
+- **实时输入法升级为 3 行哨兵网格**：通过 `set_selection + insert_text` 直接重写原生 `EditText`，彻底修复 Android 退格删除变成“重复粘贴”且无法删除的问题；结合延迟 `on_selection_change` 检测，原生支持 Android 软键盘自带的 **Left / Right / Up / Down** 方向键（可与 `Shift/Ctrl/Alt` 修饰键组合）。
+- **顶部快捷键栏修复防退出 & 按清单精简**：为顶部快捷键条加上 `KeyboardTaps::Always` 与 `.focusable(false)`，彻底修复输入中点击 `Ctrl / Alt / Shift` 导致收起键盘并退出输入模式的问题；按钮精简为 `Ctrl`、`Alt`、`Shift`、`Win`、`Esc`、`Tab`、`Home`、`End`、`PageUp`、`PageDown`、`Ctrl+A`、`Ctrl+C`、`Ctrl+V`、`Fn`（点击 `Fn` 展开/收起 `F1`–`F12` 功能键行，修饰键组合后自动释放）。
+- **移除 Android 端 TCP 隧道入口**：清理移动端「更多操作」中的本地 TCP 端口转发入口，仅在桌面端保留。
+
+### 远程文件传输与桌面端（Win10 / Linux）体验修复
+
+- **TCP 分帧取消安全修复（解决下载报错 `unknown frame`）**：将 `FrameReceiver::Tcp` 升级为带持久化 `BytesMut` 缓冲的 `read_buf` 取消安全分帧器，彻底解决局域网直连下载/上传 64 KiB 大文件分片时在 `tokio::select!` 下帧错位断开的问题（全平台受益）。
+- **Android 16 下载目录权限回退与远程文件删除/重命名修复**：Android 端自动探测目录真实可写权限，规避 Scoped Storage 权限拒绝并弹出保存路径提示；删除文件/目录支持自动清除 Windows 只读属性重试，不再以冗余 `list_files` 覆盖错误提示；移动端文件项改为两行卡片防止“删除”按钮被长文件名挤出；**重命名改为全平台统一内联输入框**，修复 Linux GTK 控制端弹窗缺少文本框导致重命名失效的问题。
+- **修复全端鼠标滚轮 120× 重复放大**：按协议逻辑滚轮格数归一化 Win10 / Linux 控制端滚轮、触控板与 Android 虚拟滚轮/三指滚动，并在 Linux Wayland 端钳位步进范围，解决滚一格飞几十页的问题。
+- **Win10 锁屏控制 & Linux Wayland 锁屏提示**：Win10 被控端改用独立无窗口 Win32 线程 `DedicatedWinInputWorker` 每次注入前切换至活动输入桌面（`Default` / `Winlogon`），安装运行系统服务后即可直接点击解锁 Win10 锁屏与 UAC；非服务权限或 Wayland 锁屏拒绝键鼠时向控制端推送明确引导提示。
+- **桌面端光标、焦点、系统键钩子与 1:1 边缘平移**：Win10 “拦截系统键”钩子改为严格限定仅在 RelayDesk 为系统前台窗口且位于远程标签页时生效，切去本地软件不再全局劫持；远端提供硬件光标贴图时隐藏本地重复指针并以 0 延迟跟随本地鼠标消除双影；进入会话自动聚焦画布且工具栏按钮不再抢焦点；「原始 1:1」模式支持鼠标近边平滑自动平移超宽/超高远端桌面。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.5-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.5-windows-x86_64.zip` | Windows 10/11 客户端（修复 ConPTY 终端、独立线程锁屏输入、取消安全文件传输、滚轮倍率与前台系统键拦截，含 `usbmmidd_v2` 虚拟显示器驱动与 Windows 服务） |
+| `relaydesk-app-v0.6.5-linux-x86_64.tar.gz` | Linux 客户端（修复文件内联重命名、滚轮倍率、单光标零延迟、1:1 边缘平移与 Wayland 锁屏提示，支持 GTK 4.14+ / PipeWire / X11） |
+| `relaydesk-app-v0.6.5-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（修复蓝点光标防抖、实时 IME 删除/方向键、快捷键栏防退出与 `Fn` F1–F12、全屏 PTY 终端及远程文件下载/删除） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.4
 
 发布 **RelayDesk v0.6.4** —— 原生支持 **`wstunnel` 风格 TLS SNI 伪装、服务端证书 SHA-256 指纹固定（Pinning）与自签证书裸跑 443 模式**，并统一客户端 REST/WSS 底层传输栈。
