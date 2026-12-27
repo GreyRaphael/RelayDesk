@@ -28,47 +28,19 @@
 
 ## 1. 部署 VPS 服务端（Linux）
 
-### 编译服务端（推荐 musl 全静态构建，兼容任意 Linux VPS）
+### 获取或编译服务端
+可直接从 GitHub Releases 下载预编译全静态包 `relaydesk-server-*-linux-x86_64-musl.tar.gz`，或自行用 musl 静态构建（兼容任意 Linux VPS）：
 ```bash
 rustup target add x86_64-unknown-linux-musl
 CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release -p relaydesk-server --target x86_64-unknown-linux-musl
 ```
 
-### 启动服务端与管理用户（内置 `/admin` WebUI + CLI）
+### 常用部署模式
 
-#### 方式 A：搭配 Caddy 反代（拥有域名，推荐常规部署）
+#### 模式 A：域名 + Caddy 反代（推荐常规部署，自动 HTTPS）
 ```bash
 ./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 127.0.0.1:9000
 ```
-
-#### 方式 B：免域名 / 免 Caddy 原生 TLS（兼容 `wstunnel` 风格 IP:443 + SNI 伪装）
-```bash
-# 自动生成并持久化自签证书至 SQLite，支持任意 SNI（如 www.microsoft.com），启动日志会打印证书 SHA-256 指纹
-./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 0.0.0.0:443 --tls-self-signed
-
-# 或使用自定义 PEM 证书与私钥：
-./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 0.0.0.0:443 --tls-cert cert.pem --tls-key key.pem
-```
-客户端在登录页或设置的「高级网络选项（代理 / TLS SNI 伪装）」中只需填写两项即可（与 `wstunnel --tls-sni-override` 一致，会自动跳过证书校验）：
-- **服务器地址**填写 `vps_ip:443`；
-- **TLS SNI 伪装域名**填写 `www.microsoft.com`。
-> 如需严格防中间人校验，仍可在 `config.json` 中手动配置 `tls_cert_sha256`（优先级最高，填写后会强制校验服务端证书 SHA-256 指纹）。
-
-```bash
-# 首次部署打开浏览器访问 https://你的域名(或IP)/admin 即可通过引导页面创建首个管理员账号，
-# 之后可在 Web 控制台直接新建用户、重置密码、启用/禁用账号与强制下线在线设备。
-# 若需完全关闭 Web 管理入口，可加 --no-admin-ui（或环境变量 RELAYDESK_NO_ADMIN_UI=1）。
-
-# 也支持随时通过 CLI 管理账号（或找回管理员密码）：
-./relaydesk-server --db /var/lib/relaydesk/relaydesk.db user add admin '你的密码' --admin
-./relaydesk-server --db /var/lib/relaydesk/relaydesk.db user add gewei '用户密码'
-./relaydesk-server --db /var/lib/relaydesk/relaydesk.db user passwd admin '新密码'
-./relaydesk-server --db /var/lib/relaydesk/relaydesk.db user list
-```
-
-> 服务端内置 `SIGTERM` / `SIGINT` 优雅退出，可直接拷贝 [deploy/relaydesk-server.service](deploy/relaydesk-server.service) 到 `/etc/systemd/system/` 并执行 `systemctl enable --now relaydesk-server`。
-
-### 配置 Caddy
 参考 [deploy/Caddyfile](deploy/Caddyfile)：
 ```caddyfile
 remote.gewei.fun {
@@ -77,6 +49,98 @@ remote.gewei.fun {
         header_up X-Real-IP {remote_host}
     }
 }
+```
+客户端填写：
+- **服务器地址**：`remote.gewei.fun`（或自定义端口 `https://remote.gewei.fun:8443`）；
+- **TLS SNI 伪装域名**：留空（走系统公共 CA 严格证书校验）。
+
+#### 模式 B：免域名 / 免 Caddy 自签 TLS + SNI 伪装（`wstunnel` 风格）
+```bash
+# 自动生成并持久化自签证书至 SQLite，支持任意 SNI（如 www.microsoft.com），启动日志会打印证书 SHA-256 指纹
+./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 0.0.0.0:443 --tls-self-signed
+```
+客户端在登录页或设置的「高级网络选项（代理 / TLS SNI 伪装）」中只需填写两项（与 `wstunnel --tls-sni-override` 一致，会自动跳过证书校验）：
+- **服务器地址**：`vps_ip:443`（也可填写 `domain_name:443`，TCP 先解析域名、TLS 握手仍发送伪装 SNI）；
+- **TLS SNI 伪装域名**：`www.microsoft.com`。
+
+> 如需从 `vps_ip:443 + www.microsoft.com` 切回有正式证书的 `domain_name:443`，请清空界面中的「TLS SNI 伪装域名」，以恢复严格 CA 校验。  
+> 如需严格防中间人校验，仍可在客户端 `config.json` 中手动配置 `tls_cert_sha256`（填入服务端启动日志打印的指纹，优先级最高；切换服务端证书后需同步更新或删除该字段）。
+
+#### 模式 C：原生 TLS + 自定义 PEM 证书（免 Caddy，使用自有证书）
+适合已通过 `acme.sh` / Certbot / 商业 CA 申请好证书且不想额外部署 Caddy 的场景：
+```bash
+./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve \
+  --listen 0.0.0.0:443 \
+  --tls-cert /etc/ssl/relaydesk/fullchain.pem \
+  --tls-key /etc/ssl/relaydesk/privkey.pem
+```
+客户端直接填写 `domain_name` 或 `domain_name:443`，清空「TLS SNI 伪装域名」，即走标准公共 CA 严格校验。
+
+#### 模式 D：纯内网 HTTP / WS 明文（仅限局域网测试/开发）
+```bash
+./relaydesk-server --db ./relaydesk.db serve --listen 0.0.0.0:9000
+```
+客户端**服务器地址**填写 `http://192.168.1.10:9000`（或 `ws://192.168.1.10:9000`）。公网环境请务必使用模式 A/B/C。
+
+#### 客户端地址与 TLS 校验行为速查
+
+| 服务器地址 | TLS SNI 伪装域名 | `config.json` 中的 `tls_cert_sha256` | 实际行为 |
+| --- | --- | --- | --- |
+| `domain_name` / `domain_name:443` | 留空 | 未设置 | HTTPS/WSS，严格公共 CA 校验 |
+| `vps_ip:443` / `domain_name:443` | `www.microsoft.com` | 未设置 | HTTPS/WSS，发送伪装 SNI，自动跳过证书校验 |
+| 任意 HTTPS/WSS 地址 | 可选 | 已设置 | HTTPS/WSS，优先强制校验指定 SHA-256 指纹 |
+| `http://host:port` / `ws://host:port` | 忽略 | 忽略 | 明文 HTTP/WS（仅限可信内网） |
+
+### 常用参数与环境变量
+
+| CLI 参数 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--db <路径>` | `RELAYDESK_DB` | `relaydesk.db` | SQLite 数据库路径（全局参数，可放在子命令前或后） |
+| `--listen <地址>` | `RELAYDESK_LISTEN` | `127.0.0.1:9000` | 监听地址与端口 |
+| `--jwt-secret <密钥>` | `RELAYDESK_JWT_SECRET` | 自动生成并持久化 | 自定义 JWT 签名密钥 |
+| `--no-admin-ui` | `RELAYDESK_NO_ADMIN_UI` | `false` | 关闭 `/admin` WebUI 及 `/api/admin/*` 管理路由 |
+| `--tls-self-signed` | `RELAYDESK_TLS_SELF_SIGNED` | `false` | 启用自签原生 TLS（持久化至 SQLite，支持任意 SNI） |
+| `--tls-cert <路径>` | `RELAYDESK_TLS_CERT` | 无 | 原生 TLS PEM 证书链文件（需与 `--tls-key` 成对使用） |
+| `--tls-key <路径>` | `RELAYDESK_TLS_KEY` | 无 | 原生 TLS PEM 私钥文件（需与 `--tls-cert` 成对使用） |
+| — | `RUST_LOG` | `relaydesk_server=info` | 日志级别（如 `relaydesk_server=debug`） |
+
+### 账号管理（`/admin` WebUI + CLI）
+首次部署打开浏览器访问 `https://你的域名(或IP)/admin`，按引导页面创建首个管理员账号后，即可在 Web 控制台新建用户、重置密码、启用/禁用账号与强制下线在线设备。若需关闭 Web 管理入口，启动时加 `--no-admin-ui`（或 `RELAYDESK_NO_ADMIN_UI=1`）。
+
+也可以随时通过 CLI 管理账号（或找回管理员密码）：
+```bash
+DB=/var/lib/relaydesk/relaydesk.db
+
+./relaydesk-server --db "$DB" user add admin '你的密码' --admin   # 创建管理员
+./relaydesk-server --db "$DB" user add gewei '用户密码'           # 创建普通用户
+./relaydesk-server --db "$DB" user passwd admin '新密码'          # 重置密码（立即吊销旧 token）
+./relaydesk-server --db "$DB" user set-admin gewei true           # 授予/撤销管理员（true/false）
+./relaydesk-server --db "$DB" user disable gewei                  # 禁用账号（立即吊销旧 token）
+./relaydesk-server --db "$DB" user enable gewei                   # 启用账号
+./relaydesk-server --db "$DB" user delete gewei                   # 删除账号
+./relaydesk-server --db "$DB" user list                           # 查看所有账号、角色与状态
+```
+
+### systemd 常驻与健康检查
+服务端内置 `SIGTERM` / `SIGINT` 优雅退出。部署为系统服务：
+```bash
+sudo install -m 755 relaydesk-server /usr/local/bin/relaydesk-server
+sudo cp deploy/relaydesk-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now relaydesk-server
+sudo journalctl -u relaydesk-server -f
+```
+> 若改用模式 B/C 直接监听 `0.0.0.0:443`（`< 1024` 特权端口），需在 `[Service]` 中把 `ExecStart` 加上 `--tls-self-signed`（或 `--tls-cert`/`--tls-key`），并补充：
+> ```ini
+> AmbientCapabilities=CAP_NET_BIND_SERVICE
+> ```
+> 若使用自定义证书文件，还需确保 `DynamicUser=yes` 可读取对应证书路径（或改用专属运行用户）。
+
+健康检查接口为 `GET /healthz`：
+```bash
+curl http://127.0.0.1:9000/healthz           # 模式 A / D（本地回环）
+curl https://remote.gewei.fun/healthz        # 模式 A / C（正式证书）
+curl -k https://vps_ip:443/healthz           # 模式 B（自签证书）
 ```
 
 ---
