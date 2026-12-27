@@ -46,7 +46,7 @@ const AMYUNI_INTERFACE_GUID: GUID = GUID::from_values(
 const AMYUNI_IOCTL_PLUG_MONITOR: u32 = 2307084;
 const MAX_VIRTUAL_MONITORS: usize = 4;
 
-static AUTO_VDD_ON_HEADLESS: AtomicBool = AtomicBool::new(false);
+static AUTO_VDD_ON_HEADLESS: AtomicBool = AtomicBool::new(true);
 
 pub fn set_auto_virtual_display(enabled: bool) {
     AUTO_VDD_ON_HEADLESS.store(enabled, Ordering::Release);

@@ -151,7 +151,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub privacy_blackout: bool,
     /// Automatically plug in a Windows virtual display when no physical monitor is detected.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub virtual_display: bool,
 }
 
@@ -182,7 +182,7 @@ impl Default for AppConfig {
             dark_mode: false,
             language: UiLanguage::Zh,
             privacy_blackout: false,
-            virtual_display: false,
+            virtual_display: true,
         }
     }
 }
