@@ -299,7 +299,7 @@ async fn handle_incoming_direct(
         } else if static_tok.is_none() {
             Some((
                 DirectRejectReason::PinNotConfigured,
-                "被控端未设置局域网直连 PIN 码，请先在被控端「设置」中配置 PIN 码".to_string(),
+                "被控端未设置局域网直连 PIN 码，请先在被控端首页配置 PIN 码".to_string(),
             ))
         } else {
             Some((

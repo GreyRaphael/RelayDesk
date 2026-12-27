@@ -851,6 +851,13 @@ pub(crate) mod tests {
         app.press("设置").expect("opens settings drawer");
         app.wait_for("应用设置").expect("shows settings title");
         app.wait_for("保存并应用").expect("shows sticky settings save footer");
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("局域网直连 PIN 码")),
+            "duplicate LAN PIN input should be removed from Settings"
+        );
         app.press("简体中文").expect("switches language to English");
         app.wait_for("Settings").expect("UI switches to English");
         app.wait_for("Save & Apply")

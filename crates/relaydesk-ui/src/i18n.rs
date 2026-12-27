@@ -224,7 +224,6 @@ tr_strings! {
     group_device => ("本机与访问安全", "This Device & Access"),
     device_name_label => ("本机显示名称", "Device Name"),
     device_name_placeholder => ("如：办公室 Win10", "e.g. Office Win10"),
-    lan_pin_label => ("局域网直连 PIN 码（可选）", "LAN Direct PIN (Optional)"),
     lan_pin_placeholder => ("留空则仅允许已登录账号访问", "Optional PIN for zero-relay LAN access"),
     save_settings => ("保存设置", "Save Settings"),
     group_server => ("中继服务器与账号", "Relay Server & Account"),

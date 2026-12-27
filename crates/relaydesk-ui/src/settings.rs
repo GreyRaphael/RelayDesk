@@ -157,20 +157,6 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                             )),
                                             dark,
                                         ))
-                                        .child(labeled_field(
-                                            move || crate::i18n::Tr(lang.get()).lan_pin_label(),
-                                            esc_input(styled_input(
-                                                st.lan_pin_input,
-                                                move || {
-                                                    crate::i18n::Tr(lang.get())
-                                                        .lan_pin_placeholder()
-                                                        .to_string()
-                                                },
-                                                true,
-                                                dark,
-                                            )),
-                                            dark,
-                                        ))
                                         .child(dynamic(move || {
                                             let pal = Palette::for_dark(st_privacy.dark_mode.get());
                                             let tr = st_privacy.tr();

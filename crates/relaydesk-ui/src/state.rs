@@ -486,7 +486,6 @@ pub struct AppState {
 
     // Settings inputs
     pub device_name_input: Signal<String>,
-    pub lan_pin_input: Signal<String>,
 
     // Devices & LAN discovery
     pub search_query: Signal<String>,
@@ -556,7 +555,6 @@ impl AppState {
             signing_in: signal(false),
             login_error: signal(None),
             device_name_input: signal(cfg.device_name.clone()),
-            lan_pin_input: signal(cfg.direct_token.clone().unwrap_or_default()),
             show_login: signal(false),
             settings_open: signal(false),
             pin_prompt_open,
@@ -727,8 +725,6 @@ impl AppState {
 
     fn sync_inputs_from_config(&self, cfg: &AppConfig) {
         self.device_name_input.set(cfg.device_name.clone());
-        self.lan_pin_input
-            .set(cfg.direct_token.clone().unwrap_or_default());
         self.server_input.set(cfg.server_host.clone());
         self.username_input.set(cfg.username.clone());
         self.proxy_input
@@ -845,15 +841,12 @@ impl AppState {
     pub fn has_unsaved_settings(&self) -> bool {
         let cfg = self.get_config();
         let name = self.device_name_input.get();
-        let pin = self.lan_pin_input.get();
         let server = self.server_input.get();
         let proxy = self.proxy_input.get();
         let sni = self.tls_sni_input.get();
-        let saved_pin = cfg.direct_token.as_deref().unwrap_or("");
         let saved_proxy = cfg.http_proxy.as_deref().unwrap_or("");
         let saved_sni = cfg.tls_sni_override.as_deref().unwrap_or("");
         name.trim() != cfg.device_name.trim()
-            || pin.trim() != saved_pin.trim()
             || server.trim() != cfg.server_host.trim()
             || proxy.trim() != saved_proxy.trim()
             || sni.trim() != saved_sni.trim()
@@ -862,15 +855,12 @@ impl AppState {
     pub fn has_unsaved_settings_untracked(&self) -> bool {
         let cfg = self.get_config_untracked();
         let name = self.device_name_input.get_untracked();
-        let pin = self.lan_pin_input.get_untracked();
         let server = self.server_input.get_untracked();
         let proxy = self.proxy_input.get_untracked();
         let sni = self.tls_sni_input.get_untracked();
-        let saved_pin = cfg.direct_token.as_deref().unwrap_or("");
         let saved_proxy = cfg.http_proxy.as_deref().unwrap_or("");
         let saved_sni = cfg.tls_sni_override.as_deref().unwrap_or("");
         name.trim() != cfg.device_name.trim()
-            || pin.trim() != saved_pin.trim()
             || server.trim() != cfg.server_host.trim()
             || proxy.trim() != saved_proxy.trim()
             || sni.trim() != saved_sni.trim()
@@ -878,7 +868,6 @@ impl AppState {
 
     pub fn set_lan_pin(&self, pin: String) -> bool {
         let trimmed = pin.trim().to_string();
-        self.lan_pin_input.set(trimmed.clone());
         self.update_config(|c| {
             c.direct_token = if trimmed.is_empty() {
                 None
@@ -908,7 +897,6 @@ impl AppState {
 
     pub fn save_settings_inputs(&self) {
         let name = self.device_name_input.get_untracked().trim().to_string();
-        let pin = self.lan_pin_input.get_untracked().trim().to_string();
         let server = self.server_input.get_untracked().trim().to_string();
         let proxy = self.proxy_input.get_untracked().trim().to_string();
         let sni = self.tls_sni_input.get_untracked().trim().to_string();
@@ -946,7 +934,6 @@ impl AppState {
             if !name.is_empty() {
                 c.device_name = name;
             }
-            c.direct_token = if pin.is_empty() { None } else { Some(pin) };
             c.server_host = norm_host;
             c.use_tls = tls;
             if cleared_auth {
@@ -2661,7 +2648,10 @@ mod tests {
             assert!(st.service_running.get_untracked());
             assert_eq!(st.device_name_input.get_untracked(), "ServicePC");
             assert_eq!(st.server_input.get_untracked(), "svc.example.com");
-            assert_eq!(st.lan_pin_input.get_untracked(), "222222");
+            assert_eq!(
+                st.get_config_untracked().direct_token.as_deref(),
+                Some("222222")
+            );
             assert_eq!(st.dark_mode.get_untracked(), svc_cfg.dark_mode);
 
             // 2. Dirty state -> service stop falls back to local path, keeps unsaved edits, warns.
