@@ -15,6 +15,7 @@ pub(crate) enum PinPrompt {
         ip: String,
         port: u16,
         name: String,
+        os: String,
     },
     EditLocal,
 }
@@ -46,10 +47,11 @@ impl PinPromptState {
         }
     }
 
-    fn open_connect_lan(&self, ip: String, port: u16, name: String) {
+    fn open_connect_lan(&self, ip: String, port: u16, name: String, os: String) {
         self.input.set(String::new());
         self.error.set(None);
-        self.prompt.set(Some(PinPrompt::ConnectLan { ip, port, name }));
+        self.prompt
+            .set(Some(PinPrompt::ConnectLan { ip, port, name, os }));
         self.open_sig.set(true);
     }
 
@@ -73,7 +75,7 @@ impl PinPromptState {
         };
         let tr = crate::i18n::Tr(st.language.get_untracked());
         match kind {
-            PinPrompt::ConnectLan { ip, port, name } => {
+            PinPrompt::ConnectLan { ip, port, name, os } => {
                 let pin = self.input.get_untracked().trim().to_string();
                 if pin.is_empty() {
                     self.error.set(Some(
@@ -83,7 +85,7 @@ impl PinPromptState {
                     return;
                 }
                 self.close();
-                st.connect_lan(ip, port, pin, Some(name));
+                st.connect_lan_with_os(ip, port, pin, Some(name), Some(os));
             }
             PinPrompt::EditLocal => {
                 let val = self.input.get_untracked();
@@ -546,10 +548,9 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
         })
         .collect();
 
-    let lan_filtered: Vec<_> = st
-        .lan_peers
-        .get()
-        .into_iter()
+    let lan_all = st.lan_peers.get();
+    let lan_filtered: Vec<_> = lan_all
+        .iter()
         .filter(|p| p.device_id != cfg.device_id)
         .filter(|p| {
             query.is_empty()
@@ -557,6 +558,7 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                 || p.ip.to_ascii_lowercase().contains(&query)
                 || p.os.to_ascii_lowercase().contains(&query)
         })
+        .cloned()
         .collect();
 
     let has_any =
@@ -582,17 +584,30 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                     let key_fav = dev.key.clone();
                     let key_rm = dev.key.clone();
                     let name = dev.alias.clone().unwrap_or_else(|| dev.name.clone());
+                    let display_os = if !dev.os.trim().is_empty() {
+                        dev.os.clone()
+                    } else if let SavedDeviceKind::DirectLan { ip, port, .. } = &dev.kind {
+                        lan_all
+                            .iter()
+                            .find(|p| {
+                                p.ip == *ip && p.direct_port == *port && !p.os.trim().is_empty()
+                            })
+                            .map(|p| p.os.clone())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     let subtitle = match &dev.kind {
                         SavedDeviceKind::DirectLan { ip, port, .. } => {
-                            format!("{} · {ip}:{port}", tr.format_os(&dev.os))
+                            format!("{} · {ip}:{port}", tr.format_os(&display_os))
                         }
                         SavedDeviceKind::Relay { .. } => {
-                            format!("{} · {}", tr.format_os(&dev.os), tr.badge_relay())
+                            format!("{} · {}", tr.format_os(&display_os), tr.badge_relay())
                         }
                     };
                     let dev_kind = dev.kind.clone();
                     let dev_name = name.clone();
-                    let dev_os = dev.os.clone();
+                    let dev_os = display_os;
                     let dev_key = dev.key.clone();
                     let ps_saved = pin_prompt.clone();
 
@@ -648,13 +663,15 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                                             ip.clone(),
                                             *port,
                                             dev_name.clone(),
+                                            dev_os.clone(),
                                         );
                                     } else {
-                                        st_conn.connect_lan(
+                                        st_conn.connect_lan_with_os(
                                             ip.clone(),
                                             *port,
                                             saved_pin,
                                             Some(dev_name.clone()),
+                                            Some(dev_os.clone()),
                                         );
                                     }
                                 }
@@ -767,6 +784,7 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                     let ip = peer.ip.clone();
                     let port = peer.direct_port;
                     let name = peer.name.clone();
+                    let peer_os = peer.os.clone();
                     let pin_ok = peer.pin_configured;
                     let ps_lan = pin_prompt.clone();
                     device_row(
@@ -790,14 +808,25 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                             }
                             if !pin_ok {
                                 st_conn.show_toast(
-                                    "被控端未设置局域网 PIN，请先在被控端「设置」中配置 PIN 码",
+                                    "被控端未设置局域网 PIN，请先在被控端首页配置 PIN 码",
                                 );
                                 return;
                             }
                             if let Some(pin) = saved_pin.clone() {
-                                st_conn.connect_lan(ip.clone(), port, pin, Some(name.clone()));
+                                st_conn.connect_lan_with_os(
+                                    ip.clone(),
+                                    port,
+                                    pin,
+                                    Some(name.clone()),
+                                    Some(peer_os.clone()),
+                                );
                             } else {
-                                ps_lan.open_connect_lan(ip.clone(), port, name.clone());
+                                ps_lan.open_connect_lan(
+                                    ip.clone(),
+                                    port,
+                                    name.clone(),
+                                    peer_os.clone(),
+                                );
                             }
                         },
                     )

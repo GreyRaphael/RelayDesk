@@ -1117,6 +1117,13 @@ impl AppState {
                 let peers = scan_lan_peers(&self_id, Duration::from_millis(1200))
                     .await
                     .unwrap_or_default();
+                let mut backfilled = false;
+                st.update_config(|c| {
+                    backfilled = backfill_saved_device_os(c, &peers);
+                });
+                if backfilled {
+                    st.save_config();
+                }
                 st.lan_peers.set(peers);
                 st.lan_scanning.set(false);
             });
@@ -1290,6 +1297,17 @@ impl AppState {
     }
 
     pub fn connect_lan(&self, ip: String, port: u16, pin: String, display_name: Option<String>) {
+        self.connect_lan_with_os(ip, port, pin, display_name, None);
+    }
+
+    pub fn connect_lan_with_os(
+        &self,
+        ip: String,
+        port: u16,
+        pin: String,
+        display_name: Option<String>,
+        os: Option<String>,
+    ) {
         let key = format!("lan:{ip}:{port}");
         if let Some(existing) = self
             .sessions
@@ -1300,6 +1318,17 @@ impl AppState {
             self.active_tab.set(Some(existing.id));
             return;
         }
+        let resolved_os = os
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.lan_peers
+                    .get_untracked()
+                    .into_iter()
+                    .find(|p| p.ip == ip && p.direct_port == port && !p.os.trim().is_empty())
+                    .map(|p| p.os)
+            })
+            .unwrap_or_default();
         let title = display_name.unwrap_or_else(|| format!("{ip}:{port}"));
         let cfg = self.get_config_untracked();
         if !pin.is_empty() {
@@ -1311,7 +1340,7 @@ impl AppState {
             c.record_connection(
                 key.clone(),
                 title.clone(),
-                String::new(),
+                resolved_os.clone(),
                 SavedDeviceKind::DirectLan {
                     ip: ip.clone(),
                     port,
@@ -1329,7 +1358,7 @@ impl AppState {
         self.spawn_session(
             key.clone(),
             title,
-            String::new(),
+            resolved_os,
             target,
             cfg.codec_preference,
             Some(key),
@@ -2011,6 +2040,25 @@ pub(crate) fn is_http_unauthorized_error(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Backfill missing `os` on saved LAN direct records from newly discovered LAN peers.
+pub(crate) fn backfill_saved_device_os(cfg: &mut AppConfig, peers: &[DiscoveredLanPeer]) -> bool {
+    let mut changed = false;
+    for dev in &mut cfg.saved_devices {
+        if !dev.os.trim().is_empty() {
+            continue;
+        }
+        if let SavedDeviceKind::DirectLan { ip, port, .. } = &dev.kind
+            && let Some(peer) = peers
+                .iter()
+                .find(|p| p.ip == *ip && p.direct_port == *port && !p.os.trim().is_empty())
+        {
+            dev.os = peer.os.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Clear the stored plaintext LAN PIN for `key` in `saved_devices` after host PIN rejection.
 pub(crate) fn clear_saved_lan_pin(cfg: &mut AppConfig, key: &str) -> bool {
     let mut changed = false;
@@ -2232,6 +2280,67 @@ mod tests {
         };
         assert_eq!(pin_a, "");
         assert_eq!(pin_b, "654321");
+    }
+
+    #[test]
+    fn backfill_saved_device_os_fills_empty_lan_records_only() {
+        let mut cfg = AppConfig::default();
+        cfg.record_connection(
+            "lan:192.168.1.10:21121".into(),
+            "Win10".into(),
+            String::new(),
+            SavedDeviceKind::DirectLan {
+                ip: "192.168.1.10".into(),
+                port: 21121,
+                pin: "123456".into(),
+            },
+        );
+        cfg.record_connection(
+            "lan:192.168.1.11:21121".into(),
+            "Linux".into(),
+            "linux".into(),
+            SavedDeviceKind::DirectLan {
+                ip: "192.168.1.11".into(),
+                port: 21121,
+                pin: "654321".into(),
+            },
+        );
+        let peers = vec![
+            DiscoveredLanPeer {
+                device_id: "d1".into(),
+                name: "Win10".into(),
+                os: "windows".into(),
+                ip: "192.168.1.10".into(),
+                direct_port: 21121,
+                pin_configured: true,
+            },
+            DiscoveredLanPeer {
+                device_id: "d2".into(),
+                name: "Linux".into(),
+                os: "windows".into(),
+                ip: "192.168.1.11".into(),
+                direct_port: 21121,
+                pin_configured: true,
+            },
+        ];
+        assert!(backfill_saved_device_os(&mut cfg, &peers));
+        assert!(!backfill_saved_device_os(&mut cfg, &peers));
+        assert_eq!(
+            cfg.saved_devices
+                .iter()
+                .find(|d| d.key == "lan:192.168.1.10:21121")
+                .unwrap()
+                .os,
+            "windows"
+        );
+        assert_eq!(
+            cfg.saved_devices
+                .iter()
+                .find(|d| d.key == "lan:192.168.1.11:21121")
+                .unwrap()
+                .os,
+            "linux"
+        );
     }
 
     #[test]
