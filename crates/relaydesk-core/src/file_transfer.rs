@@ -77,19 +77,38 @@ struct ClipboardBatch {
     staged_paths: Vec<PathBuf>,
 }
 
-/// Returns `true` for the synthetic Windows drives listing path (`"__drives__"`) or a Windows
-/// drive root such as `"C:"`, `"C:\\"`, or `"D:/"`.
+fn has_zero_normalized_depth(rest: &str) -> bool {
+    let mut depth: usize = 0;
+    for seg in rest.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => depth = depth.saturating_sub(1),
+            _ => depth += 1,
+        }
+    }
+    depth == 0
+}
+
+/// Returns `true` for the synthetic Windows drives listing path (`"__drives__"`) or a filesystem
+/// root such as `"C:"`, `"C:\\"`, `"D:/"`, `"C:\\foo\\.."`, `"\\\\?\\C:\\"`, `"/"`, `"\\"`, or
+/// `"/tmp/.."`.
 pub fn is_windows_drive_root_or_virtual(raw: &str) -> bool {
     let t = raw.trim();
     if t == WINDOWS_DRIVES_VIRTUAL_PATH {
         return true;
     }
-    let no_sep = t.trim_end_matches(['\\', '/']);
-    if no_sep.len() == 2 {
-        let b = no_sep.as_bytes();
-        if b[0].is_ascii_alphabetic() && b[1] == b':' {
-            return true;
-        }
+    let stripped = t
+        .strip_prefix(r"\\?\")
+        .or_else(|| t.strip_prefix("//?/"))
+        .or_else(|| t.strip_prefix(r"\\.\"))
+        .or_else(|| t.strip_prefix("//./"))
+        .unwrap_or(t);
+    let b = stripped.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return has_zero_normalized_depth(&stripped[2..]);
+    }
+    if stripped.starts_with(['/', '\\']) {
+        return has_zero_normalized_depth(stripped);
     }
     false
 }
@@ -101,12 +120,19 @@ fn is_under_virtual_drives(raw: &str) -> bool {
         || t.starts_with("__drives__\\")
 }
 
-fn protected_drives_error_response(message: impl Into<String>) -> ControlMsg {
+fn protected_drives_error_response(requested_path: &str, message: impl Into<String>) -> ControlMsg {
     let mut resp = if cfg!(target_os = "windows") {
         list_directory(WINDOWS_DRIVES_VIRTUAL_PATH)
     } else {
+        let safe_path = if requested_path.trim() == WINDOWS_DRIVES_VIRTUAL_PATH
+            || is_under_virtual_drives(requested_path)
+        {
+            String::new()
+        } else {
+            requested_path.to_string()
+        };
         ControlMsg::FileListResponse {
-            path: WINDOWS_DRIVES_VIRTUAL_PATH.to_string(),
+            path: safe_path,
             parent: None,
             entries: Vec::new(),
             error: None,
@@ -116,6 +142,36 @@ fn protected_drives_error_response(message: impl Into<String>) -> ControlMsg {
         *error = Some(message.into());
     }
     resp
+}
+
+fn failed_start_msgs(
+    id: u64,
+    name: String,
+    dest_dir: String,
+    purpose: FileTransferPurpose,
+    conflict: FileConflictPolicy,
+    err: String,
+) -> Vec<ControlMsg> {
+    let mut msgs = Vec::with_capacity(2);
+    if matches!(purpose, FileTransferPurpose::ClipboardStage { .. }) {
+        // Wire-compatible batch-abort hint: let the receiver learn `purpose.batch_id` via
+        // `FileTransferStart` so the immediately following `Finish(ok:false)` cleans up the
+        // entire staged clipboard batch even when opening the source file failed pre-start.
+        msgs.push(ControlMsg::FileTransferStart {
+            id,
+            name,
+            total_bytes: 1,
+            dest_dir,
+            purpose,
+            conflict,
+        });
+    }
+    msgs.push(ControlMsg::FileTransferFinish {
+        id,
+        ok: false,
+        error: Some(err),
+    });
+    msgs
 }
 
 /// Bidirectional stop-and-wait chunked file transfer & directory browser engine.
@@ -306,11 +362,7 @@ impl FileTransferEngine {
             .unwrap_or_else(|| local_path.display().to_string());
         let err = format!("path not found: {}", local_path.display());
         (
-            vec![ControlMsg::FileTransferFinish {
-                id,
-                ok: false,
-                error: Some(err.clone()),
-            }],
+            failed_start_msgs(id, name.clone(), dest_dir, purpose, conflict, err.clone()),
             vec![TransferEvent::Failed {
                 id,
                 name,
@@ -365,11 +417,7 @@ impl FileTransferEngine {
             Ok(_) => {
                 let err = format!("not a regular file: {}", local_path.display());
                 return (
-                    vec![ControlMsg::FileTransferFinish {
-                        id,
-                        ok: false,
-                        error: Some(err.clone()),
-                    }],
+                    failed_start_msgs(id, name.clone(), dest_dir, purpose, conflict, err.clone()),
                     vec![TransferEvent::Failed {
                         id,
                         name,
@@ -381,11 +429,7 @@ impl FileTransferEngine {
             Err(e) => {
                 let err = format!("cannot open {}: {e}", local_path.display());
                 return (
-                    vec![ControlMsg::FileTransferFinish {
-                        id,
-                        ok: false,
-                        error: Some(err.clone()),
-                    }],
+                    failed_start_msgs(id, name.clone(), dest_dir, purpose, conflict, err.clone()),
                     vec![TransferEvent::Failed {
                         id,
                         name,
@@ -401,11 +445,7 @@ impl FileTransferEngine {
             Err(e) => {
                 let err = format!("open failed: {e}");
                 return (
-                    vec![ControlMsg::FileTransferFinish {
-                        id,
-                        ok: false,
-                        error: Some(err.clone()),
-                    }],
+                    failed_start_msgs(id, name.clone(), dest_dir, purpose, conflict, err.clone()),
                     vec![TransferEvent::Failed {
                         id,
                         name,
@@ -495,13 +535,6 @@ impl FileTransferEngine {
         (out_msgs, events)
     }
 
-    /// Cancel an active upload or download locally and return a cancel frame for the peer.
-    /// Callers managing queued transfers should prefer [`Self::cancel_and_pump`].
-    pub fn cancel(&mut self, id: u64) -> ControlMsg {
-        self.cancel_inner(id);
-        ControlMsg::FileTransferCancel { id }
-    }
-
     /// Cancel an active or queued transfer locally, clean up any `.part` temp file (never
     /// touching a pre-existing destination file), emit `TransferEvent::Failed` for the canceled
     /// item, and immediately pump `pending_outgoing`.
@@ -557,6 +590,7 @@ impl FileTransferEngine {
                 {
                     return (
                         vec![protected_drives_error_response(
+                            &path,
                             "mkdir refused: cannot create directory at drive root or virtual path",
                         )],
                         Vec::new(),
@@ -584,6 +618,7 @@ impl FileTransferEngine {
                 {
                     return (
                         vec![protected_drives_error_response(
+                            &old_path,
                             "rename refused: cannot rename drive root or virtual path",
                         )],
                         Vec::new(),
@@ -624,6 +659,7 @@ impl FileTransferEngine {
                 {
                     return (
                         vec![protected_drives_error_response(
+                            &path,
                             "delete refused: cannot delete drive root or virtual path",
                         )],
                         Vec::new(),
@@ -1312,6 +1348,14 @@ impl Drop for FileTransferEngine {
             drop(inc.file);
             let _ = fs::remove_file(&inc.part_path);
         }
+        for (_, batch) in self.clipboard_batches.drain() {
+            for staged in batch.staged_paths {
+                let _ = fs::remove_file(&staged);
+                if let Some(parent) = staged.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+        }
     }
 }
 
@@ -1436,9 +1480,21 @@ fn clear_readonly_file(path: &Path) {
             return;
         }
         let mut perms = meta.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = perms.mode();
+            if (mode & 0o200) == 0 {
+                perms.set_mode(mode | 0o200);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
         }
     }
 }
@@ -2434,5 +2490,157 @@ mod tests {
         assert!(late_evs.iter().all(|e| !matches!(e, TransferEvent::ClipboardFilesReady(_))));
         assert!(recv.clipboard_batches.is_empty());
         let _ = fs::remove_dir_all(&batch_dir);
+    }
+
+    #[test]
+    fn protected_paths_cover_roots_prefixes_and_unix_readonly_sets_owner_write_only() {
+        for bad in [
+            "__drives__",
+            "C:",
+            r"C:\",
+            "d:/",
+            r"C:\.",
+            r"C:\foo\..",
+            r"\\?\C:\",
+            r"\\?\C:\foo\..",
+            "/",
+            r"\",
+            "/.",
+            "/tmp/..",
+            "///",
+        ] {
+            assert!(
+                is_windows_drive_root_or_virtual(bad),
+                "expected protected root/virtual path for {bad:?}"
+            );
+        }
+        for ok in [
+            r"C:\Users\alice",
+            r"C:\foo\..\bar",
+            r"\\?\C:\Users",
+            "/tmp",
+            "/home/u/file.txt",
+        ] {
+            assert!(
+                !is_windows_drive_root_or_virtual(ok),
+                "unexpectedly rejected normal path {ok:?}"
+            );
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut engine = FileTransferEngine::new();
+            let (msgs, _) = engine.handle_message(ControlMsg::FileDeleteRequest {
+                path: "/".into(),
+            });
+            assert!(matches!(
+                msgs.first(),
+                Some(ControlMsg::FileListResponse { path, error: Some(_), .. })
+                    if path == "/" && path != WINDOWS_DRIVES_VIRTUAL_PATH
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir()
+                .join(format!("relaydesk-ft-perm-{}", uuid::Uuid::new_v4()));
+            let d = root.join("ro_dir");
+            let f = d.join("ro.txt");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(&f, b"x").unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o444)).unwrap();
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o555)).unwrap();
+            clear_readonly_file(&f);
+            clear_readonly_file(&d);
+            assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o644);
+            assert_eq!(fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o755);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn clipboard_batch_pre_start_failure_and_drop_clean_up_staged_files() {
+        let mut sender = FileTransferEngine::new();
+        let mut recv = FileTransferEngine::new();
+        let batch_id = 88_1122u64;
+        let purpose = FileTransferPurpose::ClipboardStage {
+            batch_id,
+            batch_total: 2,
+        };
+        let batch_dir = std::env::temp_dir()
+            .join("relaydesk-clip")
+            .join(format!("batch-{batch_id}"));
+        let _ = fs::remove_dir_all(&batch_dir);
+
+        // File 1 arrives and stages on receiver.
+        let _ = recv.handle_message(ControlMsg::FileTransferStart {
+            id: 1,
+            name: "one.txt".into(),
+            total_bytes: 3,
+            dest_dir: String::new(),
+            purpose,
+            conflict: FileConflictPolicy::Rename,
+        });
+        let _ = recv.handle_message(ControlMsg::FileTransferChunk {
+            id: 1,
+            offset: 0,
+            data: b"abc".to_vec(),
+        });
+        assert!(batch_dir.join("one.txt").exists());
+
+        // File 2 does not exist on sender -> emits Start(1) + Finish(ok:false) so receiver aborts.
+        let mut next_id = 2u64;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+        let (fail_msgs, _) = sender.enqueue_outgoing_path(
+            &mut alloc,
+            Path::new("/nonexistent/relaydesk_missing_clip.bin"),
+            String::new(),
+            purpose,
+            FileConflictPolicy::Rename,
+            true,
+        );
+        assert!(fail_msgs.iter().any(|m| matches!(m, ControlMsg::FileTransferStart { id: 2, .. })));
+        assert!(fail_msgs.iter().any(|m| matches!(
+            m,
+            ControlMsg::FileTransferFinish { id: 2, ok: false, .. }
+        )));
+        for m in fail_msgs {
+            let _ = recv.handle_message(m);
+        }
+        assert!(!batch_dir.join("one.txt").exists());
+        assert!(recv.clipboard_batches.is_empty());
+
+        // Incomplete batch left on receiver must also be removed on Drop.
+        let batch_id2 = 88_3344u64;
+        let purpose2 = FileTransferPurpose::ClipboardStage {
+            batch_id: batch_id2,
+            batch_total: 2,
+        };
+        let batch_dir2 = std::env::temp_dir()
+            .join("relaydesk-clip")
+            .join(format!("batch-{batch_id2}"));
+        let _ = fs::remove_dir_all(&batch_dir2);
+        let _ = recv.handle_message(ControlMsg::FileTransferStart {
+            id: 10,
+            name: "keep_temp.txt".into(),
+            total_bytes: 2,
+            dest_dir: String::new(),
+            purpose: purpose2,
+            conflict: FileConflictPolicy::Rename,
+        });
+        let _ = recv.handle_message(ControlMsg::FileTransferChunk {
+            id: 10,
+            offset: 0,
+            data: b"hi".to_vec(),
+        });
+        assert!(batch_dir2.join("keep_temp.txt").exists());
+        drop(recv);
+        assert!(!batch_dir2.join("keep_temp.txt").exists());
+        assert!(!batch_dir2.exists());
     }
 }

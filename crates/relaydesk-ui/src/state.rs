@@ -351,7 +351,8 @@ impl SessionTab {
             .count()
     }
 
-    /// True when any desktop overlay/drawer/popover or terminal Full/disconnect state covers the canvas.
+    /// True when any desktop overlay/drawer/popover, terminal Full, or disconnected/reconnecting
+    /// state covers or interrupts the canvas.
     pub fn has_desktop_blocking_overlay(&self, settings_open: bool) -> bool {
         settings_open
             || self.show_files.get()
@@ -359,6 +360,8 @@ impl SessionTab {
             || self.show_res_menu.get()
             || self.show_conn_info.get()
             || self.terminal_mode.get() == TerminalMode::Full
+            || !self.connected.get()
+            || self.reconnecting.get().is_some()
             || self.disconnected.get().is_some()
     }
 
@@ -369,6 +372,8 @@ impl SessionTab {
             || self.show_res_menu.get_untracked()
             || self.show_conn_info.get_untracked()
             || self.terminal_mode.get_untracked() == TerminalMode::Full
+            || !self.connected.get_untracked()
+            || self.reconnecting.get_untracked().is_some()
             || self.disconnected.get_untracked().is_some()
     }
 

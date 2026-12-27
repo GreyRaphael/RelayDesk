@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::time::Duration;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -263,7 +263,7 @@ pub fn decode_png_to_rgba(png: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn snapshot_current_hash(cb: &mut arboard::Clipboard) -> Option<u64> {
     if let Ok(paths) = cb.get().file_list() {
-        let regular: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+        let (regular, _) = take_clipboard_files(paths);
         if !regular.is_empty() {
             return Some(hash_files(&regular));
         }
@@ -287,18 +287,21 @@ enum RemoteClipboardApply {
     Files(Vec<PathBuf>),
 }
 
+const WORKER_INIT: u8 = 0;
+const WORKER_AVAILABLE: u8 = 1;
+const WORKER_UNAVAILABLE: u8 = 2;
+
 /// Non-blocking clipboard worker running OS clipboard I/O and PNG image compression/decompression
 /// on a dedicated background thread so the async control loop (mouse/keyboard/ping) never stalls.
 pub struct ClipboardWorker {
     apply_tx: Option<std::sync::mpsc::SyncSender<RemoteClipboardApply>>,
-    available: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
 }
 
 impl ClipboardWorker {
     pub fn spawn() -> (Self, mpsc::Receiver<ClipboardChange>) {
         let (local_tx, local_rx) = mpsc::channel::<ClipboardChange>(4);
-        let available = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
 
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -307,7 +310,7 @@ impl ClipboardWorker {
             return (
                 Self {
                     apply_tx: None,
-                    available,
+                    state: Arc::new(AtomicU8::new(WORKER_UNAVAILABLE)),
                     stop,
                 },
                 local_rx,
@@ -317,20 +320,23 @@ impl ClipboardWorker {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let (apply_tx, apply_rx) = std::sync::mpsc::sync_channel::<RemoteClipboardApply>(8);
-            let avail_bg = Arc::clone(&available);
+            let state = Arc::new(AtomicU8::new(WORKER_INIT));
+            let state_bg = Arc::clone(&state);
             let stop_bg = Arc::clone(&stop);
 
             let _ = std::thread::Builder::new()
                 .name("relaydesk-clipboard".into())
                 .spawn(move || {
                     if stop_bg.load(Ordering::Acquire) {
+                        state_bg.store(WORKER_UNAVAILABLE, Ordering::Release);
                         return;
                     }
                     let mut sync = ClipboardSync::new();
                     if !sync.is_available() {
+                        state_bg.store(WORKER_UNAVAILABLE, Ordering::Release);
                         return;
                     }
-                    avail_bg.store(true, Ordering::Release);
+                    state_bg.store(WORKER_AVAILABLE, Ordering::Release);
                     while !stop_bg.load(Ordering::Acquire) {
                         match apply_rx.recv_timeout(Duration::from_millis(750)) {
                             Ok(RemoteClipboardApply::Text(t)) => sync.set_from_remote(&t),
@@ -360,7 +366,7 @@ impl ClipboardWorker {
             (
                 Self {
                     apply_tx: Some(apply_tx),
-                    available,
+                    state,
                     stop,
                 },
                 local_rx,
@@ -369,17 +375,28 @@ impl ClipboardWorker {
     }
 
     pub fn is_available(&self) -> bool {
-        self.available.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == WORKER_AVAILABLE
     }
 
-    pub fn apply_text(&self, text: String) {
+    /// Enqueue remote clipboard text onto the background `arboard` worker.
+    /// Returns `true` when the desktop worker owns OS clipboard writes (including during
+    /// startup initialization) so callers never double-write via NSH `set_clipboard_text`.
+    pub fn apply_text(&self, text: String) -> bool {
+        if self.state.load(Ordering::Acquire) == WORKER_UNAVAILABLE {
+            return false;
+        }
         if let Some(tx) = &self.apply_tx {
             let _ = tx.try_send(RemoteClipboardApply::Text(text));
+            true
+        } else {
+            false
         }
     }
 
+    /// Enqueue a remote PNG image onto the background `arboard` worker (buffering during
+    /// desktop startup initialization instead of dropping early images).
     pub fn apply_image_png(&self, png: Vec<u8>) -> bool {
-        if !self.is_available() {
+        if self.state.load(Ordering::Acquire) == WORKER_UNAVAILABLE {
             return false;
         }
         self.apply_tx
@@ -388,6 +405,9 @@ impl ClipboardWorker {
     }
 
     pub fn apply_files(&self, paths: Vec<PathBuf>) {
+        if self.state.load(Ordering::Acquire) == WORKER_UNAVAILABLE {
+            return;
+        }
         if let Some(tx) = &self.apply_tx {
             let _ = tx.try_send(RemoteClipboardApply::Files(paths));
         }
@@ -481,5 +501,27 @@ mod tests {
         assert_eq!(kept.len(), MAX_CLIPBOARD_FILES_COUNT);
         assert_eq!(skipped, 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_worker_buffers_during_init_and_rejects_when_unavailable() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RemoteClipboardApply>(4);
+        let worker_init = ClipboardWorker {
+            apply_tx: Some(tx),
+            state: Arc::new(AtomicU8::new(WORKER_INIT)),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(worker_init.apply_text("hello".into()));
+        assert!(worker_init.apply_image_png(vec![0x89, b'P', b'N', b'G']));
+        assert!(matches!(rx.try_recv(), Ok(RemoteClipboardApply::Text(t)) if t == "hello"));
+        assert!(matches!(rx.try_recv(), Ok(RemoteClipboardApply::ImagePng(_))));
+
+        let worker_dead = ClipboardWorker {
+            apply_tx: None,
+            state: Arc::new(AtomicU8::new(WORKER_UNAVAILABLE)),
+            stop: Arc::new(AtomicBool::new(true)),
+        };
+        assert!(!worker_dead.apply_text("hello".into()));
+        assert!(!worker_dead.apply_image_png(vec![1, 2, 3]));
     }
 }

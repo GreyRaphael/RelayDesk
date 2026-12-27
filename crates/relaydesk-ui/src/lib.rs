@@ -238,15 +238,11 @@ fn root_shell(st: AppState) -> impl IntoElement {
     // `root_shell` is the single owner of `set_key_grab` and only invokes the bridge when the
     // effective target tab ID changes, so opening/closing an inactive tab never churns the hook.
     if !is_mobile() {
-        let window_focused = signal(win.state().map_or(true, |s| s.focused));
-        win.on_focus_change(move |focused| {
-            window_focused.set(focused);
-        });
-
+        let win_grab = win.clone();
         let st_grab = st.clone();
         let last_grab_id = Rc::new(Cell::new(None::<u64>));
         effect(move || {
-            let focused = window_focused.get();
+            let focused = win_grab.state().map_or(true, |s| s.focused);
             let settings_open = st_grab.settings_open.get();
             let active_id = st_grab.active_tab.get();
             let next_target = active_id.and_then(|id| {
@@ -1286,19 +1282,27 @@ pub(crate) mod tests {
             assert_eq!(st.active_tab.get_untracked(), Some(b.id));
 
             b.key_grab_enabled.set(true);
+            // Before initial connection completes, grab & canvas focus stay blocked.
+            assert!(!b.is_desktop_key_grab_eligible(false, true));
+            assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
+            b.connected.set(true);
             assert!(b.is_desktop_key_grab_eligible(false, true));
             assert!(!b.is_desktop_key_grab_eligible(false, false));
             assert!(!b.is_desktop_key_grab_eligible(true, true));
             assert!(b.is_desktop_canvas_focus_eligible_untracked(false));
             assert!(!b.is_desktop_canvas_focus_eligible_untracked(true));
 
-            // Each blocking overlay/drawer/popover/Full/disconnect disables grab & focus eligibility.
+            // Each blocking overlay/drawer/popover/Full/reconnect/disconnect disables grab & focus.
             for toggle in [b.show_files, b.show_tunnels, b.show_res_menu, b.show_conn_info] {
                 toggle.set(true);
                 assert!(!b.is_desktop_key_grab_eligible(false, true));
                 assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
                 toggle.set(false);
             }
+            b.reconnecting.set(Some((1, 2, "drop".to_string())));
+            assert!(!b.is_desktop_key_grab_eligible(false, true));
+            assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
+            b.reconnecting.set(None);
             b.terminal_mode.set(crate::state::TerminalMode::Split);
             assert!(b.is_desktop_key_grab_eligible(false, true));
             assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));

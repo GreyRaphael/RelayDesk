@@ -19,6 +19,23 @@ pub(crate) enum PtyWriteError {
     Closed(String),
 }
 
+fn send_ctrl_reliable(out: &mpsc::Sender<ControlMsg>, msg: ControlMsg) {
+    match out.try_send(msg) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(msg)) => {
+            let out = out.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = out.send(msg).await;
+                });
+            } else {
+                let _ = out.blocking_send(msg);
+            }
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
 /// Host-side native PTY manager (direct Windows ConPTY on Windows, `portable-pty` openpty on Unix).
 pub struct HostTerminalManager {
     sessions: HashMap<u32, ActivePty>,
@@ -44,11 +61,14 @@ impl HostTerminalManager {
             }
             Err(e) => {
                 warn!(id, error = %e, "failed to open remote PTY terminal");
-                let _ = self.ctrl_out.try_send(ControlMsg::TerminalClosed {
-                    id,
-                    exit_code: None,
-                    error: Some(e.to_string()),
-                });
+                send_ctrl_reliable(
+                    &self.ctrl_out,
+                    ControlMsg::TerminalClosed {
+                        id,
+                        exit_code: None,
+                        error: Some(e.to_string()),
+                    },
+                );
             }
         }
     }
@@ -69,11 +89,14 @@ impl HostTerminalManager {
             Err(PtyWriteError::Closed(err)) => {
                 debug!(id, error = %err, "PTY input pipe closed");
                 self.close(id);
-                let _ = self.ctrl_out.try_send(ControlMsg::TerminalClosed {
-                    id,
-                    exit_code: None,
-                    error: Some(err),
-                });
+                send_ctrl_reliable(
+                    &self.ctrl_out,
+                    ControlMsg::TerminalClosed {
+                        id,
+                        exit_code: None,
+                        error: Some(err),
+                    },
+                );
             }
         }
     }

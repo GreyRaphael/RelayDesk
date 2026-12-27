@@ -49,6 +49,14 @@ fn remove_host_stream_if_token(
     }
 }
 
+fn format_target_addr(host: &str, port: u16) -> String {
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// Host-side outbound TCP forwarder multiplexed over `ControlMsg::Tunnel*`.
 pub struct HostTunnelManager {
     streams: Arc<Mutex<HashMap<u32, HostStreamEntry>>>,
@@ -89,9 +97,16 @@ impl HostTunnelManager {
                 let streams = Arc::clone(&self.streams);
                 let out = self.ctrl_out.clone();
                 tokio::spawn(async move {
-                    let addr = format!("{target_host}:{target_port}");
-                    match tokio::time::timeout(TUNNEL_CONNECT_TIMEOUT, TcpStream::connect(&addr))
-                        .await
+                    let connect_host = target_host
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(target_host.as_str());
+                    let addr = format_target_addr(connect_host, target_port);
+                    match tokio::time::timeout(
+                        TUNNEL_CONNECT_TIMEOUT,
+                        TcpStream::connect((connect_host, target_port)),
+                    )
+                    .await
                     {
                         Ok(Ok(stream)) => {
                             let still_active = streams
@@ -798,5 +813,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(close_msg, ControlMsg::TunnelClose { stream_id: 77 }));
+    }
+
+    #[tokio::test]
+    async fn host_tunnel_formats_and_connects_unbracketed_ipv6() {
+        assert_eq!(format_target_addr("::1", 8080), "[::1]:8080");
+        assert_eq!(format_target_addr("127.0.0.1", 8080), "127.0.0.1:8080");
+        assert_eq!(format_target_addr("[::1]", 8080), "[::1]:8080");
+
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return; // IPv6 loopback unavailable in this environment.
+        };
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut host_mgr = HostTunnelManager::new(tx);
+        host_mgr.handle_message(ControlMsg::TunnelOpen {
+            stream_id: 1,
+            target_host: "::1".into(),
+            target_port: port,
+        });
+        let opened = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(opened, ControlMsg::TunnelOpened { stream_id: 1, ok: true, .. }));
+        host_mgr.handle_message(ControlMsg::TunnelClose { stream_id: 1 });
     }
 }

@@ -256,6 +256,20 @@ fn is_release_event(msg: &ControlMsg) -> bool {
     )
 }
 
+fn matching_release_for_press(msg: &ControlMsg) -> Option<ControlMsg> {
+    match *msg {
+        ControlMsg::KeyEvent { code, down: true } => Some(ControlMsg::KeyEvent {
+            code,
+            down: false,
+        }),
+        ControlMsg::MouseButton { button, down: true } => Some(ControlMsg::MouseButton {
+            button,
+            down: false,
+        }),
+        _ => None,
+    }
+}
+
 impl ViewerHandle {
     pub fn send_control(&self, msg: ControlMsg) {
         if self.closed.load(Ordering::Relaxed) {
@@ -279,8 +293,17 @@ impl ViewerHandle {
             self.mouse_wake.notify_one();
             return;
         }
+        let stale_release = matching_release_for_press(&msg);
         match self.cmd_tx.try_send(ViewerCommand::SendControl(msg)) {
-            Ok(()) => {}
+            Ok(()) => {
+                // If a new press succeeded in entering `cmd_tx`, drop any older deferred release
+                // for the same key/button so it cannot drain later and cut off the new press.
+                if let Some(rel) = stale_release {
+                    if let Ok(mut q) = self.pending_releases.lock() {
+                        q.retain(|item| item != &rel);
+                    }
+                }
+            }
             Err(mpsc::error::TrySendError::Full(ViewerCommand::SendControl(msg)))
                 if is_release_event(&msg) =>
             {
@@ -1357,9 +1380,7 @@ async fn run_viewer_transport(
                             });
                         }
                         ControlMsg::ClipboardText { text } => {
-                            let handled_by_worker = clipboard.is_available();
-                            clipboard.apply_text(text.clone());
-                            if !handled_by_worker {
+                            if !clipboard.apply_text(text.clone()) {
                                 let _ = event_tx.try_send(ViewerEvent::Clipboard(text));
                             }
                         }
@@ -1673,5 +1694,51 @@ mod tests {
         record_silent_mkdir(&mut pending, r"C:\work\proj\sub");
         assert!(consume_silent_mkdir(&mut pending, r"C:\work\proj"));
         assert!(!consume_silent_mkdir(&mut pending, r"C:\work\proj"));
+    }
+
+    #[test]
+    fn new_press_clears_stale_pending_release_for_same_key_or_button() {
+        use relaydesk_proto::{MouseButton, UnifiedKeyCode};
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ViewerCommand>(1);
+        let pending_releases = Arc::new(Mutex::new(VecDeque::new()));
+        let handle = ViewerHandle {
+            cmd_tx,
+            latest_mouse: Arc::new(Mutex::new(None)),
+            mouse_wake: Arc::new(Notify::new()),
+            pending_releases: Arc::clone(&pending_releases),
+            release_wake: Arc::new(Notify::new()),
+            closed: Arc::new(AtomicBool::new(false)),
+            auto_reconnect: Arc::new(AtomicBool::new(false)),
+            reconnect_wake: Arc::new(Notify::new()),
+        };
+
+        handle.send_control(ControlMsg::RequestKeyframe);
+        // Queue stale releases for KeyA and Left while cmd_tx is full.
+        handle.send_control(ControlMsg::KeyEvent {
+            code: UnifiedKeyCode::KeyA,
+            down: false,
+        });
+        handle.send_control(ControlMsg::MouseButton {
+            button: MouseButton::Left,
+            down: false,
+        });
+        assert_eq!(pending_releases.lock().unwrap().len(), 2);
+
+        // Drain 1 slot and enqueue a new KeyA press -> stale KeyA release must be cleared,
+        // while unrelated MouseButton::Left release stays intact.
+        let _ = cmd_rx.try_recv();
+        handle.send_control(ControlMsg::KeyEvent {
+            code: UnifiedKeyCode::KeyA,
+            down: true,
+        });
+        let q = pending_releases.lock().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(
+            q[0],
+            ControlMsg::MouseButton {
+                button: MouseButton::Left,
+                down: false,
+            }
+        );
     }
 }

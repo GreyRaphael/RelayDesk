@@ -95,6 +95,7 @@ pub const fn should_grab_windows_key(vk: u32, alt_down: bool, ctrl_down: bool) -
 #[derive(Default)]
 pub struct GrabbedKeyTracker {
     swallowed_mask: std::sync::atomic::AtomicU8,
+    synthesized_mod_mask: std::sync::atomic::AtomicU8,
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -102,6 +103,7 @@ impl GrabbedKeyTracker {
     pub const fn new() -> Self {
         Self {
             swallowed_mask: std::sync::atomic::AtomicU8::new(0),
+            synthesized_mod_mask: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -116,6 +118,39 @@ impl GrabbedKeyTracker {
             _ => 0,
         }
     }
+
+    const fn mod_code_bit(code: UnifiedKeyCode) -> u8 {
+        match code {
+            UnifiedKeyCode::ControlLeft => 1 << 0,
+            UnifiedKeyCode::ControlRight => 1 << 1,
+            UnifiedKeyCode::AltLeft => 1 << 2,
+            UnifiedKeyCode::AltRight => 1 << 3,
+            UnifiedKeyCode::ShiftLeft => 1 << 4,
+            UnifiedKeyCode::ShiftRight => 1 << 5,
+            _ => 0,
+        }
+    }
+
+    const fn mod_vk_bit(vk: u32) -> u8 {
+        match vk {
+            0xA2 => 1 << 0, // VK_LCONTROL
+            0xA3 => 1 << 1, // VK_RCONTROL
+            0xA4 => 1 << 2, // VK_LMENU
+            0xA5 => 1 << 3, // VK_RMENU
+            0xA0 => 1 << 4, // VK_LSHIFT
+            0xA1 => 1 << 5, // VK_RSHIFT
+            _ => 0,
+        }
+    }
+
+    const ALL_MODS: [UnifiedKeyCode; 6] = [
+        UnifiedKeyCode::ControlLeft,
+        UnifiedKeyCode::ControlRight,
+        UnifiedKeyCode::AltLeft,
+        UnifiedKeyCode::AltRight,
+        UnifiedKeyCode::ShiftLeft,
+        UnifiedKeyCode::ShiftRight,
+    ];
 
     /// Evaluate a low-level hook key event assuming the RelayDesk window is foreground.
     #[cfg(test)]
@@ -179,19 +214,49 @@ impl GrabbedKeyTracker {
         }
     }
 
-    /// Atomically drain every currently swallowed key so callers can emit `down: false`
-    /// releases before tearing down or switching the grab target.
+    /// Record modifiers synthesized by `modifier_sync_prefix` so `stop()` can release them.
+    pub fn record_synthesized_mods(&self, mods: &[UnifiedKeyCode]) {
+        let mut bits = 0u8;
+        for &m in mods {
+            bits |= Self::mod_code_bit(m);
+        }
+        if bits != 0 {
+            self.synthesized_mod_mask
+                .fetch_or(bits, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// Clear a synthesized modifier bit once the real physical modifier key-up passes through.
+    pub fn clear_synthesized_mod_vk(&self, vk: u32) {
+        let bit = Self::mod_vk_bit(vk);
+        if bit != 0 {
+            self.synthesized_mod_mask
+                .fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// Atomically drain every currently swallowed key and synthesized modifier (non-modifiers
+    /// first, then modifiers) so callers can emit `down: false` releases cleanly on teardown.
     pub fn drain_swallowed(&self) -> Vec<UnifiedKeyCode> {
         let mask = self
             .swallowed_mask
             .swap(0, std::sync::atomic::Ordering::AcqRel);
-        if mask == 0 {
+        let mod_mask = self
+            .synthesized_mod_mask
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        if mask == 0 && mod_mask == 0 {
             return Vec::new();
         }
-        Self::ALL_TRACKED
+        let mut out: Vec<UnifiedKeyCode> = Self::ALL_TRACKED
             .into_iter()
             .filter_map(|(vk, code)| ((mask & Self::vk_bit(vk)) != 0).then_some(code))
-            .collect()
+            .collect();
+        for code in Self::ALL_MODS {
+            if (mod_mask & Self::mod_code_bit(code)) != 0 {
+                out.push(code);
+            }
+        }
+        out
     }
 
     /// Evaluate a low-level hook key event taking into account whether RelayDesk currently holds
@@ -218,6 +283,8 @@ impl GrabbedKeyTracker {
     pub fn clear(&self) {
         self.swallowed_mask
             .store(0, std::sync::atomic::Ordering::Release);
+        self.synthesized_mod_mask
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -235,11 +302,15 @@ pub fn dispatch_hook_key(
 ) -> bool {
     let alt_down = alt_flag || mods.any_alt();
     let ctrl_down = mods.any_ctrl();
+    if !down {
+        tracker.clear_synthesized_mod_vk(vk);
+    }
     let Some(code) = tracker.peek_with_focus(vk, down, alt_down, ctrl_down, window_focused) else {
         return false;
     };
-    let mut batch = Vec::with_capacity(5);
-    for m in modifier_sync_prefix(vk, down, mods) {
+    let prefix = modifier_sync_prefix(vk, down, mods);
+    let mut batch = Vec::with_capacity(prefix.len() + 1);
+    for &m in &prefix {
         batch.push(ControlMsg::KeyEvent {
             code: m,
             down: true,
@@ -247,6 +318,7 @@ pub fn dispatch_hook_key(
     }
     batch.push(ControlMsg::KeyEvent { code, down });
     if send(&batch) {
+        tracker.record_synthesized_mods(&prefix);
         tracker.commit(vk, down);
         true
     } else {
@@ -663,7 +735,17 @@ mod tests {
         );
         assert!(!up_swallowed);
 
-        // Win down + stop() drains both Escape and MetaLeft and emits down: false idempotently.
+        // Real ShiftRight key-up clears its synthesized bit; Win down + stop() then drains
+        // Escape, MetaLeft, and still-held ControlRight without double-releasing ShiftRight.
+        assert!(!dispatch_hook_key(
+            &tracker,
+            0xA1, // VK_RSHIFT
+            false,
+            PhysicalModifiers::default(),
+            false,
+            false,
+            |_| false,
+        ));
         assert!(dispatch_hook_key(
             &tracker,
             0x5B,
@@ -684,6 +766,10 @@ mod tests {
                 },
                 ControlMsg::KeyEvent {
                     code: UnifiedKeyCode::Escape,
+                    down: false,
+                },
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::ControlRight,
                     down: false,
                 },
             ]
