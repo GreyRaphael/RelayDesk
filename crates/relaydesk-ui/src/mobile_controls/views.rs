@@ -977,6 +977,8 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
     let fps = tab.fps.get();
     let preset = tab.quality_preset.get();
     let (rw, rh) = tab.remote_size.get();
+    let displays = tab.displays.get();
+    let active_disp = tab.active_display.get();
 
     let st_back = st.clone();
     let t_back = tab.clone();
@@ -1021,6 +1023,34 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                         .child(icon_view(Icon::Close, 15.0, pal.muted)),
                 ),
         )
+        .children((displays.len() > 1).then(|| {
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(displays.iter().map(|d| {
+                    let idx = d.index;
+                    let is_active = idx == active_disp;
+                    let t_d = tab.clone();
+                    action_btn(
+                        tr.monitor_label(idx),
+                        if is_active {
+                            pal.primary
+                        } else {
+                            pal.surface_alt
+                        },
+                        if is_active { pal.primary_fg } else { pal.fg },
+                        (!is_active).then_some(pal.border),
+                        move || {
+                            t_d.active_display.set(idx);
+                            t_d.handle.select_display(idx);
+                            t_d.mobile.mobile_more_menu.set(false);
+                        },
+                    )
+                    .test_id(&format!("mobile-display-{idx}"))
+                }))
+        }))
         .child(
             view()
                 .flex_row()

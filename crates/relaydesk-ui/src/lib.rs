@@ -1185,6 +1185,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn headless_android_multi_monitor_switcher_selects_display() {
+        use relaydesk_proto::DisplayInfo;
+
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        reset_isolated_test_config_dir("android-multimon");
+
+        #[component]
+        fn MultiMonHarness() -> impl IntoElement {
+            let st = AppState::init();
+            st.connect_lan("127.0.0.1".to_string(), 1, "123456".to_string(), None);
+            let tab = st.sessions.get_untracked()[0].clone();
+            tab.displays.set(vec![
+                DisplayInfo {
+                    index: 0,
+                    name: "Display 1".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                },
+                DisplayInfo {
+                    index: 1,
+                    name: "Display 2".to_string(),
+                    width: 2560,
+                    height: 1440,
+                    x: 1920,
+                    y: 0,
+                    primary: false,
+                },
+            ]);
+            tab.active_display.set(0);
+            tab.mobile.mobile_more_menu.set(true);
+            let active = tab.active_display;
+            let more_open = tab.mobile.mobile_more_menu;
+            view()
+                .flex_1()
+                .child(root_shell(st))
+                .child(dynamic(move || {
+                    text(format!("__active={}__more={}", active.get(), more_open.get()))
+                }))
+        }
+
+        let mut cfg = EngineConfig::new(Root::of::<MultiMonHarness>());
+        cfg.environment.os = Os::Android;
+        let mut app = Headless::start(cfg).expect("headless Android multimon harness starts");
+        app.wait_for("屏1").expect("monitor 1 pill visible");
+        app.wait_for("屏2").expect("monitor 2 pill visible");
+        app.press("mobile-display-1")
+            .expect("press mobile monitor 2 button");
+        app.wait_for("__active=1__more=false")
+            .expect("active_display switches to 1 and closes more sheet");
+    }
+
+    #[test]
     fn headless_tab_switch_and_terminal_toggle_keep_sessions_mounted() {
         let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         reset_isolated_test_config_dir("keep-alive-tabs");

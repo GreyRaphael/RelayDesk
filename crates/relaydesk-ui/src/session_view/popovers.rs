@@ -356,6 +356,8 @@ pub(super) fn resolution_popover(
 ) -> impl IntoElement {
     use relaydesk_core::viewer::QualityPreset;
     let modes = tab.modes.get();
+    let displays = tab.displays.get();
+    let active_disp = tab.active_display.get();
     let (cur_w, cur_h) = tab.remote_size.get();
     let is_headless = tab.is_headless.get();
     let init_res = tab.initial_res.get();
@@ -401,6 +403,33 @@ pub(super) fn resolution_popover(
                 t_close.show_res_menu.set(false);
             },
         ))
+        // Mobile multi-monitor selector (desktop shows monitor pills on top toolbar)
+        .children((mobile && displays.len() > 1).then(|| {
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .children(displays.iter().map(|d| {
+                    let idx = d.index;
+                    let is_active = idx == active_disp;
+                    let t_d = tab.clone();
+                    action_btn(
+                        tr.monitor_label(idx),
+                        if is_active {
+                            pal.primary
+                        } else {
+                            pal.surface_alt
+                        },
+                        if is_active { pal.primary_fg } else { pal.fg },
+                        (!is_active).then_some(pal.border),
+                        move || {
+                            t_d.active_display.set(idx);
+                            t_d.handle.select_display(idx);
+                            t_d.show_res_menu.set(false);
+                        },
+                    )
+                }))
+        }))
         // Desktop-only grouped Quality + Scale controls (replaces cryptic bare toolbar pills)
         .children((!mobile).then(|| {
             view()
