@@ -13,7 +13,7 @@ use crate::theme::{
 use crate::video_renderer::{
     RemoteVideoRenderer, ScaleMode, VideoViewportRect, choose_best_resolution,
 };
-use nsh_base::{AlertDialogInput, TerminalEvent, alert_dialog};
+use nsh_base::{TerminalEvent, alert_dialog};
 use nsh_core::{
     KeyboardDismissMode, KeyboardTaps, TouchEvent,
     desktop::WindowMode,
@@ -890,11 +890,22 @@ fn desktop_shortcuts_bar(st: AppState, tab: SessionTab, pal: Palette) -> impl In
         }))
 }
 
-fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
+fn video_surface(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
     let hub = tab.video_hub.clone();
     let canvas_ref = element_ref();
     let mouse_state = Rc::new(RefCell::new(DesktopMouseState::default()));
     let mobile_gestures = Rc::new(RefCell::new(MobileMouseGestureState::default()));
+
+    // Auto-focus desktop canvas on mount so keyboard typing works immediately without clicking first.
+    if !mobile {
+        let focus_ref = canvas_ref;
+        st.app_owner.run(|| {
+            spawn(async move {
+                next_frame().await;
+                focus_ref.focus();
+            });
+        });
+    }
 
     let apply_mobile_actions = |t: &SessionTab, actions: &[MobileGestureAction]| {
         for &act in actions {
@@ -982,6 +993,7 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
     let trk_touch = Rc::clone(&mobile_gestures);
     let t_long = tab.clone();
     let trk_long = Rc::clone(&mobile_gestures);
+    let has_cur_sig = tab.has_remote_cursor;
 
     view()
         .element_ref(&canvas_ref)
@@ -989,6 +1001,15 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
         .w_full()
         .h_full()
         .relative()
+        // Hide the local desktop cursor while a hardware remote cursor bitmap is active so users
+        // see a single crisp 0ms-latency remote pointer (I-beam / arrow / resize) with zero double-shadow.
+        .cursor(move || {
+            if !mobile && has_cur_sig.get() {
+                Cursor::None
+            } else {
+                Cursor::Default
+            }
+        })
         .when(!mobile, |v| v.focusable(true).capture_keys(KeyCapture::All))
         .on_layout(move |b: &Bounds<Points>| {
             t_layout
@@ -1001,7 +1022,32 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
             if mobile {
                 return;
             }
+            // In Original 1:1 mode, smoothly edge-pan oversized remote screens (e.g. 2K/4K on 1080p).
+            if t_mmove.scale_mode.get_untracked() == ScaleMode::Original1to1 {
+                let (cw, ch) = t_mmove.canvas_bounds.get_untracked();
+                let (rw, rh) = t_mmove.video_hub.remote_dimensions();
+                let (px_pan, py_pan) = compute_desktop_1to1_pan(
+                    ev.position.x.0,
+                    ev.position.y.0,
+                    cw,
+                    ch,
+                    pixel_ratio().max(1.0),
+                    rw,
+                    rh,
+                );
+                if (t_mmove.pan_x.get_untracked() - px_pan).abs() > 0.5
+                    || (t_mmove.pan_y.get_untracked() - py_pan).abs() > 0.5
+                {
+                    t_mmove.pan_x.set(px_pan);
+                    t_mmove.pan_y.set(py_pan);
+                    t_mmove.sync_video_transform();
+                }
+            }
             let (nx, ny) = mp_mmove(ev.position.x.0, ev.position.y.0);
+            t_mmove
+                .last_local_mouse_at
+                .set(Some(std::time::Instant::now()));
+            t_mmove.video_hub.set_cursor_pos(nx, ny, true);
             let mut msgs = Vec::with_capacity(2);
             ms_mmove
                 .borrow_mut()
@@ -1016,6 +1062,10 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
             }
             canvas_ref.focus();
             let (nx, ny) = mp_pdown(ev.position.x.0, ev.position.y.0);
+            t_pdown
+                .last_local_mouse_at
+                .set(Some(std::time::Instant::now()));
+            t_pdown.video_hub.set_cursor_pos(nx, ny, true);
             let mut msgs = Vec::with_capacity(2);
             ms_pdown.borrow_mut().on_press_down(nx, ny, &mut msgs);
             for msg in msgs {
@@ -1028,6 +1078,10 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
             }
             canvas_ref.focus();
             let (nx, ny) = mp_ctx(ev.position.x.0, ev.position.y.0);
+            t_ctx
+                .last_local_mouse_at
+                .set(Some(std::time::Instant::now()));
+            t_ctx.video_hub.set_cursor_pos(nx, ny, true);
             let mut msgs = Vec::with_capacity(2);
             ms_ctx.borrow_mut().on_right_down(nx, ny, &mut msgs);
             for msg in msgs {
@@ -1039,6 +1093,10 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
                 return;
             }
             let (nx, ny) = mp_mup(ev.position.x.0, ev.position.y.0);
+            t_mup
+                .last_local_mouse_at
+                .set(Some(std::time::Instant::now()));
+            t_mup.video_hub.set_cursor_pos(nx, ny, true);
             let mut msgs = Vec::with_capacity(3);
             ms_mup.borrow_mut().on_up(nx, ny, ev.button, &mut msgs);
             for msg in msgs {
@@ -1046,10 +1104,7 @@ fn video_surface(_st: AppState, tab: SessionTab, mobile: bool) -> impl IntoEleme
             }
         })
         .on_wheel(move |ev: &WheelEvent| {
-            let (dx, dy) = match ev.delta {
-                WheelDelta::Lines(p) => (p.x * 120.0, -p.y * 120.0),
-                WheelDelta::Points(p) => (p.x.0 * 3.0, -p.y.0 * 3.0),
-            };
+            let (dx, dy) = normalize_desktop_wheel_delta(ev.delta, cfg!(target_os = "windows"));
             if dx.abs() > 0.01 || dy.abs() > 0.01 {
                 t_wheel
                     .handle
@@ -1886,6 +1941,8 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
     let t_ul_dir = tab.clone();
     let t_mkdir = tab.clone();
     let t_mkdir2 = tab.clone();
+    let t_rn_cond = tab.clone();
+    let t_rn_bar = tab.clone();
     let t_entries = tab.clone();
     let t_xfers = tab.clone();
 
@@ -2092,7 +2149,67 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                             None,
                             move || do_mkdir(&t_mkdir2),
                         )),
-                ),
+                )
+                // Cross-platform inline rename bar (works identically on Linux GTK, Windows, and
+                // Android — avoids `alert_dialog().input()` which Linux GTK does not render!).
+                .child(when(
+                    move || t_rn_cond.renaming_path.get().is_some(),
+                    move || {
+                        let t_sub = t_rn_bar.clone();
+                        let t_ok = t_rn_bar.clone();
+                        let t_cancel = t_rn_bar.clone();
+                        let rn_sig = t_rn_bar.rename_text;
+                        view()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(move || Palette::for_dark(dark.get()).badge_bg)
+                            .border_1()
+                            .border_color(move || Palette::for_dark(dark.get()).primary)
+                            .gap_1()
+                            .child(
+                                text(move || crate::i18n::Tr(lang.get()).rename())
+                                    .text_size(px(11.5))
+                                    .font_weight(WEIGHT_HEADING)
+                                    .text_color(move || Palette::for_dark(dark.get()).primary),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(
+                                        styled_input(
+                                            rn_sig,
+                                            move || {
+                                                crate::i18n::Tr(lang.get()).rename().to_string()
+                                            },
+                                            false,
+                                            dark,
+                                        )
+                                        .auto_focus(true)
+                                        .select_text_on_focus(true)
+                                        .flex_1()
+                                        .on_submit(move |_: &str| do_rename(&t_sub)),
+                                    )
+                                    .child(action_btn(
+                                        move || crate::i18n::Tr(lang.get()).pick("确定", "OK"),
+                                        move || Palette::for_dark(dark.get()).primary,
+                                        rgb(0xffffff),
+                                        None,
+                                        move || do_rename(&t_ok),
+                                    ))
+                                    .child(action_btn(
+                                        move || crate::i18n::Tr(lang.get()).cancel(),
+                                        move || Palette::for_dark(dark.get()).surface_alt,
+                                        move || Palette::for_dark(dark.get()).fg,
+                                        None,
+                                        move || {
+                                            t_cancel.renaming_path.set(None);
+                                            t_cancel.rename_text.set(String::new());
+                                        },
+                                    )),
+                            )
+                    },
+                )),
         )
         // Remote file list (uses native OS alert dialogs for Rename & Delete confirmation!)
         .child(
@@ -2185,40 +2302,8 @@ fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement
                                 pal.muted,
                                 Some(pal.border),
                                 move || {
-                                    let t = t_rn.clone();
-                                    let old_path = ep_rn.clone();
-                                    let answer = alert_dialog()
-                                        .title(tr.rename())
-                                        .input(
-                                            AlertDialogInput::new()
-                                                .default_value(ename_rn.clone())
-                                                .select_text_on_focus(true)
-                                                .required(true),
-                                        )
-                                        .cancel("cancel", tr.cancel())
-                                        .action("rename", tr.rename())
-                                        .show();
-                                    app_owner.run(|| {
-                                        spawn(async move {
-                                            if let Ok(res) = answer.await {
-                                                if res.action.as_deref() == Some("rename") {
-                                                    if let Some(new_name) = res
-                                                        .value
-                                                        .map(|s| s.trim().to_string())
-                                                        .filter(|s| !s.is_empty())
-                                                    {
-                                                        let new_path = join_remote_sibling(
-                                                            &old_path, &new_name,
-                                                        );
-                                                        t.files_loading.set(true);
-                                                        t.handle.rename_remote(
-                                                            old_path, new_path,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    });
+                                    t_rn.renaming_path.set(Some(ep_rn.clone()));
+                                    t_rn.rename_text.set(ename_rn.clone());
                                 },
                             ))
                             .child(action_btn(
@@ -2364,6 +2449,81 @@ fn do_mkdir(tab: &SessionTab) {
     tab.mkdir_text.set(String::new());
 }
 
+fn do_rename(tab: &SessionTab) {
+    let Some(old_path) = tab.renaming_path.get_untracked() else {
+        return;
+    };
+    let new_name = tab.rename_text.get_untracked().trim().to_string();
+    tab.renaming_path.set(None);
+    tab.rename_text.set(String::new());
+    if new_name.is_empty() {
+        return;
+    }
+    let new_path = join_remote_sibling(&old_path, &new_name);
+    if new_path != old_path {
+        tab.files_loading.set(true);
+        tab.handle.rename_remote(old_path, new_path);
+    }
+}
+
+/// Convert NSH's platform [`WheelDelta`] into RelayDesk's protocol `MouseWheel` logical scroll
+/// notches (`+dy` = scroll up, `+dx` = scroll right), avoiding the 120× double-scaling bug
+/// where Windows hosts multiply protocol notches by `WHEEL_DELTA (120.0)`.
+fn normalize_desktop_wheel_delta(delta: WheelDelta, is_windows_viewer: bool) -> (f32, f32) {
+    match delta {
+        WheelDelta::Lines(p) => {
+            // On Windows NSH, 1 mouse notch emits 3.0 lines (`48pt / 16pt`), whereas on Linux GTK
+            // 1 discrete notch emits ~1.0 line. Normalize both to ~1.0 protocol notch per click.
+            let div = if is_windows_viewer { 3.0 } else { 1.0 };
+            (
+                (p.x / div).clamp(-10.0, 10.0),
+                (-p.y / div).clamp(-10.0, 10.0),
+            )
+        }
+        WheelDelta::Points(p) => (
+            (p.x.0 / 40.0).clamp(-10.0, 10.0),
+            (-p.y.0 / 40.0).clamp(-10.0, 10.0),
+        ),
+    }
+}
+
+/// Smoothly map a desktop pointer position `(mx, my)` inside `(cw, ch)` to a `(pan_x, pan_y)`
+/// offset when viewing an oversized remote desktop in `ScaleMode::Original1to1`.
+fn compute_desktop_1to1_pan(
+    mx: f32,
+    my: f32,
+    cw: f32,
+    ch: f32,
+    scale: f32,
+    rw: u32,
+    rh: u32,
+) -> (f32, f32) {
+    let cw = cw.max(1.0);
+    let ch = ch.max(1.0);
+    let scale = scale.max(0.5);
+    let base_w = (rw.max(1) as f32) / scale;
+    let base_h = (rh.max(1) as f32) / scale;
+
+    let pan_axis = |pos: f32, view_len: f32, content_len: f32| -> f32 {
+        let overflow = content_len - view_len;
+        if overflow <= 1.0 {
+            return 0.0;
+        }
+        let max_pan = overflow * 0.5;
+        // 8% inner edge margin lets users reach 0% and 100% of the remote screen effortlessly.
+        let margin = 0.08_f32;
+        let t = ((pos / view_len) - margin) / (1.0 - 2.0 * margin);
+        let clamped_t = t.clamp(0.0, 1.0);
+        // t=0 (left/top edge) -> +max_pan; t=1 (right/bottom edge) -> -max_pan.
+        max_pan * (1.0 - 2.0 * clamped_t)
+    };
+
+    (
+        pan_axis(mx, cw, base_w),
+        pan_axis(my, ch, base_h),
+    )
+}
+
 fn format_file_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -2504,5 +2664,51 @@ mod tests {
         out.clear();
         st.on_up(0.3, 0.3, Some(MouseButton::Left), &mut out);
         assert_eq!(out, vec![ControlMsg::MouseMove { x_norm: 0.3, y_norm: 0.3 }]);
+    }
+
+    #[test]
+    fn desktop_wheel_normalization_matches_protocol_notches() {
+        // Windows 1 mouse notch down (+3.0 lines in NSH) -> -1.0 protocol notch (NOT -360.0!)
+        let (dx, dy) = normalize_desktop_wheel_delta(WheelDelta::Lines(point(0.0, 3.0)), true);
+        assert_eq!(dx, 0.0);
+        assert!((dy - (-1.0)).abs() < 0.001);
+
+        // Linux GTK 1 mouse notch up (-1.0 line in NSH) -> +1.0 protocol notch
+        let (_, dy_linux) =
+            normalize_desktop_wheel_delta(WheelDelta::Lines(point(0.0, -1.0)), false);
+        assert!((dy_linux - 1.0).abs() < 0.001);
+
+        // Smooth touchpad Points (40pt down -> -1.0 notch, clamped within ±10)
+        let (dx_tp, dy_tp) =
+            normalize_desktop_wheel_delta(WheelDelta::Points(point(px(20.0), px(40.0))), true);
+        assert!((dx_tp - 0.5).abs() < 0.001);
+        assert!((dy_tp - (-1.0)).abs() < 0.001);
+
+        let (_, dy_clamped) =
+            normalize_desktop_wheel_delta(WheelDelta::Lines(point(0.0, -999.0)), false);
+        assert_eq!(dy_clamped, 10.0);
+    }
+
+    #[test]
+    fn desktop_original_1to1_pan_covers_full_remote_desktop_edges() {
+        // Remote 1280x720 fits inside 1920x1080 window -> zero pan.
+        assert_eq!(
+            compute_desktop_1to1_pan(100.0, 100.0, 1920.0, 1080.0, 1.0, 1280, 720),
+            (0.0, 0.0)
+        );
+
+        // Remote 2560x1440 inside 1280x720 window (overflow = 1280x720, max_pan = 640x360).
+        let (px_l, py_t) = compute_desktop_1to1_pan(40.0, 20.0, 1280.0, 720.0, 1.0, 2560, 1440);
+        assert!((px_l - 640.0).abs() < 0.01);
+        assert!((py_t - 360.0).abs() < 0.01);
+
+        let (px_c, py_c) = compute_desktop_1to1_pan(640.0, 360.0, 1280.0, 720.0, 1.0, 2560, 1440);
+        assert!(px_c.abs() < 0.01);
+        assert!(py_c.abs() < 0.01);
+
+        let (px_r, py_b) =
+            compute_desktop_1to1_pan(1240.0, 700.0, 1280.0, 720.0, 1.0, 2560, 1440);
+        assert!((px_r - (-640.0)).abs() < 0.01);
+        assert!((py_b - (-360.0)).abs() < 0.01);
     }
 }

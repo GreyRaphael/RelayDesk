@@ -165,6 +165,7 @@ pub fn toolbar_btn(
         (rgb(0x243044), rgb(0x334155))
     };
     view()
+        .focusable(false)
         .flex_row()
         .items_center()
         .justify_center()
@@ -201,6 +202,7 @@ pub fn toolbar_icon_btn(
         (rgb(0x243044), rgb(0x334155))
     };
     view()
+        .focusable(false)
         .flex_row()
         .items_center()
         .justify_center()
@@ -236,6 +238,7 @@ pub fn toolbar_square_icon_btn(
         (rgb(0x243044), rgb(0x334155))
     };
     view()
+        .focusable(false)
         .size(px(28.0))
         .rounded(px(6.0))
         .bg(bg)

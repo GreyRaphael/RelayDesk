@@ -20,13 +20,13 @@ use relaydesk_core::{
 use relaydesk_proto::{
     DeviceInfo, DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -108,6 +108,8 @@ pub struct SessionTab {
     pub virtual_shift: Signal<bool>,
     pub virtual_meta: Signal<bool>,
     pub canvas_bounds: Signal<(f32, f32)>,
+    pub has_remote_cursor: Signal<bool>,
+    pub last_local_mouse_at: Rc<Cell<Option<Instant>>>,
 
     // Files drawer state
     pub remote_path: Signal<String>,
@@ -119,6 +121,8 @@ pub struct SessionTab {
     pub conflict_policy: Signal<FileConflictPolicy>,
     pub local_download_dir: Signal<PathBuf>,
     pub mkdir_text: Signal<String>,
+    pub renaming_path: Signal<Option<String>>,
+    pub rename_text: Signal<String>,
 
     // Remote Terminal (PTY) state
     pub term_id: Signal<u32>,
@@ -1007,6 +1011,8 @@ impl AppState {
             virtual_shift: signal(false),
             virtual_meta: signal(false),
             canvas_bounds: signal((1280.0, 720.0)),
+            has_remote_cursor: signal(false),
+            last_local_mouse_at: Rc::new(Cell::new(None)),
             remote_path: signal(String::new()),
             remote_parent: signal(None),
             remote_entries: signal(Vec::new()),
@@ -1016,6 +1022,8 @@ impl AppState {
             conflict_policy: signal(FileConflictPolicy::Rename),
             local_download_dir: signal(default_downloads_dir()),
             mkdir_text: signal(String::new()),
+            renaming_path: signal(None),
+            rename_text: signal(String::new()),
             term_id: signal(0),
             term_ref: component_ref(),
             term_open_sent: signal(false),
@@ -1096,17 +1104,27 @@ impl AppState {
                             hotspot_y.max(0) as u32,
                             bgra,
                         );
+                        if !tab_ev.has_remote_cursor.get_untracked() {
+                            tab_ev.has_remote_cursor.set(true);
+                        }
                     }
                     ViewerEvent::CursorPos {
                         x_norm,
                         y_norm,
                         visible,
                     } => {
-                        // On mobile Mouse Mode, the local touch gesture engine is the single
-                        // authoritative owner of the blue pointer cursor so delayed remote
-                        // cursor echoes never cause backward snapping or jitter.
+                        // On mobile Mouse Mode, the local touch gesture engine owns the pointer.
+                        // On desktop, suppress delayed remote cursor echoes for 150ms after local
+                        // mouse movement so the rendered remote cursor stays locked at 0ms latency
+                        // with zero backward snap/ghosting.
                         if !crate::theme::is_mobile() {
-                            tab_ev.video_hub.set_cursor_pos(x_norm, y_norm, visible);
+                            let recently_moved = tab_ev
+                                .last_local_mouse_at
+                                .get()
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(150));
+                            if !recently_moved {
+                                tab_ev.video_hub.set_cursor_pos(x_norm, y_norm, visible);
+                            }
                         }
                     }
                     ViewerEvent::Displays {
@@ -1276,6 +1294,7 @@ impl AppState {
                         reason,
                     } => {
                         tab_ev.connected.set(false);
+                        tab_ev.has_remote_cursor.set(false);
                         tab_ev.term_open_sent.set(false);
                         tab_ev.reconnecting.set(Some((attempt, delay_secs, reason)));
                     }

@@ -177,6 +177,7 @@ fn root_shell(st: AppState) -> impl IntoElement {
         ))
         // 2. Active page: subscribes ONLY to `active_tab` so background tab updates or toasts
         //    never tear down the mounted remote session or dashboard inputs.
+        //    Also keeps desktop OS key-grab strictly synchronized to the currently active tab.
         .child(dynamic(move || {
             let active_id = st_page.active_tab.get();
             let active_session = active_id.and_then(|id| {
@@ -187,8 +188,18 @@ fn root_shell(st: AppState) -> impl IntoElement {
                     .find(|s| s.id == id)
             });
             match active_session {
-                Some(tab) => session_view::session_view(st_page.clone(), tab).into_element(),
-                None => dashboard::dashboard_view(st_page.clone()).into_element(),
+                Some(tab) => {
+                    if tab.key_grab_enabled.get_untracked() {
+                        st_page.bridge.set_key_grab(Some(tab.handle.clone()));
+                    } else {
+                        st_page.bridge.set_key_grab(None);
+                    }
+                    session_view::session_view(st_page.clone(), tab).into_element()
+                }
+                None => {
+                    st_page.bridge.set_key_grab(None);
+                    dashboard::dashboard_view(st_page.clone()).into_element()
+                }
             }
         }))
         // 3. Settings drawer overlay

@@ -13,7 +13,7 @@ use ashpd::desktop::{
 use relaydesk_proto::{DisplayInfo, MouseButton, UnifiedKeyCode};
 use std::os::fd::OwnedFd;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 use tokio::sync::mpsc;
@@ -173,11 +173,22 @@ enum WaylandInputCmd {
 /// nested `block_on` and never stalls ping/clipboard/file-transfer traffic.
 pub struct WaylandPortalInjector {
     tx: mpsc::Sender<WaylandInputCmd>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl WaylandPortalInjector {
     fn spawn(rt: tokio::runtime::Handle, guard: Arc<PortalSessionGuard>) -> Self {
         let (tx, mut rx) = mpsc::channel::<WaylandInputCmd>(256);
+        let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let err_slot = Arc::clone(&last_error);
+        let record_err = move |op: &str, e: &dyn std::fmt::Display| {
+            debug!(op, error = %e, "Wayland portal input error");
+            if let Ok(mut g) = err_slot.lock() {
+                *g = Some(format!(
+                    "Linux Wayland 被控端拒绝了键鼠输入（可能处于锁屏界面或远程桌面授权已失效：{e}）"
+                ));
+            }
+        };
         rt.spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
@@ -196,7 +207,7 @@ impl WaylandPortalInjector {
                             )
                             .await
                         {
-                            debug!(error = %e, "Wayland pointer motion error");
+                            record_err("pointer_motion", &e);
                         }
                     }
                     WaylandInputCmd::MouseButton { button, down } => {
@@ -216,15 +227,20 @@ impl WaylandPortalInjector {
                             )
                             .await
                         {
-                            debug!(error = %e, "Wayland pointer button error");
+                            record_err("pointer_button", &e);
                         }
                     }
                     WaylandInputCmd::MouseWheel { dx, dy } => {
                         if dy.abs() > f32::EPSILON {
                             // Wayland discrete axis: positive steps = scroll down, opposite of +dy=up.
-                            let steps = (-dy.round()) as i32;
+                            let raw = if dy.abs() < 0.5 {
+                                dy.signum() as i32
+                            } else {
+                                dy.round() as i32
+                            };
+                            let steps = (-raw).clamp(-10, 10);
                             if steps != 0 {
-                                let _ = guard
+                                if let Err(e) = guard
                                     .remote_desktop
                                     .notify_pointer_axis_discrete(
                                         &guard.session,
@@ -232,13 +248,21 @@ impl WaylandPortalInjector {
                                         steps,
                                         Default::default(),
                                     )
-                                    .await;
+                                    .await
+                                {
+                                    record_err("pointer_wheel_v", &e);
+                                }
                             }
                         }
                         if dx.abs() > f32::EPSILON {
-                            let steps = dx.round() as i32;
+                            let raw = if dx.abs() < 0.5 {
+                                dx.signum() as i32
+                            } else {
+                                dx.round() as i32
+                            };
+                            let steps = raw.clamp(-10, 10);
                             if steps != 0 {
-                                let _ = guard
+                                if let Err(e) = guard
                                     .remote_desktop
                                     .notify_pointer_axis_discrete(
                                         &guard.session,
@@ -246,7 +270,10 @@ impl WaylandPortalInjector {
                                         steps,
                                         Default::default(),
                                     )
-                                    .await;
+                                    .await
+                                {
+                                    record_err("pointer_wheel_h", &e);
+                                }
                             }
                         }
                     }
@@ -267,7 +294,7 @@ impl WaylandPortalInjector {
                             )
                             .await
                         {
-                            debug!(error = %e, "Wayland key event error");
+                            record_err("keyboard", &e);
                         }
                     }
                     WaylandInputCmd::TextInput(text) => {
@@ -328,7 +355,14 @@ impl WaylandPortalInjector {
                 }
             }
         });
-        Self { tx }
+        Self { tx, last_error }
+    }
+
+    fn take_pending_error(&self) -> Result<()> {
+        if let Some(msg) = self.last_error.lock().ok().and_then(|mut g| g.take()) {
+            anyhow::bail!("{msg}");
+        }
+        Ok(())
     }
 }
 
@@ -337,24 +371,24 @@ impl InputInjector for WaylandPortalInjector {
         let _ = self
             .tx
             .try_send(WaylandInputCmd::MouseMove { x_norm, y_norm });
-        Ok(())
+        self.take_pending_error()
     }
 
     fn mouse_button(&mut self, button: MouseButton, down: bool) -> Result<()> {
         let _ = self
             .tx
             .try_send(WaylandInputCmd::MouseButton { button, down });
-        Ok(())
+        self.take_pending_error()
     }
 
     fn mouse_wheel(&mut self, dx: f32, dy: f32) -> Result<()> {
         let _ = self.tx.try_send(WaylandInputCmd::MouseWheel { dx, dy });
-        Ok(())
+        self.take_pending_error()
     }
 
     fn key_event(&mut self, code: UnifiedKeyCode, down: bool) -> Result<()> {
         let _ = self.tx.try_send(WaylandInputCmd::KeyEvent { code, down });
-        Ok(())
+        self.take_pending_error()
     }
 
     fn text_input(&mut self, text: &str) -> Result<()> {
@@ -363,7 +397,7 @@ impl InputInjector for WaylandPortalInjector {
                 .tx
                 .try_send(WaylandInputCmd::TextInput(text.to_string()));
         }
-        Ok(())
+        self.take_pending_error()
     }
 }
 

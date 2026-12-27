@@ -187,7 +187,8 @@ impl MobileMouseGestureState {
                     self.last_three_y = y;
                     self.three_scroll_accum += dy;
                     if self.three_scroll_accum.abs() >= THREE_FINGER_SCROLL_STEP {
-                        let wheel = self.three_scroll_accum * 4.5;
+                        // Protocol `MouseWheel` uses logical scroll notches (~1.0 = 120 Win32 units).
+                        let wheel = (self.three_scroll_accum / 18.0).clamp(-4.0, 4.0);
                         self.three_scroll_accum = 0.0;
                         out.push(MobileGestureAction::MouseWheel { dx: 0.0, dy: wheel });
                     }
@@ -1321,7 +1322,7 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
                                                 while flag.load(Ordering::Acquire) {
                                                     h.send_control(ControlMsg::MouseWheel {
                                                         dx: 0.0,
-                                                        dy: 120.0,
+                                                        dy: 1.5,
                                                     });
                                                     timer(Duration::from_millis(100)).await;
                                                 }
@@ -1420,7 +1421,7 @@ pub fn mobile_floating_virtual_mouse(st: AppState, tab: SessionTab) -> impl Into
                                                 while flag.load(Ordering::Acquire) {
                                                     h.send_control(ControlMsg::MouseWheel {
                                                         dx: 0.0,
-                                                        dy: -120.0,
+                                                        dy: -1.5,
                                                     });
                                                     timer(Duration::from_millis(100)).await;
                                                 }
@@ -2283,7 +2284,7 @@ mod tests {
         );
         assert!(matches!(
             out.as_slice(),
-            [MobileGestureAction::MouseWheel { dx, dy }] if *dx == 0.0 && *dy < -50.0
+            [MobileGestureAction::MouseWheel { dx, dy }] if *dx == 0.0 && *dy <= -1.0 && *dy >= -4.0
         ));
     }
 

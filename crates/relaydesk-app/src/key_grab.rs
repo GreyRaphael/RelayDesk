@@ -61,8 +61,8 @@ impl GrabbedKeyTracker {
         }
     }
 
-    /// Evaluate a low-level hook key event; returns `Some(code)` if the event must be swallowed
-    /// locally and forwarded to the remote host.
+    /// Evaluate a low-level hook key event assuming the RelayDesk window is foreground.
+    #[cfg(test)]
     pub fn decide(
         &self,
         vk: u32,
@@ -70,18 +70,37 @@ impl GrabbedKeyTracker {
         alt_down: bool,
         ctrl_down: bool,
     ) -> Option<UnifiedKeyCode> {
+        self.decide_with_focus(vk, down, alt_down, ctrl_down, true)
+    }
+
+    /// Evaluate a low-level hook key event taking into account whether RelayDesk currently holds
+    /// the OS foreground window:
+    /// - Key-downs are ONLY intercepted while `window_focused == true` so switching to another
+    ///   local app (Chrome, VS Code, Taskbar) never hijacks local `Win` / `Alt+Tab` / `PrintScreen`.
+    /// - Matching key-ups for any key whose down WAS already swallowed are ALWAYS forwarded so
+    ///   the remote host never ends up with a stuck system key.
+    pub fn decide_with_focus(
+        &self,
+        vk: u32,
+        down: bool,
+        alt_down: bool,
+        ctrl_down: bool,
+        window_focused: bool,
+    ) -> Option<UnifiedKeyCode> {
         use std::sync::atomic::Ordering;
         let code = vk_to_system_unified_key(vk)?;
         let bit = Self::vk_bit(vk);
         if down {
-            if should_grab_windows_key(vk, alt_down, ctrl_down) {
+            if window_focused && should_grab_windows_key(vk, alt_down, ctrl_down) {
                 self.swallowed_mask.fetch_or(bit, Ordering::AcqRel);
                 return Some(code);
             }
             None
         } else {
             let prev = self.swallowed_mask.fetch_and(!bit, Ordering::AcqRel);
-            if (prev & bit) != 0 || should_grab_windows_key(vk, alt_down, ctrl_down) {
+            if (prev & bit) != 0
+                || (window_focused && should_grab_windows_key(vk, alt_down, ctrl_down))
+            {
                 return Some(code);
             }
             None
@@ -161,11 +180,24 @@ mod imp {
             l_param: isize,
         ) -> i32;
         fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
     }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    unsafe fn is_current_process_foreground() -> bool {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd == 0 {
+            return false;
+        }
+        let mut fg_pid: u32 = 0;
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, &mut fg_pid) };
+        fg_pid != 0 && fg_pid == unsafe { GetCurrentProcessId() }
     }
 
     static ACTIVE_TARGET: OnceLock<Mutex<Option<ViewerHandle>>> = OnceLock::new();
@@ -190,7 +222,9 @@ mod imp {
                     let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0
                         || unsafe { (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0 };
                     let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0 };
-                    if let Some(code) = SWALLOWED_TRACKER.decide(kb.vk_code, down, alt_down, ctrl_down)
+                    let focused = unsafe { is_current_process_foreground() };
+                    if let Some(code) = SWALLOWED_TRACKER
+                        .decide_with_focus(kb.vk_code, down, alt_down, ctrl_down, focused)
                     {
                         if let Ok(guard) = active_target().try_lock() {
                             if let Some(handle) = guard.as_ref() {
@@ -339,6 +373,24 @@ mod tests {
             Some(UnifiedKeyCode::Escape)
         );
         assert_eq!(tracker.decide(0x1B, false, false, false), None);
+
+        // When RelayDesk is NOT the foreground window, Win / Alt+Tab / PrintScreen must pass
+        // straight through to the local OS instead of being hijacked globally.
+        assert_eq!(tracker.decide_with_focus(0x5B, true, false, false, false), None);
+        assert_eq!(tracker.decide_with_focus(0x09, true, true, false, false), None);
+        assert_eq!(tracker.decide_with_focus(0x2C, true, false, false, false), None);
+
+        // If Win went down while focused and focus then moved away before key-up, the matching
+        // key-up must still be released cleanly so remote Win does not stick.
+        assert_eq!(
+            tracker.decide_with_focus(0x5B, true, false, false, true),
+            Some(UnifiedKeyCode::MetaLeft)
+        );
+        assert_eq!(
+            tracker.decide_with_focus(0x5B, false, false, false, false),
+            Some(UnifiedKeyCode::MetaLeft)
+        );
+        assert_eq!(tracker.decide_with_focus(0x5B, false, false, false, false), None);
     }
 
     #[test]
