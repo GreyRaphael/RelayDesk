@@ -111,6 +111,7 @@ pub trait HostRuntime: Send {
 pub struct HostEngine {
     direct_port: u16,
     direct_listener: DirectTcpListener,
+    discovery: Option<crate::transport::lan::LanDiscoveryHandle>,
     shutdown_tx: watch::Sender<bool>,
     relay_connected: Arc<AtomicBool>,
     active_sessions: Arc<AtomicUsize>,
@@ -129,27 +130,20 @@ impl HostEngine {
         let active_sessions = Arc::new(AtomicUsize::new(0));
         let privacy_coord = PrivacyCoordinator::new(cfg.privacy_blackout);
 
-        // Optional UDP LAN discovery responder
-        if cfg.enable_lan_discovery {
-            let mut sd = shutdown_rx.clone();
-            let dev_id = cfg.device_id.clone();
-            let dev_name = cfg.device_name.clone();
+        // Optional UDP LAN discovery responder (owned directly so stop_and_wait awaits socket drop).
+        let discovery = if cfg.enable_lan_discovery {
             let pin_configured = cfg.direct_token.as_deref().is_some_and(|t| !t.is_empty());
-            tokio::spawn(async move {
-                let handle = spawn_lan_discovery_responder(
-                    dev_id,
-                    dev_name,
-                    std::env::consts::OS.to_string(),
-                    actual_port,
-                    pin_configured,
-                )
-                .await;
-                let _ = sd.changed().await;
-                if let Some(h) = handle {
-                    h.abort();
-                }
-            });
-        }
+            spawn_lan_discovery_responder(
+                cfg.device_id.clone(),
+                cfg.device_name.clone(),
+                std::env::consts::OS.to_string(),
+                actual_port,
+                pin_configured,
+            )
+            .await
+        } else {
+            None
+        };
 
         // Standalone zero-relay LAN direct acceptor
         {
@@ -201,6 +195,7 @@ impl HostEngine {
         Ok(Self {
             direct_port: actual_port,
             direct_listener,
+            discovery,
             shutdown_tx,
             relay_connected,
             active_sessions,
@@ -226,12 +221,19 @@ impl HostEngine {
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
         self.direct_listener.shutdown();
+        if let Some(d) = &self.discovery {
+            d.abort();
+        }
     }
 
-    /// Stop the engine and wait until its direct LAN TCP listener socket has actually closed.
+    /// Stop the engine and wait until both TCP direct and UDP discovery sockets have closed.
     pub async fn stop_and_wait(&self) {
         let _ = self.shutdown_tx.send(true);
-        self.direct_listener.shutdown_and_wait().await;
+        if let Some(d) = &self.discovery {
+            tokio::join!(self.direct_listener.shutdown_and_wait(), d.shutdown_and_wait());
+        } else {
+            self.direct_listener.shutdown_and_wait().await;
+        }
     }
 }
 
@@ -274,7 +276,7 @@ impl HostRuntime for InProcessHostRuntime {
 
     fn stop(&mut self) {
         if let Some(engine) = self.engine.take() {
-            engine.stop();
+            self.rt.block_on(engine.stop_and_wait());
         }
     }
 
@@ -680,11 +682,14 @@ async fn run_host_session_with_shutdown(
                     display_changed = true;
                 }
             }
-            if display_changed {
+            if display_changed
+                && cap_ctrl_tx
+                    .try_send(build_display_list(capturer.as_ref()))
+                    .is_ok()
+            {
                 last_headless = cur_headless;
                 last_dims = cur_dims;
                 last_display_count = cur_display_count;
-                let _ = cap_ctrl_tx.try_send(build_display_list(capturer.as_ref()));
             }
 
             for upd in capturer.take_cursor_updates() {

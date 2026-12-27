@@ -558,6 +558,39 @@ pub struct DiscoveredLanPeer {
     pub pin_configured: bool,
 }
 
+struct DiscoverySocketGuard {
+    socket: Option<UdpSocket>,
+    closed_tx: watch::Sender<bool>,
+}
+
+impl Drop for DiscoverySocketGuard {
+    fn drop(&mut self) {
+        drop(self.socket.take());
+        let _ = self.closed_tx.send(true);
+    }
+}
+
+/// Handle owning the UDP LAN discovery responder task so shutdown can wait until socket release.
+pub struct LanDiscoveryHandle {
+    abort_handle: tokio::task::AbortHandle,
+    closed_rx: watch::Receiver<bool>,
+}
+
+impl LanDiscoveryHandle {
+    pub fn abort(&self) {
+        self.abort_handle.abort();
+    }
+
+    pub async fn shutdown_and_wait(&self) {
+        self.abort_handle.abort();
+        let mut rx = self.closed_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|&closed| closed)).await;
+    }
+}
+
 /// Spawn a background UDP responder on `LAN_DISCOVERY_PORT` so peers on the same LAN
 /// can discover this host without any relay server.
 pub async fn spawn_lan_discovery_responder(
@@ -566,7 +599,7 @@ pub async fn spawn_lan_discovery_responder(
     os: String,
     direct_port: u16,
     pin_configured: bool,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> Option<LanDiscoveryHandle> {
     spawn_lan_discovery_responder_on(
         LAN_DISCOVERY_PORT,
         device_id,
@@ -586,7 +619,7 @@ async fn spawn_lan_discovery_responder_on(
     os: String,
     direct_port: u16,
     pin_configured: bool,
-) -> Option<(tokio::task::JoinHandle<()>, u16)> {
+) -> Option<(LanDiscoveryHandle, u16)> {
     let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, listen_port)).await {
         Ok(s) => s,
         Err(e) => {
@@ -608,7 +641,16 @@ async fn spawn_lan_discovery_responder_on(
         }
     }
 
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let guard = DiscoverySocketGuard {
+        socket: Some(socket),
+        closed_tx,
+    };
     let handle = tokio::spawn(async move {
+        let guard = guard;
+        let Some(socket) = guard.socket.as_ref() else {
+            return;
+        };
         let mut buf = [0u8; 1024];
         loop {
             let Ok((n, from)) = socket.recv_from(&mut buf).await else {
@@ -631,7 +673,13 @@ async fn spawn_lan_discovery_responder_on(
             }
         }
     });
-    Some((handle, bound_port))
+    Some((
+        LanDiscoveryHandle {
+            abort_handle: handle.abort_handle(),
+            closed_rx,
+        },
+        bound_port,
+    ))
 }
 
 /// Broadcast LAN discovery pings across every active IPv4 interface (using subnet directed
@@ -920,6 +968,36 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("rebind failed on iteration {iter}: {e:#}"));
             listener.shutdown_and_wait().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rapid_udp_discovery_rebind_never_hits_eaddrinuse() {
+        let (first, port) = spawn_lan_discovery_responder_on(
+            0,
+            "rebind-test".into(),
+            "Test".into(),
+            "linux".into(),
+            21121,
+            false,
+        )
+        .await
+        .expect("initial UDP discovery bind");
+        first.shutdown_and_wait().await;
+
+        for iter in 0..20 {
+            let (handle, got_port) = spawn_lan_discovery_responder_on(
+                port,
+                "rebind-test".into(),
+                "Test".into(),
+                "linux".into(),
+                21121,
+                false,
+            )
+            .await
+            .unwrap_or_else(|| panic!("UDP discovery rebind failed on iteration {iter}"));
+            assert_eq!(got_port, port);
+            handle.shutdown_and_wait().await;
         }
     }
 }
