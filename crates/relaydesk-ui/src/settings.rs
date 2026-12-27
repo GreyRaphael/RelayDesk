@@ -27,11 +27,14 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
     let st_server_adv_toggle = st.clone();
     let st_server_btns = st.clone();
     let st_video = st.clone();
-    let st_win_svc = st.clone();
-    let st_win_vdd = st.clone();
+    let st_win = st.clone();
     let st_footer = st.clone();
     let cfg_path_sig = st.config_path;
     let close_ref = element_ref();
+
+    if !mobile && (st.bridge.supports_windows_service() || st.bridge.supports_windows_vdd()) {
+        st.refresh_windows_admin_status();
+    }
 
     // On desktop, bind Escape globally while the sheet is mounted, handle Escape from inputs
     // (after IME cancellation), and focus the Close button on open so keyboard focus leaves any
@@ -378,22 +381,18 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                     pal,
                                 )
                             }))
-                            // Section 4: Windows Background Service (Windows desktop only)
-                            .children(st.bridge.supports_windows_service().then(|| {
-                                let s = st_win_svc.clone();
-                                dynamic(move || {
-                                    let pal = Palette::for_dark(s.dark_mode.get());
-                                    windows_service_group(s.clone(), pal)
-                                })
-                            }))
-                            // Section 5: Windows Virtual Display (Windows desktop only)
-                            .children(st.bridge.supports_windows_vdd().then(|| {
-                                let s = st_win_vdd.clone();
-                                dynamic(move || {
-                                    let pal = Palette::for_dark(s.dark_mode.get());
-                                    windows_vdd_group(s.clone(), pal)
-                                })
-                            }))
+                            // Section 4: Windows Integration (Service & Virtual Display, Windows desktop only)
+                            .children(
+                                (st.bridge.supports_windows_service()
+                                    || st.bridge.supports_windows_vdd())
+                                .then(|| {
+                                    let s = st_win.clone();
+                                    dynamic(move || {
+                                        let pal = Palette::for_dark(s.dark_mode.get());
+                                        windows_integration_group(s.clone(), pal)
+                                    })
+                                }),
+                            )
                             // Config path footnote
                             .child(
                                 text(move || format!("Config: {}", cfg_path_sig.get().display()))
@@ -448,198 +447,137 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
         )
 }
 
-fn windows_service_group(st: AppState, pal: Palette) -> impl IntoElement {
+fn windows_integration_group(st: AppState, pal: Palette) -> impl IntoElement {
     let tr = st.tr();
+    let has_svc = st.bridge.supports_windows_service();
+    let has_vdd = st.bridge.supports_windows_vdd();
     let running = st.service_running.get();
-    let st_ins = st.clone();
-    let st_un = st.clone();
-    let st_chk = st.clone();
+    let installed = st.vdd_installed.get();
+
+    let st_svc = st.clone();
+    let st_vdd = st.clone();
+
+    let integration_row =
+        |title: &'static str,
+         desc: &'static str,
+         active: bool,
+         status_label: &'static str,
+         btn_label: &'static str,
+         danger: bool,
+         on_click: Box<dyn Fn()>| {
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_1()
+                        .gap_1()
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    text(title)
+                                        .text_size(px(13.0))
+                                        .font_weight(WEIGHT_HEADING)
+                                        .text_color(pal.fg),
+                                )
+                                .child(badge(
+                                    status_label,
+                                    if active {
+                                        rgb(0x16a34a).opacity(0.16)
+                                    } else {
+                                        pal.badge_bg
+                                    },
+                                    if active { pal.success } else { pal.muted },
+                                )),
+                        )
+                        .child(text(desc).text_size(px(12.0)).text_color(pal.muted)),
+                )
+                .child(action_btn(
+                    btn_label,
+                    if danger { pal.danger_bg } else { pal.primary },
+                    if danger { pal.danger } else { pal.primary_fg },
+                    None,
+                    on_click,
+                ))
+        };
+
     settings_group_static(
-        tr.group_windows_service(),
+        tr.group_windows_integration(),
         view()
-            .gap_2()
+            .gap_3()
             .child(
-                view().flex_row().items_center().gap_2().child(badge(
+                text(tr.windows_integration_hint())
+                    .text_size(px(11.5))
+                    .text_color(pal.muted),
+            )
+            .children(has_svc.then(|| {
+                let s = st_svc.clone();
+                integration_row(
+                    tr.windows_service_title(),
+                    tr.windows_service_desc(),
+                    running,
                     if running {
                         tr.pick("运行中", "Running")
                     } else {
-                        tr.pick("未安装 / 已停止", "Stopped")
+                        tr.pick("未运行", "Stopped")
                     },
                     if running {
-                        rgb(0x16a34a).opacity(0.16)
+                        tr.uninstall_service()
                     } else {
-                        pal.badge_bg
+                        tr.install_service()
                     },
-                    if running { pal.success } else { pal.muted },
-                )),
-            )
-            .child(
-                text(tr.windows_service_desc())
-                    .text_size(px(12.0))
-                    .text_color(pal.muted),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(action_btn(
-                        tr.install_service(),
-                        pal.primary,
-                        pal.primary_fg,
-                        None,
-                        move || {
-                            if let Err(e) =
-                                st_ins.bridge.launch_windows_service_uac("--install-service")
-                            {
-                                st_ins.show_toast(e.to_string());
-                            }
-                        },
-                    ))
-                    .child(action_btn(
-                        tr.uninstall_service(),
-                        pal.danger_bg,
-                        pal.danger,
-                        None,
-                        move || {
-                            if let Err(e) =
-                                st_un.bridge.launch_windows_service_uac("--uninstall-service")
-                            {
-                                st_un.show_toast(e.to_string());
-                            }
-                        },
-                    ))
-                    .child(action_btn(
-                        tr.check_status(),
-                        pal.surface_alt,
-                        pal.fg,
-                        Some(pal.border),
-                        move || st_chk.refresh_windows_admin_status(),
-                    )),
-            ),
-        pal,
-    )
-}
-
-fn windows_vdd_group(st: AppState, pal: Palette) -> impl IntoElement {
-    let tr = st.tr();
-    let installed = st.vdd_installed.get();
-    let count = st.vdd_count.get();
-    let cfg = st.get_config();
-
-    let st_auto = st.clone();
-    let st_ins = st.clone();
-    let st_un = st.clone();
-    let st_add = st.clone();
-    let st_rem = st.clone();
-    let st_chk = st.clone();
-
-    settings_group_static(
-        tr.group_windows_vdd(),
-        view()
-            .gap_2()
-            .child(
-                view().flex_row().items_center().gap_2().child(badge(
-                    if installed {
-                        if tr.is_zh() {
-                            format!("已安装 · {count} 屏")
+                    running,
+                    Box::new(move || {
+                        let flag = if running {
+                            "--uninstall-service"
                         } else {
-                            format!("Installed · {count}")
+                            "--install-service"
+                        };
+                        match s.bridge.launch_windows_service_uac(flag) {
+                            Ok(()) => s.poll_windows_admin_status_after_uac(Some(!running), None),
+                            Err(e) => s.show_toast(e.to_string()),
                         }
+                    }),
+                )
+            }))
+            .children((has_svc && has_vdd).then(|| view().h(px(1.0)).bg(pal.border)))
+            .children(has_vdd.then(|| {
+                let s = st_vdd.clone();
+                integration_row(
+                    tr.windows_vdd_title(),
+                    tr.windows_vdd_desc(),
+                    installed,
+                    if installed {
+                        tr.pick("已就绪", "Ready")
                     } else {
-                        tr.pick("未安装驱动", "Not Installed").to_string()
+                        tr.pick("未安装", "Not Installed")
                     },
                     if installed {
-                        rgb(0x16a34a).opacity(0.16)
+                        tr.uninstall_vdd()
                     } else {
-                        pal.badge_bg
+                        tr.install_vdd()
                     },
-                    if installed { pal.success } else { pal.muted },
-                )),
-            )
-            .child(
-                text(tr.windows_vdd_desc())
-                    .text_size(px(12.0))
-                    .text_color(pal.muted),
-            )
-            .child(toggle_row(
-                tr.auto_vdd_label(),
-                None,
-                cfg.virtual_display,
-                pal,
-                move |next| {
-                    st_auto.update_config(|c| c.virtual_display = next);
-                    st_auto.save_config();
-                    st_auto.reload_running_host();
-                },
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_2()
-                    .children((!installed).then(|| {
-                        action_btn(
-                            tr.install_vdd(),
-                            pal.primary,
-                            pal.primary_fg,
-                            None,
-                            move || {
-                                if let Err(e) =
-                                    st_ins.bridge.launch_windows_vdd_uac("--install-vdd")
-                                {
-                                    st_ins.show_toast(e.to_string());
-                                }
-                            },
-                        )
-                    }))
-                    .children(installed.then(|| {
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(action_btn(
-                                tr.add_vdd(),
-                                pal.primary,
-                                pal.primary_fg,
-                                None,
-                                move || match st_add.bridge.plug_windows_vdd(true) {
-                                    Ok(()) => st_add.refresh_windows_admin_status(),
-                                    Err(e) => st_add.show_toast(e.to_string()),
-                                },
-                            ))
-                            .child(action_btn(
-                                tr.remove_vdd(),
-                                pal.surface_alt,
-                                pal.fg,
-                                Some(pal.border),
-                                move || match st_rem.bridge.plug_windows_vdd(false) {
-                                    Ok(()) => st_rem.refresh_windows_admin_status(),
-                                    Err(e) => st_rem.show_toast(e.to_string()),
-                                },
-                            ))
-                            .child(action_btn(
-                                tr.uninstall_vdd(),
-                                pal.danger_bg,
-                                pal.danger,
-                                None,
-                                move || {
-                                    if let Err(e) =
-                                        st_un.bridge.launch_windows_vdd_uac("--uninstall-vdd")
-                                    {
-                                        st_un.show_toast(e.to_string());
-                                    }
-                                },
-                            ))
-                    }))
-                    .child(action_btn(
-                        tr.check_status(),
-                        pal.surface_alt,
-                        pal.fg,
-                        Some(pal.border),
-                        move || st_chk.refresh_windows_admin_status(),
-                    )),
-            ),
+                    installed,
+                    Box::new(move || {
+                        let flag = if installed {
+                            "--uninstall-vdd"
+                        } else {
+                            "--install-vdd"
+                        };
+                        match s.bridge.launch_windows_vdd_uac(flag) {
+                            Ok(()) => s.poll_windows_admin_status_after_uac(None, Some(!installed)),
+                            Err(e) => s.show_toast(e.to_string()),
+                        }
+                    }),
+                )
+            })),
         pal,
     )
 }

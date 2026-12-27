@@ -512,6 +512,7 @@ pub struct AppState {
     pub service_running: Signal<bool>,
     pub vdd_installed: Signal<bool>,
     pub vdd_count: Signal<usize>,
+    win_poll_gen: Rc<Cell<u64>>,
 }
 
 impl AppState {
@@ -589,6 +590,7 @@ impl AppState {
             service_running: signal(initial_service_running),
             vdd_installed: signal(bridge.is_windows_vdd_installed()),
             vdd_count: signal(bridge.active_windows_vdd_count()),
+            win_poll_gen: Rc::new(Cell::new(0)),
             config_data: Rc::new(RefCell::new(cfg)),
             config_rev: signal(0),
             dark_mode,
@@ -1178,31 +1180,69 @@ impl AppState {
         }
     }
 
+    async fn poll_windows_admin_status_once(&self) -> Option<(bool, bool)> {
+        let bridge = Arc::clone(&self.bridge);
+        let cur_path = self.config_path.get_untracked();
+        let fallback_path = bridge.initial_config_path();
+        let res = tokio::task::spawn_blocking(move || {
+            let (status, svc_running, svc_cfg) = bridge.poll_host_state();
+            let target_path = svc_cfg.unwrap_or(fallback_path);
+            let switched_cfg = if target_path != cur_path {
+                let loaded = AppConfig::load_or_default(&target_path);
+                Some((target_path, loaded))
+            } else {
+                None
+            };
+            let vdd_installed = bridge.is_windows_vdd_installed();
+            let vdd_count = bridge.active_windows_vdd_count();
+            (status, svc_running, switched_cfg, vdd_installed, vdd_count)
+        })
+        .await;
+        if let Ok((status, svc_running, switched_cfg, vdd_installed, vdd_count)) = res {
+            self.apply_host_poll_result(status, svc_running, switched_cfg);
+            self.vdd_installed.set(vdd_installed);
+            self.vdd_count.set(vdd_count);
+            Some((svc_running, vdd_installed))
+        } else {
+            None
+        }
+    }
+
     pub fn refresh_windows_admin_status(&self) {
         let st = self.clone();
-        let cur_path = self.config_path.get_untracked();
         self.app_owner.run(|| {
             spawn(async move {
-                let bridge = Arc::clone(&st.bridge);
-                let fallback_path = bridge.initial_config_path();
-                let res = tokio::task::spawn_blocking(move || {
-                    let (status, svc_running, svc_cfg) = bridge.poll_host_state();
-                    let target_path = svc_cfg.unwrap_or(fallback_path);
-                    let switched_cfg = if target_path != cur_path {
-                        let loaded = AppConfig::load_or_default(&target_path);
-                        Some((target_path, loaded))
-                    } else {
-                        None
-                    };
-                    let vdd_installed = bridge.is_windows_vdd_installed();
-                    let vdd_count = bridge.active_windows_vdd_count();
-                    (status, svc_running, switched_cfg, vdd_installed, vdd_count)
-                })
-                .await;
-                if let Ok((status, svc_running, switched_cfg, vdd_installed, vdd_count)) = res {
-                    st.apply_host_poll_result(status, svc_running, switched_cfg);
-                    st.vdd_installed.set(vdd_installed);
-                    st.vdd_count.set(vdd_count);
+                let _ = st.poll_windows_admin_status_once().await;
+            });
+        });
+    }
+
+    /// Briefly polls Windows Service / VDD state after launching an elevated UAC helper so the
+    /// Settings UI updates automatically without requiring a manual refresh button.
+    pub fn poll_windows_admin_status_after_uac(
+        &self,
+        expect_service: Option<bool>,
+        expect_vdd: Option<bool>,
+    ) {
+        let next_gen = self.win_poll_gen.get().wrapping_add(1);
+        self.win_poll_gen.set(next_gen);
+        let st = self.clone();
+        self.app_owner.run(|| {
+            spawn(async move {
+                for _ in 0..20 {
+                    timer(Duration::from_secs(1)).await;
+                    if st.win_poll_gen.get() != next_gen {
+                        return;
+                    }
+                    if let Some((svc_running, vdd_installed)) =
+                        st.poll_windows_admin_status_once().await
+                    {
+                        let svc_done = expect_service.is_some_and(|e| svc_running == e);
+                        let vdd_done = expect_vdd.is_some_and(|e| vdd_installed == e);
+                        if svc_done || vdd_done {
+                            return;
+                        }
+                    }
                 }
             });
         });
