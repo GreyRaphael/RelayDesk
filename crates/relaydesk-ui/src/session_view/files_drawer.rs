@@ -7,6 +7,10 @@ use nsh_core::prelude::*;
 use relaydesk_proto::FileConflictPolicy;
 use std::path::PathBuf;
 
+fn tab_is_closed(tab: &SessionTab) -> bool {
+    tab.closing.load(std::sync::atomic::Ordering::Acquire) || !tab.owner.is_live()
+}
+
 pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
     let app_owner = st.app_owner;
     let dark = st.dark_mode;
@@ -192,6 +196,9 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                                 nsh_core::picker::FilePickRequest::default(),
                                             )
                                             .await;
+                                            if tab_is_closed(&t) || picked.is_empty() {
+                                                return;
+                                            }
                                             if let Err(err) =
                                                 validate_upload_dest(&t.files.remote_path.get_untracked())
                                             {
@@ -242,7 +249,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                                 .await;
                                                 match write_res {
                                                     Ok(Ok((safe_name, path))) => {
-                                                        if t.closing.load(std::sync::atomic::Ordering::Acquire)
+                                                        if tab_is_closed(&t)
                                                             || !t.connected.get_untracked()
                                                             || t.disconnected.get_untracked().is_some()
                                                         {
@@ -302,6 +309,9 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                                 }
                                             }
                                         } else if let Ok(paths) = file_dialog().open_files().await {
+                                            if tab_is_closed(&t) {
+                                                return;
+                                            }
                                             let dest = match validate_upload_dest(
                                                 &t.files.remote_path.get_untracked(),
                                             ) {
@@ -311,8 +321,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                                     return;
                                                 }
                                             };
-                                            if t.closing.load(std::sync::atomic::Ordering::Acquire)
-                                                || !t.connected.get_untracked()
+                                            if !t.connected.get_untracked()
                                                 || t.disconnected.get_untracked().is_some()
                                             {
                                                 return;
@@ -346,6 +355,9 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                             if let Ok(Some(dir)) =
                                                 file_dialog().open_folder().await
                                             {
+                                                if tab_is_closed(&t) {
+                                                    return;
+                                                }
                                                 let dest = match validate_upload_dest(
                                                     &t.files.remote_path.get_untracked(),
                                                 ) {
@@ -355,8 +367,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                                         return;
                                                     }
                                                 };
-                                                if t.closing.load(std::sync::atomic::Ordering::Acquire)
-                                                    || !t.connected.get_untracked()
+                                                if !t.connected.get_untracked()
                                                     || t.disconnected.get_untracked().is_some()
                                                 {
                                                     return;
@@ -606,6 +617,9 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                             if answer.await.is_ok_and(|r| {
                                                 r.action.as_deref() == Some("delete")
                                             }) {
+                                                if tab_is_closed(&t) {
+                                                    return;
+                                                }
                                                 // Host replies to `FileDeleteRequest` with a fresh
                                                 // `FileListResponse` (including any error); do NOT
                                                 // follow up with a redundant `list_files` that would
