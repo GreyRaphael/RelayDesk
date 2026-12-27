@@ -1,5 +1,23 @@
 # 更新日志 (Changelog)
 
+## v0.6.15
+
+发布 **RelayDesk v0.6.15**（2026-12-27）—— 修复 `v0.6.14` Windows 编译遗漏 `pub` 可见性错误（`v0.6.14` 的 Linux 与 Android NDK `MediaCodec` 构建均已一次通过；本版本包含 `v0.6.14` 全部 P0/P1/P2 修复并恢复三端发布）。
+
+### 本次修复
+
+- **修复 `WindowsDxgiCapturer` 可见性（`crates/relaydesk-core/src/platform/windows.rs`）**：恢复 `pub struct WindowsDxgiCapturer`，消除 `open_windows_host_session` 与 `platform/mod.rs` 的私有类型编译错误。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.15-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.15-windows-x86_64.zip` | Windows 10/11 客户端（含防偷窥 C1 修复、自动虚拟屏引用计数/对齐 UB 修复与全部 P0–P2 修复） |
+| `relaydesk-app-v0.6.15-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含全部 P0–P2 修复） |
+| `relaydesk-app-v0.6.15-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含 `MediaCodec` H2/M9 全面修复与横屏滚动优化，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.14
 
 发布 **RelayDesk v0.6.14**（2026-12-27）—— 全面落地 `v0.6.7`→`v0.6.13` 深度审查的 P0/P1/P2 修复，涵盖 **Win10 防偷窥回退消息循环毒化（C1）**、**文件弹窗关闭会话 Panic（H1）**、**Android `MediaCodec` 解码与稳态轮询（H2/M9）**、**TLS SNI 风险提示与隐藏旧字段清理（H3）**、**自动虚拟屏引用计数与对齐 UB（H4/H5/M10）**、**UDP 发现端口重绑竞态（H6）** 以及多项 UI/传输边界修复。
