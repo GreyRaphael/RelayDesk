@@ -265,7 +265,7 @@ fn enumerate_windows_display_modes(
     // from standard `EnumDisplaySettingsW`. Probe `EDS_RAWMODE` and standard desktop presets,
     // verifying each candidate via `CDS_TEST` so we only advertise modes the driver accepts.
     if is_headless || set.len() <= 1 {
-        let mut probe_raw = |target_dev: PCWSTR| unsafe {
+        let probe_raw = |target_dev: PCWSTR, out: &mut BTreeSet<(u32, u32)>| unsafe {
             for i in 0u32..2048 {
                 let mut dm = DEVMODEW {
                     dmSize: size_of::<DEVMODEW>() as u16,
@@ -287,7 +287,7 @@ fn enumerate_windows_display_modes(
                     && pair.0 <= 3840
                     && pair.1 <= 2160
                     && (dm.dmBitsPerPel == 32 || dm.dmBitsPerPel == 0)
-                    && !set.contains(&pair)
+                    && !out.contains(&pair)
                     && cds_test_mode(
                         target_dev,
                         pair.0,
@@ -297,13 +297,13 @@ fn enumerate_windows_display_modes(
                         allow_null_fallback,
                     )
                 {
-                    set.insert(pair);
+                    out.insert(pair);
                 }
             }
         };
-        probe_raw(dev);
+        probe_raw(dev, &mut set);
         if allow_null_fallback && !dev.is_null() && set.len() <= 1 {
-            probe_raw(PCWSTR::null());
+            probe_raw(PCWSTR::null(), &mut set);
         }
 
         const STANDARD_PRESETS: &[(u32, u32)] = &[
