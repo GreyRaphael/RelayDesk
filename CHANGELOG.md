@@ -1,5 +1,33 @@
 # 更新日志 (Changelog)
 
+## v0.6.18
+
+发布 **RelayDesk v0.6.18**（2026-12-28）—— 聚焦**桌面与移动端界面交互精简**与**核心层结构收口**：移除顶栏与设置页冗余控件实现设置全自动即时保存、合并首页设备刷新入口、本机卡片操作按钮紧凑图标化，并清理核心与 UI 层死代码、重复样板及过长会话函数。
+
+### UI 交互精简与体验优化（`eb6b16f`）
+
+- **顶栏去重精简**：移除顶部栏与设置页重复的语言（`中文/EN`）和深浅色主题切换按钮，右侧仅保留「设置」入口，界面更聚焦。
+- **设置抽屉取消「保存并应用」（全自动生效）**：移除底部吸底保存栏及冗余的中继服务器 / 代理 / SNI 表单，所有开关与偏好即时持久化；桌面端「本机显示名称」支持按回车或在关闭设置抽屉时自动校验保存并热重载主机；「中继服务器与账号」分区展示当前账号、服务器及只读 `Proxy / SNI` 摘要，已登录用户可直接点击「切换服务器 / 代理」进入登录页修改配置，取消返回不会丢失当前登录态。
+- **首页操作栏合并**：将「刷新」与「扫描局域网」合并为单一带图标的「刷新」按钮，一键同时扫描局域网并按登录状态刷新中继设备列表。
+- **本机状态卡紧凑图标化**：将局域网地址与 PIN 栏的密集文字按钮（复制 / 显示 / 隐藏 / 修改 / 更换）替换为带悬浮提示与无障碍标签的紧凑矢量图标按钮（复制成功短暂反馈绿色对勾；未设置 PIN 时保留醒目的「一键生成 PIN」主按钮）。
+- **清理 UI 死代码**：移除 6 个零引用内联图标、15 个废弃双语文案键以及废弃的 `save_settings_inputs`、`has_unsaved_settings`、`Palette::primary_hover` 与 `SessionTab::register_temp_upload`。
+
+### 核心层精简与代码结构收口（`2f84ca6`）
+
+- **清理 7 个零引用死 API**：移除 `ws_client::connect_ws`、`host::run_host_session`、`ViewerHandle::{send_clipboard_text, set_auto_reconnect}`（及冗余的 `auto_reconnect` 原子字段）、`FileTransferEngine::set_default_download_dir`、`UiLanguage::short_label` 与 `Db::active_admin_count`。
+- **消除参数膨胀与重复样板**：在 `viewer.rs` 中引入内部 `ViewerDriverChannels::pair()` 统一 `prepare_managed` 与 `start_with_transport_and_codec` 的通道初始化并消去 `run_viewer_transport` 的 11 参 `too_many_arguments`；在 `host.rs` 中以 `AgentLoopCtx` / `InvitedSession` 收口中继代理循环与受邀会话入参；在 `file_transfer/mod.rs` 抽取 `is_protected_remote_path` 与 `list_parent_with_error` 消除 4 处重复的受保护路径与目录回包逻辑。
+- **拆分 `spawn_session` 长函数**：将 488 行的 `AppState::spawn_session` 拆分为 `SessionTab::new`（归属 `state/session.rs`）与独立的 `handle_viewer_event` 事件分发函数，显著提升状态层可读性与可维护性。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.18-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.18-windows-x86_64.zip` | Windows 10/11 客户端（含精简顶栏、免保存自动生效设置、统一刷新按钮、图标化本机状态卡与核心精简优化） |
+| `relaydesk-app-v0.6.18-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含全部 UI 交互精简与核心层收口优化） |
+| `relaydesk-app-v0.6.18-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含精简顶栏、免保存设置与统一刷新按钮，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.17
 
 发布 **RelayDesk v0.6.17**（2026-12-28）—— 聚焦**运行时体验强化与架构去重精简**：支持主机轻量配置**热更新不断线**、控制通道**键鼠输入优先调度**、Windows 服务**优雅退出重载**、防偷窥激活失败主动通知控制端，并完成核心会话主循环与 UI 状态机结构优化，同时实现全仓测试目标 Clippy 0 告警。
