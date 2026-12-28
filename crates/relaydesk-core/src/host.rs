@@ -7,7 +7,7 @@ use crate::input::InputInjector;
 use crate::platform::privacy::PrivacyBlackoutGuard;
 use crate::terminal::HostTerminalManager;
 use crate::transport::{
-    DualSessionTransport,
+    DualSessionTransport, FrameSender,
     lan::{DirectTcpListener, local_lan_ipv4s, spawn_lan_discovery_responder},
     ws_client::{ServerEndpoint, connect_relay_session, connect_ws_endpoint},
 };
@@ -633,75 +633,92 @@ fn build_display_list(capturer: &dyn ScreenCapturer) -> ControlMsg {
     }
 }
 
-async fn run_host_session_with_shutdown(
-    mut transport: DualSessionTransport,
-    backend: Arc<dyn HostBackendFactory>,
-    enc_cfg: EncoderConfig,
-    hostname: &str,
-    privacy_notice: Option<String>,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<()> {
-    // Run platform backend initialization on a blocking thread so neither Linux Wayland
-    // portal approval dialogs (`block_on` inside ashpd) nor Windows DXGI/GDI setup ever
-    // block or panic inside a Tokio async worker thread.
-    let backend_init = Arc::clone(&backend);
-    let (mut capturer, mut injector) =
-        tokio::task::spawn_blocking(move || backend_init.create_session_io())
-            .await
-            .map_err(|e| anyhow::anyhow!("host backend init task failed: {e}"))??;
-    let (init_w, init_h) = capturer.dimensions();
-    let init_headless = capturer.is_headless();
-    let init_display_list = build_display_list(capturer.as_ref());
-    let init_display_count = match &init_display_list {
-        ControlMsg::DisplayList { displays, .. } => displays.len(),
-        _ => 0,
-    };
+/// Shared lock-free/low-contention control plane between the async host control loop and the
+/// blocking capture/encode OS thread (replaces seven separate `Arc<Atomic*>` / `Arc<Mutex<...>>`).
+struct CaptureControl {
+    force_idr: AtomicBool,
+    target_bitrate: AtomicU32,
+    target_fps: AtomicU8,
+    pending_display: AtomicI32,
+    pending_resolution: Mutex<Option<(u32, u32)>>,
+    stream_paused: AtomicBool,
+    stop: AtomicBool,
+}
 
-    transport
-        .ctrl
-        .tx
-        .send(&WireFrame::Control(ControlMsg::SessionHello {
-            protocol_version: PROTOCOL_VERSION,
-            width: init_w,
-            height: init_h,
-            hostname: hostname.to_string(),
-            os: std::env::consts::OS.to_string(),
-        }))
-        .await?;
-    transport
-        .ctrl
-        .tx
-        .send(&WireFrame::Control(init_display_list))
-        .await?;
-    if let Some(message) = privacy_notice {
-        let _ = transport
-            .ctrl
-            .tx
-            .send(&WireFrame::Control(ControlMsg::HostNotice { message }))
-            .await;
+impl CaptureControl {
+    fn new(enc_cfg: EncoderConfig) -> Arc<Self> {
+        Arc::new(Self {
+            force_idr: AtomicBool::new(true),
+            target_bitrate: AtomicU32::new(enc_cfg.bitrate_bps),
+            target_fps: AtomicU8::new((enc_cfg.max_fps.round() as u8).clamp(5, 120)),
+            pending_display: AtomicI32::new(-1),
+            pending_resolution: Mutex::new(None),
+            stream_paused: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        })
     }
 
-    let force_idr = Arc::new(AtomicBool::new(true));
-    let target_bitrate = Arc::new(AtomicU32::new(enc_cfg.bitrate_bps));
-    let target_fps = Arc::new(AtomicU8::new((enc_cfg.max_fps.round() as u8).clamp(5, 120)));
-    let pending_display = Arc::new(AtomicI32::new(-1));
-    let pending_resolution: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
-    let stream_paused = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::new(AtomicBool::new(false));
+    fn request_keyframe(&self) {
+        self.force_idr.store(true, Ordering::Release);
+    }
 
-    // Bounded channels between blocking capture/encode thread and async senders.
-    let (video_tx, mut video_rx) = mpsc::channel::<WireFrame>(4);
-    let (cap_ctrl_tx, mut cap_ctrl_rx) = mpsc::channel::<ControlMsg>(64);
+    fn set_paused(&self, paused: bool) {
+        self.stream_paused.store(paused, Ordering::Release);
+        if !paused {
+            self.request_keyframe();
+        }
+    }
 
-    let force_idr_cap = Arc::clone(&force_idr);
-    let bitrate_cap = Arc::clone(&target_bitrate);
-    let fps_cap = Arc::clone(&target_fps);
-    let display_cap = Arc::clone(&pending_display);
-    let res_req_cap = Arc::clone(&pending_resolution);
-    let paused_cap = Arc::clone(&stream_paused);
-    let stop_cap = Arc::clone(&stop_flag);
+    fn select_display(&self, index: u32) {
+        self.pending_display.store(index as i32, Ordering::Release);
+    }
 
-    let capture_thread = std::thread::spawn(move || {
+    fn request_resolution(&self, width: u32, height: u32) {
+        if let Ok(mut slot) = self.pending_resolution.lock() {
+            *slot = Some((width, height));
+        }
+    }
+
+    fn set_quality(&self, bitrate_bps: u32, max_fps: u8) {
+        self.target_bitrate
+            .store(bitrate_bps.clamp(250_000, 20_000_000), Ordering::Relaxed);
+        if max_fps > 0 {
+            self.target_fps
+                .store(max_fps.clamp(5, 120), Ordering::Relaxed);
+        }
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+struct HostSessionState {
+    capture: Arc<CaptureControl>,
+    injector: Box<dyn InputInjector>,
+    clipboard: ClipboardWorker,
+    file_engine: FileTransferEngine,
+    term_mgr: HostTerminalManager,
+    tunnel_mgr: HostTunnelManager,
+    next_transfer_id: u64,
+    last_input_notice_at: Option<Instant>,
+}
+
+struct InitialDisplaySnapshot {
+    dims: (u32, u32),
+    is_headless: bool,
+    display_count: usize,
+}
+
+fn spawn_capture_encode_worker(
+    mut capturer: Box<dyn ScreenCapturer>,
+    enc_cfg: EncoderConfig,
+    init: InitialDisplaySnapshot,
+    ctrl: Arc<CaptureControl>,
+    video_tx: mpsc::Sender<WireFrame>,
+    cap_ctrl_tx: mpsc::Sender<ControlMsg>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
         // When the OS capturer already filters idle frames (Windows DXGI `LastPresentTime`),
         // skip the encoder's redundant 8–33 MB full-frame memcmp + memcpy on every frame.
         let mut effective_enc_cfg = enc_cfg;
@@ -725,26 +742,26 @@ async fn run_host_session_with_shutdown(
         let mut emitted_any_packet = false;
         let mut consecutive_encode_errors: u32 = 0;
         let mut prime_frames_left: u8 = 0;
-        let mut last_headless = init_headless;
-        let mut last_dims = (init_w, init_h);
-        let mut last_display_count = init_display_count;
+        let mut last_headless = init.is_headless;
+        let mut last_dims = init.dims;
+        let mut last_display_count = init.display_count;
         let mut last_display_count_check = Instant::now();
 
-        while !stop_cap.load(Ordering::Relaxed) {
-            if paused_cap.load(Ordering::Acquire) {
+        while !ctrl.stop.load(Ordering::Relaxed) {
+            if ctrl.stream_paused.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
             let loop_start = Instant::now();
-            let desired_bps = bitrate_cap.load(Ordering::Relaxed);
+            let desired_bps = ctrl.target_bitrate.load(Ordering::Relaxed);
             if desired_bps != applied_bitrate {
                 encoder.set_bitrate(desired_bps);
                 applied_bitrate = desired_bps;
             }
-            let cur_fps = fps_cap.load(Ordering::Relaxed).clamp(5, 120) as f32;
+            let cur_fps = ctrl.target_fps.load(Ordering::Relaxed).clamp(5, 120) as f32;
             let frame_interval = Duration::from_secs_f32(1.0 / cur_fps);
 
-            let req_display = display_cap.swap(-1, Ordering::AcqRel);
+            let req_display = ctrl.pending_display.swap(-1, Ordering::AcqRel);
             if req_display >= 0 {
                 if let Err(e) = capturer.select_display(req_display as u32) {
                     warn!(display = req_display, error = %e, "failed to switch display");
@@ -752,7 +769,7 @@ async fn run_host_session_with_shutdown(
                     if let Some(old) = cached_frame.take() {
                         capturer.recycle_frame(old);
                     }
-                    force_idr_cap.store(true, Ordering::Release);
+                    ctrl.request_keyframe();
                     last_headless = capturer.is_headless();
                     last_dims = capturer.dimensions();
                     let dl = build_display_list(capturer.as_ref());
@@ -764,14 +781,18 @@ async fn run_host_session_with_shutdown(
                 }
             }
 
-            let req_res = res_req_cap.lock().ok().and_then(|mut slot| slot.take());
+            let req_res = ctrl
+                .pending_resolution
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
             if let Some((rw, rh)) = req_res {
                 match capturer.set_resolution(rw, rh) {
                     Ok(()) => {
                         if let Some(old) = cached_frame.take() {
                             capturer.recycle_frame(old);
                         }
-                        force_idr_cap.store(true, Ordering::Release);
+                        ctrl.request_keyframe();
                         let (cw, ch) = capturer.dimensions();
                         last_headless = capturer.is_headless();
                         last_dims = (cw, ch);
@@ -811,7 +832,7 @@ async fn run_host_session_with_shutdown(
                 Ok(None) => {
                     // When the desktop is idle (e.g. DXGI wait timeout), still satisfy explicit
                     // keyframe requests or async hardware MFT priming from the cached last frame.
-                    if force_idr_cap.load(Ordering::Acquire) || prime_frames_left > 0 {
+                    if ctrl.force_idr.load(Ordering::Acquire) || prime_frames_left > 0 {
                         cached_frame.as_ref()
                     } else {
                         None
@@ -868,7 +889,7 @@ async fn run_host_session_with_shutdown(
             }
 
             if let Some(bgra) = frame_to_encode {
-                let idr = force_idr_cap.swap(false, Ordering::AcqRel);
+                let idr = ctrl.force_idr.swap(false, Ordering::AcqRel);
                 let mut encode_res = encoder.encode(bgra, idr);
 
                 // Runtime fallback: if a hardware encoder fails in `Auto` mode (e.g. driver
@@ -904,7 +925,7 @@ async fn run_host_session_with_shutdown(
                         let wf = WireFrame::Video(pkt.into_video_frame(ts));
                         if video_tx.try_send(wf).is_err() {
                             // Network backpressure: drop frame and request an IDR once queue clears.
-                            force_idr_cap.store(true, Ordering::Release);
+                            ctrl.request_keyframe();
                         }
                     }
                     Ok(None) => {
@@ -928,7 +949,219 @@ async fn run_host_session_with_shutdown(
                 std::thread::sleep(frame_interval - elapsed);
             }
         }
-    });
+    })
+}
+
+async fn handle_host_control_msg(
+    msg: ControlMsg,
+    state: &mut HostSessionState,
+    ctrl_tx: &mut FrameSender,
+) -> bool {
+    match msg {
+        ControlMsg::RequestKeyframe => state.capture.request_keyframe(),
+        ControlMsg::SetStreamPaused { paused } => state.capture.set_paused(paused),
+        ControlMsg::SelectDisplay { index } => state.capture.select_display(index),
+        ControlMsg::SetResolution { width, height } => {
+            state.capture.request_resolution(width, height);
+        }
+        ControlMsg::SetQuality {
+            bitrate_bps,
+            max_fps,
+        } => state.capture.set_quality(bitrate_bps, max_fps),
+        ControlMsg::ClipboardText { text } => {
+            state.clipboard.apply_text(text);
+        }
+        ControlMsg::ClipboardImage { png } => {
+            state.clipboard.apply_image_png(png);
+        }
+        ControlMsg::Ping(ts) => {
+            if ctrl_tx
+                .send(&WireFrame::Control(ControlMsg::Pong(ts)))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        msg @ (ControlMsg::FileListRequest { .. }
+        | ControlMsg::FileMkdirRequest { .. }
+        | ControlMsg::FileRenameRequest { .. }
+        | ControlMsg::FileDeleteRequest { .. }
+        | ControlMsg::FileDownloadRequest { .. }
+        | ControlMsg::FileTransferStart { .. }
+        | ControlMsg::FileTransferChunk { .. }
+        | ControlMsg::FileTransferAck { .. }
+        | ControlMsg::FileTransferFinish { .. }
+        | ControlMsg::FileTransferCancel { .. }) => {
+            let (replies, events) = state.file_engine.handle_message(msg);
+            for ev in events {
+                if let TransferEvent::ClipboardFilesReady(paths) = ev {
+                    state.clipboard.apply_files(paths);
+                }
+            }
+            for r in replies {
+                if ctrl_tx.send(&WireFrame::Control(r)).await.is_err() {
+                    return false;
+                }
+            }
+        }
+        ControlMsg::TerminalOpen { id, cols, rows } => {
+            state.term_mgr.open(id, cols, rows);
+        }
+        ControlMsg::TerminalInput { id, data } => {
+            state.term_mgr.write(id, &data);
+        }
+        ControlMsg::TerminalResize { id, cols, rows } => {
+            state.term_mgr.resize(id, cols, rows);
+        }
+        ControlMsg::TerminalClose { id } => {
+            state.term_mgr.close(id);
+        }
+        msg @ (ControlMsg::TunnelOpen { .. }
+        | ControlMsg::TunnelData { .. }
+        | ControlMsg::TunnelClose { .. }) => {
+            state.tunnel_mgr.handle_message(msg);
+        }
+        other => {
+            if let Err(e) = state.injector.apply_control(&other) {
+                warn!(error = %e, "input injection error");
+                let immediate = matches!(
+                    other,
+                    ControlMsg::SendCtrlAltDel | ControlMsg::SendKeyCombo { .. }
+                );
+                let should_notify = immediate
+                    || state
+                        .last_input_notice_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(8));
+                if should_notify {
+                    state.last_input_notice_at = Some(Instant::now());
+                    let _ = ctrl_tx
+                        .send(&WireFrame::Control(ControlMsg::HostNotice {
+                            message: e.to_string(),
+                        }))
+                        .await;
+                }
+            }
+        }
+    }
+    true
+}
+
+async fn handle_host_clipboard_change(
+    change: ClipboardChange,
+    state: &mut HostSessionState,
+    ctrl_tx: &mut FrameSender,
+) -> bool {
+    match change {
+        ClipboardChange::Text(text) => ctrl_tx
+            .send(&WireFrame::Control(ControlMsg::ClipboardText { text }))
+            .await
+            .is_ok(),
+        ClipboardChange::ImagePng(png) => ctrl_tx
+            .send(&WireFrame::Control(ControlMsg::ClipboardImage { png }))
+            .await
+            .is_ok(),
+        ClipboardChange::Files { paths, truncated } => {
+            if truncated > 0 {
+                warn!(
+                    kept = paths.len(),
+                    skipped = truncated,
+                    "host clipboard file selection truncated at 20 files"
+                );
+            }
+            let batch_id = now_ms();
+            let batch_total = paths.len() as u32;
+            let purpose = FileTransferPurpose::ClipboardStage {
+                batch_id,
+                batch_total,
+            };
+            for path in paths {
+                let mut alloc = || {
+                    state.next_transfer_id += 1;
+                    state.next_transfer_id
+                };
+                let (msgs, _) = state.file_engine.enqueue_outgoing_path(
+                    &mut alloc,
+                    &path,
+                    String::new(),
+                    purpose,
+                    relaydesk_proto::FileConflictPolicy::Rename,
+                    false,
+                );
+                for m in msgs {
+                    if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+async fn run_host_session_with_shutdown(
+    mut transport: DualSessionTransport,
+    backend: Arc<dyn HostBackendFactory>,
+    enc_cfg: EncoderConfig,
+    hostname: &str,
+    privacy_notice: Option<String>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    // Run platform backend initialization on a blocking thread so neither Linux Wayland
+    // portal approval dialogs (`block_on` inside ashpd) nor Windows DXGI/GDI setup ever
+    // block or panic inside a Tokio async worker thread.
+    let backend_init = Arc::clone(&backend);
+    let (capturer, injector) =
+        tokio::task::spawn_blocking(move || backend_init.create_session_io())
+            .await
+            .map_err(|e| anyhow::anyhow!("host backend init task failed: {e}"))??;
+    let (init_w, init_h) = capturer.dimensions();
+    let init_headless = capturer.is_headless();
+    let init_display_list = build_display_list(capturer.as_ref());
+    let init_display_count = match &init_display_list {
+        ControlMsg::DisplayList { displays, .. } => displays.len(),
+        _ => 0,
+    };
+
+    transport
+        .ctrl
+        .tx
+        .send(&WireFrame::Control(ControlMsg::SessionHello {
+            protocol_version: PROTOCOL_VERSION,
+            width: init_w,
+            height: init_h,
+            hostname: hostname.to_string(),
+            os: std::env::consts::OS.to_string(),
+        }))
+        .await?;
+    transport
+        .ctrl
+        .tx
+        .send(&WireFrame::Control(init_display_list))
+        .await?;
+    if let Some(message) = privacy_notice {
+        let _ = transport
+            .ctrl
+            .tx
+            .send(&WireFrame::Control(ControlMsg::HostNotice { message }))
+            .await;
+    }
+
+    let capture = CaptureControl::new(enc_cfg);
+    let (video_tx, mut video_rx) = mpsc::channel::<WireFrame>(4);
+    let (cap_ctrl_tx, mut cap_ctrl_rx) = mpsc::channel::<ControlMsg>(64);
+    let capture_thread = spawn_capture_encode_worker(
+        capturer,
+        enc_cfg,
+        InitialDisplaySnapshot {
+            dims: (init_w, init_h),
+            is_headless: init_headless,
+            display_count: init_display_count,
+        },
+        Arc::clone(&capture),
+        video_tx,
+        cap_ctrl_tx,
+    );
 
     let mut video_sender = transport.video.tx;
     let video_send_task = tokio::spawn(async move {
@@ -942,15 +1175,20 @@ async fn run_host_session_with_shutdown(
     let mut ctrl_tx = transport.ctrl.tx;
     let mut ctrl_rx = transport.ctrl.rx;
     let (clipboard, mut clip_rx) = ClipboardWorker::spawn();
+    let (aux_ctrl_tx, mut aux_ctrl_rx) = mpsc::channel::<ControlMsg>(256);
+    let mut state = HostSessionState {
+        capture,
+        injector,
+        clipboard,
+        file_engine: FileTransferEngine::new(),
+        term_mgr: HostTerminalManager::new(aux_ctrl_tx.clone()),
+        tunnel_mgr: HostTunnelManager::new(aux_ctrl_tx),
+        next_transfer_id: 1_000_000,
+        last_input_notice_at: None,
+    };
     let mut clip_open = true;
     let mut cap_ctrl_open = true;
-    let (aux_ctrl_tx, mut aux_ctrl_rx) = mpsc::channel::<ControlMsg>(256);
     let mut aux_ctrl_open = true;
-    let mut file_engine = FileTransferEngine::new();
-    let mut term_mgr = HostTerminalManager::new(aux_ctrl_tx.clone());
-    let mut tunnel_mgr = HostTunnelManager::new(aux_ctrl_tx);
-    let mut next_transfer_id: u64 = 1_000_000;
-    let mut last_input_notice_at: Option<Instant> = None;
 
     loop {
         if *shutdown.borrow() {
@@ -970,110 +1208,11 @@ async fn run_host_session_with_shutdown(
             }
             incoming = ctrl_rx.recv() => {
                 match incoming {
-                    Ok(Some(WireFrame::Control(msg))) => match msg {
-                        ControlMsg::RequestKeyframe => {
-                            force_idr.store(true, Ordering::Release);
+                    Ok(Some(WireFrame::Control(msg))) => {
+                        if !handle_host_control_msg(msg, &mut state, &mut ctrl_tx).await {
+                            break;
                         }
-                        ControlMsg::SetStreamPaused { paused } => {
-                            stream_paused.store(paused, Ordering::Release);
-                            if !paused {
-                                force_idr.store(true, Ordering::Release);
-                            }
-                        }
-                        ControlMsg::SelectDisplay { index } => {
-                            pending_display.store(index as i32, Ordering::Release);
-                        }
-                        ControlMsg::SetResolution { width, height } => {
-                            if let Ok(mut slot) = pending_resolution.lock() {
-                                *slot = Some((width, height));
-                            }
-                        }
-                        ControlMsg::SetQuality {
-                            bitrate_bps,
-                            max_fps,
-                        } => {
-                            target_bitrate.store(bitrate_bps.clamp(250_000, 20_000_000), Ordering::Relaxed);
-                            if max_fps > 0 {
-                                target_fps.store(max_fps.clamp(5, 120), Ordering::Relaxed);
-                            }
-                        }
-                        ControlMsg::ClipboardText { text } => {
-                            clipboard.apply_text(text);
-                        }
-                        ControlMsg::ClipboardImage { png } => {
-                            clipboard.apply_image_png(png);
-                        }
-                        ControlMsg::Ping(ts) => {
-                            if ctrl_tx.send(&WireFrame::Control(ControlMsg::Pong(ts))).await.is_err() {
-                                break;
-                            }
-                        }
-                        msg @ (ControlMsg::FileListRequest { .. }
-                        | ControlMsg::FileMkdirRequest { .. }
-                        | ControlMsg::FileRenameRequest { .. }
-                        | ControlMsg::FileDeleteRequest { .. }
-                        | ControlMsg::FileDownloadRequest { .. }
-                        | ControlMsg::FileTransferStart { .. }
-                        | ControlMsg::FileTransferChunk { .. }
-                        | ControlMsg::FileTransferAck { .. }
-                        | ControlMsg::FileTransferFinish { .. }
-                        | ControlMsg::FileTransferCancel { .. }) => {
-                            let (replies, events) = file_engine.handle_message(msg);
-                            for ev in events {
-                                if let TransferEvent::ClipboardFilesReady(paths) = ev {
-                                    clipboard.apply_files(paths);
-                                }
-                            }
-                            let mut failed = false;
-                            for r in replies {
-                                if ctrl_tx.send(&WireFrame::Control(r)).await.is_err() {
-                                    failed = true;
-                                    break;
-                                }
-                            }
-                            if failed {
-                                break;
-                            }
-                        }
-                        ControlMsg::TerminalOpen { id, cols, rows } => {
-                            term_mgr.open(id, cols, rows);
-                        }
-                        ControlMsg::TerminalInput { id, data } => {
-                            term_mgr.write(id, &data);
-                        }
-                        ControlMsg::TerminalResize { id, cols, rows } => {
-                            term_mgr.resize(id, cols, rows);
-                        }
-                        ControlMsg::TerminalClose { id } => {
-                            term_mgr.close(id);
-                        }
-                        msg @ (ControlMsg::TunnelOpen { .. }
-                        | ControlMsg::TunnelData { .. }
-                        | ControlMsg::TunnelClose { .. }) => {
-                            tunnel_mgr.handle_message(msg);
-                        }
-                        other => {
-                            if let Err(e) = injector.apply_control(&other) {
-                                warn!(error = %e, "input injection error");
-                                let immediate = matches!(
-                                    other,
-                                    ControlMsg::SendCtrlAltDel | ControlMsg::SendKeyCombo { .. }
-                                );
-                                let should_notify = immediate
-                                    || last_input_notice_at.is_none_or(|t| {
-                                        t.elapsed() >= Duration::from_secs(8)
-                                    });
-                                if should_notify {
-                                    last_input_notice_at = Some(Instant::now());
-                                    let _ = ctrl_tx
-                                        .send(&WireFrame::Control(ControlMsg::HostNotice {
-                                            message: e.to_string(),
-                                        }))
-                                        .await;
-                                }
-                            }
-                        }
-                    },
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => break,
                 }
@@ -1092,66 +1231,15 @@ async fn run_host_session_with_shutdown(
                     clip_open = false;
                     continue;
                 };
-                match change {
-                    ClipboardChange::Text(text) => {
-                        if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardText { text })).await.is_err() {
-                            break;
-                        }
-                    }
-                    ClipboardChange::ImagePng(png) => {
-                        if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardImage { png })).await.is_err() {
-                            break;
-                        }
-                    }
-                    ClipboardChange::Files { paths, truncated } => {
-                        if truncated > 0 {
-                            warn!(
-                                kept = paths.len(),
-                                skipped = truncated,
-                                "host clipboard file selection truncated at 20 files"
-                            );
-                        }
-                        let batch_id = now_ms();
-                        let batch_total = paths.len() as u32;
-                        let purpose = FileTransferPurpose::ClipboardStage {
-                            batch_id,
-                            batch_total,
-                        };
-                        let mut failed = false;
-                        for path in paths {
-                            let mut alloc = || {
-                                next_transfer_id += 1;
-                                next_transfer_id
-                            };
-                            let (msgs, _) = file_engine.enqueue_outgoing_path(
-                                &mut alloc,
-                                &path,
-                                String::new(),
-                                purpose,
-                                relaydesk_proto::FileConflictPolicy::Rename,
-                                false,
-                            );
-                            for m in msgs {
-                                if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
-                                    failed = true;
-                                    break;
-                                }
-                            }
-                            if failed {
-                                break;
-                            }
-                        }
-                        if failed {
-                            break;
-                        }
-                    }
+                if !handle_host_clipboard_change(change, &mut state, &mut ctrl_tx).await {
+                    break;
                 }
             }
         }
     }
 
-    stop_flag.store(true, Ordering::Release);
-    term_mgr.close_all();
+    state.capture.request_stop();
+    state.term_mgr.close_all();
     ctrl_tx.close().await;
     video_send_task.abort();
     let _ = tokio::task::spawn_blocking(move || {

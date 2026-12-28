@@ -1,9 +1,11 @@
 use crate::clipboard::{ClipboardChange, ClipboardWorker, is_clipboard_text_within_limit};
 use crate::now_ms;
-use crate::codec::{BgraFrame, CodecBackend, CodecPreference, OpenH264Decoder, create_decoder};
+use crate::codec::{
+    BgraFrame, CodecBackend, CodecPreference, OpenH264Decoder, VideoDecoder, create_decoder,
+};
 use crate::file_transfer::{FileTransferEngine, TransferEvent};
 use crate::transport::{
-    DualSessionTransport, TransportKind,
+    DualSessionTransport, FrameSender, TransportKind,
     api_client::RelayApiClient,
     lan::{DirectConnectError, connect_direct_lan},
     ws_client::{ServerEndpoint, connect_relay_session},
@@ -739,6 +741,646 @@ async fn connect_relay_or_lan(
     }
 }
 
+fn is_idr_annex_b(buf: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 3 < buf.len() {
+        if buf[i] == 0 && buf[i + 1] == 0 {
+            let start_len = if buf[i + 2] == 1 {
+                3
+            } else if i + 4 < buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                4
+            } else {
+                i += 1;
+                continue;
+            };
+            if i + start_len < buf.len() && (buf[i + start_len] & 0x1F) == 5 {
+                return true;
+            }
+            i += start_len;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Stateful H.264 decode worker managing asynchronous HW decoders (e.g. Android MediaCodec),
+/// steady-state `poll_output()` draining, and transparent fallback to OpenH264 with IDR replay.
+struct VideoDecodeWorker {
+    decoder: Box<dyn VideoDecoder>,
+    backend: CodecBackend,
+    codec_pref: CodecPreference,
+    consecutive_errors: u32,
+    silent_packets_without_frame: u32,
+    stalled_hw_since: Option<Instant>,
+    decoded_any: bool,
+    hw_pending_since: Option<Instant>,
+    last_idr_nal: Option<bytes::Bytes>,
+    poll_interval: Duration,
+    stall_fallback_timeout: Duration,
+    silent_grace: Duration,
+    post_first_poll_cap: Duration,
+}
+
+impl VideoDecodeWorker {
+    fn new(
+        decoder: Box<dyn VideoDecoder>,
+        backend: CodecBackend,
+        codec_pref: CodecPreference,
+    ) -> Self {
+        Self {
+            decoder,
+            backend,
+            codec_pref,
+            consecutive_errors: 0,
+            silent_packets_without_frame: 0,
+            stalled_hw_since: None,
+            decoded_any: false,
+            hw_pending_since: None,
+            last_idr_nal: None,
+            poll_interval: Duration::from_millis(50),
+            stall_fallback_timeout: Duration::from_millis(1500),
+            silent_grace: Duration::from_millis(300),
+            post_first_poll_cap: Duration::from_millis(400),
+        }
+    }
+
+    fn needs_async_poll(&self) -> bool {
+        self.backend != CodecBackend::OpenH264
+            && (self.hw_pending_since.is_some()
+                || (!self.decoded_any && self.silent_packets_without_frame > 0))
+    }
+
+    fn emit_frame(
+        &mut self,
+        bgra: BgraFrame,
+        event_tx: &mpsc::Sender<ViewerEvent>,
+        frames_decoded: &AtomicU64,
+    ) {
+        self.decoded_any = true;
+        self.last_idr_nal = None;
+        self.stalled_hw_since = None;
+        self.hw_pending_since = None;
+        self.consecutive_errors = 0;
+        self.silent_packets_without_frame = 0;
+        frames_decoded.fetch_add(1, Ordering::Relaxed);
+        let _ = event_tx.try_send(ViewerEvent::Frame(bgra));
+    }
+
+    fn switch_to_openh264(
+        &mut self,
+        reason: &str,
+        replay_nal: Option<bytes::Bytes>,
+        event_tx: &mpsc::Sender<ViewerEvent>,
+        cmd_tx: &mpsc::Sender<ViewerCommand>,
+        frames_decoded: &AtomicU64,
+    ) {
+        warn!(
+            decoder = self.backend.label(),
+            reason,
+            "hardware H.264 decoder failed to produce frames; falling back to OpenH264"
+        );
+        if let Ok(sw) = OpenH264Decoder::new() {
+            self.decoder = Box::new(sw);
+            self.backend = CodecBackend::OpenH264;
+            self.consecutive_errors = 0;
+            self.silent_packets_without_frame = 0;
+            self.stalled_hw_since = None;
+            self.hw_pending_since = None;
+            let _ = event_tx.try_send(ViewerEvent::DecoderChanged(self.backend.label()));
+            if let Some(nal) = replay_nal
+                && let Ok(Some(bgra)) = self.decoder.decode(&nal)
+            {
+                self.emit_frame(bgra, event_tx, frames_decoded);
+            }
+            let _ = cmd_tx.try_send(ViewerCommand::SendControl(ControlMsg::RequestKeyframe));
+        }
+    }
+
+    fn poll_async_output(
+        &mut self,
+        event_tx: &mpsc::Sender<ViewerEvent>,
+        cmd_tx: &mpsc::Sender<ViewerCommand>,
+        frames_decoded: &AtomicU64,
+    ) {
+        match self.decoder.poll_output() {
+            Ok(Some(bgra)) => self.emit_frame(bgra, event_tx, frames_decoded),
+            Ok(None) => {
+                if !self.decoded_any {
+                    let timed_out = self
+                        .stalled_hw_since
+                        .is_some_and(|t| t.elapsed() >= self.stall_fallback_timeout);
+                    if self.codec_pref == CodecPreference::Auto && timed_out {
+                        let replay = self.last_idr_nal.clone();
+                        self.switch_to_openh264(
+                            "stalled initial keyframe (0 frames after timeout)",
+                            replay,
+                            event_tx,
+                            cmd_tx,
+                            frames_decoded,
+                        );
+                    }
+                } else if self
+                    .hw_pending_since
+                    .is_some_and(|t| t.elapsed() >= self.post_first_poll_cap)
+                {
+                    self.hw_pending_since = None;
+                }
+            }
+            Err(e) => {
+                if self.codec_pref == CodecPreference::Auto {
+                    let reason = format!("async output poll error: {e}");
+                    let replay = self.last_idr_nal.clone();
+                    self.switch_to_openh264(&reason, replay, event_tx, cmd_tx, frames_decoded);
+                } else {
+                    warn!(error = %e, "HW decoder async output poll error");
+                    self.hw_pending_since = None;
+                }
+            }
+        }
+    }
+
+    fn decode_packet(
+        &mut self,
+        nal: bytes::Bytes,
+        event_tx: &mpsc::Sender<ViewerEvent>,
+        cmd_tx: &mpsc::Sender<ViewerCommand>,
+        frames_decoded: &AtomicU64,
+    ) {
+        if !self.decoded_any && (self.last_idr_nal.is_none() || is_idr_annex_b(&nal)) {
+            self.last_idr_nal = Some(nal.clone());
+        }
+
+        match self.decoder.decode(&nal) {
+            Ok(Some(bgra)) => self.emit_frame(bgra, event_tx, frames_decoded),
+            Ok(None) => {
+                if self.backend != CodecBackend::OpenH264 {
+                    self.hw_pending_since.get_or_insert_with(Instant::now);
+                }
+                if !self.decoded_any {
+                    self.stalled_hw_since.get_or_insert_with(Instant::now);
+                    self.silent_packets_without_frame =
+                        self.silent_packets_without_frame.saturating_add(1);
+                    let stalled_long_enough = self
+                        .stalled_hw_since
+                        .is_some_and(|t| t.elapsed() >= self.silent_grace);
+                    if self.codec_pref == CodecPreference::Auto
+                        && self.backend != CodecBackend::OpenH264
+                        && (self.silent_packets_without_frame >= 6
+                            || (self.silent_packets_without_frame >= 3 && stalled_long_enough))
+                    {
+                        let replay = self.last_idr_nal.clone();
+                        self.switch_to_openh264(
+                            "consecutive packets produced no output frame",
+                            replay,
+                            event_tx,
+                            cmd_tx,
+                            frames_decoded,
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                let should_fallback = self.codec_pref == CodecPreference::Auto
+                    && self.backend != CodecBackend::OpenH264
+                    && ((!self.decoded_any && self.consecutive_errors >= 3)
+                        || self.consecutive_errors >= 6);
+                if should_fallback {
+                    let reason = format!("decode error: {e}");
+                    let replay = if is_idr_annex_b(&nal) {
+                        Some(nal)
+                    } else {
+                        self.last_idr_nal.clone().or(Some(nal))
+                    };
+                    self.switch_to_openh264(&reason, replay, event_tx, cmd_tx, frames_decoded);
+                } else {
+                    warn!(error = %e, "H.264 decode error; requesting keyframe");
+                    let _ =
+                        cmd_tx.try_send(ViewerCommand::SendControl(ControlMsg::RequestKeyframe));
+                }
+            }
+        }
+    }
+
+    fn run_loop(
+        mut self,
+        raw_nal_rx: std::sync::mpsc::Receiver<bytes::Bytes>,
+        event_tx: &mpsc::Sender<ViewerEvent>,
+        cmd_tx: &mpsc::Sender<ViewerCommand>,
+        frames_decoded: &AtomicU64,
+    ) {
+        loop {
+            let nal = if self.needs_async_poll() {
+                match raw_nal_rx.recv_timeout(self.poll_interval) {
+                    Ok(nal) => nal,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        self.poll_async_output(event_tx, cmd_tx, frames_decoded);
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match raw_nal_rx.recv() {
+                    Ok(nal) => nal,
+                    Err(_) => break,
+                }
+            };
+            self.decode_packet(nal, event_tx, cmd_tx, frames_decoded);
+        }
+    }
+}
+
+struct ViewerControlState<'a> {
+    kind: TransportKind,
+    decoder_label: &'static str,
+    event_tx: &'a mpsc::Sender<ViewerEvent>,
+    cmd_tx: &'a mpsc::Sender<ViewerCommand>,
+    latest_mouse: &'a Arc<Mutex<Option<(f32, f32)>>>,
+    last_mouse_sent: Instant,
+    quality_preset: &'a mut QualityPreset,
+    abr: AbrController,
+    rtt_ms: Arc<AtomicU64>,
+    clipboard: ClipboardWorker,
+    file_engine: FileTransferEngine,
+    next_transfer_id: u64,
+    silent_mkdir_parents: HashMap<String, usize>,
+    tunnel_mgr: ViewerTunnelManager,
+}
+
+async fn handle_viewer_command(
+    cmd: ViewerCommand,
+    st: &mut ViewerControlState<'_>,
+    ctrl_tx: &mut FrameSender,
+) -> bool {
+    match cmd {
+        ViewerCommand::SendControl(out_msg) => {
+            // Before sending a click or wheel event, flush any pending mouse coordinate
+            // so the click always lands at the exact latest cursor position.
+            if matches!(
+                out_msg,
+                ControlMsg::MouseButton { .. } | ControlMsg::MouseWheel { .. }
+            ) && let Some((x_norm, y_norm)) =
+                st.latest_mouse.lock().ok().and_then(|mut g| g.take())
+            {
+                st.last_mouse_sent = Instant::now();
+                if ctrl_tx
+                    .send(&WireFrame::Control(ControlMsg::MouseMove {
+                        x_norm,
+                        y_norm,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            ctrl_tx.send(&WireFrame::Control(out_msg)).await.is_ok()
+        }
+        ViewerCommand::SetQualityPreset(preset) => {
+            *st.quality_preset = preset;
+            let (bps, max_fps) = preset.target_params();
+            st.abr = AbrController::new(bps);
+            ctrl_tx
+                .send(&WireFrame::Control(ControlMsg::SetQuality {
+                    bitrate_bps: bps,
+                    max_fps,
+                }))
+                .await
+                .is_ok()
+        }
+        ViewerCommand::UploadPath {
+            local_path,
+            remote_dest_dir,
+            conflict,
+        } => {
+            let mut alloc = || {
+                st.next_transfer_id += 1;
+                st.next_transfer_id
+            };
+            let (msgs, evs) = st.file_engine.enqueue_outgoing_path(
+                &mut alloc,
+                &local_path,
+                remote_dest_dir,
+                FileTransferPurpose::DirectSave,
+                conflict,
+                true,
+            );
+            dispatch_transfer_events(st.event_tx, &st.clipboard, evs).await;
+            for m in msgs {
+                if let ControlMsg::FileMkdirRequest { path } = &m {
+                    record_silent_mkdir(&mut st.silent_mkdir_parents, path);
+                }
+                if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        }
+        ViewerCommand::DownloadPath {
+            remote_path,
+            local_dest_dir,
+            conflict,
+        } => {
+            st.next_transfer_id += 1;
+            let id = st.next_transfer_id;
+            let display_name = remote_path
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&remote_path)
+                .to_string();
+            st.file_engine.set_download_conflict(conflict);
+            st.file_engine
+                .register_download_dest_with_name(id, local_dest_dir, display_name);
+            let req = ControlMsg::FileDownloadRequest {
+                remote_path,
+                transfer_id: id,
+            };
+            ctrl_tx.send(&WireFrame::Control(req)).await.is_ok()
+        }
+        ViewerCommand::CancelTransfer(id) => {
+            let (msgs, evs) = st.file_engine.cancel_and_pump(id);
+            dispatch_transfer_events(st.event_tx, &st.clipboard, evs).await;
+            for m in msgs {
+                if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        }
+        ViewerCommand::AddTunnel {
+            local_port,
+            target_host,
+            target_port,
+        } => {
+            match st
+                .tunnel_mgr
+                .add_rule(local_port, target_host, target_port)
+                .await
+            {
+                Ok(_) => {
+                    let _ = st
+                        .event_tx
+                        .send(ViewerEvent::TunnelsUpdated(st.tunnel_mgr.snapshot()))
+                        .await;
+                }
+                Err(e) => {
+                    let _ = st
+                        .event_tx
+                        .try_send(ViewerEvent::Notice(format!("TCP 隧道创建失败：{e}")));
+                }
+            }
+            true
+        }
+        ViewerCommand::RemoveTunnel(rule_id) => {
+            st.tunnel_mgr.remove_rule(rule_id);
+            let _ = st
+                .event_tx
+                .send(ViewerEvent::TunnelsUpdated(st.tunnel_mgr.snapshot()))
+                .await;
+            true
+        }
+    }
+}
+
+async fn handle_host_control_msg(
+    msg: ControlMsg,
+    st: &mut ViewerControlState<'_>,
+    ctrl_tx: &mut FrameSender,
+) -> bool {
+    match msg {
+        ControlMsg::SessionHello {
+            width,
+            height,
+            hostname,
+            os,
+            ..
+        } => {
+            let _ = st
+                .event_tx
+                .send(ViewerEvent::Connected {
+                    transport: st.kind,
+                    hostname,
+                    os,
+                    width,
+                    height,
+                    decoder_backend: st.decoder_label,
+                })
+                .await;
+        }
+        ControlMsg::DisplayList {
+            displays,
+            active_index,
+            modes,
+            is_headless,
+        } => {
+            let _ = st
+                .event_tx
+                .send(ViewerEvent::Displays {
+                    displays,
+                    active_index,
+                    modes,
+                    is_headless,
+                })
+                .await;
+        }
+        ControlMsg::ResolutionChanged {
+            ok,
+            width,
+            height,
+            error,
+        } => {
+            let _ = st
+                .event_tx
+                .send(ViewerEvent::ResolutionChanged {
+                    ok,
+                    width,
+                    height,
+                    error,
+                })
+                .await;
+        }
+        ControlMsg::CursorShape {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            bgra,
+        } => {
+            let _ = st
+                .event_tx
+                .send(ViewerEvent::CursorShape {
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                    bgra,
+                })
+                .await;
+        }
+        ControlMsg::CursorPos {
+            x_norm,
+            y_norm,
+            visible,
+        } => {
+            let _ = st.event_tx.try_send(ViewerEvent::CursorPos {
+                x_norm,
+                y_norm,
+                visible,
+            });
+        }
+        ControlMsg::ClipboardText { text } => {
+            if !st.clipboard.apply_text(text.clone()) {
+                let _ = st.event_tx.try_send(ViewerEvent::Clipboard(text));
+            }
+        }
+        ControlMsg::ClipboardImage { png } => {
+            if st.clipboard.apply_image_png(png) {
+                let _ = st.event_tx.try_send(ViewerEvent::Notice(
+                    "Clipboard image received from remote".into(),
+                ));
+            }
+        }
+        ControlMsg::FileListResponse {
+            path,
+            parent,
+            entries,
+            error,
+        } => {
+            if consume_silent_mkdir(&mut st.silent_mkdir_parents, &path) && error.is_none() {
+                return true;
+            }
+            let _ = st
+                .event_tx
+                .send(ViewerEvent::FileList {
+                    path,
+                    parent,
+                    entries,
+                    error,
+                })
+                .await;
+        }
+        msg @ (ControlMsg::FileTransferStart { .. }
+        | ControlMsg::FileTransferChunk { .. }
+        | ControlMsg::FileTransferAck { .. }
+        | ControlMsg::FileTransferFinish { .. }
+        | ControlMsg::FileTransferCancel { .. }) => {
+            let (replies, evs) = st.file_engine.handle_message(msg);
+            dispatch_transfer_events(st.event_tx, &st.clipboard, evs).await;
+            for r in replies {
+                if ctrl_tx.send(&WireFrame::Control(r)).await.is_err() {
+                    return false;
+                }
+            }
+        }
+        ControlMsg::TerminalOutput { id, data } => {
+            let _ = st
+                .event_tx
+                .send(ViewerEvent::TerminalOutput { id, data })
+                .await;
+        }
+        ControlMsg::TerminalClosed {
+            id,
+            exit_code,
+            error,
+        } => {
+            let _ = st
+                .event_tx
+                .send(ViewerEvent::TerminalClosed {
+                    id,
+                    exit_code,
+                    error,
+                })
+                .await;
+        }
+        msg @ (ControlMsg::TunnelOpened { .. }
+        | ControlMsg::TunnelData { .. }
+        | ControlMsg::TunnelClose { .. }) => {
+            if let Some(err) = st.tunnel_mgr.handle_remote_msg(msg) {
+                let _ = st
+                    .event_tx
+                    .try_send(ViewerEvent::Notice(format!("TCP 隧道错误：{err}")));
+            }
+        }
+        ControlMsg::Pong(sent_ms) => {
+            let rtt = now_ms().saturating_sub(sent_ms);
+            st.rtt_ms.store(rtt, Ordering::Relaxed);
+        }
+        ControlMsg::HostNotice { message } => {
+            let _ = st.event_tx.try_send(ViewerEvent::Notice(message));
+        }
+        _ => {}
+    }
+    true
+}
+
+async fn handle_viewer_clipboard_change(
+    change: ClipboardChange,
+    st: &mut ViewerControlState<'_>,
+    ctrl_tx: &mut FrameSender,
+) -> bool {
+    match change {
+        ClipboardChange::Text(text) => {
+            let _ = st
+                .cmd_tx
+                .try_send(ViewerCommand::SendControl(ControlMsg::ClipboardText {
+                    text,
+                }));
+        }
+        ClipboardChange::ImagePng(png) => {
+            if st
+                .cmd_tx
+                .try_send(ViewerCommand::SendControl(ControlMsg::ClipboardImage {
+                    png,
+                }))
+                .is_ok()
+            {
+                let _ = st
+                    .event_tx
+                    .try_send(ViewerEvent::Notice("Clipboard image synced to remote".into()));
+            }
+        }
+        ClipboardChange::Files { paths, truncated } => {
+            let batch_id = now_ms();
+            let batch_total = paths.len() as u32;
+            let purpose = FileTransferPurpose::ClipboardStage {
+                batch_id,
+                batch_total,
+            };
+            for path in paths {
+                let mut alloc = || {
+                    st.next_transfer_id += 1;
+                    st.next_transfer_id
+                };
+                let (msgs, evs) = st.file_engine.enqueue_outgoing_path(
+                    &mut alloc,
+                    &path,
+                    String::new(),
+                    purpose,
+                    FileConflictPolicy::Rename,
+                    true,
+                );
+                dispatch_transfer_events(st.event_tx, &st.clipboard, evs).await;
+                for m in msgs {
+                    if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
+                        return false;
+                    }
+                }
+            }
+            let notice = if truncated > 0 {
+                format!(
+                    "Syncing {batch_total} clipboard file(s) to remote ({truncated} skipped, max 20)..."
+                )
+            } else {
+                format!("Syncing {batch_total} clipboard file(s) to remote...")
+            };
+            let _ = st.event_tx.try_send(ViewerEvent::Notice(notice));
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_viewer_transport(
     transport: DualSessionTransport,
@@ -787,248 +1429,20 @@ async fn run_viewer_transport(
     let cmd_tx_dec = cmd_tx.clone();
     let frames_dec = Arc::clone(&frames_decoded);
 
-    let decode_thread = std::thread::spawn(move || {
-        let (mut decoder, mut backend) = match create_decoder(codec_pref) {
-            Ok((dec, backend)) => {
-                info!(decoder = backend.label(), "viewer H.264 decoder initialized");
-                let _ = label_tx.send(backend.label());
-                (dec, backend)
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to initialize requested decoder");
-                let _ = label_tx.send("Unavailable");
-                return;
-            }
-        };
-        const HW_STALL_POLL_INTERVAL: Duration = Duration::from_millis(50);
-        const HW_STALL_FALLBACK_TIMEOUT: Duration = Duration::from_millis(1500);
-
-        let mut consecutive_errors: u32 = 0;
-        let mut silent_packets_without_frame: u32 = 0;
-        let mut stalled_hw_since: Option<Instant> = None;
-        let mut decoded_any = false;
-        let mut hw_pending_since: Option<Instant> = None;
-        let mut last_idr_nal: Option<bytes::Bytes> = None;
-
-        const HW_POST_FIRST_FRAME_POLL_CAP: Duration = Duration::from_millis(400);
-
-        let is_idr_annex_b = |buf: &[u8]| -> bool {
-            let mut i = 0usize;
-            while i + 3 < buf.len() {
-                if buf[i] == 0 && buf[i + 1] == 0 {
-                    let start_len = if buf[i + 2] == 1 {
-                        3
-                    } else if i + 4 < buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
-                        4
-                    } else {
-                        i += 1;
-                        continue;
-                    };
-                    if i + start_len < buf.len() && (buf[i + start_len] & 0x1F) == 5 {
-                        return true;
-                    }
-                    i += start_len;
-                    continue;
-                }
-                i += 1;
-            }
-            false
-        };
-
-        let switch_to_openh264 = |reason: &str,
-                                  decoder: &mut Box<dyn crate::codec::VideoDecoder>,
-                                  backend: &mut CodecBackend,
-                                  decoded_any: &mut bool,
-                                  consecutive_errors: &mut u32,
-                                  silent_packets: &mut u32,
-                                  replay_nal: Option<&bytes::Bytes>| {
-            warn!(
-                decoder = backend.label(),
-                reason,
-                "hardware H.264 decoder failed to produce frames; falling back to OpenH264"
+    let decode_thread = std::thread::spawn(move || match create_decoder(codec_pref) {
+        Ok((dec, backend)) => {
+            info!(decoder = backend.label(), "viewer H.264 decoder initialized");
+            let _ = label_tx.send(backend.label());
+            VideoDecodeWorker::new(dec, backend, codec_pref).run_loop(
+                raw_nal_rx,
+                &event_tx_dec,
+                &cmd_tx_dec,
+                &frames_dec,
             );
-            if let Ok(sw) = OpenH264Decoder::new() {
-                *decoder = Box::new(sw);
-                *backend = CodecBackend::OpenH264;
-                *consecutive_errors = 0;
-                *silent_packets = 0;
-                let _ = event_tx_dec.try_send(ViewerEvent::DecoderChanged(backend.label()));
-                if let Some(nal) = replay_nal
-                    && let Ok(Some(bgra)) = decoder.decode(nal) {
-                        *decoded_any = true;
-                        frames_dec.fetch_add(1, Ordering::Relaxed);
-                        let _ = event_tx_dec.try_send(ViewerEvent::Frame(bgra));
-                    }
-                let _ = cmd_tx_dec.try_send(ViewerCommand::SendControl(
-                    ControlMsg::RequestKeyframe,
-                ));
-            }
-        };
-
-        loop {
-            let poll_async_hw = backend != CodecBackend::OpenH264
-                && (hw_pending_since.is_some()
-                    || (!decoded_any && silent_packets_without_frame > 0));
-            let nal = if poll_async_hw {
-                match raw_nal_rx.recv_timeout(HW_STALL_POLL_INTERVAL) {
-                    Ok(nal) => nal,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        // Drain asynchronously decoded output frames (e.g. Android `MediaCodec`)
-                        // on static desktops and after resolution switches so tail frames never stall.
-                        match decoder.poll_output() {
-                            Ok(Some(bgra)) => {
-                                decoded_any = true;
-                                last_idr_nal = None;
-                                stalled_hw_since = None;
-                                hw_pending_since = None;
-                                consecutive_errors = 0;
-                                silent_packets_without_frame = 0;
-                                frames_dec.fetch_add(1, Ordering::Relaxed);
-                                let _ = event_tx_dec.try_send(ViewerEvent::Frame(bgra));
-                                continue;
-                            }
-                            Ok(None) => {
-                                if !decoded_any {
-                                    let timed_out = stalled_hw_since
-                                        .is_some_and(|t| t.elapsed() >= HW_STALL_FALLBACK_TIMEOUT);
-                                    if codec_pref == CodecPreference::Auto && timed_out {
-                                        switch_to_openh264(
-                                            "stalled initial keyframe (0 frames after 1500ms)",
-                                            &mut decoder,
-                                            &mut backend,
-                                            &mut decoded_any,
-                                            &mut consecutive_errors,
-                                            &mut silent_packets_without_frame,
-                                            last_idr_nal.as_ref(),
-                                        );
-                                        stalled_hw_since = None;
-                                        hw_pending_since = None;
-                                        if decoded_any {
-                                            last_idr_nal = None;
-                                        }
-                                    }
-                                } else if hw_pending_since
-                                    .is_some_and(|t| t.elapsed() >= HW_POST_FIRST_FRAME_POLL_CAP)
-                                {
-                                    hw_pending_since = None;
-                                }
-                                continue;
-                            }
-                            Err(e) => {
-                                if codec_pref == CodecPreference::Auto {
-                                    let reason = format!("async output poll error: {e}");
-                                    switch_to_openh264(
-                                        &reason,
-                                        &mut decoder,
-                                        &mut backend,
-                                        &mut decoded_any,
-                                        &mut consecutive_errors,
-                                        &mut silent_packets_without_frame,
-                                        last_idr_nal.as_ref(),
-                                    );
-                                    stalled_hw_since = None;
-                                    hw_pending_since = None;
-                                    if decoded_any {
-                                        last_idr_nal = None;
-                                    }
-                                } else {
-                                    warn!(error = %e, "HW decoder async output poll error");
-                                    hw_pending_since = None;
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            } else {
-                match raw_nal_rx.recv() {
-                    Ok(nal) => nal,
-                    Err(_) => break,
-                }
-            };
-
-            if !decoded_any && (last_idr_nal.is_none() || is_idr_annex_b(&nal)) {
-                last_idr_nal = Some(nal.clone());
-            }
-
-            match decoder.decode(&nal) {
-                Ok(Some(bgra)) => {
-                    decoded_any = true;
-                    last_idr_nal = None;
-                    stalled_hw_since = None;
-                    hw_pending_since = None;
-                    consecutive_errors = 0;
-                    silent_packets_without_frame = 0;
-                    frames_dec.fetch_add(1, Ordering::Relaxed);
-                    let _ = event_tx_dec.try_send(ViewerEvent::Frame(bgra));
-                }
-                Ok(None) => {
-                    if backend != CodecBackend::OpenH264 {
-                        hw_pending_since.get_or_insert_with(Instant::now);
-                    }
-                    if !decoded_any {
-                        stalled_hw_since.get_or_insert_with(Instant::now);
-                        silent_packets_without_frame =
-                            silent_packets_without_frame.saturating_add(1);
-                        let stalled_long_enough = stalled_hw_since
-                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(300));
-                        if codec_pref == CodecPreference::Auto
-                            && backend != CodecBackend::OpenH264
-                            && (silent_packets_without_frame >= 6
-                                || (silent_packets_without_frame >= 3 && stalled_long_enough))
-                        {
-                            switch_to_openh264(
-                                "consecutive packets produced no output frame",
-                                &mut decoder,
-                                &mut backend,
-                                &mut decoded_any,
-                                &mut consecutive_errors,
-                                &mut silent_packets_without_frame,
-                                last_idr_nal.as_ref(),
-                            );
-                            stalled_hw_since = None;
-                            hw_pending_since = None;
-                            if decoded_any {
-                                last_idr_nal = None;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    consecutive_errors = consecutive_errors.saturating_add(1);
-                    let should_fallback = codec_pref == CodecPreference::Auto
-                        && backend != CodecBackend::OpenH264
-                        && ((!decoded_any && consecutive_errors >= 3) || consecutive_errors >= 6);
-                    if should_fallback {
-                        let reason = format!("decode error: {e}");
-                        let replay = if is_idr_annex_b(&nal) {
-                            Some(&nal)
-                        } else {
-                            last_idr_nal.as_ref().or(Some(&nal))
-                        };
-                        switch_to_openh264(
-                            &reason,
-                            &mut decoder,
-                            &mut backend,
-                            &mut decoded_any,
-                            &mut consecutive_errors,
-                            &mut silent_packets_without_frame,
-                            replay,
-                        );
-                        stalled_hw_since = None;
-                        hw_pending_since = None;
-                        if decoded_any {
-                            last_idr_nal = None;
-                        }
-                    } else {
-                        warn!(error = %e, "H.264 decode error; requesting keyframe");
-                        let _ = cmd_tx_dec.try_send(ViewerCommand::SendControl(
-                            ControlMsg::RequestKeyframe,
-                        ));
-                    }
-                }
-            }
+        }
+        Err(e) => {
+            warn!(error = %e, "failed to initialize requested decoder");
+            let _ = label_tx.send("Unavailable");
         }
     });
 
@@ -1056,17 +1470,29 @@ async fn run_viewer_transport(
     let mut ping_tick = tokio::time::interval(Duration::from_secs(2));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
     let mut abr_tick = tokio::time::interval(Duration::from_secs(2));
-    let mut abr = AbrController::new(init_bps);
     let mut last_stats_at = Instant::now();
-    let mut last_mouse_sent = Instant::now() - MOUSE_MOVE_MIN_INTERVAL;
     let (clipboard, mut clip_rx) = ClipboardWorker::spawn();
     let mut clip_open = true;
-    let mut file_engine = FileTransferEngine::new();
-    let mut next_transfer_id: u64 = 1;
-    let mut silent_mkdir_parents: HashMap<String, usize> = HashMap::new();
     let (tunnel_ctrl_tx, mut tunnel_ctrl_rx) = mpsc::channel::<ControlMsg>(128);
-    let (mut tunnel_mgr, mut tunnel_accept_rx) = ViewerTunnelManager::new(tunnel_ctrl_tx);
+    let (tunnel_mgr, mut tunnel_accept_rx) = ViewerTunnelManager::new(tunnel_ctrl_tx);
     let mut tunnel_ctrl_open = true;
+
+    let mut st = ViewerControlState {
+        kind,
+        decoder_label,
+        event_tx,
+        cmd_tx,
+        latest_mouse,
+        last_mouse_sent: Instant::now() - MOUSE_MOVE_MIN_INTERVAL,
+        quality_preset,
+        abr: AbrController::new(init_bps),
+        rtt_ms: Arc::clone(&rtt_ms),
+        clipboard,
+        file_engine: FileTransferEngine::new(),
+        next_transfer_id: 1,
+        silent_mkdir_parents: HashMap::new(),
+        tunnel_mgr,
+    };
 
     let reason = loop {
         if closed.load(Ordering::Acquire) {
@@ -1075,158 +1501,19 @@ async fn run_viewer_transport(
         tokio::select! {
             biased;
             Some(cmd) = cmd_rx.recv() => {
-                match cmd {
-                    ViewerCommand::SendControl(out_msg) => {
-                        // Before sending a click or wheel event, flush any pending mouse coordinate
-                        // so the click always lands at the exact latest cursor position.
-                        if matches!(
-                            out_msg,
-                            ControlMsg::MouseButton { .. } | ControlMsg::MouseWheel { .. }
-                        )
-                            && let Some((x_norm, y_norm)) =
-                                latest_mouse.lock().ok().and_then(|mut g| g.take())
-                            {
-                                last_mouse_sent = Instant::now();
-                                if ctrl_tx
-                                    .send(&WireFrame::Control(ControlMsg::MouseMove {
-                                        x_norm,
-                                        y_norm,
-                                    }))
-                                    .await
-                                    .is_err()
-                                {
-                                    break "control send failed".to_string();
-                                }
-                            }
-                        if ctrl_tx.send(&WireFrame::Control(out_msg)).await.is_err() {
-                            break "control send failed".to_string();
-                        }
-                    }
-                    ViewerCommand::SetQualityPreset(preset) => {
-                        *quality_preset = preset;
-                        let (bps, max_fps) = preset.target_params();
-                        abr = AbrController::new(bps);
-                        if ctrl_tx
-                            .send(&WireFrame::Control(ControlMsg::SetQuality {
-                                bitrate_bps: bps,
-                                max_fps,
-                            }))
-                            .await
-                            .is_err()
-                        {
-                            break "control send failed".to_string();
-                        }
-                    }
-                    ViewerCommand::UploadPath {
-                        local_path,
-                        remote_dest_dir,
-                        conflict,
-                    } => {
-                        let mut alloc = || {
-                            next_transfer_id += 1;
-                            next_transfer_id
-                        };
-                        let (msgs, evs) = file_engine.enqueue_outgoing_path(
-                            &mut alloc,
-                            &local_path,
-                            remote_dest_dir,
-                            FileTransferPurpose::DirectSave,
-                            conflict,
-                            true,
-                        );
-                        dispatch_transfer_events(event_tx, &clipboard, evs).await;
-                        let mut failed = false;
-                        for m in msgs {
-                            if let ControlMsg::FileMkdirRequest { path } = &m {
-                                record_silent_mkdir(&mut silent_mkdir_parents, path);
-                            }
-                            if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
-                                failed = true;
-                                break;
-                            }
-                        }
-                        if failed {
-                            break "control send failed".to_string();
-                        }
-                    }
-                    ViewerCommand::DownloadPath {
-                        remote_path,
-                        local_dest_dir,
-                        conflict,
-                    } => {
-                        next_transfer_id += 1;
-                        let id = next_transfer_id;
-                        let display_name = remote_path
-                            .rsplit(['/', '\\'])
-                            .next()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&remote_path)
-                            .to_string();
-                        file_engine.set_download_conflict(conflict);
-                        file_engine.register_download_dest_with_name(
-                            id,
-                            local_dest_dir,
-                            display_name,
-                        );
-                        let req = ControlMsg::FileDownloadRequest {
-                            remote_path,
-                            transfer_id: id,
-                        };
-                        if ctrl_tx.send(&WireFrame::Control(req)).await.is_err() {
-                            break "control send failed".to_string();
-                        }
-                    }
-                    ViewerCommand::CancelTransfer(id) => {
-                        let (msgs, evs) = file_engine.cancel_and_pump(id);
-                        dispatch_transfer_events(event_tx, &clipboard, evs).await;
-                        let mut failed = false;
-                        for m in msgs {
-                            if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
-                                failed = true;
-                                break;
-                            }
-                        }
-                        if failed {
-                            break "control send failed".to_string();
-                        }
-                    }
-                    ViewerCommand::AddTunnel {
-                        local_port,
-                        target_host,
-                        target_port,
-                    } => {
-                        match tunnel_mgr
-                            .add_rule(local_port, target_host, target_port)
-                            .await
-                        {
-                            Ok(_) => {
-                                let _ = event_tx
-                                    .send(ViewerEvent::TunnelsUpdated(tunnel_mgr.snapshot()))
-                                    .await;
-                            }
-                            Err(e) => {
-                                let _ = event_tx
-                                    .try_send(ViewerEvent::Notice(format!("TCP 隧道创建失败：{e}")));
-                            }
-                        }
-                    }
-                    ViewerCommand::RemoveTunnel(rule_id) => {
-                        tunnel_mgr.remove_rule(rule_id);
-                        let _ = event_tx
-                            .send(ViewerEvent::TunnelsUpdated(tunnel_mgr.snapshot()))
-                            .await;
-                    }
+                if !handle_viewer_command(cmd, &mut st, &mut ctrl_tx).await {
+                    break "control send failed".to_string();
                 }
             }
             _ = release_wake.notified() => {}
             _ = mouse_wake.notified() => {
-                let elapsed = last_mouse_sent.elapsed();
+                let elapsed = st.last_mouse_sent.elapsed();
                 if elapsed < MOUSE_MOVE_MIN_INTERVAL {
                     tokio::time::sleep(MOUSE_MOVE_MIN_INTERVAL - elapsed).await;
                 }
-                let pending = latest_mouse.lock().ok().and_then(|mut g| g.take());
+                let pending = st.latest_mouse.lock().ok().and_then(|mut g| g.take());
                 if let Some((x_norm, y_norm)) = pending {
-                    last_mouse_sent = Instant::now();
+                    st.last_mouse_sent = Instant::now();
                     if ctrl_tx
                         .send(&WireFrame::Control(ControlMsg::MouseMove { x_norm, y_norm }))
                         .await
@@ -1238,166 +1525,11 @@ async fn run_viewer_transport(
             }
             incoming = ctrl_rx.recv() => {
                 match incoming {
-                    Ok(Some(WireFrame::Control(msg))) => match msg {
-                        ControlMsg::SessionHello {
-                            width,
-                            height,
-                            hostname,
-                            os,
-                            ..
-                        } => {
-                            let _ = event_tx
-                                .send(ViewerEvent::Connected {
-                                    transport: kind,
-                                    hostname,
-                                    os,
-                                    width,
-                                    height,
-                                    decoder_backend: decoder_label,
-                                })
-                                .await;
+                    Ok(Some(WireFrame::Control(msg))) => {
+                        if !handle_host_control_msg(msg, &mut st, &mut ctrl_tx).await {
+                            break "control send failed".to_string();
                         }
-                        ControlMsg::DisplayList {
-                            displays,
-                            active_index,
-                            modes,
-                            is_headless,
-                        } => {
-                            let _ = event_tx
-                                .send(ViewerEvent::Displays {
-                                    displays,
-                                    active_index,
-                                    modes,
-                                    is_headless,
-                                })
-                                .await;
-                        }
-                        ControlMsg::ResolutionChanged {
-                            ok,
-                            width,
-                            height,
-                            error,
-                        } => {
-                            let _ = event_tx
-                                .send(ViewerEvent::ResolutionChanged {
-                                    ok,
-                                    width,
-                                    height,
-                                    error,
-                                })
-                                .await;
-                        }
-                        ControlMsg::CursorShape {
-                            width,
-                            height,
-                            hotspot_x,
-                            hotspot_y,
-                            bgra,
-                        } => {
-                            let _ = event_tx
-                                .send(ViewerEvent::CursorShape {
-                                    width,
-                                    height,
-                                    hotspot_x,
-                                    hotspot_y,
-                                    bgra,
-                                })
-                                .await;
-                        }
-                        ControlMsg::CursorPos {
-                            x_norm,
-                            y_norm,
-                            visible,
-                        } => {
-                            let _ = event_tx.try_send(ViewerEvent::CursorPos {
-                                x_norm,
-                                y_norm,
-                                visible,
-                            });
-                        }
-                        ControlMsg::ClipboardText { text } => {
-                            if !clipboard.apply_text(text.clone()) {
-                                let _ = event_tx.try_send(ViewerEvent::Clipboard(text));
-                            }
-                        }
-                        ControlMsg::ClipboardImage { png } => {
-                            if clipboard.apply_image_png(png) {
-                                let _ = event_tx.try_send(ViewerEvent::Notice(
-                                    "Clipboard image received from remote".into(),
-                                ));
-                            }
-                        }
-                        ControlMsg::FileListResponse {
-                            path,
-                            parent,
-                            entries,
-                            error,
-                        } => {
-                            if consume_silent_mkdir(&mut silent_mkdir_parents, &path)
-                                && error.is_none()
-                            {
-                                continue;
-                            }
-                            let _ = event_tx
-                                .send(ViewerEvent::FileList {
-                                    path,
-                                    parent,
-                                    entries,
-                                    error,
-                                })
-                                .await;
-                        }
-                        msg @ (ControlMsg::FileTransferStart { .. }
-                        | ControlMsg::FileTransferChunk { .. }
-                        | ControlMsg::FileTransferAck { .. }
-                        | ControlMsg::FileTransferFinish { .. }
-                        | ControlMsg::FileTransferCancel { .. }) => {
-                            let (replies, evs) = file_engine.handle_message(msg);
-                            dispatch_transfer_events(event_tx, &clipboard, evs).await;
-                            let mut failed = false;
-                            for r in replies {
-                                if ctrl_tx.send(&WireFrame::Control(r)).await.is_err() {
-                                    failed = true;
-                                    break;
-                                }
-                            }
-                            if failed {
-                                break "control send failed".to_string();
-                            }
-                        }
-                        ControlMsg::TerminalOutput { id, data } => {
-                            let _ = event_tx.send(ViewerEvent::TerminalOutput { id, data }).await;
-                        }
-                        ControlMsg::TerminalClosed {
-                            id,
-                            exit_code,
-                            error,
-                        } => {
-                            let _ = event_tx
-                                .send(ViewerEvent::TerminalClosed {
-                                    id,
-                                    exit_code,
-                                    error,
-                                })
-                                .await;
-                        }
-                        msg @ (ControlMsg::TunnelOpened { .. }
-                        | ControlMsg::TunnelData { .. }
-                        | ControlMsg::TunnelClose { .. }) => {
-                            if let Some(err) = tunnel_mgr.handle_remote_msg(msg) {
-                                let _ = event_tx
-                                    .try_send(ViewerEvent::Notice(format!("TCP 隧道错误：{err}")));
-                            }
-                        }
-                        ControlMsg::Pong(sent_ms) => {
-                            let rtt = now_ms().saturating_sub(sent_ms);
-                            rtt_ms.store(rtt, Ordering::Relaxed);
-                        }
-                        ControlMsg::HostNotice { message } => {
-                            let _ = event_tx.try_send(ViewerEvent::Notice(message));
-                        }
-                        _ => {}
-                    },
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => break "remote closed connection".to_string(),
                     Err(e) => break format!("connection error: {e}"),
@@ -1418,26 +1550,28 @@ async fn run_viewer_transport(
                     rtt_ms: rtt_ms.load(Ordering::Relaxed),
                     kbps: ((bytes as f32 * 8.0) / 1000.0 / dt) as u32,
                 });
-                let tunnels = tunnel_mgr.snapshot();
+                let tunnels = st.tunnel_mgr.snapshot();
                 if !tunnels.is_empty() {
                     let _ = event_tx.try_send(ViewerEvent::TunnelsUpdated(tunnels));
                 }
             }
             _ = abr_tick.tick() => {
                 let dropped = frames_dropped.swap(0, Ordering::Relaxed);
-                if *quality_preset == QualityPreset::AutoAbr
-                    && let Some(next_bps) = abr.on_sample(rtt_ms.load(Ordering::Relaxed), dropped) {
-                        let _ = ctrl_tx
-                            .send(&WireFrame::Control(ControlMsg::SetQuality {
-                                bitrate_bps: next_bps,
-                                max_fps: 30,
-                            }))
-                            .await;
-                    }
+                if *st.quality_preset == QualityPreset::AutoAbr
+                    && let Some(next_bps) =
+                        st.abr.on_sample(rtt_ms.load(Ordering::Relaxed), dropped)
+                {
+                    let _ = ctrl_tx
+                        .send(&WireFrame::Control(ControlMsg::SetQuality {
+                            bitrate_bps: next_bps,
+                            max_fps: 30,
+                        }))
+                        .await;
+                }
             }
             Some(conn) = tunnel_accept_rx.recv() => {
-                tunnel_mgr.on_accepted(conn);
-                let _ = event_tx.try_send(ViewerEvent::TunnelsUpdated(tunnel_mgr.snapshot()));
+                st.tunnel_mgr.on_accepted(conn);
+                let _ = event_tx.try_send(ViewerEvent::TunnelsUpdated(st.tunnel_mgr.snapshot()));
             }
             maybe_tmsg = tunnel_ctrl_rx.recv(), if tunnel_ctrl_open => {
                 let Some(tmsg) = maybe_tmsg else {
@@ -1453,68 +1587,8 @@ async fn run_viewer_transport(
                     clip_open = false;
                     continue;
                 };
-                match change {
-                    ClipboardChange::Text(text) => {
-                        let _ = cmd_tx.try_send(ViewerCommand::SendControl(
-                            ControlMsg::ClipboardText { text },
-                        ));
-                    }
-                    ClipboardChange::ImagePng(png) => {
-                        if cmd_tx
-                            .try_send(ViewerCommand::SendControl(ControlMsg::ClipboardImage {
-                                png,
-                            }))
-                            .is_ok()
-                        {
-                            let _ = event_tx.try_send(ViewerEvent::Notice(
-                                "Clipboard image synced to remote".into(),
-                            ));
-                        }
-                    }
-                    ClipboardChange::Files { paths, truncated } => {
-                        let batch_id = now_ms();
-                        let batch_total = paths.len() as u32;
-                        let purpose = FileTransferPurpose::ClipboardStage {
-                            batch_id,
-                            batch_total,
-                        };
-                        let mut send_failed = false;
-                        for path in paths {
-                            let mut alloc = || {
-                                next_transfer_id += 1;
-                                next_transfer_id
-                            };
-                            let (msgs, evs) = file_engine.enqueue_outgoing_path(
-                                &mut alloc,
-                                &path,
-                                String::new(),
-                                purpose,
-                                FileConflictPolicy::Rename,
-                                true,
-                            );
-                            dispatch_transfer_events(event_tx, &clipboard, evs).await;
-                            for m in msgs {
-                                if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
-                                    send_failed = true;
-                                    break;
-                                }
-                            }
-                            if send_failed {
-                                break;
-                            }
-                        }
-                        if send_failed {
-                            break "control send failed".to_string();
-                        }
-                        let notice = if truncated > 0 {
-                            format!(
-                                "Syncing {batch_total} clipboard file(s) to remote ({truncated} skipped, max 20)..."
-                            )
-                        } else {
-                            format!("Syncing {batch_total} clipboard file(s) to remote...")
-                        };
-                        let _ = event_tx.try_send(ViewerEvent::Notice(notice));
-                    }
+                if !handle_viewer_clipboard_change(change, &mut st, &mut ctrl_tx).await {
+                    break "control send failed".to_string();
                 }
             }
         }
