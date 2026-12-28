@@ -1,5 +1,24 @@
 # 更新日志 (Changelog)
 
+## v0.6.19
+
+发布 **RelayDesk v0.6.19**（2026-12-28）—— 新增**「设置 → 关于」分组**展示应用版本与项目主页入口，并引入**性能优先的 Release 编译优化配置**（ThinLTO + 单代码生成单元 + 剥离本地符号表），在保持全量 `opt-level = 3` 性能的同时显著缩减各平台发行包与安装后硬盘占用。
+
+### 本次更新
+
+- **设置抽屉新增「关于 / About」分组（`309d535`）**：将设置底部配置文件路径收口进统一的「关于」卡片，展示自动跟随版本的 `RelayDesk vX.Y.Z` 徽章、作者 `GreyRaphael`、支持点击跨平台打开系统浏览器的项目主页 `https://github.com/GreyRaphael/RelayDesk` 以及一键复制按钮，并补齐双语文案与无头 UI 回归测试。
+- **性能优先的 Release 构建瘦身（`71cf927`）**：在根 `Cargo.toml` 添加 `[profile.release]`（`opt-level = 3`、`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`），在不牺牲任何编解码/渲染热路径性能与 NSH `catch_unwind` 隔离的前提下，跨 crate 消除死代码与重复泛型单态化并剥离未用符号表，大幅降低 Windows / Linux / Android / 服务端发行包体积与磁盘占用。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.19-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，经 ThinLTO + strip 瘦身） |
+| `relaydesk-app-v0.6.19-windows-x86_64.zip` | Windows 10/11 客户端（含设置「关于」分组与 ThinLTO 发行瘦身优化） |
+| `relaydesk-app-v0.6.19-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含设置「关于」分组与 ThinLTO + strip 大幅瘦身） |
+| `relaydesk-app-v0.6.19-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含设置「关于」分组与 ThinLTO 瘦身，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.18
 
 发布 **RelayDesk v0.6.18**（2026-12-28）—— 聚焦**桌面与移动端界面交互精简**与**核心层结构收口**：移除顶栏与设置页冗余控件实现设置全自动即时保存、合并首页设备刷新入口、本机卡片操作按钮紧凑图标化，并清理核心与 UI 层死代码、重复样板及过长会话函数。
