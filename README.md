@@ -4,13 +4,13 @@
 
 - **原生 HTTPS / WSS 穿透**：被控端与控制端全部主动出站连接 `wss://remote.gewei.fun`（支持 `443` 或自定义端口如 `https://remote.gewei.fun:8443`，通过 VPS 上 Caddy 反代），无需额外部署 `wstunnel` 或配置端口转发；同时支持企业 HTTP `CONNECT` 代理。
 - **局域网免中继直连**：同局域网自动探测直连 TCP（400ms 超时自动回落 WSS 中继），并支持纯局域网 UDP 发现及手动 `IP:Port` 直连。
-- **视频编解码（硬编硬解 + 自动回落）**：H.264 支持平台硬件加速（Windows Media Foundation NVENC/QSV/AMF/DXVA、Linux 运行时动态探测 VA-API），不可用时自动无缝回落至 `OpenH264` + SIMD `yuvutils-rs` 软编软解；可在界面切换 `Auto (HW -> SW)` / `Software (OpenH264)` / `Hardware Only`。
+- **视频编解码（硬编硬解 + 自动回落）**：H.264 支持平台硬件加速（Windows Media Foundation NVENC/QSV/AMF/DXVA、Linux 运行时动态探测 VA-API、Android `MediaCodec` 硬解），不可用时自动无缝回落至 `OpenH264` + SIMD `yuvutils-rs` 软编软解；默认 `Auto (HW -> SW)`，可在设置中切换 `Software (OpenH264)` / `Hardware Only`。
 - **桌面双平台互控 + Android 控制端**：
-  - **Windows 10+（控制端 + 被控端）**：DXGI Desktop Duplication 多显示器抓屏 + GDI 无头兜底 + 硬件光标同步渲染 + 虚拟桌面坐标 `SendInput` 注入；内置 **Windows 虚拟显示器（usbmmidd_v2）**、**被控端黑屏防偷窥**，并支持以 **Windows Service (`LocalSystem`)** 托管运行，实现**远程锁屏解锁、`Ctrl+Alt+Del` (`SendSAS`) 与 UAC 安全桌面穿透**。
+  - **Windows 10+（控制端 + 被控端）**：DXGI Desktop Duplication 多显示器抓屏 + GDI 无头兜底 + 硬件光标同步渲染 + 虚拟桌面坐标 `SendInput` 注入；内置 **Windows 虚拟显示器（usbmmidd_v2，无头主机接入时自动启用）**、**被控端黑屏防偷窥**，并支持以 **Windows Service (`LocalSystem`)** 托管运行，实现**远程锁屏解锁、`Ctrl+Alt+Del` (`SendSAS`) 与 UAC 安全桌面穿透**。
   - **Linux（控制端 + 被控端，Wayland / X11）**：基于 `xdg-desktop-portal`（`RemoteDesktop` + `ScreenCast` 多屏联合会话 + `restore_token` 持久化）+ PipeWire 画面采集，以及 X11 `x11rb` 兜底，无需 root 权限。
-  - **Android（ARMv8 `arm64-v8a`，纯控制端）**：仅作为远程控制端（不包含任何被控端后台服务、抓屏或输入注入代码），支持触控/触控板双模式手势、双指缩放与滚动、悬浮快捷键盘（`Esc` / `Tab` / `Ctrl` / `Alt` / `Win` / 方向键）、中文 IME 输入条、文件上传下载、远端原生终端与 TCP 端口转发。
-- **远程原生终端与 TCP 端口转发**：内嵌原生 PTY 终端（支持分屏/全屏及 Windows ConPTY / Linux PTY），并内置远端 TCP 隧道转发（无需额外 SSH 客户端）。
-- **文件传输与富剪贴板**：内置折叠式远端文件浏览器（上传/下载/拖拽上传/目录递归传输/冲突策略/新建目录/删除，64KB 流控分块不阻塞键鼠），桌面端支持**文本、PNG 截图图片、以及跨机 `Ctrl+C` / `Ctrl+V` 文件剪贴板自动同步**。
+  - **Android（ARMv8 `arm64-v8a`，纯控制端）**：仅作为远程控制端（不包含任何被控端后台服务、抓屏或输入注入代码），支持 `MediaCodec` H.264 硬解、鼠标模式（单指移动/轻触左键/长按右键/双击拖选/三指滚轮/双指缩放与平移、可选右侧滚轮与底部 L/R 键）与激活输入两态交互、多显示器切换、快捷组合键与 `Fn → F1–F12`、中文 IME 输入条、文件上传下载与全屏远端原生终端。
+- **远程原生终端与 TCP 端口转发**：内嵌原生 PTY 终端（支持分屏/全屏及 Windows ConPTY / Linux PTY），桌面端内置远端 TCP 隧道转发（无需额外 SSH 客户端）。
+- **文件传输与富剪贴板**：内置折叠式远端文件浏览器（上传/下载/拖拽上传/目录递归传输/冲突策略/新建目录/重命名/删除，64KB 流控分块不阻塞键鼠），桌面端支持**文本、PNG 截图图片、以及跨机 `Ctrl+C` / `Ctrl+V` 文件剪贴板自动同步**。
 - **纯 Rust 原生 GUI（`nsh` + `wgpu`）**：采用 [Native Shell (`nsh`)](https://github.com/longbridge/nsh) 构建统一纯 Rust UI（Windows 原生 Win32/Direct2D、Linux 原生 GTK 4、Android 原生 View + JNI），远端画面通过 `nsh-gpu` (`wgpu`) 直接在 GPU 渲染并叠加软件光标，无 QuickJS/WebView 运行时开销。
 
 ---
@@ -83,31 +83,16 @@ journalctl -u relaydesk-server -f    # 查看实时日志
 systemctl restart relaydesk-server   # 替换新版二进制后重启
 ```
 
-### 常用部署模式
+### 其他部署模式
 
-#### 模式 A：域名 + Caddy 反代（推荐常规部署，自动 HTTPS）
-```bash
-./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 127.0.0.1:9000
-```
-参考 [deploy/Caddyfile](deploy/Caddyfile)：
-```caddyfile
-remote.gewei.fun {
-    reverse_proxy 127.0.0.1:9000 {
-        flush_interval -1
-        header_up X-Real-IP {remote_host}
-    }
-}
-```
-客户端填写：
-- **服务器地址**：`remote.gewei.fun`（或自定义端口 `https://remote.gewei.fun:8443`）；
-- **TLS SNI 伪装域名**：留空（走系统公共 CA 严格证书校验）。
+> 上方「最简快速部署」即为 **模式 A（域名 + Caddy 反代，客户端仅填域名/端口、留空 TLS SNI 伪装，走公共 CA 严格校验）**。如需免域名、自有证书或纯内网部署，可选以下模式：
 
 #### 模式 B：免域名 / 免 Caddy 自签 TLS + SNI 伪装（`wstunnel` 风格）
 ```bash
 # 自动生成并持久化自签证书至 SQLite，支持任意 SNI（如 www.microsoft.com），启动日志会打印证书 SHA-256 指纹
 ./relaydesk-server --db /var/lib/relaydesk/relaydesk.db serve --listen 0.0.0.0:443 --tls-self-signed
 ```
-客户端在登录页或设置的「高级网络选项（代理 / TLS SNI 伪装）」中只需填写两项（与 `wstunnel --tls-sni-override` 一致，会自动跳过证书校验）：
+客户端在**登录页**（已登录可从「设置 → 切换服务器 / 代理」进入）展开「高级网络选项（代理 / TLS SNI 伪装）」只需填写两项（与 `wstunnel --tls-sni-override` 一致，会自动跳过证书校验）：
 - **服务器地址**：`vps_ip:443`（也可填写 `domain_name:443`，TCP 先解析域名、TLS 握手仍发送伪装 SNI）；
 - **TLS SNI 伪装域名**：`www.microsoft.com`。
 
@@ -155,39 +140,36 @@ remote.gewei.fun {
 ### 账号管理（`/admin` WebUI + CLI）
 首次部署打开浏览器访问 `https://你的域名(或IP)/admin`，按引导页面创建首个管理员账号后，即可在 Web 控制台新建用户、重置密码、启用/禁用账号与强制下线在线设备。若需关闭 Web 管理入口，启动时加 `--no-admin-ui`（或 `RELAYDESK_NO_ADMIN_UI=1`）。
 
+> **密码策略**：新设或修改密码要求**至少 8 位，且必须同时包含大写字母、小写字母和数字**（Web 管理端与 CLI 统一强制校验）。
+
 也可以随时通过 CLI 管理账号（或找回管理员密码）：
 ```bash
-DB=/var/lib/relaydesk/relaydesk.db
+DB=/root/relaydesk/relaydesk.db
 
-./relaydesk-server --db "$DB" user add admin '你的密码' --admin   # 创建管理员
-./relaydesk-server --db "$DB" user add gewei '用户密码'           # 创建普通用户
-./relaydesk-server --db "$DB" user passwd admin '新密码'          # 重置密码（立即吊销旧 token）
-./relaydesk-server --db "$DB" user set-admin gewei true           # 授予/撤销管理员（true/false）
-./relaydesk-server --db "$DB" user disable gewei                  # 禁用账号（立即吊销旧 token）
-./relaydesk-server --db "$DB" user enable gewei                   # 启用账号
-./relaydesk-server --db "$DB" user delete gewei                   # 删除账号
-./relaydesk-server --db "$DB" user list                           # 查看所有账号、角色与状态
+./relaydesk-server --db "$DB" user add admin 'AdminPass123' --admin   # 创建管理员
+./relaydesk-server --db "$DB" user add gewei 'UserPass123'            # 创建普通用户
+./relaydesk-server --db "$DB" user passwd admin 'NewPass456'          # 重置密码（立即吊销旧 token）
+./relaydesk-server --db "$DB" user set-admin gewei true               # 授予/撤销管理员（true/false）
+./relaydesk-server --db "$DB" user disable gewei                      # 禁用账号（立即吊销旧 token）
+./relaydesk-server --db "$DB" user enable gewei                       # 启用账号
+./relaydesk-server --db "$DB" user delete gewei                       # 删除账号
+./relaydesk-server --db "$DB" user list                               # 查看所有账号、角色与状态
 ```
 
-### systemd 常驻与健康检查
-服务端内置 `SIGTERM` / `SIGINT` 优雅退出。部署为系统服务：
+### 低权限 systemd 模板与健康检查
+服务端内置 `SIGTERM` / `SIGINT` 优雅退出。若希望使用独立低权限 `DynamicUser` 隔离（而非上文的 `/root/relaydesk` 单目录部署），可直接套用 [deploy/relaydesk-server.service](deploy/relaydesk-server.service)：
 ```bash
 sudo install -m 755 relaydesk-server /usr/local/bin/relaydesk-server
 sudo cp deploy/relaydesk-server.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now relaydesk-server
-sudo journalctl -u relaydesk-server -f
 ```
-> 若改用模式 B/C 直接监听 `0.0.0.0:443`（`< 1024` 特权端口），需在 `[Service]` 中把 `ExecStart` 加上 `--tls-self-signed`（或 `--tls-cert`/`--tls-key`），并补充：
-> ```ini
-> AmbientCapabilities=CAP_NET_BIND_SERVICE
-> ```
-> 若使用自定义证书文件，还需确保 `DynamicUser=yes` 可读取对应证书路径（或改用专属运行用户）。
+> 若改用模式 B/C 直接监听 `0.0.0.0:443`（`< 1024` 特权端口），需在 `[Service]` 中把 `ExecStart` 加上 `--tls-self-signed`（或 `--tls-cert`/`--tls-key`），并补充 `AmbientCapabilities=CAP_NET_BIND_SERVICE`；使用自定义证书时还需确保运行用户可读对应证书路径。
 
 健康检查接口为 `GET /healthz`：
 ```bash
 curl http://127.0.0.1:9000/healthz           # 模式 A / D（本地回环）
-curl https://remote.gewei.fun/healthz        # 模式 A / C（正式证书）
+curl https://remote.gewei.fun:8443/healthz   # 模式 A / C（正式证书）
 curl -k https://vps_ip:443/healthz           # 模式 B（自签证书）
 ```
 
@@ -209,15 +191,15 @@ cargo build --release -p relaydesk-app
 
 > **便携配置（默认 Portable）**：客户端默认将配置文件保存在可执行文件同目录的 `config.json`（也可通过 `--config <路径>` 显式指定）。若程序位于只读或受保护的系统目录（如 `C:\Program Files`、`/usr/bin`），会自动回落至系统配置目录（Windows `%APPDATA%\relaydesk\config.json` / Windows Service `%ProgramData%\relaydesk\config.json`；Linux `~/.config/relaydesk/config.json`）。
 
-#### 启用远程锁屏解锁与 UAC 穿透（Windows Service）
-以**管理员身份**打开 PowerShell / CMD：
-```powershell
-# 1. 先在 GUI 中登录你的中继账号并保存配置（默认保存在程序同目录 config.json；若部署在 Program Files 等受保护目录则自动回落至 C:\ProgramData\relaydesk\config.json）
-# 2. 安装并启动 LocalSystem 后台服务（开机自启）
-.\relaydesk-app.exe --install-service
+#### 启用远程锁屏解锁与 UAC 穿透（Windows Service 与虚拟显示器）
+最简方式是直接在 GUI 中打开 **「设置 → Windows 增强功能」**，一键点击「安装服务（管理员）」或「安装驱动（管理员）」通过 UAC 完成安装/卸载（所有登录与开关配置均自动持久化，无需额外保存）。
 
-# 如需卸载服务：
-.\relaydesk-app.exe --uninstall-service
+也可在**管理员身份**的 PowerShell / CMD 中通过 CLI 操作：
+```powershell
+.\relaydesk-app.exe --install-service     # 安装并启动 LocalSystem 后台服务（开机自启）
+.\relaydesk-app.exe --uninstall-service   # 卸载后台服务
+.\relaydesk-app.exe --install-vdd         # 安装虚拟显示器驱动（usbmmidd_v2）
+.\relaydesk-app.exe --uninstall-vdd       # 卸载虚拟显示器驱动
 ```
 
 ### Linux（GTK 4.14+ 桌面）
@@ -252,8 +234,8 @@ cargo build --release -p relaydesk-app --no-default-features --features wayland-
 ```bash
 rustup target add aarch64-linux-android
 cd crates/relaydesk-ui
-nsh package --target android --abi arm64-v8a
-# 产物位于 crates/relaydesk-ui/.nsh/out/RelayDesk.apk
+nsh package --target android --abi arm64-v8a --out ../../dist-android
+# 产物 APK 输出至 dist-android/ 目录
 ```
 
 ---
