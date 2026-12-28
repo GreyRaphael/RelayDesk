@@ -1,5 +1,33 @@
 # 更新日志 (Changelog)
 
+## v0.6.17
+
+发布 **RelayDesk v0.6.17**（2026-12-28）—— 聚焦**运行时体验强化与架构去重精简**：支持主机轻量配置**热更新不断线**、控制通道**键鼠输入优先调度**、Windows 服务**优雅退出重载**、防偷窥激活失败主动通知控制端，并完成核心会话主循环与 UI 状态机结构优化，同时实现全仓测试目标 Clippy 0 告警。
+
+### 核心新能力与体验强化
+
+- **主机轻量配置热更新（不踢断在线远控会话，`28d9d9c`）**：新增 `DirectTcpListener::set_static_token`、`LanDiscoveryHandle::update_meta` 与 `HostEngine::try_update_live_config`；修改局域网直连 PIN、防偷窥黑屏开关或纯局域网设备名时原位生效，不断开正在进行的远控会话（仅当端口、中继地址、认证凭据或编码器变更时才重启监听）；新增 E2E 回归测试验证热切换 PIN 后旧会话持续推流、旧 PIN 失效、新 PIN 正常连入。
+- **控制通道输入优先调度（`28d9d9c`）**：`host.rs` 与 `viewer.rs` 主控制循环改用 `tokio::select! { biased; ... }`，将键鼠点击/抬起/移动与光标事件置于高优先级分支，64 KiB 文件分块、TCP 隧道与剪贴板数据置于低优先级，消除传大文件时的鼠标与键盘卡顿抖动。
+- **Windows 服务优雅重载与并发虚拟屏边界补全（`28d9d9c`）**：`RelayDeskService` 通过跨 Session 命名 Win32 Event（`Global\RelayDeskWorkerStop-*` + `--stop-event`）在重载或停服前给 `--service-worker` 1.5 秒优雅退出窗口，确保 `HostEngine::stop_and_wait`、`AutoVddLease` 与 `PrivacyBlackoutGuard` 正常释放后再按需强杀；放宽 `AutoVddLease::attach_if_active()` 条件覆盖并发会话进入 GDI fallback 的场景。
+- **防偷窥激活失败主动通知与非阻塞启停（`28d9d9c`）**：`PrivacyCoordinator` 将防偷窥窗口启停移至 `spawn_blocking` 避免阻塞 Tokio 调度线程、支持会话中途实时开关黑屏；当所有防偷窥策略失败时主动向控制端发送 `HostNotice` 提示，消除静默失效带来的假安全感。
+
+### 架构精简、状态收口与稳定性修复
+
+- **清理废弃配置与冗余封装（`60c7953`）**：移除已失效的 `virtual_display` 配置字段与 `AUTO_VDD_ON_HEADLESS` 开关（保持旧 `config.json` 兼容解析）；收口仅被测试消费的 `ViewerSession` / `FileTransferEngine` / `codec` 重复重载 API；合并重复的 `now_ms`、`send_ctrl_reliable` 与 Windows Per-Monitor DPI 感知逻辑；清理 `tokio-tungstenite` 重复 TLS 特性与多余 workspace 依赖。
+- **会话互斥浮层收口与移除冗余 `HostRuntime` 抽象（`4ccc381`）**：新增 `SessionPopover` 枚举将 5 个互斥浮层布尔统一为单一 `active_popover` 信号，消除 130+ 处手动互斥清零；删除多余的 `HostRuntime` trait / `IpcHostRuntime` / `HostRuntimeSlot`，在桌面桥接层改用 `enum ActiveHost` 并合并 `PlatformBridge::poll_host_state` 快照结构。
+- **拆分巨型文件与会话主循环（`348a45f`、`871d88e`）**：将 8 个局部仪表盘临时 UI 状态从全局 `AppState` 下沉到局部组件；将 `state.rs` 与 `file_transfer.rs` 拆分为内聚子模块目录；将 `host.rs` 的 7 个采集控制原子收口为 `CaptureControl`，并从 `viewer.rs` 抽离独立可测的 `VideoDecodeWorker`。
+- **边界修复、回归单测与全目标 Clippy 0 告警（`de78a2a`）**：修复 Android IME 800ms 重置超时撞上中文合成导致卡死（L4）及非 Windows 拒绝删除 `/` 时清空根目录列表（L1）；新增 `VideoDecodeWorker` 异步硬解稳态轮询与 IDR 回放降级单测、以及文件抽屉关闭会话弹窗防 Panic 回归单测；清零 `cargo clippy --workspace --all-targets -D warnings` 全部告警。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.17-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.17-windows-x86_64.zip` | Windows 10/11 客户端（含主机配置热更新不断线、输入优先调度、服务优雅重载与防偷窥失败通知） |
+| `relaydesk-app-v0.6.17-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含主机配置热更新不断线、输入优先调度与全部重构优化） |
+| `relaydesk-app-v0.6.17-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含输入优先调度、IME 合成超时修复与互斥浮层收口，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.16
 
 发布 **RelayDesk v0.6.16**（2026-12-28）—— 修复关闭全屏远程终端后视频流无法恢复的高优先级回归，并补齐多会话自动虚拟屏租约挂接、多屏桌面主窗口显示器读取、桌面分辨率弹窗高度上限与国际化和冗余代码清理。
