@@ -207,11 +207,11 @@ tbody tr:hover { background: var(--hover); }
       </div>
       <div class="field">
         <label class="label" data-i18n="password"></label>
-        <input class="input" id="bs-pass" type="password" autocomplete="new-password" minlength="4" required />
+        <input class="input" id="bs-pass" type="password" autocomplete="new-password" minlength="8" required />
       </div>
       <div class="field">
         <label class="label" data-i18n="confirm_password"></label>
-        <input class="input" id="bs-pass2" type="password" autocomplete="new-password" minlength="4" required />
+        <input class="input" id="bs-pass2" type="password" autocomplete="new-password" minlength="8" required />
       </div>
       <button class="btn btn-primary" style="width:100%;height:40px;" type="submit" data-i18n="bs_submit"></button>
     </form>
@@ -239,7 +239,7 @@ tbody tr:hover { background: var(--hover); }
         <input class="input" id="login-user" autocomplete="username" required />
       </div>
       <div class="field">
-        <label class="label" data-i18n="password"></label>
+        <label class="label" data-i18n="login_password"></label>
         <input class="input" id="login-pass" type="password" autocomplete="current-password" required />
       </div>
       <button class="btn btn-primary" style="width:100%;height:40px;" type="submit" data-i18n="login_submit"></button>
@@ -270,11 +270,11 @@ tbody tr:hover { background: var(--hover); }
       </div>
       <div class="field">
         <label class="label" data-i18n="new_password"></label>
-        <input class="input" id="self-new" type="password" minlength="4" required />
+        <input class="input" id="self-new" type="password" minlength="8" required />
       </div>
       <div class="field">
         <label class="label" data-i18n="confirm_password"></label>
-        <input class="input" id="self-new2" type="password" minlength="4" required />
+        <input class="input" id="self-new2" type="password" minlength="8" required />
       </div>
       <button class="btn btn-primary" style="width:100%;height:40px;" type="submit" data-i18n="update_password"></button>
     </form>
@@ -396,7 +396,8 @@ tbody tr:hover { background: var(--hover); }
     zh: {
       bs_subtitle: "首次部署：请创建服务器首个管理员账号，完成后此页面将自动锁定。",
       admin_username: "管理员用户名",
-      password: "密码（至少 4 位）",
+      password: "密码（至少 8 位，含大小写字母和数字）",
+      login_password: "密码",
       confirm_password: "确认密码",
       bs_submit: "创建管理员并进入控制台",
       login_subtitle: "登录 RelayDesk 中继服务器管理控制台",
@@ -404,7 +405,7 @@ tbody tr:hover { background: var(--hover); }
       login_submit: "登录",
       self_subtitle: "当前为普通用户账号，可在此修改您的登录密码。",
       current_password: "当前密码",
-      new_password: "新密码（至少 4 位）",
+      new_password: "新密码（至少 8 位，含大小写字母和数字）",
       update_password: "修改密码",
       logout: "退出",
       change_my_pass: "改密",
@@ -448,6 +449,7 @@ tbody tr:hover { background: var(--hover); }
       gen_pass: "随机密码",
       grant_admin: "授予管理员权限",
       pass_mismatch: "两次输入的密码不一致",
+      pass_policy: "密码至少 8 位，且必须包含大写字母、小写字母和数字",
       modal_create_title: "新建用户",
       modal_passwd_title: "重置用户密码",
       modal_mypass_title: "修改我的密码",
@@ -466,7 +468,8 @@ tbody tr:hover { background: var(--hover); }
     en: {
       bs_subtitle: "First-time setup: create the initial administrator account. This screen locks permanently afterward.",
       admin_username: "Admin Username",
-      password: "Password (min 4 chars)",
+      password: "Password (min 8 chars, upper/lower/digit)",
+      login_password: "Password",
       confirm_password: "Confirm Password",
       bs_submit: "Create Admin & Continue",
       login_subtitle: "Sign in to RelayDesk Server Admin Console",
@@ -474,7 +477,7 @@ tbody tr:hover { background: var(--hover); }
       login_submit: "Sign In",
       self_subtitle: "Standard account — you can update your own password below.",
       current_password: "Current Password",
-      new_password: "New Password (min 4 chars)",
+      new_password: "New Password (min 8 chars, upper/lower/digit)",
       update_password: "Update Password",
       logout: "Sign Out",
       change_my_pass: "Password",
@@ -518,6 +521,7 @@ tbody tr:hover { background: var(--hover); }
       gen_pass: "Random",
       grant_admin: "Grant administrator privileges",
       pass_mismatch: "Passwords do not match",
+      pass_policy: "Password must be at least 8 characters and include uppercase, lowercase, and digits",
       modal_create_title: "Create User",
       modal_passwd_title: "Reset Password",
       modal_mypass_title: "Change My Password",
@@ -634,13 +638,29 @@ tbody tr:hover { background: var(--hover); }
     showOnly("view-login");
   }
 
+  function isValidPassword(p) {
+    return typeof p === "string" && p.length >= 8 && /[A-Z]/.test(p) && /[a-z]/.test(p) && /[0-9]/.test(p);
+  }
+
   function genRandomPass(len = 12) {
-    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-    const arr = new Uint8Array(len);
-    crypto.getRandomValues(arr);
-    let out = "";
-    for (const b of arr) out += chars[b % chars.length];
-    return out;
+    const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const lower = "abcdefghijkmnopqrstuvwxyz";
+    const digits = "23456789";
+    const all = upper + lower + digits;
+    const n = Math.max(8, len);
+    const bytes = new Uint8Array(n * 2);
+    crypto.getRandomValues(bytes);
+    const chars = [
+      upper[bytes[0] % upper.length],
+      lower[bytes[1] % lower.length],
+      digits[bytes[2] % digits.length],
+    ];
+    for (let i = 3; i < n; i++) chars.push(all[bytes[i] % all.length]);
+    for (let i = chars.length - 1; i > 0; i--) {
+      const j = bytes[n + i] % (i + 1);
+      [chars[i], chars[j]] = [chars[j], chars[i]];
+    }
+    return chars.join("");
   }
 
   function formatTime(secs) {
@@ -850,7 +870,7 @@ tbody tr:hover { background: var(--hover); }
         const row = mk("div", "row-inline");
         inpPass = mk("input", "input");
         inpPass.type = "text";
-        inpPass.minLength = 4;
+        inpPass.minLength = 8;
         inpPass.required = true;
         const btnGen = mk("button", "btn", t("gen_pass"));
         btnGen.type = "button";
@@ -875,6 +895,7 @@ tbody tr:hover { background: var(--hover); }
         body.appendChild(lbl);
       },
       async onSubmit() {
+        if (!isValidPassword(inpPass.value)) throw new Error(t("pass_policy"));
         await api("POST", "/api/admin/users", {
           username: inpUser.value.trim(),
           password: inpPass.value,
@@ -899,7 +920,7 @@ tbody tr:hover { background: var(--hover); }
         const row = mk("div", "row-inline");
         inpPass = mk("input", "input");
         inpPass.type = "text";
-        inpPass.minLength = 4;
+        inpPass.minLength = 8;
         inpPass.required = true;
         const btnGen = mk("button", "btn", t("gen_pass"));
         btnGen.type = "button";
@@ -915,6 +936,7 @@ tbody tr:hover { background: var(--hover); }
         body.appendChild(f);
       },
       async onSubmit() {
+        if (!isValidPassword(inpPass.value)) throw new Error(t("pass_policy"));
         const res = await api("PUT", "/api/admin/users/" + encodeURIComponent(username) + "/password", {
           password: inpPass.value,
         });
@@ -933,22 +955,23 @@ tbody tr:hover { background: var(--hover); }
       submitText: t("save"),
       danger: false,
       buildBody(body) {
-        const addField = (labelKey) => {
+        const addField = (labelKey, minLen) => {
           const f = mk("div", "field");
           f.appendChild(mk("label", "label", t(labelKey)));
           const inp = mk("input", "input");
           inp.type = "password";
-          inp.minLength = 4;
+          if (minLen) inp.minLength = minLen;
           inp.required = true;
           f.appendChild(inp);
           body.appendChild(f);
           return inp;
         };
-        cur = addField("current_password");
-        next1 = addField("new_password");
-        next2 = addField("confirm_password");
+        cur = addField("current_password", 0);
+        next1 = addField("new_password", 8);
+        next2 = addField("confirm_password", 8);
       },
       async onSubmit() {
+        if (!isValidPassword(next1.value)) throw new Error(t("pass_policy"));
         if (next1.value !== next2.value) throw new Error(t("pass_mismatch"));
         const res = await api("POST", "/api/me/password", {
           current_password: cur.value,
@@ -1050,6 +1073,7 @@ tbody tr:hover { background: var(--hover); }
     setError("bs-error", "");
     const p1 = $("bs-pass").value;
     const p2 = $("bs-pass2").value;
+    if (!isValidPassword(p1)) { setError("bs-error", t("pass_policy")); return; }
     if (p1 !== p2) { setError("bs-error", t("pass_mismatch")); return; }
     try {
       const res = await api("POST", "/api/admin/bootstrap", {
@@ -1083,6 +1107,7 @@ tbody tr:hover { background: var(--hover); }
     setError("self-error", "");
     const n1 = $("self-new").value;
     const n2 = $("self-new2").value;
+    if (!isValidPassword(n1)) { setError("self-error", t("pass_policy")); return; }
     if (n1 !== n2) { setError("self-error", t("pass_mismatch")); return; }
     try {
       const res = await api("POST", "/api/me/password", {

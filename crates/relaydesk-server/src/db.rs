@@ -402,8 +402,14 @@ pub fn validate_credentials(username: &str, password: &str) -> Result<()> {
     {
         bail!("username cannot contain whitespace or URL separator characters");
     }
-    if password.len() < 4 {
-        bail!("password must be at least 4 characters");
+    if password.chars().count() < 8 {
+        bail!("password must be at least 8 characters");
+    }
+    let has_upper = password.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = password.chars().any(|c| c.is_ascii_lowercase());
+    let has_digit = password.chars().any(|c| c.is_ascii_digit());
+    if !(has_upper && has_lower && has_digit) {
+        bail!("password must include uppercase letters, lowercase letters, and digits");
     }
     Ok(())
 }
@@ -468,5 +474,14 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_policy_requires_length_and_mixed_classes() {
+        assert!(validate_credentials("alice", "Ab12345").is_err()); // < 8 chars
+        assert!(validate_credentials("alice", "alllower1").is_err()); // no uppercase
+        assert!(validate_credentials("alice", "ALLUPPER1").is_err()); // no lowercase
+        assert!(validate_credentials("alice", "NoDigitsHere").is_err()); // no digit
+        assert!(validate_credentials("alice", "StrongPass1").is_ok());
     }
 }

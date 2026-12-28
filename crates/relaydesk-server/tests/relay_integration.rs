@@ -13,7 +13,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 #[tokio::test]
 async fn end_to_end_login_register_and_dual_channel_relay() {
     let db = Db::open_in_memory().unwrap();
-    db.create_user("gewei", "secret1234").unwrap();
+    db.create_user("gewei", "Secret1234").unwrap();
     let secret = db.load_or_create_jwt_secret().unwrap();
     let state = Arc::new(ServerState::new(db, secret));
     let app = build_router(state);
@@ -58,7 +58,7 @@ async fn end_to_end_login_register_and_dual_channel_relay() {
                 .post(&url)
                 .send_json(&LoginRequest {
                     username: "gewei".into(),
-                    password: "secret1234".into(),
+                    password: "Secret1234".into(),
                 })
                 .unwrap();
             assert_eq!(resp.status(), 200);
@@ -193,8 +193,8 @@ async fn end_to_end_login_register_and_dual_channel_relay() {
 #[tokio::test]
 async fn tenant_isolation_prevents_cross_user_device_access() {
     let db = Db::open_in_memory().unwrap();
-    db.create_user("alice", "pass1234").unwrap();
-    db.create_user("bob", "pass5678").unwrap();
+    db.create_user("alice", "Pass1234").unwrap();
+    db.create_user("bob", "Pass5678").unwrap();
     let secret = db.load_or_create_jwt_secret().unwrap();
     let state = Arc::new(ServerState::new(db, secret));
     let app = build_router(state);
@@ -220,7 +220,7 @@ async fn tenant_isolation_prevents_cross_user_device_access() {
             http.post(&url)
                 .send_json(&LoginRequest {
                     username: "alice".into(),
-                    password: "pass1234".into(),
+                    password: "Pass1234".into(),
                 })
                 .unwrap()
                 .body_mut()
@@ -238,7 +238,7 @@ async fn tenant_isolation_prevents_cross_user_device_access() {
             http.post(&url)
                 .send_json(&LoginRequest {
                     username: "bob".into(),
-                    password: "pass5678".into(),
+                    password: "Pass5678".into(),
                 })
                 .unwrap()
                 .body_mut()
@@ -370,7 +370,7 @@ async fn admin_webui_bootstrap_user_management_revocation_and_kick() {
         tokio::task::spawn_blocking(move || {
             let mut resp = http
                 .post(&url)
-                .send_json(json!({"username": "root", "password": "rootpass"}))
+                .send_json(json!({"username": "root", "password": "RootPass1"}))
                 .unwrap();
             let code = resp.status().as_u16();
             let val = resp.body_mut().read_json().unwrap();
@@ -388,7 +388,7 @@ async fn admin_webui_bootstrap_user_management_revocation_and_kick() {
         let url = format!("{base_http}/api/admin/bootstrap");
         tokio::task::spawn_blocking(move || {
             http.post(&url)
-                .send_json(json!({"username": "hacker", "password": "evilpass"}))
+                .send_json(json!({"username": "hacker", "password": "EvilPass1"}))
                 .unwrap()
                 .status()
                 .as_u16()
@@ -437,7 +437,7 @@ async fn admin_webui_bootstrap_user_management_revocation_and_kick() {
         tokio::task::spawn_blocking(move || {
             http.post(&url)
                 .header("Authorization", &auth)
-                .send_json(json!({"username": "bob", "password": "bobpass1", "is_admin": false}))
+                .send_json(json!({"username": "bob", "password": "BobPass1", "is_admin": false}))
                 .unwrap()
                 .status()
                 .as_u16()
@@ -455,7 +455,7 @@ async fn admin_webui_bootstrap_user_management_revocation_and_kick() {
                 .post(&url)
                 .send_json(&LoginRequest {
                     username: "bob".into(),
-                    password: "bobpass1".into(),
+                    password: "BobPass1".into(),
                 })
                 .unwrap();
             assert_eq!(resp.status(), 200);
@@ -491,7 +491,7 @@ async fn admin_webui_bootstrap_user_management_revocation_and_kick() {
             let mut resp = http
                 .post(&url)
                 .header("Authorization", &auth)
-                .send_json(json!({"current_password": "bobpass1", "new_password": "bobpass2"}))
+                .send_json(json!({"current_password": "BobPass1", "new_password": "BobPass2"}))
                 .unwrap();
             assert_eq!(resp.status(), 200);
             let val: Value = resp.body_mut().read_json().unwrap();
@@ -636,7 +636,7 @@ async fn admin_webui_bootstrap_user_management_revocation_and_kick() {
 #[tokio::test]
 async fn login_rate_limiter_and_disabled_admin_ui_flag() {
     let db = Db::open_in_memory().unwrap();
-    db.create_user_with_role("gewei", "goodpass", true).unwrap();
+    db.create_user_with_role("gewei", "GoodPass1", true).unwrap();
     let secret = db.load_or_create_jwt_secret().unwrap();
     let state = Arc::new(ServerState::new(db, secret));
     let app = build_router_with_options(state, false);

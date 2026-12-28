@@ -213,7 +213,7 @@ async fn e2e_pure_lan_direct_session_streams_h264_and_input() {
 #[tokio::test]
 async fn e2e_relay_wss_session_streams_h264_and_input() {
     let db = Db::open_in_memory().unwrap();
-    db.create_user("gewei", "pass1234").unwrap();
+    db.create_user("gewei", "Pass1234").unwrap();
     let secret = db.load_or_create_jwt_secret().unwrap();
     let state = Arc::new(ServerState::new(db, secret));
     let app = build_router(state);
@@ -230,7 +230,7 @@ async fn e2e_relay_wss_session_streams_h264_and_input() {
         ..Default::default()
     };
     let api = RelayApiClient::new(endpoint.clone()).unwrap();
-    let login = api.login("gewei", "pass1234").await.unwrap();
+    let login = api.login("gewei", "Pass1234").await.unwrap();
 
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let factory = Arc::new(MockFactory {
@@ -1021,7 +1021,7 @@ async fn e2e_send_key_combo_and_host_notice_propagation() {
 #[tokio::test]
 async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
     let db = Db::open_in_memory().unwrap();
-    db.create_user("gewei", "pass1234").unwrap();
+    db.create_user("gewei", "Pass1234").unwrap();
     let tls_mat = relaydesk_server::tls::load_or_create_self_signed(&db).unwrap();
     let secret = db.load_or_create_jwt_secret().unwrap();
     let state = Arc::new(ServerState::new(db, secret));
@@ -1048,7 +1048,7 @@ async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
     };
     let strict_api = RelayApiClient::new(strict_ep).unwrap();
     assert!(
-        strict_api.login("gewei", "pass1234").await.is_err(),
+        strict_api.login("gewei", "Pass1234").await.is_err(),
         "strict TLS verification must reject untrusted self-signed cert"
     );
 
@@ -1062,7 +1062,7 @@ async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
     };
     let wrong_pin_api = RelayApiClient::new(wrong_pin_ep).unwrap();
     assert!(
-        wrong_pin_api.login("gewei", "pass1234").await.is_err(),
+        wrong_pin_api.login("gewei", "Pass1234").await.is_err(),
         "mismatched SHA-256 pin must be rejected"
     );
 
@@ -1076,7 +1076,7 @@ async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
         ..Default::default()
     };
     let pinned_api = RelayApiClient::new(pinned_ep.clone()).unwrap();
-    let login = pinned_api.login("gewei", "pass1234").await.unwrap();
+    let login = pinned_api.login("gewei", "Pass1234").await.unwrap();
 
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let factory = Arc::new(MockFactory {
@@ -1149,7 +1149,7 @@ async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
         ..Default::default()
     };
     let sni_auto_api = RelayApiClient::new(sni_auto_ep).unwrap();
-    let login2 = sni_auto_api.login("gewei", "pass1234").await.unwrap();
+    let login2 = sni_auto_api.login("gewei", "Pass1234").await.unwrap();
     assert_eq!(login2.username, "gewei");
 
     // 5. Explicit skip-verify mode without SNI override also succeeds.
@@ -1160,7 +1160,7 @@ async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
         ..Default::default()
     };
     let insecure_api = RelayApiClient::new(insecure_ep).unwrap();
-    let login3 = insecure_api.login("gewei", "pass1234").await.unwrap();
+    let login3 = insecure_api.login("gewei", "Pass1234").await.unwrap();
     assert_eq!(login3.username, "gewei");
 
     handle.disconnect();
