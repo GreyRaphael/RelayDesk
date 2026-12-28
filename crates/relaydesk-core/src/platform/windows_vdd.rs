@@ -94,6 +94,20 @@ impl AutoVddLease {
         guard.plugged_by_us = true;
         Ok(Some(Self { active: true }))
     }
+
+    /// Attach to an already-active process-wide auto-VDD lease so a second concurrent viewer
+    /// session keeps the virtual monitor alive if the first session disconnects first.
+    pub fn attach_if_active() -> Option<Self> {
+        let mut guard = auto_vdd_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.refcount > 0 {
+            guard.refcount += 1;
+            Some(Self { active: true })
+        } else {
+            None
+        }
+    }
 }
 
 impl Drop for AutoVddLease {
