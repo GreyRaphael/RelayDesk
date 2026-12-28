@@ -245,6 +245,7 @@ impl HostEngine {
                                 if let Err(e) = run_host_session_with_shutdown(
                                     transport,
                                     b,
+                                    None,
                                     cfg_enc,
                                     &hn,
                                     privacy_notice,
@@ -566,9 +567,17 @@ async fn run_agent_loop(mut ctx: AgentLoopCtx) {
     }
 }
 
+type SessionIoTask =
+    tokio::task::JoinHandle<Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>)>>;
+
 /// Race LAN direct upgrade vs WSS relay so LAN traffic stays off the VPS while
 /// off-LAN viewers connect over WSS without any extra round-trip.
+/// Pre-warms the capture/input backend in parallel with network handshakes so
+/// first-frame DXGI/GDI setup is hidden behind session pairing RTT.
 async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
+    let backend_init = Arc::clone(&invite.backend);
+    let prewarm_io = tokio::task::spawn_blocking(move || backend_init.create_session_io());
+
     let lan_rx = invite
         .direct_listener
         .register_invite_token(invite.session_token.clone())
@@ -609,6 +618,7 @@ async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
     run_host_session_with_shutdown(
         chosen,
         invite.backend,
+        Some(prewarm_io),
         invite.enc_cfg,
         &invite.hostname,
         invite.privacy_notice,
@@ -762,6 +772,7 @@ fn spawn_capture_encode_worker(
                     if let Some(old) = cached_frame.take() {
                         capturer.recycle_frame(old);
                     }
+                    prime_frames_left = 0;
                     ctrl.request_keyframe();
                     last_headless = capturer.is_headless();
                     last_dims = capturer.dimensions();
@@ -785,6 +796,7 @@ fn spawn_capture_encode_worker(
                         if let Some(old) = cached_frame.take() {
                             capturer.recycle_frame(old);
                         }
+                        prime_frames_left = 0;
                         ctrl.request_keyframe();
                         let (cw, ch) = capturer.dimensions();
                         last_headless = capturer.is_headless();
@@ -815,26 +827,32 @@ fn spawn_capture_encode_worker(
                 }
             }
 
-            let frame_to_encode = match capturer.capture_frame() {
-                Ok(Some(bgra)) => {
-                    if let Some(old) = cached_frame.replace(bgra) {
-                        capturer.recycle_frame(old);
-                    }
-                    cached_frame.as_ref()
-                }
-                Ok(None) => {
-                    // When the desktop is idle (e.g. DXGI wait timeout), still satisfy explicit
-                    // keyframe requests or async hardware MFT priming from the cached last frame.
-                    if ctrl.force_idr.load(Ordering::Acquire) || prime_frames_left > 0 {
+            let frame_to_encode = if prime_frames_left > 0 && cached_frame.is_some() {
+                // While priming an async HW encoder (e.g. Media Foundation MFT) for its initial
+                // IDR, feed the cached frame directly instead of blocking inside DXGI capture.
+                cached_frame.as_ref()
+            } else {
+                match capturer.capture_frame() {
+                    Ok(Some(bgra)) => {
+                        if let Some(old) = cached_frame.replace(bgra) {
+                            capturer.recycle_frame(old);
+                        }
                         cached_frame.as_ref()
-                    } else {
+                    }
+                    Ok(None) => {
+                        // When the desktop is idle (e.g. DXGI wait timeout), still satisfy explicit
+                        // keyframe requests or async hardware MFT priming from the cached last frame.
+                        if ctrl.force_idr.load(Ordering::Acquire) || prime_frames_left > 0 {
+                            cached_frame.as_ref()
+                        } else {
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "screen capture error");
+                        std::thread::sleep(Duration::from_millis(100));
                         None
                     }
-                }
-                Err(e) => {
-                    warn!(error = %e, "screen capture error");
-                    std::thread::sleep(Duration::from_millis(100));
-                    None
                 }
             };
 
@@ -937,9 +955,14 @@ fn spawn_capture_encode_worker(
                 }
             }
 
+            let target_interval = if prime_frames_left > 0 {
+                Duration::from_millis(4)
+            } else {
+                frame_interval
+            };
             let elapsed = loop_start.elapsed();
-            if elapsed < frame_interval {
-                std::thread::sleep(frame_interval - elapsed);
+            if elapsed < target_interval {
+                std::thread::sleep(target_interval - elapsed);
             }
         }
     })
@@ -1095,6 +1118,7 @@ async fn handle_host_clipboard_change(
 async fn run_host_session_with_shutdown(
     mut transport: DualSessionTransport,
     backend: Arc<dyn HostBackendFactory>,
+    prewarmed_io: Option<SessionIoTask>,
     enc_cfg: EncoderConfig,
     hostname: &str,
     privacy_notice: Option<String>,
@@ -1103,11 +1127,13 @@ async fn run_host_session_with_shutdown(
     // Run platform backend initialization on a blocking thread so neither Linux Wayland
     // portal approval dialogs (`block_on` inside ashpd) nor Windows DXGI/GDI setup ever
     // block or panic inside a Tokio async worker thread.
-    let backend_init = Arc::clone(&backend);
-    let (capturer, injector) =
+    let io_task = prewarmed_io.unwrap_or_else(|| {
+        let backend_init = Arc::clone(&backend);
         tokio::task::spawn_blocking(move || backend_init.create_session_io())
-            .await
-            .map_err(|e| anyhow::anyhow!("host backend init task failed: {e}"))??;
+    });
+    let (capturer, injector) = io_task
+        .await
+        .map_err(|e| anyhow::anyhow!("host backend init task failed: {e}"))??;
     let (init_w, init_h) = capturer.dimensions();
     let init_headless = capturer.is_headless();
     let init_display_list = build_display_list(capturer.as_ref());

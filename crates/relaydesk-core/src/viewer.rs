@@ -26,6 +26,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
 
+/// Head-start window given to direct LAN TCP probing before racing WSS relay in parallel.
+/// Real LAN peers complete in ~1–15 ms and never touch the relay; off-LAN peers avoid wasting
+/// the full LAN probe timeout waiting on silent private-IP drops.
+const LAN_HEAD_START: Duration = Duration::from_millis(120);
 const LAN_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 /// Minimum spacing between coalesced `MouseMove` wire packets (~125 Hz cap).
 /// Mouse clicks always flush any pending coordinate immediately before the click.
@@ -682,6 +686,41 @@ async fn connect_target(target: &ConnectTarget) -> Result<DualSessionTransport> 
     }
 }
 
+async fn race_lan_and_relay<T, FLan, FRelay, RelayFut>(
+    lan_fut: FLan,
+    start_relay: FRelay,
+    lan_head_start: Duration,
+) -> Result<T>
+where
+    FLan: std::future::Future<Output = Result<T>>,
+    FRelay: FnOnce() -> RelayFut,
+    RelayFut: std::future::Future<Output = Result<T>>,
+{
+    tokio::pin!(lan_fut);
+    match tokio::time::timeout(lan_head_start, &mut lan_fut).await {
+        Ok(Ok(lan_t)) => return Ok(lan_t),
+        Ok(Err(_)) => return start_relay().await,
+        Err(_) => {}
+    }
+
+    let relay_fut = start_relay();
+    tokio::pin!(relay_fut);
+    tokio::select! {
+        biased;
+        lan_res = &mut lan_fut => match lan_res {
+            Ok(lan_t) => Ok(lan_t),
+            Err(_) => relay_fut.await,
+        },
+        relay_res = &mut relay_fut => match relay_res {
+            Ok(relay_t) => Ok(relay_t),
+            Err(relay_err) => match lan_fut.await {
+                Ok(lan_t) => Ok(lan_t),
+                Err(_) => Err(relay_err),
+            },
+        },
+    }
+}
+
 async fn connect_relay_or_lan(
     api: &RelayApiClient,
     auth_token: &str,
@@ -692,29 +731,33 @@ async fn connect_relay_or_lan(
         .target_direct_port
         .filter(|_| !session.target_lan_addrs.is_empty())
     {
-        match connect_direct_lan(
-            &session.target_lan_addrs,
-            port,
-            &session.session_token,
-            LAN_PROBE_TIMEOUT,
-        )
-        .await
-        {
-            Ok(lan_t) => {
-                info!(%target_device_id, "viewer connected via LAN direct");
-                Ok(lan_t)
-            }
-            Err(_) => {
-                info!(%target_device_id, "LAN direct unavailable; falling back to WSS relay");
+        let transport = race_lan_and_relay(
+            connect_direct_lan(
+                &session.target_lan_addrs,
+                port,
+                &session.session_token,
+                LAN_PROBE_TIMEOUT,
+            ),
+            || {
                 connect_relay_session(
                     api.endpoint(),
                     &session.session_id,
                     &session.session_token,
                     "viewer",
                 )
-                .await
+            },
+            LAN_HEAD_START,
+        )
+        .await?;
+        match transport.kind {
+            TransportKind::LanDirect => {
+                info!(%target_device_id, "viewer connected via LAN direct");
+            }
+            TransportKind::RelayWss => {
+                info!(%target_device_id, "viewer connected via WSS relay");
             }
         }
+        Ok(transport)
     } else {
         connect_relay_session(
             api.endpoint(),
@@ -783,7 +826,7 @@ impl VideoDecodeWorker {
             decoded_any: false,
             hw_pending_since: None,
             last_idr_nal: None,
-            poll_interval: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(10),
             stall_fallback_timeout: Duration::from_millis(1500),
             silent_grace: Duration::from_millis(300),
             post_first_poll_cap: Duration::from_millis(400),
@@ -1721,6 +1764,54 @@ fn consume_silent_mkdir(pending: &mut HashMap<String, usize>, response_path: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn happy_eyeballs_prefers_fast_lan_and_starts_relay_after_head_start() {
+        let relay_started = Arc::new(AtomicBool::new(false));
+        let rs = Arc::clone(&relay_started);
+        let winner = race_lan_and_relay(
+            async { Ok::<_, anyhow::Error>("lan") },
+            move || {
+                rs.store(true, Ordering::SeqCst);
+                async { Ok::<_, anyhow::Error>("relay") }
+            },
+            Duration::from_millis(60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner, "lan");
+        assert!(!relay_started.load(Ordering::SeqCst), "fast LAN must never dial relay");
+
+        // Fast LAN rejection must dial relay immediately without waiting the head-start window.
+        let started = Instant::now();
+        let winner = race_lan_and_relay(
+            async { Err::<&str, _>(anyhow::anyhow!("connection refused")) },
+            || async { Ok::<_, anyhow::Error>("relay") },
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner, "relay");
+        assert!(started.elapsed() < Duration::from_millis(150));
+
+        // Silently hanging LAN probe starts relay right after head start instead of waiting full timeout.
+        let started = Instant::now();
+        let winner = race_lan_and_relay(
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Err::<&str, _>(anyhow::anyhow!("timeout"))
+            },
+            || async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok::<_, anyhow::Error>("relay")
+            },
+            Duration::from_millis(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner, "relay");
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
 
     #[test]
     fn abr_controller_steps_down_on_congestion_and_recovers_cleanly() {

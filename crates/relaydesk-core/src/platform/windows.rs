@@ -455,6 +455,9 @@ fn apply_windows_display_resolution(
 const XBUTTON1_DATA: u32 = 0x0001;
 const XBUTTON2_DATA: u32 = 0x0002;
 const WHEEL_DELTA: f32 = 120.0;
+/// Short wait before seeding a static active DXGI display (initial connect or secondary monitor
+/// switch) with a one-shot GDI snapshot while keeping DXGI live for subsequent updates.
+const DXGI_STATIC_SEED_GRACE: Duration = Duration::from_millis(45);
 /// If DXGI Desktop Duplication yields zero real frames within this window after startup or
 /// display switch (typical on headless Win10 hosts or sleeping monitors), switch to GDI fallback.
 const DXGI_FIRST_FRAME_GRACE: Duration = Duration::from_millis(250);
@@ -969,7 +972,7 @@ pub fn invoke_send_sas_local() -> Result<()> {
 }
 
 struct DuplicationState {
-    _device: ID3D11Device,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
@@ -1057,7 +1060,7 @@ impl WindowsDxgiCapturer {
 
         let mut vdd_lease = None;
         let mut tried_auto_vdd = false;
-        let mut init_res = init_duplication(0);
+        let mut init_res = init_duplication(0, None);
         // Only auto-plug a virtual monitor when DXGI confirms zero attached outputs — never
         // on lock-screen `E_ACCESSDENIED` or RDP `DXGI_ERROR_UNSUPPORTED`.
         if init_res
@@ -1072,7 +1075,7 @@ impl WindowsDxgiCapturer {
                     vdd_lease = Some(lease);
                     for _ in 0..25 {
                         std::thread::sleep(Duration::from_millis(120));
-                        init_res = init_duplication(0);
+                        init_res = init_duplication(0, None);
                         if init_res.is_ok() {
                             break;
                         }
@@ -1185,6 +1188,13 @@ impl WindowsDxgiCapturer {
     }
 
     fn try_ensure_dxgi(&mut self) -> bool {
+        self.try_ensure_dxgi_with_device(None)
+    }
+
+    fn try_ensure_dxgi_with_device(
+        &mut self,
+        existing_device: Option<(ID3D11Device, ID3D11DeviceContext)>,
+    ) -> bool {
         if self.state.is_some() {
             return true;
         }
@@ -1193,7 +1203,7 @@ impl WindowsDxgiCapturer {
         }
         self.last_dxgi_reprobe_at = Instant::now();
         let _ = sync_thread_to_input_desktop();
-        match init_duplication(self.active_index) {
+        match init_duplication(self.active_index, existing_device) {
             Ok(rebuilt) => {
                 self.last_dims = (rebuilt.width, rebuilt.height);
                 self.active_rect = rebuilt.rect;
@@ -1283,9 +1293,32 @@ impl WindowsDxgiCapturer {
         self.captured_first_frame = true;
         Ok(Some(frame))
     }
+
+    /// Capture a single GDI snapshot of the active DXGI monitor rectangle without activating
+    /// GDI fallback mode, so a completely static primary or secondary display emits its first
+    /// frame immediately while DXGI stays live for all subsequent updates.
+    fn capture_gdi_oneshot(&mut self) -> Result<Option<BgraFrame>> {
+        let w = self.active_rect.width().max(1) as u32;
+        let h = self.active_rect.height().max(1) as u32;
+        if (w, h) != self.last_dims {
+            return Ok(None);
+        }
+        let need_new = self
+            .gdi
+            .as_ref()
+            .is_none_or(|g| g.width != w || g.height != h);
+        if need_new {
+            self.gdi = Some(GdiCaptureSurface::create(w, h)?);
+            self.last_gdi_frame.clear();
+        }
+        let surface = self.gdi.as_mut().context("GDI capture surface missing")?;
+        let frame = surface.capture_rect(self.active_rect, &mut self.recycled_bgra)?;
+        self.captured_first_frame = true;
+        Ok(Some(frame))
+    }
 }
 
-fn init_duplication(requested_index: u32) -> Result<DuplicationState> {
+fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     unsafe {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
@@ -1305,7 +1338,16 @@ fn init_duplication(requested_index: u32) -> Result<DuplicationState> {
 
         let device = device.context("D3D11 device is null")?;
         let context = context.context("D3D11 immediate context is null")?;
+        Ok((device, context))
+    }
+}
 
+fn open_duplication_on_device(
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    requested_index: u32,
+) -> Result<DuplicationState> {
+    unsafe {
         let dxgi_device: IDXGIDevice = device.cast().context("cast IDXGIDevice failed")?;
         let adapter: IDXGIAdapter = dxgi_device
             .GetAdapter()
@@ -1400,7 +1442,7 @@ fn init_duplication(requested_index: u32) -> Result<DuplicationState> {
             "DXGI Desktop Duplication initialized"
         );
         Ok(DuplicationState {
-            _device: device,
+            device,
             context,
             duplication,
             staging,
@@ -1412,6 +1454,20 @@ fn init_duplication(requested_index: u32) -> Result<DuplicationState> {
             active_index,
         })
     }
+}
+
+fn init_duplication(
+    requested_index: u32,
+    existing_device: Option<(ID3D11Device, ID3D11DeviceContext)>,
+) -> Result<DuplicationState> {
+    if let Some((device, context)) = existing_device {
+        if let Ok(state) = open_duplication_on_device(device, context, requested_index) {
+            return Ok(state);
+        }
+        debug!(requested_index, "DXGI device reuse failed; creating fresh D3D11 device");
+    }
+    let (device, context) = create_d3d11_device()?;
+    open_duplication_on_device(device, context, requested_index)
 }
 
 impl ScreenCapturer for WindowsDxgiCapturer {
@@ -1435,12 +1491,18 @@ impl ScreenCapturer for WindowsDxgiCapturer {
         };
         if clamped != self.active_index || self.state.is_none() {
             self.active_index = clamped;
-            self.state = None;
+            // Release old output duplication and staging texture first, then reuse the
+            // D3D11 device across same-adapter monitor switches to cut switch latency.
+            let prev_dev = self.state.take().map(|old| {
+                drop(old.duplication);
+                drop(old.staging);
+                (old.device, old.context)
+            });
             self.captured_first_frame = false;
             self.last_gdi_frame.clear();
             self.dxgi_wait_started_at = Instant::now();
             self.last_dxgi_reprobe_at = Instant::now() - DXGI_REPROBE_INTERVAL;
-            if !self.try_ensure_dxgi() {
+            if !self.try_ensure_dxgi_with_device(prev_dev) {
                 self.refresh_gdi_displays();
             }
         }
@@ -1525,7 +1587,13 @@ impl ScreenCapturer for WindowsDxgiCapturer {
             let mut dxgi_error = false;
             let mut got_dxgi_frame: Option<BgraFrame> = None;
             let gdi_active = self.gdi_fallback_active;
-            let acquire_timeout_ms = if gdi_active { 0 } else { 33 };
+            let acquire_timeout_ms = if gdi_active {
+                0
+            } else if !self.captured_first_frame {
+                20
+            } else {
+                33
+            };
 
             {
                 let state = self
@@ -1712,6 +1780,22 @@ impl ScreenCapturer for WindowsDxgiCapturer {
                     self.enter_gdi_fallback();
                 }
             }
+        }
+
+        // Fast-path first frame on a static healthy DXGI display (initial connect or secondary
+        // monitor switch): seed one GDI snapshot after a short wait WITHOUT switching the session
+        // into GDI fallback mode. Keep headless low-res Basic Display on the fallback path so
+        // auto-VDD can still trigger.
+        let maybe_headless_basic =
+            self.displays.len() <= 1 && self.last_dims.0 <= 800 && self.last_dims.1 <= 600;
+        if self.state.is_some()
+            && !self.gdi_fallback_active
+            && !self.captured_first_frame
+            && !maybe_headless_basic
+            && self.dxgi_wait_started_at.elapsed() >= DXGI_STATIC_SEED_GRACE
+            && let Ok(Some(seed)) = self.capture_gdi_oneshot()
+        {
+            return Ok(Some(seed));
         }
 
         // Engage GDI BitBlt fallback whenever DXGI is unavailable OR has yielded zero real
