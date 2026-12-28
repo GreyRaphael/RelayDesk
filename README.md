@@ -35,6 +35,54 @@ rustup target add x86_64-unknown-linux-musl
 CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release -p relaydesk-server --target x86_64-unknown-linux-musl
 ```
 
+### 最简快速部署（systemd + Caddy，免 CLI 建账号）
+
+适合将二进制与数据库统一放在同一目录（如 `/root/relaydesk`）、使用默认 `127.0.0.1:9000` 并由已有 Caddy 负责 HTTPS 反代的场景：
+
+1. **放入二进制并注册 systemd 服务**（默认在工作目录自动生成 `relaydesk.db` 并监听 `127.0.0.1:9000`，JWT 密钥自动持久化）：
+```bash
+chmod +x /root/relaydesk/relaydesk-server
+
+cat > /etc/systemd/system/relaydesk-server.service <<'EOF'
+[Unit]
+Description=RelayDesk Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/relaydesk
+ExecStart=/root/relaydesk/relaydesk-server serve
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now relaydesk-server
+```
+
+2. **配置 Caddy 反代**（添加到你的 `Caddyfile` 后重载 Caddy，`flush_interval -1` 保证控制信令与画面低延迟）：
+```caddyfile
+你的域名 {
+    reverse_proxy 127.0.0.1:9000 {
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+    }
+}
+```
+
+3. **浏览器完成首次初始化**：立即打开 `https://你的域名/admin`，空库会自动弹出「初始化管理员」向导，直接设置首个管理员账号与密码提交即可（提交后初始化入口永久关闭，全程无需 CLI）。
+
+常用维护命令：
+```bash
+systemctl status relaydesk-server    # 查看运行状态
+journalctl -u relaydesk-server -f    # 查看实时日志
+systemctl restart relaydesk-server   # 替换新版二进制后重启
+```
+
 ### 常用部署模式
 
 #### 模式 A：域名 + Caddy 反代（推荐常规部署，自动 HTTPS）
