@@ -1,10 +1,14 @@
 use crate::icons::{Icon, icon_view};
 use crate::state::AppState;
 use crate::theme::{
-    ADAPTIVE_HOVER_SURFACE, Palette, WEIGHT_HEADING, action_btn, badge, is_mobile, labeled_field,
-    styled_input, tip, toggle_row,
+    ADAPTIVE_HOVER_SURFACE, Palette, WEIGHT_HEADING, action_btn, badge, icon_btn, is_mobile,
+    labeled_field, styled_input, tip, toggle_row,
 };
 use nsh_core::{geometry::Percentage, prelude::*};
+
+const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const APP_AUTHOR: &str = "GreyRaphael";
+const REPO_URL: &str = "https://github.com/GreyRaphael/RelayDesk";
 
 /// Slide-over Settings drawer (responsive width on mobile; hides host/service/VDD sections on Android).
 /// Inputs stay statically mounted while open so theme/language/status updates never drop focus.
@@ -26,6 +30,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
     let st_server = st.clone();
     let st_video = st.clone();
     let st_win = st.clone();
+    let st_about = st.clone();
     let cfg_path_sig = st.config_path;
     let close_ref = element_ref();
 
@@ -369,12 +374,95 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                     })
                                 }),
                             )
-                            // Config path footnote
-                            .child(
-                                text(move || format!("Config: {}", cfg_path_sig.get().display()))
-                                    .text_size(px(11.0))
-                                    .text_color(move || Palette::for_dark(dark.get()).muted),
-                            ),
+                            // Section 5: About (version, author, repository link, and config path)
+                            .child(dynamic(move || {
+                                let pal = Palette::for_dark(st_about.dark_mode.get());
+                                let tr = st_about.tr();
+                                let st_copy = st_about.clone();
+                                let cfg_path = cfg_path_sig.get();
+                                settings_group_static(
+                                    tr.group_about(),
+                                    view()
+                                        .gap_2()
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            text("RelayDesk")
+                                                                .text_size(px(13.0))
+                                                                .font_weight(WEIGHT_HEADING)
+                                                                .text_color(pal.fg),
+                                                        )
+                                                        .child(badge(
+                                                            APP_VERSION,
+                                                            pal.badge_bg,
+                                                            pal.primary,
+                                                        )),
+                                                )
+                                                .child(
+                                                    text(format!(
+                                                        "{} {APP_AUTHOR}",
+                                                        tr.about_author_label()
+                                                    ))
+                                                    .text_size(px(12.0))
+                                                    .text_color(pal.muted),
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_1()
+                                                .child(
+                                                    view()
+                                                        .flex_1()
+                                                        .cursor(Cursor::Pointer)
+                                                        .hover(|s| s.opacity(0.8))
+                                                        .active(|s| s.opacity(0.65))
+                                                        .tooltip(tip(tr.open_repo_tip()))
+                                                        .role(AccessibilityRole::Button)
+                                                        .label(REPO_URL)
+                                                        .on_press(move |_: &PressEvent| {
+                                                            drop(open_url(REPO_URL));
+                                                        })
+                                                        .child(
+                                                            text(REPO_URL)
+                                                                .text_size(px(12.0))
+                                                                .text_color(pal.primary),
+                                                        ),
+                                                )
+                                                .child(icon_btn(
+                                                    Icon::Copy,
+                                                    13.5,
+                                                    pal.muted,
+                                                    pal.hover_surface,
+                                                    Some(tr.copy()),
+                                                    move || {
+                                                        drop(set_clipboard_text(REPO_URL));
+                                                        let copied = st_copy.tr().copied();
+                                                        st_copy.show_toast(copied);
+                                                    },
+                                                )),
+                                        )
+                                        .child(view().h(px(1.0)).bg(pal.border))
+                                        .child(
+                                            text(format!("Config: {}", cfg_path.display()))
+                                                .text_size(px(11.0))
+                                                .text_color(pal.muted),
+                                        ),
+                                    pal,
+                                )
+                            })),
                     ),
                 ),
         )

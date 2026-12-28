@@ -813,6 +813,11 @@ pub(crate) mod tests {
         // Settings drawer has zero Save & Apply footer; all toggles apply immediately
         app.press("设置").expect("opens settings drawer");
         app.wait_for("应用设置").expect("shows settings title");
+        app.wait_for("关于").expect("shows About section");
+        app.wait_for(concat!("v", env!("CARGO_PKG_VERSION")))
+            .expect("shows current app version in About");
+        app.wait_for("text:https://github.com/GreyRaphael/RelayDesk")
+            .expect("shows repository URL in About");
         assert!(
             !app.screen().texts().contains(&"保存并应用"),
             "Settings drawer must omit redundant Save & Apply footer"
@@ -826,12 +831,25 @@ pub(crate) mod tests {
         );
         app.press("简体中文").expect("switches language to English");
         app.wait_for("Settings").expect("UI switches to English");
+        app.wait_for("About")
+            .expect("About section switches to English");
         assert!(
             !app.screen().texts().contains(&"Save & Apply"),
             "Settings drawer must omit Save & Apply footer in English too"
         );
         app.press("English").expect("switches back to Chinese");
         app.wait_for("应用设置").expect("UI switches back to Chinese");
+        app.clear_commands();
+        app.press("label:https://github.com/GreyRaphael/RelayDesk")
+            .expect("clicks repository URL in About");
+        assert!(
+            app.screen().commands().iter().any(|(_, cmd)| matches!(
+                cmd,
+                nsh_core::Command::OpenUrl { url, .. }
+                    if url == "https://github.com/GreyRaphael/RelayDesk"
+            )),
+            "clicking repository URL must emit Command::OpenUrl"
+        );
         app.press("关闭").expect("closes settings drawer");
 
         // Verify streamlined desktop session toolbar: unified Display popover + centered collapse tab

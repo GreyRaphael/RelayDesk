@@ -237,6 +237,9 @@ tr_strings! {
     windows_vdd_desc => ("未接物理屏时自动启用 1 块虚拟屏，断开自动移除。", "Automatically adds 1 virtual monitor on headless hosts and removes it on disconnect."),
     install_vdd => ("安装驱动（管理员）", "Install Driver (Admin)"),
     uninstall_vdd => ("卸载驱动（管理员）", "Uninstall Driver (Admin)"),
+    group_about => ("关于", "About"),
+    about_author_label => ("作者", "by"),
+    open_repo_tip => ("在浏览器中打开项目主页", "Open project page in browser"),
 
     // Remote Viewer Toolbar & Overlays
     connecting => ("正在连接...", "Connecting..."),
