@@ -858,7 +858,7 @@ mod tests {
 
     #[test]
     fn interface_ranking_prioritizes_physical_wifi_over_wsl_virtual_nic() {
-        let mut candidates = vec![
+        let mut candidates = [
             ("vEthernet (WSL)", Ipv4Addr::new(172, 29, 112, 1), false),
             ("docker0", Ipv4Addr::new(172, 17, 0, 1), false),
             ("Wi-Fi", Ipv4Addr::new(192, 168, 1, 37), false),

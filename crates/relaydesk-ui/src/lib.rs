@@ -913,14 +913,12 @@ pub(crate) mod tests {
         app.wait_for("激活输入")
             .expect("shows RelayDesk floating glass pill dock");
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "L"),
+            !app.screen().texts().contains(&"L"),
             "bottom L/R buttons must be hidden by default to avoid obstructing the Windows taskbar"
         );
         assert!(
             !app.screen()
-                .texts()
-                .iter()
-                .any(|t| *t == "输入已激活 · 点此唤起键盘"),
+                .texts().contains(&"输入已激活 · 点此唤起键盘"),
             "session must start in Input-Inactive state"
         );
 
@@ -1025,7 +1023,7 @@ pub(crate) mod tests {
         app.back().expect("Back closes settings drawer");
         assert!(!back_requested(&app), "settings Back must be consumed");
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "应用设置"),
+            !app.screen().texts().contains(&"应用设置"),
             "settings drawer should close on Back"
         );
 
@@ -1052,7 +1050,7 @@ pub(crate) mod tests {
         app.back().expect("Back closes More sheet");
         assert!(!back_requested(&app), "More sheet Back must be consumed");
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "Ctrl+Alt+Del"),
+            !app.screen().texts().contains(&"Ctrl+Alt+Del"),
             "More sheet should close on Back"
         );
 
@@ -1065,9 +1063,7 @@ pub(crate) mod tests {
         assert!(!back_requested(&app), "mobile input Back must be consumed");
         assert!(
             !app.screen()
-                .texts()
-                .iter()
-                .any(|t| *t == "输入已激活 · 点此唤起键盘"),
+                .texts().contains(&"输入已激活 · 点此唤起键盘"),
             "mobile input bar should close on Back"
         );
 
@@ -1086,7 +1082,7 @@ pub(crate) mod tests {
         app.back().expect("Back closes files drawer");
         assert!(!back_requested(&app), "files drawer Back must be consumed");
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "新建"),
+            !app.screen().texts().contains(&"新建"),
             "files drawer should close on Back"
         );
 
@@ -1187,7 +1183,7 @@ pub(crate) mod tests {
         let mut app = Headless::start(cfg).expect("headless Android cleanup harness starts");
         app.wait_for("新建").expect("files drawer visible");
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "连接详情"),
+            !app.screen().texts().contains(&"连接详情"),
             "connection info popover must stay hidden behind Files drawer"
         );
     }
@@ -1270,7 +1266,7 @@ pub(crate) mod tests {
         app.press("立即连接").expect("opens session A");
         app.wait_for("显示").expect("session A toolbar visible");
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "局域网直连"),
+            !app.screen().texts().contains(&"局域网直连"),
             "hidden dashboard text must not leak into active session screen"
         );
         app.press("显示").expect("opens Display popover in session A");
@@ -1280,11 +1276,11 @@ pub(crate) mod tests {
         app.press("设备列表").expect("switches to dashboard");
         app.wait_for("局域网直连").expect("dashboard visible again");
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "画质模式"),
+            !app.screen().texts().contains(&"画质模式"),
             "inactive session A popover must be hidden on dashboard"
         );
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "断开"),
+            !app.screen().texts().contains(&"断开"),
             "inactive session A toolbar must be hidden on dashboard"
         );
 
@@ -1297,7 +1293,7 @@ pub(crate) mod tests {
         app.press("立即连接").expect("opens session B");
         app.wait_for("127.0.0.1:2").expect("session B visible");
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "画质模式"),
+            !app.screen().texts().contains(&"画质模式"),
             "inactive session A popover must not leak into session B"
         );
 
@@ -1321,7 +1317,7 @@ pub(crate) mod tests {
         app.press("断开").expect("disconnects session A");
         app.wait_for("127.0.0.1:2").expect("switches to remaining session B");
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "127.0.0.1:1"),
+            !app.screen().texts().contains(&"127.0.0.1:1"),
             "closed session A must be unmounted and removed from tab bar"
         );
     }

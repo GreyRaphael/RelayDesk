@@ -1131,12 +1131,12 @@ async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
     let mut got_frame = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(ev)) = tokio::time::timeout_at(deadline, events.recv()).await {
-            if let ViewerEvent::Frame(f) = ev {
-                assert_eq!((f.width, f.height), (640, 360));
-                got_frame = true;
-                break;
-            }
+        if let Ok(Some(ViewerEvent::Frame(f))) =
+            tokio::time::timeout_at(deadline, events.recv()).await
+        {
+            assert_eq!((f.width, f.height), (640, 360));
+            got_frame = true;
+            break;
         }
     }
     assert!(got_frame, "did not receive H.264 video frame over TLS SNI-override WSS");

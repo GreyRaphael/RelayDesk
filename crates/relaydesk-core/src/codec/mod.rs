@@ -377,11 +377,9 @@ mod tests {
         let (w, h) = (320u32, 180u32);
         let stride = (w as usize) * 4;
         let mut src = vec![0u8; stride * (h as usize)];
-        for px in src.chunks_exact_mut(4) {
-            px[0] = 30;  // B
-            px[1] = 200; // G
-            px[2] = 40;  // R
-            px[3] = 255; // A
+        let (chunks, _) = src.as_chunks_mut::<4>();
+        for px in chunks {
+            *px = [30, 200, 40, 255];
         }
         let mut packed = Vec::new();
         bgra_to_nv12_packed(&src, stride, w, h, &mut packed).unwrap();

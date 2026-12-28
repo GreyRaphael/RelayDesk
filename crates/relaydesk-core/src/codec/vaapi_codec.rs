@@ -236,11 +236,9 @@ mod tests {
 
         let (w, h) = (640u32, 360u32);
         let mut data = vec![0u8; (w as usize) * (h as usize) * 4];
-        for px in data.chunks_exact_mut(4) {
-            px[0] = 200;
-            px[1] = 60;
-            px[2] = 30;
-            px[3] = 255;
+        let (chunks, _) = data.as_chunks_mut::<4>();
+        for px in chunks {
+            *px = [200, 60, 30, 255];
         }
         let frame = BgraFrame::from_tight(w, h, data).unwrap();
         let pkt = enc.encode(&frame, true).unwrap().expect("VA-API must emit IDR");

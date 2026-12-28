@@ -460,8 +460,10 @@ mod tests {
 
     #[test]
     fn mouse_mode_long_press_right_clicks_without_teleport_or_left_click() {
-        let mut g = MobileMouseGestureState::default();
-        g.virtual_cursor = (0.3, 0.7);
+        let mut g = MobileMouseGestureState {
+            virtual_cursor: (0.3, 0.7),
+            ..Default::default()
+        };
         let mut out = Vec::new();
         let viewport = (400.0, 225.0);
 

@@ -669,8 +669,10 @@ mod tests {
         assert!(leftover.is_empty(), "unexpected leftover files: {leftover:?}");
 
         // Saving and reloading at the portable path works cleanly.
-        let mut cfg = AppConfig::default();
-        cfg.username = "portable-user".into();
+        let cfg = AppConfig {
+            username: "portable-user".into(),
+            ..Default::default()
+        };
         cfg.save(&resolved).unwrap();
         let loaded = AppConfig::load_or_default(&resolved);
         assert_eq!(loaded.username, "portable-user");
@@ -818,7 +820,12 @@ mod tests {
         let exe = dir.path.join("relaydesk-app");
         let fallback = PathBuf::from("/fallback/relaydesk/config.json");
         assert_eq!(
-            resolve_portable_path_with(Some(&exe), fallback.clone(), &[dir.path.clone()], false),
+            resolve_portable_path_with(
+                Some(&exe),
+                fallback.clone(),
+                std::slice::from_ref(&dir.path),
+                false,
+            ),
             fallback
         );
     }

@@ -54,6 +54,7 @@ pub struct MobileLiveImeState {
     reset_target: &'static str,
     reset_baseline_text: Option<String>,
     reset_gen: u64,
+    pending_reset_expired_during_compose: bool,
     last_expired_reset_target: Option<&'static str>,
     edit_gen: u64,
 }
@@ -69,6 +70,7 @@ impl Default for MobileLiveImeState {
             reset_target: IME_GRID,
             reset_baseline_text: None,
             reset_gen: 0,
+            pending_reset_expired_during_compose: false,
             last_expired_reset_target: None,
             edit_gen: 0,
         }
@@ -85,6 +87,7 @@ impl MobileLiveImeState {
         self.reset_target = IME_GRID;
         self.reset_baseline_text = None;
         self.reset_gen = self.reset_gen.wrapping_add(1);
+        self.pending_reset_expired_during_compose = false;
         self.last_expired_reset_target = None;
         self.edit_gen = self.edit_gen.wrapping_add(1);
     }
@@ -136,6 +139,7 @@ impl MobileLiveImeState {
     fn finish_reset(&mut self, grid: &'static str) {
         self.active_grid = grid;
         self.pending_reset = false;
+        self.pending_reset_expired_during_compose = false;
         self.reset_target = grid;
         self.reset_baseline_text = None;
         self.last_expired_reset_target = None;
@@ -147,11 +151,17 @@ impl MobileLiveImeState {
     /// Safety fallback when an expected native reset echo never arrived (e.g. dropped command):
     /// clears `pending_reset` so selection arrows and future resets never remain stuck forever,
     /// while remembering the expired target so a very late echo is swallowed without emitting
-    /// spurious Backspaces.
+    /// spurious Backspaces. If the timeout fires while CJK composition is active, defer expiration
+    /// until `on_composition_change(false)` so the reset does not get stuck permanently.
     pub fn expire_pending_reset(&mut self, captured_gen: u64) -> bool {
-        if !self.pending_reset || self.reset_gen != captured_gen || self.composing {
+        if !self.pending_reset || self.reset_gen != captured_gen {
             return false;
         }
+        if self.composing {
+            self.pending_reset_expired_during_compose = true;
+            return false;
+        }
+        self.pending_reset_expired_during_compose = false;
         let expired_target = self.reset_target;
         self.pending_reset = false;
         self.reset_baseline_text = None;
@@ -211,6 +221,10 @@ impl MobileLiveImeState {
         self.edit_gen = self.edit_gen.wrapping_add(1);
         self.composing = composing;
         if !composing {
+            if self.pending_reset_expired_during_compose {
+                let reset_gen = self.reset_gen;
+                self.expire_pending_reset(reset_gen);
+            }
             let latest = self.latest_text.clone();
             return self.flush_diff(&latest, active_mods);
         }
@@ -897,4 +911,26 @@ mod tests {
         assert!(ime.on_change(r_long.reset_text.unwrap(), &[]).actions.is_empty());
     }
 
+    #[test]
+    fn expire_pending_reset_deferred_during_composition_flushes_on_commit() {
+        let mut ime = MobileLiveImeState::default();
+
+        // Trigger a reset without echoing it back.
+        let r1 = ime.on_change("  \n \n  ", &[]);
+        assert!(r1.reset_text.is_some());
+        let reset_gen = ime.reset_gen();
+
+        // Start CJK composition before the 800ms timeout fires.
+        ime.on_composition_change(true, &[]);
+        assert!(!ime.expire_pending_reset(reset_gen));
+
+        // Commit text and end composition: deferred expiry must clear `pending_reset`
+        // so selection arrows immediately become functional again.
+        ime.on_change("  \n 好 \n  ", &[]);
+        let _ = ime.on_composition_change(false, &[]);
+        assert!(
+            !ime.pending_reset,
+            "deferred pending_reset expiration must complete when composition ends"
+        );
+    }
 }

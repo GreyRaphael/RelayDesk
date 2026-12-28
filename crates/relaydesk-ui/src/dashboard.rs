@@ -1614,8 +1614,10 @@ mod tests {
     #[component]
     fn TestEditLocalPinHarness() -> impl IntoElement {
         let st = AppState::init();
-        let mut cfg = AppConfig::default();
-        cfg.direct_token = Some("111222".to_string());
+        let cfg = AppConfig {
+            direct_token: Some("111222".to_string()),
+            ..Default::default()
+        };
         st.set_config(cfg);
         let st_obs = st.clone();
         effect(move || {
@@ -1659,9 +1661,7 @@ mod tests {
         app.press_key("Escape").expect("presses Escape in focused PIN input");
         assert!(
             !app.screen()
-                .texts()
-                .iter()
-                .any(|t| *t == "输入 Office PC 的访问 PIN"),
+                .texts().contains(&"输入 Office PC 的访问 PIN"),
             "Escape while PIN input is focused must close modal"
         );
 
@@ -1681,15 +1681,13 @@ mod tests {
         app.type_text("输入对方 PIN 码", "998877")
             .expect("types LAN PIN");
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "请输入对方 PIN 码"),
+            !app.screen().texts().contains(&"请输入对方 PIN 码"),
             "typing a PIN must clear inline validation error"
         );
         app.press("取消").expect("cancels PIN modal");
         assert!(
             !app.screen()
-                .texts()
-                .iter()
-                .any(|t| *t == "输入 Office PC 的访问 PIN"),
+                .texts().contains(&"输入 Office PC 的访问 PIN"),
             "cancel must close modal"
         );
         assert!(
@@ -1706,9 +1704,7 @@ mod tests {
         app.press("立即连接").expect("submits LAN PIN");
         assert!(
             !app.screen()
-                .texts()
-                .iter()
-                .any(|t| *t == "输入 Office PC 的访问 PIN"),
+                .texts().contains(&"输入 Office PC 的访问 PIN"),
             "submit must close modal"
         );
         let obs = CONNECT_OBS.lock().unwrap();
@@ -1783,9 +1779,7 @@ mod tests {
         app.press_key("Escape").expect("presses Escape");
         assert!(
             !app.screen()
-                .texts()
-                .iter()
-                .any(|t| *t == "输入 Lab PC 的访问 PIN"),
+                .texts().contains(&"输入 Lab PC 的访问 PIN"),
             "Escape must dismiss root_shell PIN modal"
         );
 
@@ -1805,13 +1799,11 @@ mod tests {
             .expect("clicks dimmed modal backdrop over top chrome bar");
         assert!(
             !app.screen()
-                .texts()
-                .iter()
-                .any(|t| *t == "输入 Lab PC 的访问 PIN"),
+                .texts().contains(&"输入 Lab PC 的访问 PIN"),
             "clicking dimmed backdrop over top bar must dismiss PIN modal"
         );
         assert!(
-            !app.screen().texts().iter().any(|t| *t == "应用设置"),
+            !app.screen().texts().contains(&"应用设置"),
             "top-bar Settings behind lifted PIN modal must not receive clicks"
         );
 
@@ -1897,7 +1889,7 @@ mod tests {
         app2.press("back-to-devices").expect("returns to Devices dashboard");
         app2.wait_for("Lab PC").expect("returned to Devices dashboard");
         assert!(
-            !app2.screen().texts().iter().any(|t| *t == "输入 Lab PC 的访问 PIN"),
+            !app2.screen().texts().contains(&"输入 Lab PC 的访问 PIN"),
             "dismissed PIN modal must not reappear when returning from session tab"
         );
 
@@ -1915,7 +1907,7 @@ mod tests {
         app2.press("back-to-devices").expect("returns to Devices dashboard after auto-connect");
         app2.wait_for("Lab PC").expect("returned to Devices dashboard after auto-connect");
         assert!(
-            !app2.screen().texts().iter().any(|t| *t == "输入 Lab PC 的访问 PIN"),
+            !app2.screen().texts().contains(&"输入 Lab PC 的访问 PIN"),
             "dismissed PIN modal must not reappear after returning from auto-connect tab"
         );
     }

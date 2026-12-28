@@ -18,8 +18,10 @@ fn random_lan_pin_is_six_digits_and_varies() {
 
 #[test]
 fn merge_wayland_restore_token_preserves_backend_token() {
-    let mut cfg = AppConfig::default();
-    cfg.wayland_restore_token = None;
+    let mut cfg = AppConfig {
+        wayland_restore_token: None,
+        ..Default::default()
+    };
     merge_wayland_restore_token(&mut cfg, Some("tok-fresh".into()));
     assert_eq!(cfg.wayland_restore_token.as_deref(), Some("tok-fresh"));
     merge_wayland_restore_token(&mut cfg, None);
@@ -247,11 +249,13 @@ fn refresh_devices_discards_stale_response_after_sign_out_and_handles_401() {
     });
 
     let cfg_path = dir.join("config.json");
-    let mut init_cfg = AppConfig::default();
-    init_cfg.server_host = addr.to_string();
-    init_cfg.use_tls = false;
-    // Start signed out so `AppState::init()` does not issue an extra background request.
-    init_cfg.auth_token = None;
+    let init_cfg = AppConfig {
+        server_host: addr.to_string(),
+        use_tls: false,
+        // Start signed out so `AppState::init()` does not issue an extra background request.
+        auth_token: None,
+        ..Default::default()
+    };
     init_cfg.save(&cfg_path).unwrap();
 
     static OBS: Mutex<Option<(bool, usize, Option<String>)>> = Mutex::new(None);
@@ -361,8 +365,9 @@ fn save_settings_rejects_invalid_server_syncs_normalized_host_and_toast_seq_adva
     let dir = crate::tests::reset_isolated_test_config_dir("settings-val");
     let cfg_path = dir.join("config.json");
 
+    type SettingsValObs = (String, String, bool, u64, Option<String>);
     static PATH_SLOT: Mutex<Option<String>> = Mutex::new(None);
-    static CHECK_OBS: Mutex<Option<(String, String, bool, u64, Option<String>)>> = Mutex::new(None);
+    static CHECK_OBS: Mutex<Option<SettingsValObs>> = Mutex::new(None);
 
     #[component]
     fn SettingsValHarness() -> impl IntoElement {
@@ -557,17 +562,21 @@ fn config_switch_syncs_clean_inputs_preserves_dirty_and_falls_back_on_stop() {
         let local_p = PathBuf::from(lp);
         let svc_p = PathBuf::from(sp);
 
-        let mut local_cfg = AppConfig::default();
-        local_cfg.device_name = "LocalPC".into();
-        local_cfg.server_host = "local.example.com".into();
-        local_cfg.direct_token = Some("111111".into());
+        let local_cfg = AppConfig {
+            device_name: "LocalPC".into(),
+            server_host: "local.example.com".into(),
+            direct_token: Some("111111".into()),
+            ..Default::default()
+        };
         local_cfg.save(&local_p).unwrap();
 
-        let mut svc_cfg = AppConfig::default();
-        svc_cfg.device_name = "ServicePC".into();
-        svc_cfg.server_host = "svc.example.com".into();
-        svc_cfg.direct_token = Some("222222".into());
-        svc_cfg.dark_mode = !local_cfg.dark_mode;
+        let svc_cfg = AppConfig {
+            device_name: "ServicePC".into(),
+            server_host: "svc.example.com".into(),
+            direct_token: Some("222222".into()),
+            dark_mode: !local_cfg.dark_mode,
+            ..Default::default()
+        };
         svc_cfg.save(&svc_p).unwrap();
 
         st.config_path.set(local_p.clone());
@@ -778,10 +787,12 @@ fn devices_req_gen_server_change_login_dismiss_and_lan_pin_error() {
         });
     });
 
-    let mut init_cfg = AppConfig::default();
-    init_cfg.server_host = addr.to_string();
-    init_cfg.use_tls = false;
-    init_cfg.auth_token = None;
+    let init_cfg = AppConfig {
+        server_host: addr.to_string(),
+        use_tls: false,
+        auth_token: None,
+        ..Default::default()
+    };
     init_cfg.save(&cfg_path).unwrap();
 
     static CFG_SLOT: Mutex<Option<String>> = Mutex::new(None);

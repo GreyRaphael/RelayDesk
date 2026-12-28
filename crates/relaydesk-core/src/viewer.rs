@@ -1857,4 +1857,129 @@ mod tests {
             }
         );
     }
+
+    struct MockAsyncHwDecoder {
+        decode_responses: VecDeque<Result<Option<BgraFrame>, crate::codec::CodecError>>,
+        poll_responses: VecDeque<Result<Option<BgraFrame>, crate::codec::CodecError>>,
+    }
+
+    impl VideoDecoder for MockAsyncHwDecoder {
+        fn decode(&mut self, _nal_annex_b: &[u8]) -> Result<Option<BgraFrame>, crate::codec::CodecError> {
+            self.decode_responses.pop_front().unwrap_or(Ok(None))
+        }
+
+        fn poll_output(&mut self) -> Result<Option<BgraFrame>, crate::codec::CodecError> {
+            self.poll_responses.pop_front().unwrap_or(Ok(None))
+        }
+    }
+
+    fn dummy_frame(w: u32, h: u32) -> BgraFrame {
+        BgraFrame::from_tight(w, h, vec![128u8; (w as usize) * (h as usize) * 4]).unwrap()
+    }
+
+    fn encode_real_idr(w: u32, h: u32) -> bytes::Bytes {
+        use crate::codec::{EncoderConfig, OpenH264Encoder, VideoEncoder};
+        let mut enc = OpenH264Encoder::new(EncoderConfig {
+            preference: CodecPreference::SoftwareOnly,
+            skip_identical_frames: false,
+            ..Default::default()
+        });
+        let frame = dummy_frame(w, h);
+        enc.encode(&frame, true)
+            .unwrap()
+            .expect("OpenH264 must emit IDR")
+            .data
+    }
+
+    #[test]
+    fn video_decode_worker_polls_steady_state_async_output_after_first_frame() {
+        let mock = MockAsyncHwDecoder {
+            decode_responses: VecDeque::from([Ok(None), Ok(None)]),
+            poll_responses: VecDeque::from([
+                Ok(Some(dummy_frame(640, 360))),
+                Ok(Some(dummy_frame(1280, 720))),
+            ]),
+        };
+        let mut worker = VideoDecodeWorker::new(
+            Box::new(mock),
+            CodecBackend::MediaCodec,
+            CodecPreference::Auto,
+        );
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let frames = AtomicU64::new(0);
+
+        // 1. Initial IDR buffered asynchronously (`Ok(None)`) -> `poll_async_output` delivers Frame 1.
+        worker.decode_packet(bytes::Bytes::from_static(&[0, 0, 0, 1, 0x65, 1]), &ev_tx, &cmd_tx, &frames);
+        assert!(worker.needs_async_poll());
+        worker.poll_async_output(&ev_tx, &cmd_tx, &frames);
+        assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (640, 360)));
+        assert!(!worker.needs_async_poll());
+
+        // 2. Post-first-frame resize packet buffered asynchronously (`Ok(None)`) -> must STILL poll
+        //    and deliver Frame 2 without falling back to OpenH264.
+        worker.decode_packet(bytes::Bytes::from_static(&[0, 0, 0, 1, 0x65, 2]), &ev_tx, &cmd_tx, &frames);
+        assert!(worker.needs_async_poll());
+        worker.poll_async_output(&ev_tx, &cmd_tx, &frames);
+        assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (1280, 720)));
+        assert_eq!(worker.backend, CodecBackend::MediaCodec);
+        assert_eq!(frames.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn video_decode_worker_falls_back_to_openh264_with_idr_replay_on_error_and_stall() {
+        let real_idr = encode_real_idr(320, 180);
+        let non_idr = bytes::Bytes::from_static(&[0, 0, 0, 1, 0x41, 0x9A]);
+
+        // Case A: 3 consecutive HW decode errors trigger OpenH264 fallback and replay stored IDR
+        // even when the failing packet was a P-frame.
+        let failing_hw = MockAsyncHwDecoder {
+            decode_responses: VecDeque::from([
+                Err(crate::codec::CodecError::H264("err1".into())),
+                Err(crate::codec::CodecError::H264("err2".into())),
+                Err(crate::codec::CodecError::H264("err3".into())),
+            ]),
+            poll_responses: VecDeque::new(),
+        };
+        let mut worker = VideoDecodeWorker::new(
+            Box::new(failing_hw),
+            CodecBackend::MediaCodec,
+            CodecPreference::Auto,
+        );
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let frames = AtomicU64::new(0);
+
+        worker.decode_packet(real_idr.clone(), &ev_tx, &cmd_tx, &frames);
+        worker.decode_packet(non_idr.clone(), &ev_tx, &cmd_tx, &frames);
+        worker.decode_packet(non_idr, &ev_tx, &cmd_tx, &frames);
+        assert_eq!(worker.backend, CodecBackend::OpenH264);
+        assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::DecoderChanged("SW: OpenH264"))));
+        assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (320, 180)));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(ViewerCommand::SendControl(ControlMsg::RequestKeyframe))
+        ));
+
+        // Case B: Initial stall timeout falls back to OpenH264 and replays stored IDR.
+        let stalled_hw = MockAsyncHwDecoder {
+            decode_responses: VecDeque::from([Ok(None)]),
+            poll_responses: VecDeque::from([Ok(None)]),
+        };
+        let mut stalled_worker = VideoDecodeWorker::new(
+            Box::new(stalled_hw),
+            CodecBackend::MediaCodec,
+            CodecPreference::Auto,
+        );
+        stalled_worker.stall_fallback_timeout = Duration::ZERO;
+        let (ev_tx2, mut ev_rx2) = mpsc::channel(8);
+        let (cmd_tx2, _cmd_rx2) = mpsc::channel(8);
+        let frames2 = AtomicU64::new(0);
+
+        stalled_worker.decode_packet(real_idr, &ev_tx2, &cmd_tx2, &frames2);
+        stalled_worker.poll_async_output(&ev_tx2, &cmd_tx2, &frames2);
+        assert_eq!(stalled_worker.backend, CodecBackend::OpenH264);
+        assert!(matches!(ev_rx2.try_recv(), Ok(ViewerEvent::DecoderChanged("SW: OpenH264"))));
+        assert!(matches!(ev_rx2.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (320, 180)));
+    }
 }

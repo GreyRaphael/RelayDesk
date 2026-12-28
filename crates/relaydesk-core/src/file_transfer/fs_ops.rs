@@ -53,22 +53,24 @@ pub(super) fn is_under_virtual_drives(raw: &str) -> bool {
         || t.starts_with("__drives__\\")
 }
 
-pub(super) fn protected_drives_error_response(requested_path: &str, message: impl Into<String>) -> ControlMsg {
+pub(super) fn protected_drives_error_response(
+    requested_path: &str,
+    message: impl Into<String>,
+) -> ControlMsg {
     let mut resp = if cfg!(target_os = "windows") {
         list_directory(WINDOWS_DRIVES_VIRTUAL_PATH)
     } else {
-        let safe_path = if requested_path.trim() == WINDOWS_DRIVES_VIRTUAL_PATH
-            || is_under_virtual_drives(requested_path)
-        {
-            String::new()
+        let trimmed = requested_path.trim();
+        if trimmed.is_empty() || is_under_virtual_drives(trimmed) {
+            ControlMsg::FileListResponse {
+                path: String::new(),
+                parent: None,
+                entries: Vec::new(),
+                error: None,
+            }
         } else {
-            requested_path.to_string()
-        };
-        ControlMsg::FileListResponse {
-            path: safe_path,
-            parent: None,
-            entries: Vec::new(),
-            error: None,
+            // Preserve the real directory listing (e.g. `/`) when rejecting a destructive action.
+            list_directory(trimmed)
         }
     };
     if let ControlMsg::FileListResponse { error, .. } = &mut resp {

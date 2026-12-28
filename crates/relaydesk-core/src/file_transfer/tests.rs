@@ -289,6 +289,26 @@ fn rejects_windows_drive_roots_and_virtual_paths() {
             "mkdir must reject {bad_mk:?}"
         );
     }
+
+    #[cfg(unix)]
+    {
+        // Rejecting destructive operations on `/` must preserve real root entries instead of clearing them.
+        let (del_root, _) = engine.handle_message(ControlMsg::FileDeleteRequest {
+            path: "/".into(),
+        });
+        match del_root.first() {
+            Some(ControlMsg::FileListResponse {
+                path,
+                entries,
+                error: Some(_),
+                ..
+            }) => {
+                assert_eq!(path, "/");
+                assert!(!entries.is_empty(), "root listing must be preserved on error");
+            }
+            other => panic!("expected FileListResponse with preserved entries, got {other:?}"),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -328,9 +348,7 @@ fn delete_and_collect_never_follow_symlinks() {
     assert!(fs::metadata(&ext_file).unwrap().permissions().readonly());
 
     // Restore write permission so cleanup succeeds.
-    let mut wperms = fs::metadata(&ext_file).unwrap().permissions();
-    wperms.set_readonly(false);
-    fs::set_permissions(&ext_file, wperms).unwrap();
+    clear_readonly_file(&ext_file);
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -1076,4 +1076,79 @@ mod tests {
         );
         assert_eq!(validate_upload_dest("/tmp"), Ok("/tmp".to_string()));
     }
+
+    #[test]
+    fn closing_session_while_async_dialog_pending_does_not_panic() {
+        use nsh_core::element::Os;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+        use std::sync::{Arc, Mutex};
+
+        let _guard = crate::tests::test_config_lock();
+        let dir = crate::tests::reset_isolated_test_config_dir("files-drawer-close-await");
+
+        static GUARD_HIT: Mutex<Option<bool>> = Mutex::new(None);
+        *GUARD_HIT.lock().unwrap() = None;
+
+        #[component]
+        fn CloseAwaitHarness() -> impl IntoElement {
+            let st = AppState::init();
+            st.connect_lan("127.0.0.1".into(), 1, "1234".into(), None);
+            let tab = st.sessions.get_untracked()[0].clone();
+            let tid = tab.id;
+            let done_sig = signal(false);
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let tx_slot = Arc::new(Mutex::new(Some(tx)));
+
+            // Simulate an `app_owner` async file picker / delete confirmation dialog whose
+            // `.await` finishes AFTER `close_session` has disposed `tab.owner`.
+            let t_async = tab.clone();
+            let st_done = st.clone();
+            st.app_owner.run(|| {
+                spawn(async move {
+                    let _ = rx.await;
+                    let closed = tab_is_closed(&t_async);
+                    *GUARD_HIT.lock().unwrap() = Some(closed);
+                    if !closed {
+                        // Would panic on disposed `tab.owner` if `tab_is_closed` missed disposal!
+                        let _ = t_async.files.remote_path.get_untracked();
+                    }
+                    st_done.shutdown_all();
+                    done_sig.set(true);
+                });
+            });
+
+            // Close session (disposes `tab.owner` on next frame), then resolve dialog after disposal.
+            st.close_session(tid);
+            let tx_after = Arc::clone(&tx_slot);
+            st.app_owner.run(|| {
+                spawn(async move {
+                    next_frame().await;
+                    next_frame().await;
+                    if let Some(tx) = tx_after.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                });
+            });
+
+            view().child(dynamic(move || {
+                if done_sig.get() {
+                    text("files-close-await-ok")
+                } else {
+                    text("waiting")
+                }
+            }))
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<CloseAwaitHarness>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("headless starts");
+        app.wait_for("files-close-await-ok").unwrap();
+        assert_eq!(
+            *GUARD_HIT.lock().unwrap(),
+            Some(true),
+            "post-await callback must observe tab_is_closed == true without panicking"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
