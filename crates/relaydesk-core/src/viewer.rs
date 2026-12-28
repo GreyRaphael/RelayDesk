@@ -75,11 +75,14 @@ impl QualityPreset {
     }
 }
 
-/// Simple hysteresis-based Adaptive Bitrate (ABR) controller driven by RTT and dropped frames.
+/// Relative-RTT + drop-aware Adaptive Bitrate (ABR) controller.
+/// Tracks a sliding baseline RTT (`base_rtt`) so mobile relay links with steady 60–100 ms
+/// latency still recover bitrate cleanly after transient jitter instead of staying trapped.
 #[derive(Debug, Clone)]
 pub struct AbrController {
     current_bps: u32,
     clean_intervals: u32,
+    rtt_window: VecDeque<u64>,
 }
 
 impl Default for AbrController {
@@ -89,13 +92,15 @@ impl Default for AbrController {
 }
 
 impl AbrController {
-    pub const MIN_BPS: u32 = 800_000;
+    pub const MIN_BPS: u32 = 1_000_000;
     pub const MAX_BPS: u32 = 8_000_000;
+    const RTT_WINDOW_SAMPLES: usize = 15;
 
     pub fn new(initial_bps: u32) -> Self {
         Self {
             current_bps: initial_bps.clamp(Self::MIN_BPS, Self::MAX_BPS),
             clean_intervals: 0,
+            rtt_window: VecDeque::with_capacity(Self::RTT_WINDOW_SAMPLES),
         }
     }
 
@@ -105,22 +110,38 @@ impl AbrController {
 
     /// Feed a 2-second telemetry sample; returns `Some(new_bps)` when target bitrate should change.
     pub fn on_sample(&mut self, rtt_ms: u64, dropped_frames: u64) -> Option<u32> {
+        // Skip pre-Pong ticks (`rtt_ms == 0` with zero drops) so baseline RTT is never poisoned.
+        if rtt_ms == 0 && dropped_frames == 0 {
+            return None;
+        }
+        if rtt_ms > 0 {
+            if self.rtt_window.len() >= Self::RTT_WINDOW_SAMPLES {
+                self.rtt_window.pop_front();
+            }
+            self.rtt_window.push_back(rtt_ms);
+        }
+        let base_rtt = self.rtt_window.iter().copied().min().unwrap_or(rtt_ms);
+        let inflation = rtt_ms.saturating_sub(base_rtt);
+
         let prev = self.current_bps;
-        if dropped_frames > 0 || rtt_ms >= 150 {
+        if dropped_frames > 0 || inflation >= 100 || rtt_ms >= 260 {
             self.clean_intervals = 0;
-            let next = ((self.current_bps as f64) * 0.72).round() as u32;
+            let next = ((self.current_bps as f64) * 0.75).round() as u32;
             self.current_bps = next.clamp(Self::MIN_BPS, Self::MAX_BPS);
-        } else if rtt_ms >= 90 {
+        } else if inflation >= 50 || rtt_ms >= 180 {
             self.clean_intervals = 0;
-            let next = ((self.current_bps as f64) * 0.88).round() as u32;
+            let next = ((self.current_bps as f64) * 0.90).round() as u32;
             self.current_bps = next.clamp(Self::MIN_BPS, Self::MAX_BPS);
-        } else if rtt_ms < 60 {
+        } else if inflation < 30 && rtt_ms < 180 {
             self.clean_intervals += 1;
-            if self.clean_intervals >= 3 {
+            if self.clean_intervals >= 2 {
                 self.clean_intervals = 0;
-                let next = self.current_bps.saturating_add(500_000);
+                let step = (((self.current_bps as f64) * 0.20).round() as u32).max(500_000);
+                let next = self.current_bps.saturating_add(step);
                 self.current_bps = next.clamp(Self::MIN_BPS, Self::MAX_BPS);
             }
+        } else {
+            self.clean_intervals = 0;
         }
         (self.current_bps.abs_diff(prev) >= 200_000).then_some(self.current_bps)
     }
@@ -1816,15 +1837,40 @@ mod tests {
     #[test]
     fn abr_controller_steps_down_on_congestion_and_recovers_cleanly() {
         let mut abr = AbrController::new(4_000_000);
+        // Pre-pong 0ms tick must be ignored without changing bitrate or poisoning base RTT.
+        assert!(abr.on_sample(0, 0).is_none());
+
         let lowered = abr.on_sample(180, 1).expect("should drop on high RTT + drop");
         assert!(lowered < 4_000_000);
         assert!(lowered >= AbrController::MIN_BPS);
 
-        // 3 consecutive low-RTT drop-free intervals ramp bitrate back up.
+        // 2 consecutive clean low-inflation intervals ramp bitrate back up.
         assert!(abr.on_sample(20, 0).is_none());
-        assert!(abr.on_sample(20, 0).is_none());
-        let raised = abr.on_sample(20, 0).expect("should ramp up after 3 clean intervals");
+        let raised = abr.on_sample(20, 0).expect("should ramp up after 2 clean intervals");
         assert!(raised > lowered);
+    }
+
+    #[test]
+    fn abr_controller_recovers_on_high_baseline_mobile_relay_rtt() {
+        let mut abr = AbrController::new(3_500_000);
+        // Establish steady 75ms mobile 4G/5G relay baseline (never drops bitrate).
+        assert!(abr.on_sample(75, 0).is_none());
+        // Transient congestion spike + drop reduces bitrate.
+        let lowered = abr.on_sample(210, 1).expect("should step down on spike");
+        assert!(lowered < 3_500_000);
+        assert!(lowered >= AbrController::MIN_BPS);
+
+        // Returning to normal 75–85ms mobile RTT (inflation < 30ms) must recover cleanly
+        // instead of getting stuck below a hardcoded 60ms ceiling.
+        assert!(abr.on_sample(78, 0).is_none());
+        let recovered = abr
+            .on_sample(82, 0)
+            .expect("mobile relay link must recover at steady baseline RTT");
+        assert!(recovered > lowered);
+
+        // Sustained absolute severe latency (>=260ms) still steps down even without drops.
+        let severe = abr.on_sample(280, 0).expect("severe RTT must step down");
+        assert!(severe < recovered);
     }
 
     #[test]

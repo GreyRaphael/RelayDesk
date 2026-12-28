@@ -713,6 +713,72 @@ struct InitialDisplaySnapshot {
     display_count: usize,
 }
 
+/// Schedules up to 2 low-cost post-motion refinement frames once an idle-skipping capturer
+/// (e.g. Windows DXGI) settles after a rapid scroll/motion burst, letting H.264 rate control
+/// sharpen high-QP residual text blur without wasting idle bandwidth.
+struct StaticRefinementTracker {
+    burst_frames: u32,
+    last_activity_at: Option<Instant>,
+    passes_sent: u8,
+}
+
+impl StaticRefinementTracker {
+    const MIN_BURST_FRAMES: u32 = 4;
+    const MAX_PASSES: u8 = 2;
+    const BURST_GAP: Duration = Duration::from_millis(250);
+    const FIRST_DELAY: Duration = Duration::from_millis(160);
+    const NEXT_DELAY: Duration = Duration::from_millis(180);
+
+    fn new() -> Self {
+        Self {
+            burst_frames: 0,
+            last_activity_at: None,
+            passes_sent: 0,
+        }
+    }
+
+    fn on_real_frame(&mut self, now: Instant) {
+        if self
+            .last_activity_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) > Self::BURST_GAP)
+        {
+            self.burst_frames = 0;
+        }
+        self.burst_frames = self.burst_frames.saturating_add(1);
+        self.last_activity_at = Some(now);
+        self.passes_sent = 0;
+    }
+
+    fn reset(&mut self) {
+        self.burst_frames = 0;
+        self.last_activity_at = None;
+        self.passes_sent = 0;
+    }
+
+    fn should_refine(&mut self, now: Instant) -> bool {
+        if self.burst_frames < Self::MIN_BURST_FRAMES || self.passes_sent >= Self::MAX_PASSES {
+            return false;
+        }
+        let Some(last) = self.last_activity_at else {
+            return false;
+        };
+        let delay = if self.passes_sent == 0 {
+            Self::FIRST_DELAY
+        } else {
+            Self::NEXT_DELAY
+        };
+        if now.saturating_duration_since(last) < delay {
+            return false;
+        }
+        self.passes_sent += 1;
+        self.last_activity_at = Some(now);
+        if self.passes_sent >= Self::MAX_PASSES {
+            self.burst_frames = 0;
+        }
+        true
+    }
+}
+
 fn spawn_capture_encode_worker(
     mut capturer: Box<dyn ScreenCapturer>,
     enc_cfg: EncoderConfig,
@@ -724,8 +790,9 @@ fn spawn_capture_encode_worker(
     std::thread::spawn(move || {
         // When the OS capturer already filters idle frames (Windows DXGI `LastPresentTime`),
         // skip the encoder's redundant 8–33 MB full-frame memcmp + memcpy on every frame.
+        let reports_idle = capturer.reports_idle_frames();
         let mut effective_enc_cfg = enc_cfg;
-        if capturer.reports_idle_frames() {
+        if reports_idle {
             effective_enc_cfg.skip_identical_frames = false;
         }
         let (mut encoder, mut backend_kind) = match create_encoder(effective_enc_cfg) {
@@ -745,6 +812,7 @@ fn spawn_capture_encode_worker(
         let mut emitted_any_packet = false;
         let mut consecutive_encode_errors: u32 = 0;
         let mut prime_frames_left: u8 = 0;
+        let mut refinement = StaticRefinementTracker::new();
         let mut last_headless = init.is_headless;
         let mut last_dims = init.dims;
         let mut last_display_count = init.display_count;
@@ -752,6 +820,7 @@ fn spawn_capture_encode_worker(
 
         while !ctrl.stop.load(Ordering::Relaxed) {
             if ctrl.stream_paused.load(Ordering::Acquire) {
+                refinement.reset();
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
@@ -773,6 +842,7 @@ fn spawn_capture_encode_worker(
                         capturer.recycle_frame(old);
                     }
                     prime_frames_left = 0;
+                    refinement.reset();
                     ctrl.request_keyframe();
                     last_headless = capturer.is_headless();
                     last_dims = capturer.dimensions();
@@ -797,6 +867,7 @@ fn spawn_capture_encode_worker(
                             capturer.recycle_frame(old);
                         }
                         prime_frames_left = 0;
+                        refinement.reset();
                         ctrl.request_keyframe();
                         let (cw, ch) = capturer.dimensions();
                         last_headless = capturer.is_headless();
@@ -837,12 +908,21 @@ fn spawn_capture_encode_worker(
                         if let Some(old) = cached_frame.replace(bgra) {
                             capturer.recycle_frame(old);
                         }
+                        if reports_idle {
+                            refinement.on_real_frame(Instant::now());
+                        }
                         cached_frame.as_ref()
                     }
                     Ok(None) => {
-                        // When the desktop is idle (e.g. DXGI wait timeout), still satisfy explicit
-                        // keyframe requests or async hardware MFT priming from the cached last frame.
-                        if ctrl.force_idr.load(Ordering::Acquire) || prime_frames_left > 0 {
+                        // When the desktop is idle (e.g. DXGI wait timeout), satisfy explicit
+                        // keyframe requests, async HW MFT priming, or post-scroll refinement
+                        // passes from the cached last frame.
+                        if ctrl.force_idr.load(Ordering::Acquire)
+                            || prime_frames_left > 0
+                            || (reports_idle
+                                && cached_frame.is_some()
+                                && refinement.should_refine(Instant::now()))
+                        {
                             cached_frame.as_ref()
                         } else {
                             None
@@ -1267,4 +1347,43 @@ async fn run_host_session_with_shutdown(
     .await;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_refinement_triggers_twice_after_motion_burst_and_ignores_sporadic_frames() {
+        let mut tracker = StaticRefinementTracker::new();
+        let t0 = Instant::now();
+
+        // Sporadic clicks (>250ms apart) must never trigger extra refinement frames.
+        for i in 0..6u64 {
+            tracker.on_real_frame(t0 + Duration::from_millis(i * 400));
+        }
+        assert!(!tracker.should_refine(t0 + Duration::from_millis(2_500)));
+
+        // Rapid scroll burst (4 frames spaced 33ms apart) settles and triggers 2 refinement passes.
+        let burst_start = t0 + Duration::from_secs(5);
+        for i in 0..4u64 {
+            tracker.on_real_frame(burst_start + Duration::from_millis(i * 33));
+        }
+        let burst_end = burst_start + Duration::from_millis(99);
+        assert!(!tracker.should_refine(burst_end + Duration::from_millis(100)));
+        assert!(tracker.should_refine(burst_end + Duration::from_millis(160)));
+        // Second pass waits NEXT_DELAY (180ms) after first pass.
+        assert!(!tracker.should_refine(burst_end + Duration::from_millis(300)));
+        assert!(tracker.should_refine(burst_end + Duration::from_millis(340)));
+        // Completely silent afterward.
+        assert!(!tracker.should_refine(burst_end + Duration::from_secs(2)));
+
+        // New burst followed by reset (e.g. display switch / pause) suppresses pending passes.
+        let b2 = burst_end + Duration::from_secs(3);
+        for i in 0..4u64 {
+            tracker.on_real_frame(b2 + Duration::from_millis(i * 30));
+        }
+        tracker.reset();
+        assert!(!tracker.should_refine(b2 + Duration::from_secs(1)));
+    }
 }
