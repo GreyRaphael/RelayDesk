@@ -119,21 +119,6 @@ fn attach_parent_console_if_cli() {
     }
 }
 
-/// Opt into Per-Monitor V2 DPI awareness on Windows before creating any windows or
-/// invoking GDI/Display APIs.
-#[cfg(target_os = "windows")]
-fn enable_per_monitor_dpi_awareness() {
-    use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        SetProcessDpiAwarenessContext,
-    };
-    unsafe {
-        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
-        }
-    }
-}
-
 struct HostRuntimeSlot {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     is_service: bool,
@@ -458,7 +443,7 @@ impl PlatformBridge for DesktopPlatformBridge {
 
 fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
-    enable_per_monitor_dpi_awareness();
+    relaydesk_core::platform::windows::enable_per_monitor_dpi_awareness();
 
     #[cfg(all(not(debug_assertions), target_os = "windows"))]
     attach_parent_console_if_cli();

@@ -1,4 +1,5 @@
 use crate::capture::{CursorUpdate, ScreenCapturer};
+use crate::now_ms;
 use crate::clipboard::{ClipboardChange, ClipboardWorker};
 use crate::codec::{EncoderConfig, create_encoder};
 use crate::file_transfer::{FileTransferEngine, TransferEvent};
@@ -20,7 +21,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering},
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
@@ -42,8 +43,6 @@ pub struct HostConfig {
     pub advertise_lan: bool,
     /// Black out local physical monitor(s) while at least one viewer session is active.
     pub privacy_blackout: bool,
-    /// Automatically plug in a Windows virtual display when no physical monitor is detected.
-    pub virtual_display: bool,
 }
 
 /// Reference-counted RAII coordinator ensuring privacy blackout activates when the first
@@ -119,9 +118,6 @@ pub struct HostEngine {
 
 impl HostEngine {
     pub async fn start(cfg: HostConfig, backend: Arc<dyn HostBackendFactory>) -> Result<Self> {
-        #[cfg(target_os = "windows")]
-        crate::platform::windows_vdd::set_auto_virtual_display(true);
-
         let (direct_listener, mut standalone_direct_rx) =
             DirectTcpListener::bind(cfg.direct_port, cfg.direct_token.clone()).await?;
         let actual_port = direct_listener.port();
@@ -1006,11 +1002,4 @@ async fn run_host_session_with_shutdown(
     .await;
 
     Ok(())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }

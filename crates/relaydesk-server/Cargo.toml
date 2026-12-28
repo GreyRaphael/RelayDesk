@@ -30,4 +30,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 tokio-tungstenite = "0.30"
-ureq.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }

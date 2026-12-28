@@ -1,4 +1,5 @@
 use crate::clipboard::{ClipboardChange, ClipboardWorker, is_clipboard_text_within_limit};
+use crate::now_ms;
 use crate::codec::{BgraFrame, CodecBackend, CodecPreference, OpenH264Decoder, create_decoder};
 use crate::file_transfer::{FileTransferEngine, TransferEvent};
 use crate::transport::{
@@ -19,7 +20,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
 
@@ -396,10 +397,6 @@ impl ViewerHandle {
         self.send_control(ControlMsg::FileDeleteRequest { path });
     }
 
-    pub fn upload_file(&self, local_path: PathBuf, remote_dest_dir: String) -> bool {
-        self.upload_path(local_path, remote_dest_dir, FileConflictPolicy::Rename)
-    }
-
     pub fn upload_path(
         &self,
         local_path: PathBuf,
@@ -416,10 +413,6 @@ impl ViewerHandle {
                 conflict,
             })
             .is_ok()
-    }
-
-    pub fn download_file(&self, remote_path: String, local_dest_dir: PathBuf) {
-        self.download_path(remote_path, local_dest_dir, FileConflictPolicy::Rename);
     }
 
     pub fn download_path(
@@ -619,56 +612,13 @@ impl ViewerSession {
         (handle, event_rx)
     }
 
-    /// Connect to a remote device registered on the relay server (single-shot).
-    /// Automatically probes LAN direct first (400ms timeout) and falls back to WSS relay.
-    pub async fn connect_via_relay(
-        api: &RelayApiClient,
-        auth_token: &str,
-        target_device_id: &str,
-    ) -> Result<(ViewerHandle, mpsc::Receiver<ViewerEvent>)> {
-        Self::connect_via_relay_with_codec(api, auth_token, target_device_id, CodecPreference::Auto)
-            .await
-    }
-
-    pub async fn connect_via_relay_with_codec(
-        api: &RelayApiClient,
-        auth_token: &str,
-        target_device_id: &str,
+    /// Establish a single-shot session to `target` without automatic reconnect.
+    pub async fn connect_once(
+        target: ConnectTarget,
         codec_pref: CodecPreference,
     ) -> Result<(ViewerHandle, mpsc::Receiver<ViewerEvent>)> {
-        let transport = connect_relay_or_lan(api, auth_token, target_device_id).await?;
+        let transport = connect_target(&target).await?;
         Ok(Self::start_with_transport_and_codec(transport, codec_pref))
-    }
-
-    /// Connect directly to a LAN host `ip:port` with zero relay server involvement (single-shot).
-    pub async fn connect_direct_lan(
-        ip: &str,
-        port: u16,
-        direct_token: &str,
-    ) -> Result<(ViewerHandle, mpsc::Receiver<ViewerEvent>)> {
-        Self::connect_direct_lan_with_codec(ip, port, direct_token, CodecPreference::Auto).await
-    }
-
-    pub async fn connect_direct_lan_with_codec(
-        ip: &str,
-        port: u16,
-        direct_token: &str,
-        codec_pref: CodecPreference,
-    ) -> Result<(ViewerHandle, mpsc::Receiver<ViewerEvent>)> {
-        let transport = connect_direct_lan(
-            &[ip.to_string()],
-            port,
-            direct_token,
-            Duration::from_secs(3),
-        )
-        .await?;
-        Ok(Self::start_with_transport_and_codec(transport, codec_pref))
-    }
-
-    pub fn start_with_transport(
-        transport: DualSessionTransport,
-    ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
-        Self::start_with_transport_and_codec(transport, CodecPreference::Auto)
     }
 
     pub fn start_with_transport_and_codec(
@@ -1667,13 +1617,6 @@ async fn dispatch_transfer_events(
             }
         }
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn normalize_remote_parent_key(path: &str) -> String {

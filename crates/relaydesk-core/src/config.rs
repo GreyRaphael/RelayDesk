@@ -150,9 +150,6 @@ pub struct AppConfig {
     /// Black out the host's local monitor(s) while a remote viewer is connected (without locking).
     #[serde(default)]
     pub privacy_blackout: bool,
-    /// Automatically plug in a Windows virtual display when no physical monitor is detected.
-    #[serde(default = "default_true")]
-    pub virtual_display: bool,
 }
 
 impl Default for AppConfig {
@@ -182,7 +179,6 @@ impl Default for AppConfig {
             dark_mode: false,
             language: UiLanguage::Zh,
             privacy_blackout: false,
-            virtual_display: true,
         }
     }
 }
@@ -221,7 +217,6 @@ impl AppConfig {
             enable_lan_discovery: true,
             advertise_lan: true,
             privacy_blackout: self.privacy_blackout,
-            virtual_display: self.virtual_display,
         }
     }
 
@@ -877,5 +872,18 @@ mod tests {
             AppConfig::shared_service_path_for_exe(Some(&exe)),
             dir.path.join("config.json")
         );
+    }
+
+    #[test]
+    fn legacy_virtual_display_field_in_json_is_ignored_cleanly() {
+        let mut val = serde_json::to_value(AppConfig::default()).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.insert("device_name".into(), serde_json::json!("win-box"));
+        obj.insert("privacy_blackout".into(), serde_json::json!(true));
+        obj.insert("virtual_display".into(), serde_json::json!(false));
+        let cfg: AppConfig =
+            serde_json::from_value(val).expect("legacy config with virtual_display should parse");
+        assert_eq!(cfg.device_name, "win-box");
+        assert!(cfg.privacy_blackout);
     }
 }

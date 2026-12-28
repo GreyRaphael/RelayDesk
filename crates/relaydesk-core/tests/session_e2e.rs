@@ -1,13 +1,15 @@
 use anyhow::Result;
 use relaydesk_core::{
     capture::ScreenCapturer,
-    codec::{BgraFrame, EncoderConfig},
+    codec::{BgraFrame, CodecPreference, EncoderConfig},
     host::{HostBackendFactory, HostConfig, HostEngine},
     input::InputInjector,
     transport::{TransportKind, api_client::RelayApiClient, ws_client::ServerEndpoint},
-    viewer::{ViewerEvent, ViewerSession},
+    viewer::{ConnectTarget, ViewerEvent, ViewerSession},
 };
-use relaydesk_proto::{ControlMsg, DisplayResolution, MouseButton, UnifiedKeyCode};
+use relaydesk_proto::{
+    ControlMsg, DisplayResolution, FileConflictPolicy, MouseButton, UnifiedKeyCode,
+};
 use relaydesk_server::{build_router, db::Db, state::ServerState};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -141,17 +143,22 @@ async fn e2e_pure_lan_direct_session_streams_h264_and_input() {
             enable_lan_discovery: false,
             advertise_lan: false,
             privacy_blackout: false,
-            virtual_display: false,
         },
         factory,
     )
     .await
     .unwrap();
 
-    let (viewer_handle, mut events) =
-        ViewerSession::connect_direct_lan("127.0.0.1", host.direct_port(), "lan-pin-9999")
-            .await
-            .unwrap();
+    let (viewer_handle, mut events) = ViewerSession::connect_once(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port: host.direct_port(),
+            direct_token: "lan-pin-9999".into(),
+        },
+        CodecPreference::Auto,
+    )
+    .await
+    .unwrap();
 
     let mut saw_connected = false;
     let mut saw_frame = false;
@@ -247,7 +254,6 @@ async fn e2e_relay_wss_session_streams_h264_and_input() {
             enable_lan_discovery: false,
             advertise_lan: false,
             privacy_blackout: false,
-            virtual_display: false,
         },
         factory,
     )
@@ -263,10 +269,16 @@ async fn e2e_relay_wss_session_streams_h264_and_input() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let (viewer_handle, mut events) =
-        ViewerSession::connect_via_relay(&api, &login.token, "relay-host-1")
-            .await
-            .unwrap();
+    let (viewer_handle, mut events) = ViewerSession::connect_once(
+        ConnectTarget::Relay {
+            endpoint: api.endpoint().clone(),
+            auth_token: login.token.clone(),
+            target_device_id: "relay-host-1".into(),
+        },
+        CodecPreference::Auto,
+    )
+    .await
+    .unwrap();
 
     viewer_handle.send_control(ControlMsg::MouseButton {
         button: MouseButton::Left,
@@ -338,17 +350,22 @@ async fn e2e_file_browse_upload_download_and_displays() {
             enable_lan_discovery: false,
             advertise_lan: false,
             privacy_blackout: false,
-            virtual_display: false,
         },
         factory,
     )
     .await
     .unwrap();
 
-    let (viewer_handle, mut events) =
-        ViewerSession::connect_direct_lan("127.0.0.1", host.direct_port(), "ft-pin")
-            .await
-            .unwrap();
+    let (viewer_handle, mut events) = ViewerSession::connect_once(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port: host.direct_port(),
+            direct_token: "ft-pin".into(),
+        },
+        CodecPreference::Auto,
+    )
+    .await
+    .unwrap();
 
     let root = std::env::temp_dir().join(format!("relaydesk-e2e-ft-{}", uuid::Uuid::new_v4()));
     let local_src = root.join("client_src");
@@ -378,7 +395,11 @@ async fn e2e_file_browse_upload_download_and_displays() {
             ViewerEvent::Displays { displays, .. } if !saw_displays => {
                 assert_eq!(displays.len(), 1);
                 saw_displays = true;
-                viewer_handle.upload_file(src_file.clone(), remote_dir.to_string_lossy().to_string());
+                viewer_handle.upload_path(
+                    src_file.clone(),
+                    remote_dir.to_string_lossy().to_string(),
+                    FileConflictPolicy::Rename,
+                );
             }
             ViewerEvent::TransferFinished {
                 ok, is_upload: true, ..
@@ -395,7 +416,11 @@ async fn e2e_file_browse_upload_download_and_displays() {
                     .expect("uploaded file should appear in remote listing");
                 assert_eq!(uploaded.size, payload.len() as u64);
                 list_saw_uploaded = true;
-                viewer_handle.download_file(uploaded.path.clone(), local_dl.clone());
+                viewer_handle.download_path(
+                    uploaded.path.clone(),
+                    local_dl.clone(),
+                    FileConflictPolicy::Rename,
+                );
             }
             ViewerEvent::TransferFinished {
                 ok,
@@ -444,7 +469,6 @@ async fn e2e_managed_viewer_auto_reconnects_after_host_restart() {
             enable_lan_discovery: false,
             advertise_lan: false,
             privacy_blackout: false,
-            virtual_display: false,
         },
         Arc::clone(&factory) as Arc<dyn HostBackendFactory>,
     )
@@ -507,7 +531,6 @@ async fn e2e_managed_viewer_auto_reconnects_after_host_restart() {
                 enable_lan_discovery: false,
                 advertise_lan: false,
                 privacy_blackout: false,
-                virtual_display: false,
             },
             Arc::clone(&factory) as Arc<dyn HostBackendFactory>,
         )
@@ -644,18 +667,19 @@ async fn e2e_headless_resolution_query_and_dynamic_switch() {
             enable_lan_discovery: false,
             advertise_lan: false,
             privacy_blackout: false,
-            virtual_display: false,
         },
         Arc::new(ResizableFactory),
     )
     .await
     .unwrap();
 
-    let (handle, mut events) = ViewerSession::connect_direct_lan_with_codec(
-        "127.0.0.1",
-        host.direct_port(),
-        "res-pin",
-        relaydesk_core::codec::CodecPreference::SoftwareOnly,
+    let (handle, mut events) = ViewerSession::connect_once(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port: host.direct_port(),
+            direct_token: "res-pin".into(),
+        },
+        CodecPreference::SoftwareOnly,
     )
     .await
     .unwrap();
@@ -738,18 +762,19 @@ async fn e2e_native_terminal_and_tcp_tunnel_over_session() {
             enable_lan_discovery: false,
             advertise_lan: false,
             privacy_blackout: false,
-            virtual_display: false,
         },
         factory,
     )
     .await
     .unwrap();
 
-    let (handle, mut events) = ViewerSession::connect_direct_lan_with_codec(
-        "127.0.0.1",
-        host.direct_port(),
-        "tt-pin",
-        relaydesk_core::codec::CodecPreference::SoftwareOnly,
+    let (handle, mut events) = ViewerSession::connect_once(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port: host.direct_port(),
+            direct_token: "tt-pin".into(),
+        },
+        CodecPreference::SoftwareOnly,
     )
     .await
     .unwrap();
@@ -921,18 +946,19 @@ async fn e2e_send_key_combo_and_host_notice_propagation() {
             enable_lan_discovery: false,
             advertise_lan: false,
             privacy_blackout: false,
-            virtual_display: false,
         },
         factory,
     )
     .await
     .unwrap();
 
-    let (handle, mut events) = ViewerSession::connect_direct_lan_with_codec(
-        "127.0.0.1",
-        host.direct_port(),
-        "sc-pin",
-        relaydesk_core::codec::CodecPreference::SoftwareOnly,
+    let (handle, mut events) = ViewerSession::connect_once(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port: host.direct_port(),
+            direct_token: "sc-pin".into(),
+        },
+        CodecPreference::SoftwareOnly,
     )
     .await
     .unwrap();
@@ -1073,7 +1099,6 @@ async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
             enable_lan_discovery: false,
             advertise_lan: false,
             privacy_blackout: false,
-            virtual_display: false,
         },
         factory,
     )
@@ -1092,10 +1117,16 @@ async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
     }
     assert!(found, "host agent did not register over TLS SNI-override WSS");
 
-    let (handle, mut events) =
-        ViewerSession::connect_via_relay(&pinned_api, &login.token, "sni-host-1")
-            .await
-            .unwrap();
+    let (handle, mut events) = ViewerSession::connect_once(
+        ConnectTarget::Relay {
+            endpoint: pinned_api.endpoint().clone(),
+            auth_token: login.token.clone(),
+            target_device_id: "sni-host-1".into(),
+        },
+        CodecPreference::Auto,
+    )
+    .await
+    .unwrap();
 
     let mut got_frame = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);

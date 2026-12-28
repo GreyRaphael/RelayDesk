@@ -246,26 +246,6 @@ impl FileTransferEngine {
         self.download_pending_names.insert(transfer_id, name);
     }
 
-    /// Begin streaming a local file to the remote peer.
-    pub fn start_outgoing(
-        &mut self,
-        id: u64,
-        local_path: &Path,
-        dest_dir: String,
-        purpose: FileTransferPurpose,
-        is_upload: bool,
-    ) -> (Vec<ControlMsg>, Vec<TransferEvent>) {
-        self.start_outgoing_with_options(
-            id,
-            local_path,
-            None,
-            dest_dir,
-            purpose,
-            FileConflictPolicy::Rename,
-            is_upload,
-        )
-    }
-
     /// Enqueue a local file or directory (recursively) for transfer with the given conflict policy.
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_outgoing_path(
@@ -1864,11 +1844,13 @@ mod tests {
         let mut sender = FileTransferEngine::new();
         let mut receiver = FileTransferEngine::new();
 
-        let (msgs, _) = sender.start_outgoing(
+        let (msgs, _) = sender.start_outgoing_with_options(
             1,
             &src_file,
+            None,
             dst_dir.to_string_lossy().to_string(),
             FileTransferPurpose::DirectSave,
+            FileConflictPolicy::Rename,
             true,
         );
         let mut to_recv: VecDeque<ControlMsg> = msgs.into();
@@ -1903,24 +1885,28 @@ mod tests {
         fs::write(&f1, b"alpha").unwrap();
         fs::write(&f2, b"beta").unwrap();
         let batch_id = 4242;
-        let (m1, _) = sender.start_outgoing(
+        let (m1, _) = sender.start_outgoing_with_options(
             10,
             &f1,
+            None,
             String::new(),
             FileTransferPurpose::ClipboardStage {
                 batch_id,
                 batch_total: 2,
             },
+            FileConflictPolicy::Rename,
             true,
         );
-        let (m2, _) = sender.start_outgoing(
+        let (m2, _) = sender.start_outgoing_with_options(
             11,
             &f2,
+            None,
             String::new(),
             FileTransferPurpose::ClipboardStage {
                 batch_id,
                 batch_total: 2,
             },
+            FileConflictPolicy::Rename,
             true,
         );
         to_recv.extend(m1);

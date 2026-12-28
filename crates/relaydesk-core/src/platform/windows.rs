@@ -100,7 +100,7 @@ use windows::core::{BOOL, Interface, PCWSTR, PWSTR, s, w};
 /// Ensure the current process runs with Per-Monitor V2 DPI awareness so GDI capture,
 /// monitor enumeration, and display mode queries operate in true physical pixels rather
 /// than Windows DPI-virtualized coordinates.
-fn enable_per_monitor_dpi_awareness() {
+pub fn enable_per_monitor_dpi_awareness() {
     unsafe {
         if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
@@ -1063,7 +1063,6 @@ impl WindowsDxgiCapturer {
         if init_res
             .as_ref()
             .is_err_and(|e| e.to_string().contains(NO_ATTACHED_OUTPUTS_ERR))
-            && windows_vdd::auto_virtual_display_enabled()
             && windows_vdd::is_vdd_driver_installed()
         {
             tried_auto_vdd = true;
@@ -1238,7 +1237,6 @@ impl WindowsDxgiCapturer {
                 && self.displays.len() <= 1
                 && self.last_dims.0 <= 800
                 && self.last_dims.1 <= 600
-                && windows_vdd::auto_virtual_display_enabled()
                 && windows_vdd::is_vdd_driver_installed()
             {
                 self.tried_auto_vdd = true;

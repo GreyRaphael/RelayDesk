@@ -19,22 +19,7 @@ pub(crate) enum PtyWriteError {
     Closed(String),
 }
 
-fn send_ctrl_reliable(out: &mpsc::Sender<ControlMsg>, msg: ControlMsg) {
-    match out.try_send(msg) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(msg)) => {
-            let out = out.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = out.send(msg).await;
-                });
-            } else {
-                let _ = out.blocking_send(msg);
-            }
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {}
-    }
-}
+use crate::send_ctrl_reliable;
 
 /// Host-side native PTY manager (direct Windows ConPTY on Windows, `portable-pty` openpty on Unix).
 pub struct HostTerminalManager {

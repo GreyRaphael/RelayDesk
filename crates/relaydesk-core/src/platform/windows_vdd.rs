@@ -5,7 +5,6 @@ use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -47,16 +46,6 @@ const AMYUNI_INTERFACE_GUID: GUID = GUID::from_values(
 const AMYUNI_IOCTL_PLUG_MONITOR: u32 = 2307084;
 const MAX_VIRTUAL_MONITORS: usize = 4;
 
-static AUTO_VDD_ON_HEADLESS: AtomicBool = AtomicBool::new(true);
-
-pub fn set_auto_virtual_display(enabled: bool) {
-    AUTO_VDD_ON_HEADLESS.store(enabled, Ordering::Release);
-}
-
-pub fn auto_virtual_display_enabled() -> bool {
-    AUTO_VDD_ON_HEADLESS.load(Ordering::Acquire)
-}
-
 #[derive(Default)]
 struct AutoVddState {
     refcount: usize,
@@ -76,7 +65,7 @@ pub struct AutoVddLease {
 
 impl AutoVddLease {
     pub fn acquire() -> Result<Option<Self>> {
-        if !auto_virtual_display_enabled() || !is_vdd_driver_installed() {
+        if !is_vdd_driver_installed() {
             return Ok(None);
         }
         let mut guard = auto_vdd_state()

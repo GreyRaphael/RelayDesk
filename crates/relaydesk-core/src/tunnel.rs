@@ -16,18 +16,7 @@ const TUNNEL_CHUNK_SIZE: usize = 32 * 1024;
 const TUNNEL_WRITE_QUEUE: usize = 128;
 const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn send_ctrl_reliable(out: &mpsc::Sender<ControlMsg>, msg: ControlMsg) {
-    match out.try_send(msg) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(msg)) => {
-            let out = out.clone();
-            tokio::spawn(async move {
-                let _ = out.send(msg).await;
-            });
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {}
-    }
-}
+use crate::send_ctrl_reliable;
 
 struct HostStreamEntry {
     write_tx: mpsc::Sender<Vec<u8>>,

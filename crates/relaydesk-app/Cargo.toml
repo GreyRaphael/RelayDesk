@@ -32,7 +32,6 @@ nsh-platform-macos = { version = "=0.11.1", default-features = false, features =
 nsh-platform-windows = { version = "=0.11.1", default-features = false, features = ["shader", "term", "svg"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
