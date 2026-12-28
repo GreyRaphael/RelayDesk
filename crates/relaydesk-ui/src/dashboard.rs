@@ -360,16 +360,41 @@ fn login_card(st: AppState) -> impl IntoElement {
         )
 }
 
+#[derive(Clone)]
+struct HostCardUiState {
+    copied_lan: Signal<bool>,
+    copied_pin: Signal<bool>,
+    copied_lan_gen: std::rc::Rc<std::cell::Cell<u64>>,
+    copied_pin_gen: std::rc::Rc<std::cell::Cell<u64>>,
+    pin_revealed: Signal<bool>,
+}
+
+impl HostCardUiState {
+    fn new() -> Self {
+        Self {
+            copied_lan: signal(false),
+            copied_pin: signal(false),
+            copied_lan_gen: std::rc::Rc::new(std::cell::Cell::new(0)),
+            copied_pin_gen: std::rc::Rc::new(std::cell::Cell::new(0)),
+            pin_revealed: signal(false),
+        }
+    }
+}
+
 fn devices_dashboard(st: AppState) -> impl IntoElement {
     let mobile = is_mobile();
     let dark = st.dark_mode;
     let lang = st.language;
     let pin_prompt = st.pin_prompt.clone();
+    let host_ui = HostCardUiState::new();
+    let direct_open = signal(false);
+    let direct_ip = signal(String::new());
+    let direct_pin = signal(String::new());
 
     let st_host = st.clone();
     let ps_host = pin_prompt.clone();
+    let hu_host = host_ui.clone();
     let st_actions = st.clone();
-    let st_dir_cond = st.clone();
     let st_dir_bar = st.clone();
     let st_lists = st.clone();
     let ps_lists = pin_prompt;
@@ -393,9 +418,10 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                         .children(st.is_host_capable().then(|| {
                             let s = st_host.clone();
                             let p = ps_host.clone();
+                            let hu = hu_host.clone();
                             dynamic(move || {
                                 let pal = Palette::for_dark(s.dark_mode.get());
-                                host_hero_card(s.clone(), p.clone(), pal)
+                                host_hero_card(s.clone(), p.clone(), hu.clone(), pal)
                             })
                         }))
                 // Search + Action Bar (statically mounted so search Input NEVER loses focus!)
@@ -423,11 +449,10 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                             let pal = Palette::for_dark(st_actions.dark_mode.get());
                             let tr = st_actions.tr();
                             let signed_in = st_actions.is_signed_in();
-                            let direct_open = st_actions.direct_open.get();
+                            let is_direct_open = direct_open.get();
                             let st_ref = st_actions.clone();
                             let st_sign_in_back = st_actions.clone();
                             let st_scan = st_actions.clone();
-                            let st_dir_toggle = st_actions.clone();
 
                             view()
                                 .flex_row()
@@ -466,16 +491,16 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                                 ))
                                 .child(action_btn(
                                     tr.direct_connect_btn(),
-                                    if direct_open { pal.primary } else { pal.surface },
-                                    if direct_open { pal.primary_fg } else { pal.fg },
+                                    if is_direct_open { pal.primary } else { pal.surface },
+                                    if is_direct_open { pal.primary_fg } else { pal.fg },
                                     Some(pal.border),
-                                    move || st_dir_toggle.direct_open.update(|v| *v = !*v),
+                                    move || direct_open.update(|v| *v = !*v),
                                 ))
                         })),
                 )
                 // Collapsible LAN Direct IP:Port + PIN Bar (statically mounted while open)
                 .child(when(
-                    move || st_dir_cond.direct_open.get(),
+                    move || direct_open.get(),
                     move || {
                         let st_go1 = st_dir_bar.clone();
                         let st_go2 = st_dir_bar.clone();
@@ -492,7 +517,7 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                             .gap_2()
                             .child(
                                 styled_input(
-                                    st_dir_bar.direct_ip,
+                                    direct_ip,
                                     move || {
                                         crate::i18n::Tr(lang.get())
                                             .direct_ip_placeholder()
@@ -506,7 +531,7 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                             )
                             .child(
                                 styled_input(
-                                    st_dir_bar.direct_pin,
+                                    direct_pin,
                                     move || {
                                         crate::i18n::Tr(lang.get())
                                             .direct_pin_placeholder()
@@ -516,14 +541,28 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                                     dark,
                                 )
                                 .w(px(160.0))
-                                .on_submit(move |_: &str| st_go1.connect_direct_form()),
+                                .on_submit(move |_: &str| {
+                                    if st_go1.connect_direct_input(
+                                        &direct_ip.get_untracked(),
+                                        &direct_pin.get_untracked(),
+                                    ) {
+                                        direct_open.set(false);
+                                    }
+                                }),
                             )
                             .child(action_btn(
                                 move || crate::i18n::Tr(lang.get()).connect_now(),
                                 move || Palette::for_dark(dark.get()).primary,
                                 rgb(0xffffff),
                                 None,
-                                move || st_go2.connect_direct_form(),
+                                move || {
+                                    if st_go2.connect_direct_input(
+                                        &direct_ip.get_untracked(),
+                                        &direct_pin.get_untracked(),
+                                    ) {
+                                        direct_open.set(false);
+                                    }
+                                },
                             ))
                     },
                 ))
@@ -1082,15 +1121,20 @@ pub(crate) fn pin_prompt_modal(st: AppState) -> impl IntoElement {
     )
 }
 
-fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> impl IntoElement {
+fn host_hero_card(
+    st: AppState,
+    pin_prompt: PinPromptState,
+    host_ui: HostCardUiState,
+    pal: Palette,
+) -> impl IntoElement {
     let tr = st.tr();
     let cfg = st.get_config();
     let running = st.host_running.get();
     let status = st.host_status.get();
     let svc_running = st.service_running.get();
-    let copied_lan = st.copied_lan.get();
-    let copied_pin = st.copied_pin.get();
-    let pin_revealed = st.pin_revealed.get();
+    let copied_lan = host_ui.copied_lan.get();
+    let copied_pin = host_ui.copied_pin.get();
+    let pin_revealed = host_ui.pin_revealed.get();
     let addrs = st.local_lan_addrs.get();
 
     let (port, relay_online, active_n) = match status {
@@ -1186,7 +1230,19 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                     None,
                     running,
                     pal,
-                    move |next| st_toggle.toggle_host(next),
+                    {
+                        let had_no_pin = current_pin.is_none();
+                        let hu_toggle = host_ui.clone();
+                        move |next| {
+                            st_toggle.toggle_host(next);
+                            if next
+                                && had_no_pin
+                                && st_toggle.get_config_untracked().direct_token.is_some()
+                            {
+                                hu_toggle.pin_revealed.set(true);
+                            }
+                        }
+                    },
                 )),
         )
         // Quick-share strip: LAN Address + inline PIN (generate / reveal / copy / edit without digging into Settings!)
@@ -1218,9 +1274,16 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                             pal.surface,
                             pal.fg,
                             Some(pal.border),
-                            move || {
-                                drop(set_clipboard_text(copy_addr.clone()));
-                                flash_copied(&st_copy, st_copy.copied_lan, &st_copy.copied_lan_gen);
+                            {
+                                let hu_copy = host_ui.clone();
+                                move || {
+                                    drop(set_clipboard_text(copy_addr.clone()));
+                                    flash_copied(
+                                        &st_copy,
+                                        hu_copy.copied_lan,
+                                        &hu_copy.copied_lan_gen,
+                                    );
+                                }
                             },
                         )),
                 )
@@ -1228,7 +1291,9 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                 // Inline LAN PIN block
                 .child(match current_pin {
                     Some(pin_val) => {
-                        let st_vis = st.clone();
+                        let hu_vis = host_ui.clone();
+                        let hu_cpin = host_ui.clone();
+                        let hu_regen = host_ui.clone();
                         let st_cpin = st.clone();
                         let pin_copy = pin_val.clone();
                         let st_regen = st.clone();
@@ -1258,7 +1323,7 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                                 pal.surface,
                                 pal.muted,
                                 Some(pal.border),
-                                move || st_vis.pin_revealed.update(|v| *v = !*v),
+                                move || hu_vis.pin_revealed.update(|v| *v = !*v),
                             ))
                             .child(action_btn(
                                 if copied_pin { tr.copied() } else { tr.copy() },
@@ -1269,8 +1334,8 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                                     drop(set_clipboard_text(pin_copy.clone()));
                                     flash_copied(
                                         &st_cpin,
-                                        st_cpin.copied_pin,
-                                        &st_cpin.copied_pin_gen,
+                                        hu_cpin.copied_pin,
+                                        &hu_cpin.copied_pin_gen,
                                     );
                                 },
                             ))
@@ -1291,6 +1356,7 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                                 move || {
                                     let (pin, ok) = st_regen.generate_random_lan_pin_checked();
                                     if ok {
+                                        hu_regen.pin_revealed.set(true);
                                         let tr = st_regen.tr();
                                         st_regen.show_toast(if tr.is_zh() {
                                             format!("已更新局域网访问 PIN：{pin}")
@@ -1303,6 +1369,7 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                     }
                     None => {
                         let ps_ed = ps_edit.clone();
+                        let hu_gen = host_ui.clone();
                         view()
                             .flex_row()
                             .flex_wrap()
@@ -1326,6 +1393,7 @@ fn host_hero_card(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> imp
                                 move || {
                                     let (pin, ok) = st_gen.generate_random_lan_pin_checked();
                                     if ok {
+                                        hu_gen.pin_revealed.set(true);
                                         let tr = st_gen.tr();
                                         st_gen.show_toast(if tr.is_zh() {
                                             format!("已生成局域网访问 PIN：{pin}")
@@ -1557,6 +1625,7 @@ mod tests {
             }
         });
         let ps_card = st.pin_prompt.clone();
+        let hu_card = HostCardUiState::new();
         let st_card = st.clone();
         let st_modal = st.clone();
         view()
@@ -1564,7 +1633,7 @@ mod tests {
             .relative()
             .child(dynamic(move || {
                 let pal = Palette::for_dark(st_card.dark_mode.get());
-                host_hero_card(st_card.clone(), ps_card.clone(), pal)
+                host_hero_card(st_card.clone(), ps_card.clone(), hu_card.clone(), pal)
             }))
             .child(pin_prompt_modal(st_modal))
     }
