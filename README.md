@@ -191,6 +191,12 @@ curl https://remote.gewei.fun/healthz        # 模式 A / C（正式证书）
 curl -k https://vps_ip:443/healthz           # 模式 B（自签证书）
 ```
 
+> **内网 SNI 拦截排查**：若浏览器可打开 `/admin`，但客户端不填 SNI 时登录报错（如 `Connection reset`），可在客户端机器上用经典单包 TLS 探测（排除浏览器的后量子 `X25519MLKEM768` 分片或 HTTP/3 绕过）：
+> ```powershell
+> curl.exe -v --tlsv1.2 --http1.1 https://remote.gewei.fun:8443/healthz
+> ```
+> 若此处同样出现 `Recv failure: Connection was reset`，说明内网防火墙拦截了目标域名 SNI，在客户端「高级网络选项」中填入 `TLS SNI 伪装域名`（如 `www.microsoft.com`，配合 Caddy `fallback_sni`）即可绕过。
+
 ---
 
 ## 2. 编译与运行客户端
