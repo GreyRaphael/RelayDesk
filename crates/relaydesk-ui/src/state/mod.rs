@@ -633,7 +633,7 @@ impl AppState {
                         st.reload_running_host();
                     }
                     Err(e) => {
-                        st.login_error.set(Some(e.to_string()));
+                        st.login_error.set(Some(format!("{e:#}")));
                     }
                 }
             });
@@ -690,12 +690,12 @@ impl AppState {
                         ));
                     }
                     Err(e) => {
-                        warn!(error = %e, "failed to refresh devices");
+                        warn!(error = %format!("{e:#}"), "failed to refresh devices");
                         let tr = Tr(st.language.get_untracked());
                         st.show_toast(if tr.is_zh() {
-                            format!("刷新设备失败：{e}")
+                            format!("刷新设备失败：{e:#}")
                         } else {
-                            format!("Failed to refresh devices: {e}")
+                            format!("Failed to refresh devices: {e:#}")
                         });
                     }
                 }
