@@ -117,6 +117,15 @@ pub fn parse_auto_connect_args(args: &[String]) -> Option<AutoConnectRequest> {
     connect_relay.map(|device_id| AutoConnectRequest::Relay { device_id })
 }
 
+/// Combined desktop host/service/VDD snapshot returned by [`PlatformBridge::poll_host_state`].
+#[derive(Debug, Clone)]
+pub struct HostPollSnapshot {
+    pub host_status: HostStatus,
+    pub service_running: bool,
+    pub service_config_path: Option<PathBuf>,
+    pub vdd_installed: Option<bool>,
+}
+
 /// Platform capability bridge separating cross-platform NSH UI (`relaydesk-ui`) from
 /// desktop-only OS integrations (host screen capture engine, Windows Service, Windows VDD,
 /// Windows `WH_KEYBOARD_LL` system key grabber, and CLI startup options).
@@ -152,11 +161,15 @@ pub trait PlatformBridge: Send + Sync + 'static {
         None
     }
 
-    /// Combined snapshot used by the periodic desktop poll: `(host_status, service_running, service_config_path)`.
-    fn poll_host_state(&self) -> (HostStatus, bool, Option<PathBuf>) {
-        let svc_cfg = self.running_windows_service_config_path();
-        let svc_running = svc_cfg.is_some() || self.is_windows_service_running();
-        (self.host_status(), svc_running, svc_cfg)
+    /// Combined snapshot of desktop host, Windows Service, and (when `include_vdd` is true)
+    /// Windows Virtual Display installation state.
+    fn poll_host_state(&self, include_vdd: bool) -> HostPollSnapshot {
+        HostPollSnapshot {
+            host_status: self.host_status(),
+            service_running: false,
+            service_config_path: None,
+            vdd_installed: include_vdd.then_some(false),
+        }
     }
 
     fn supports_key_grab(&self) -> bool {
@@ -169,14 +182,6 @@ pub trait PlatformBridge: Send + Sync + 'static {
         false
     }
 
-    fn is_windows_service_running(&self) -> bool {
-        false
-    }
-
-    fn running_windows_service_config_path(&self) -> Option<PathBuf> {
-        None
-    }
-
     fn reload_windows_service(&self) -> Result<()> {
         Ok(())
     }
@@ -186,10 +191,6 @@ pub trait PlatformBridge: Send + Sync + 'static {
     }
 
     fn supports_windows_vdd(&self) -> bool {
-        false
-    }
-
-    fn is_windows_vdd_installed(&self) -> bool {
         false
     }
 

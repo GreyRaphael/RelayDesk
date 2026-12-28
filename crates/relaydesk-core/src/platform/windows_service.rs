@@ -1,7 +1,6 @@
 #![cfg(target_os = "windows")]
 
 use crate::config::AppConfig;
-use crate::host::{HostConfig, HostRuntime, HostStatus};
 use crate::platform::windows::invoke_send_sas_local;
 use crate::service_ipc::{
     ServiceRequest, ServiceResponse, WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME,
@@ -579,46 +578,9 @@ pub fn request_service_send_sas() -> Result<()> {
     }
 }
 
-/// Phase-2 `HostRuntime` backed by the running `RelayDeskService` over `\\.\pipe\relaydesk-service`.
-pub struct IpcHostRuntime {
-    direct_port: u16,
-}
-
-impl IpcHostRuntime {
-    pub fn new(direct_port: u16) -> Self {
-        Self { direct_port }
-    }
-
-    pub fn is_service_running() -> bool {
-        matches!(
-            query_service_status(),
-            Some(ServiceResponse::Status { running: true, .. })
-        )
-    }
-}
-
-impl HostRuntime for IpcHostRuntime {
-    fn start(&mut self, cfg: HostConfig) -> Result<()> {
-        self.direct_port = cfg.direct_port;
-        request_service_reload()
-    }
-
-    fn stop(&mut self) {
-        // Service lifecycle is managed via SCM (`--uninstall-service` / `sc stop RelayDeskService`).
-    }
-
-    fn status(&self) -> HostStatus {
-        match query_service_status() {
-            Some(ServiceResponse::Status {
-                running: true,
-                worker_pid,
-                ..
-            }) => HostStatus::Running {
-                direct_port: self.direct_port,
-                relay_connected: worker_pid.is_some(),
-                active_sessions: 0,
-            },
-            _ => HostStatus::Stopped,
-        }
-    }
+pub fn is_service_running() -> bool {
+    matches!(
+        query_service_status(),
+        Some(ServiceResponse::Status { running: true, .. })
+    )
 }

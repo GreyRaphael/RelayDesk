@@ -97,15 +97,6 @@ pub trait HostBackendFactory: Send + Sync + 'static {
     fn create_session_io(&self) -> Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>)>;
 }
 
-/// Runtime boundary decoupling the GUI from how the host agent executes.
-/// - MVP: `InProcessHostRuntime` runs `HostEngine` directly inside the app process (or `--host-only`).
-/// - Phase 2: `IpcHostRuntime` delegates to a Windows Session-0 Service for lock-screen / UAC support.
-pub trait HostRuntime: Send {
-    fn start(&mut self, cfg: HostConfig) -> Result<()>;
-    fn stop(&mut self);
-    fn status(&self) -> HostStatus;
-}
-
 /// Running host engine handle; dropping or calling `stop()` cleanly shuts down background tasks.
 pub struct HostEngine {
     direct_port: u16,
@@ -239,7 +230,7 @@ impl Drop for HostEngine {
     }
 }
 
-/// Default MVP `HostRuntime` running `HostEngine` in-process on a provided Tokio runtime handle.
+/// In-process host runtime running [`HostEngine`] on a provided Tokio runtime handle.
 pub struct InProcessHostRuntime {
     rt: tokio::runtime::Handle,
     backend: Arc<dyn HostBackendFactory>,
@@ -254,10 +245,8 @@ impl InProcessHostRuntime {
             engine: None,
         }
     }
-}
 
-impl HostRuntime for InProcessHostRuntime {
-    fn start(&mut self, cfg: HostConfig) -> Result<()> {
+    pub fn start(&mut self, cfg: HostConfig) -> Result<()> {
         let old = self.engine.take();
         let backend = Arc::clone(&self.backend);
         let engine = self.rt.block_on(async move {
@@ -270,13 +259,13 @@ impl HostRuntime for InProcessHostRuntime {
         Ok(())
     }
 
-    fn stop(&mut self) {
+    pub fn stop(&mut self) {
         if let Some(engine) = self.engine.take() {
             self.rt.block_on(engine.stop_and_wait());
         }
     }
 
-    fn status(&self) -> HostStatus {
+    pub fn status(&self) -> HostStatus {
         self.engine
             .as_ref()
             .map(HostEngine::status)

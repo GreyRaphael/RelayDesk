@@ -13,13 +13,15 @@ use relaydesk_core::{
     capture::ScreenCapturer,
     codec::BgraFrame,
     config::AppConfig,
-    host::{HostBackendFactory, HostEngine, HostRuntime, InProcessHostRuntime},
+    host::{HostBackendFactory, HostEngine, InProcessHostRuntime},
     input::InputInjector,
     platform::PlatformHostBackendFactory,
     viewer::ViewerHandle,
 };
 use relaydesk_proto::{MouseButton as ProtoMouseButton, UnifiedKeyCode};
-use relaydesk_ui::bridge::{AutoConnectRequest, PlatformBridge, register_platform_bridge};
+use relaydesk_ui::bridge::{
+    AutoConnectRequest, HostPollSnapshot, PlatformBridge, register_platform_bridge,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::info;
@@ -119,12 +121,10 @@ fn attach_parent_console_if_cli() {
     }
 }
 
-struct HostRuntimeSlot {
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    is_service: bool,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    ipc_direct_port: u16,
-    runtime: Box<dyn HostRuntime + Send>,
+enum ActiveHost {
+    InProcess(InProcessHostRuntime),
+    #[cfg(target_os = "windows")]
+    WindowsService { direct_port: u16 },
 }
 
 /// Desktop platform bridge plugging native host capture, Windows Service, Windows VDD,
@@ -138,7 +138,7 @@ struct DesktopPlatformBridge {
     /// Non-service fallback config path (`--config` or `AppConfig::default_path()`).
     config_path: PathBuf,
     auto_connect: Option<AutoConnectRequest>,
-    host_runtime: Mutex<HostRuntimeSlot>,
+    host: Mutex<ActiveHost>,
     key_grabber: Mutex<Option<SystemKeyGrabber>>,
 }
 
@@ -167,34 +167,21 @@ impl DesktopPlatformBridge {
         ));
 
         #[cfg(target_os = "windows")]
-        let (is_service, ipc_direct_port, runtime): (bool, u16, Box<dyn HostRuntime + Send>) =
-            if relaydesk_core::platform::windows_service::IpcHostRuntime::is_service_running() {
-                (
-                    true,
-                    initial_cfg.direct_port,
-                    Box::new(relaydesk_core::platform::windows_service::IpcHostRuntime::new(
-                        initial_cfg.direct_port,
-                    )),
-                )
-            } else {
-                (
-                    false,
-                    initial_cfg.direct_port,
-                    Box::new(InProcessHostRuntime::new(
-                        rt.handle().clone(),
-                        Arc::clone(&backend),
-                    )),
-                )
-            };
-        #[cfg(not(target_os = "windows"))]
-        let (is_service, ipc_direct_port, runtime): (bool, u16, Box<dyn HostRuntime + Send>) = (
-            false,
-            initial_cfg.direct_port,
-            Box::new(InProcessHostRuntime::new(
+        let host = if relaydesk_core::platform::windows_service::is_service_running() {
+            ActiveHost::WindowsService {
+                direct_port: initial_cfg.direct_port,
+            }
+        } else {
+            ActiveHost::InProcess(InProcessHostRuntime::new(
                 rt.handle().clone(),
                 Arc::clone(&backend),
-            )),
-        );
+            ))
+        };
+        #[cfg(not(target_os = "windows"))]
+        let host = ActiveHost::InProcess(InProcessHostRuntime::new(
+            rt.handle().clone(),
+            Arc::clone(&backend),
+        ));
 
         Self {
             rt,
@@ -202,47 +189,37 @@ impl DesktopPlatformBridge {
             wayland_restore_token,
             config_path,
             auto_connect,
-            host_runtime: Mutex::new(HostRuntimeSlot {
-                is_service,
-                ipc_direct_port,
-                runtime,
-            }),
+            host: Mutex::new(host),
             key_grabber: Mutex::new(None),
         }
     }
 
-    /// Dynamically switch between `InProcessHostRuntime` and `IpcHostRuntime` when
-    /// `RelayDeskService` is installed/started or stopped/uninstalled after launch, and keep
-    /// `IpcHostRuntime.direct_port` in sync with the service config.
-    fn sync_runtime_mode_locked(
+    /// Dynamically switch between in-process and Windows Service host mode when
+    /// `RelayDeskService` starts or stops after launch, keeping `direct_port` in sync.
+    #[cfg(target_os = "windows")]
+    fn sync_host_mode_locked(
         &self,
-        slot: &mut HostRuntimeSlot,
+        host: &mut ActiveHost,
         service_running: bool,
         direct_port: u16,
     ) {
-        #[cfg(target_os = "windows")]
-        {
-            if service_running && (!slot.is_service || slot.ipc_direct_port != direct_port) {
-                if !slot.is_service {
-                    slot.runtime.stop();
+        match (service_running, host) {
+            (true, ActiveHost::WindowsService { direct_port: port }) => {
+                *port = direct_port;
+            }
+            (true, slot @ ActiveHost::InProcess(_)) => {
+                if let ActiveHost::InProcess(rt) = slot {
+                    rt.stop();
                 }
-                slot.runtime = Box::new(
-                    relaydesk_core::platform::windows_service::IpcHostRuntime::new(direct_port),
-                );
-                slot.is_service = true;
-                slot.ipc_direct_port = direct_port;
-            } else if !service_running && slot.is_service {
-                slot.runtime = Box::new(InProcessHostRuntime::new(
+                *slot = ActiveHost::WindowsService { direct_port };
+            }
+            (false, slot @ ActiveHost::WindowsService { .. }) => {
+                *slot = ActiveHost::InProcess(InProcessHostRuntime::new(
                     self.rt.handle().clone(),
                     Arc::clone(&self.backend),
                 ));
-                slot.is_service = false;
-                slot.ipc_direct_port = direct_port;
             }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (slot, service_running, direct_port);
+            (false, ActiveHost::InProcess(_)) => {}
         }
     }
 }
@@ -261,26 +238,55 @@ impl PlatformBridge for DesktopPlatformBridge {
     }
 
     fn start_host(&self, cfg: &AppConfig) -> Result<()> {
-        let svc_running = self.is_windows_service_running();
         let mut guard = self
-            .host_runtime
+            .host
             .lock()
             .map_err(|_| anyhow::anyhow!("host runtime mutex poisoned"))?;
-        self.sync_runtime_mode_locked(&mut guard, svc_running, cfg.direct_port);
-        guard.runtime.start(cfg.to_host_config())
+        #[cfg(target_os = "windows")]
+        {
+            let svc_running = relaydesk_core::platform::windows_service::is_service_running();
+            self.sync_host_mode_locked(&mut guard, svc_running, cfg.direct_port);
+        }
+        match &mut *guard {
+            ActiveHost::InProcess(rt) => rt.start(cfg.to_host_config()),
+            #[cfg(target_os = "windows")]
+            ActiveHost::WindowsService { direct_port } => {
+                *direct_port = cfg.direct_port;
+                relaydesk_core::platform::windows_service::request_service_reload()
+            }
+        }
     }
 
     fn stop_host(&self) {
-        if let Ok(mut guard) = self.host_runtime.lock() {
-            guard.runtime.stop();
+        if let Ok(mut guard) = self.host.lock()
+            && let ActiveHost::InProcess(rt) = &mut *guard
+        {
+            rt.stop();
         }
     }
 
     fn host_status(&self) -> HostStatus {
-        self.host_runtime
-            .lock()
-            .map(|g| g.runtime.status())
-            .unwrap_or(HostStatus::Stopped)
+        match self.host.lock().as_deref() {
+            Ok(ActiveHost::InProcess(rt)) => rt.status(),
+            #[cfg(target_os = "windows")]
+            Ok(ActiveHost::WindowsService { direct_port }) => {
+                use relaydesk_core::platform::windows_service::query_service_status;
+                use relaydesk_core::service_ipc::ServiceResponse;
+                match query_service_status() {
+                    Some(ServiceResponse::Status {
+                        running: true,
+                        worker_pid,
+                        ..
+                    }) => HostStatus::Running {
+                        direct_port: *direct_port,
+                        relay_connected: worker_pid.is_some(),
+                        active_sessions: 0,
+                    },
+                    _ => HostStatus::Stopped,
+                }
+            }
+            Err(_) => HostStatus::Stopped,
+        }
     }
 
     fn latest_wayland_restore_token(&self) -> Option<String> {
@@ -290,7 +296,7 @@ impl PlatformBridge for DesktopPlatformBridge {
             .and_then(|g| g.clone())
     }
 
-    fn poll_host_state(&self) -> (HostStatus, bool, Option<PathBuf>) {
+    fn poll_host_state(&self, include_vdd: bool) -> HostPollSnapshot {
         #[cfg(target_os = "windows")]
         {
             use relaydesk_core::platform::windows_service::query_service_status;
@@ -317,26 +323,39 @@ impl PlatformBridge for DesktopPlatformBridge {
                 .as_deref()
                 .map(|p| AppConfig::load_or_default(p).direct_port)
                 .unwrap_or(21121);
-            let status = if let Ok(mut guard) = self.host_runtime.lock() {
-                self.sync_runtime_mode_locked(&mut guard, svc_running, direct_port);
+            let host_status = if let Ok(mut guard) = self.host.lock() {
+                self.sync_host_mode_locked(&mut guard, svc_running, direct_port);
                 if svc_running {
                     HostStatus::Running {
                         direct_port,
                         relay_connected: worker_pid.is_some(),
                         active_sessions: 0,
                     }
+                } else if let ActiveHost::InProcess(rt) = &*guard {
+                    rt.status()
                 } else {
-                    guard.runtime.status()
+                    HostStatus::Stopped
                 }
             } else {
                 HostStatus::Stopped
             };
-            (status, svc_running, svc_cfg)
+            let vdd_installed =
+                include_vdd.then(relaydesk_core::platform::windows_vdd::is_vdd_driver_installed);
+            HostPollSnapshot {
+                host_status,
+                service_running: svc_running,
+                service_config_path: svc_cfg,
+                vdd_installed,
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let status = self.host_status();
-            (status, false, None)
+            HostPollSnapshot {
+                host_status: self.host_status(),
+                service_running: false,
+                service_config_path: None,
+                vdd_installed: include_vdd.then_some(false),
+            }
         }
     }
 
@@ -361,37 +380,15 @@ impl PlatformBridge for DesktopPlatformBridge {
         cfg!(target_os = "windows")
     }
 
-    fn is_windows_service_running(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            relaydesk_core::platform::windows_service::IpcHostRuntime::is_service_running()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            false
-        }
-    }
-
-    fn running_windows_service_config_path(&self) -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        {
-            relaydesk_core::platform::windows_service::running_service_config_path()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            None
-        }
-    }
-
     fn reload_windows_service(&self) -> Result<()> {
         #[cfg(target_os = "windows")]
         {
             relaydesk_core::platform::windows_service::request_service_reload()?;
             let cfg = AppConfig::load_or_default(&effective_startup_config_path(&self.config_path));
-            if let Ok(mut slot) = self.host_runtime.lock()
-                && slot.is_service
+            if let Ok(mut guard) = self.host.lock()
+                && let ActiveHost::WindowsService { direct_port } = &mut *guard
             {
-                slot.ipc_direct_port = cfg.direct_port;
+                *direct_port = cfg.direct_port;
             }
             Ok(())
         }
@@ -415,17 +412,6 @@ impl PlatformBridge for DesktopPlatformBridge {
 
     fn supports_windows_vdd(&self) -> bool {
         cfg!(target_os = "windows")
-    }
-
-    fn is_windows_vdd_installed(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            relaydesk_core::platform::windows_vdd::is_vdd_driver_installed()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            false
-        }
     }
 
     fn launch_windows_vdd_uac(&self, flag: &str) -> Result<()> {

@@ -1,5 +1,5 @@
 use crate::icons::{Icon, icon_view};
-use crate::state::{AppState, SessionTab, TerminalMode};
+use crate::state::{AppState, SessionPopover, SessionTab, TerminalMode};
 use crate::theme::{
     Palette, WEIGHT_HEADING, WEIGHT_REGULAR, action_btn, icon_btn, styled_input, tip, toolbar_btn,
     toolbar_icon_btn, toolbar_square_icon_btn,
@@ -14,10 +14,10 @@ pub(super) fn desktop_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> im
     let (rw, rh) = tab.remote_size.get();
     let displays = tab.displays.get();
     let active_disp = tab.active_display.get();
-    let display_open = tab.show_res_menu.get();
+    let display_open = tab.popover_is(SessionPopover::Resolution);
     let term_open = tab.term.terminal_mode.get() != TerminalMode::Closed;
     let files_open = tab.files.show_files.get();
-    let tunnels_open = tab.show_tunnels.get();
+    let tunnels_open = tab.popover_is(SessionPopover::Tunnels);
     let shortcuts_open = tab.show_shortcuts.get();
     let is_full = tab.fullscreen.get();
 
@@ -90,9 +90,7 @@ pub(super) fn desktop_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> im
                         .active(|s| s.opacity(0.75))
                         .tooltip(tip(tr.tip_conn_info()))
                         .on_press(move |_: &PressEvent| {
-                            t_press.show_conn_info.update(|v| *v = !*v);
-                            t_press.show_res_menu.set(false);
-                            t_press.show_tunnels.set(false);
+                            t_press.toggle_popover(SessionPopover::ConnInfo);
                         })
                         .child(view().size(px(7.0)).rounded(px(999.0)).bg(pill_color))
                         .child(
@@ -125,9 +123,7 @@ pub(super) fn desktop_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> im
                 .gap(px(5.0))
                 .child(
                     toolbar_icon_btn(Icon::Sliders, display_label, display_open, false, move || {
-                        t_disp.show_res_menu.update(|v| *v = !*v);
-                        t_disp.show_conn_info.set(false);
-                        t_disp.show_tunnels.set(false);
+                        t_disp.toggle_popover(SessionPopover::Resolution);
                     })
                     .tooltip(tip(tr.tip_display_menu())),
                 )
@@ -191,9 +187,7 @@ pub(super) fn desktop_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> im
                     tunnels_open,
                     false,
                     move || {
-                        t_tun.show_tunnels.update(|v| *v = !*v);
-                        t_tun.show_conn_info.set(false);
-                        t_tun.show_res_menu.set(false);
+                        t_tun.toggle_popover(SessionPopover::Tunnels);
                     },
                 ))
                 .child(toolbar_square_icon_btn(
@@ -325,7 +319,7 @@ pub(super) fn connection_info_popover(
         .shadow_xl()
         .gap_2()
         .child(popover_header(tr.conn_info_title(), pal, move || {
-            t_close.show_conn_info.set(false);
+            t_close.close_popover(SessionPopover::ConnInfo);
         }))
         .child(kv_row(
             tr.conn_transport(),
@@ -411,7 +405,7 @@ pub(super) fn resolution_popover(
             },
             pal,
             move || {
-                t_close.show_res_menu.set(false);
+                t_close.close_popover(SessionPopover::Resolution);
             },
         ))
         // Mobile multi-monitor selector (desktop shows monitor pills on top toolbar)
@@ -436,7 +430,7 @@ pub(super) fn resolution_popover(
                         move || {
                             t_d.active_display.set(idx);
                             t_d.handle.select_display(idx);
-                            t_d.show_res_menu.set(false);
+                            t_d.close_popover(SessionPopover::Resolution);
                         },
                     )
                 }))
@@ -560,7 +554,7 @@ pub(super) fn resolution_popover(
                         None,
                         move || {
                             t_match.handle.set_resolution(m.width, m.height);
-                            t_match.show_res_menu.set(false);
+                            t_match.close_popover(SessionPopover::Resolution);
                         },
                     )
                 }))
@@ -572,7 +566,7 @@ pub(super) fn resolution_popover(
                         Some(pal.border),
                         move || {
                             t_restore.handle.set_resolution(w, h);
-                            t_restore.show_res_menu.set(false);
+                            t_restore.close_popover(SessionPopover::Resolution);
                         },
                     )
                 }))
@@ -590,7 +584,7 @@ pub(super) fn resolution_popover(
                                 Some(pal.border),
                                 move || {
                                     t_m.handle.set_resolution(w, h);
-                                    t_m.show_res_menu.set(false);
+                                    t_m.close_popover(SessionPopover::Resolution);
                                 },
                             )
                         })),
@@ -615,7 +609,7 @@ pub(super) fn resolution_popover(
                     Some(pal.border),
                     move || {
                         t_idr.handle.request_keyframe();
-                        t_idr.show_res_menu.set(false);
+                        t_idr.close_popover(SessionPopover::Resolution);
                     },
                 ))
         }))
@@ -659,7 +653,9 @@ pub(super) fn tunnels_popover(st: AppState, tab: SessionTab, mobile: bool) -> im
             let pal = Palette::for_dark(dark.get());
             let tr = crate::i18n::Tr(lang.get());
             let t = t_close.clone();
-            popover_header(tr.tunnels_title(), pal, move || t.show_tunnels.set(false))
+            popover_header(tr.tunnels_title(), pal, move || {
+                t.close_popover(SessionPopover::Tunnels)
+            })
         }))
         // Statically mounted inputs so traffic byte updates never drop focus
         .child(

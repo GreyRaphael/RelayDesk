@@ -538,12 +538,14 @@ fn handle_android_back(st: &AppState) -> bool {
         return true;
     };
 
-    if tab.mobile.mobile_more_menu.get_untracked() {
-        tab.mobile.mobile_more_menu.set(false);
-        return true;
-    }
-    if tab.mobile.mobile_gesture_help.get_untracked() {
-        tab.mobile.mobile_gesture_help.set(false);
+    if matches!(
+        tab.active_popover.get_untracked(),
+        Some(
+            crate::state::SessionPopover::MobileMore
+                | crate::state::SessionPopover::MobileGestureHelp
+        )
+    ) {
+        tab.active_popover.set(None);
         return true;
     }
     if tab.files.renaming_path.get_untracked().is_some() {
@@ -557,16 +559,8 @@ fn handle_android_back(st: &AppState) -> bool {
         mobile_controls::close_files_drawer(&tab);
         return true;
     }
-    if tab.show_tunnels.get_untracked() {
-        tab.show_tunnels.set(false);
-        return true;
-    }
-    if tab.show_conn_info.get_untracked() {
-        tab.show_conn_info.set(false);
-        return true;
-    }
-    if tab.show_res_menu.get_untracked() {
-        tab.show_res_menu.set(false);
+    if tab.active_popover.get_untracked().is_some() {
+        tab.active_popover.set(None);
         return true;
     }
     if tab.mobile.mobile_input_active.get_untracked() {
@@ -1148,10 +1142,8 @@ pub(crate) mod tests {
             tab.mobile.mobile_input_active.set(true);
             tab.mobile.mobile_keys_fn.set(true);
             tab.mobile.virtual_ctrl.set(true);
-            tab.mobile.mobile_more_menu.set(true);
-            tab.mobile.mobile_gesture_help.set(true);
-            tab.show_conn_info.set(true);
-            tab.show_res_menu.set(true);
+            tab.active_popover
+                .set(Some(crate::state::SessionPopover::MobileMore));
             tab.files.show_files.set(true);
             tab.term.terminal_mode.set(crate::state::TerminalMode::Full);
             tab.files.renaming_path.set(Some("/tmp/c.txt".to_string()));
@@ -1160,10 +1152,7 @@ pub(crate) mod tests {
             assert!(!tab.mobile.mobile_input_active.get_untracked());
             assert!(!tab.mobile.mobile_keys_fn.get_untracked());
             assert!(!tab.mobile.virtual_ctrl.get_untracked());
-            assert!(!tab.mobile.mobile_more_menu.get_untracked());
-            assert!(!tab.mobile.mobile_gesture_help.get_untracked());
-            assert!(!tab.show_conn_info.get_untracked());
-            assert!(!tab.show_res_menu.get_untracked());
+            assert!(tab.active_popover.get_untracked().is_none());
             assert!(!tab.files.show_files.get_untracked());
             assert_eq!(
                 tab.term.terminal_mode.get_untracked(),
@@ -1172,19 +1161,22 @@ pub(crate) mod tests {
             assert!(tab.files.renaming_path.get_untracked().is_none());
             assert!(tab.files.rename_text.get_untracked().is_empty());
 
-            // 4. `handle_android_back` closes `show_files` before covered `show_conn_info`/`show_res_menu`.
-            tab.show_conn_info.set(true);
-            tab.show_res_menu.set(true);
+            // 4. `handle_android_back` closes `show_files` before covered `ConnInfo`/`Resolution`.
+            tab.active_popover
+                .set(Some(crate::state::SessionPopover::ConnInfo));
             tab.files.show_files.set(true);
             assert!(handle_android_back(&st));
             assert!(!tab.files.show_files.get_untracked());
-            assert!(tab.show_conn_info.get_untracked());
-            assert!(tab.show_res_menu.get_untracked());
-            tab.show_conn_info.set(false);
-            tab.show_res_menu.set(false);
+            assert_eq!(
+                tab.active_popover.get_untracked(),
+                Some(crate::state::SessionPopover::ConnInfo)
+            );
+            assert!(handle_android_back(&st));
+            assert!(tab.active_popover.get_untracked().is_none());
 
             // Verify conn-info popover doesn't leak over Files drawer or More sheet.
-            tab.show_conn_info.set(true);
+            tab.active_popover
+                .set(Some(crate::state::SessionPopover::ConnInfo));
             tab.files.show_files.set(true);
             tab.disconnected.set(None);
             root_shell(st)
@@ -1233,14 +1225,19 @@ pub(crate) mod tests {
                 },
             ]);
             tab.active_display.set(0);
-            tab.mobile.mobile_more_menu.set(true);
+            tab.active_popover
+                .set(Some(crate::state::SessionPopover::MobileMore));
             let active = tab.active_display;
-            let more_open = tab.mobile.mobile_more_menu;
+            let active_pop = tab.active_popover;
             view()
                 .flex_1()
                 .child(root_shell(st))
                 .child(dynamic(move || {
-                    text(format!("__active={}__more={}", active.get(), more_open.get()))
+                    text(format!(
+                        "__active={}__more={}",
+                        active.get(),
+                        active_pop.get() == Some(crate::state::SessionPopover::MobileMore)
+                    ))
                 }))
         }
 
@@ -1397,11 +1394,19 @@ pub(crate) mod tests {
             assert!(!b.is_desktop_canvas_focus_eligible_untracked(true));
 
             // Each blocking overlay/drawer/popover/Full/reconnect/disconnect disables grab & focus.
-            for toggle in [b.files.show_files, b.show_tunnels, b.show_res_menu, b.show_conn_info] {
-                toggle.set(true);
+            b.files.show_files.set(true);
+            assert!(!b.is_desktop_key_grab_eligible(false, true));
+            assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
+            b.files.show_files.set(false);
+            for pop in [
+                crate::state::SessionPopover::Tunnels,
+                crate::state::SessionPopover::Resolution,
+                crate::state::SessionPopover::ConnInfo,
+            ] {
+                b.active_popover.set(Some(pop));
                 assert!(!b.is_desktop_key_grab_eligible(false, true));
                 assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
-                toggle.set(false);
+                b.active_popover.set(None);
             }
             b.reconnecting.set(Some((1, 2, "drop".to_string())));
             assert!(!b.is_desktop_key_grab_eligible(false, true));

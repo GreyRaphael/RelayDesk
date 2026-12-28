@@ -9,7 +9,7 @@ use crate::mobile_controls::{
     mobile_floating_virtual_mouse, mobile_gesture_help_sheet, mobile_more_sheet,
     mobile_shortcut_and_ime_bar, reset_mobile_input_state,
 };
-use crate::state::{AppState, SessionTab, TerminalMode};
+use crate::state::{AppState, SessionPopover, SessionTab, TerminalMode};
 use crate::theme::{Palette, WEIGHT_REGULAR, action_btn, is_mobile, toolbar_btn};
 use desktop_input::video_surface;
 use files_drawer::files_drawer;
@@ -411,7 +411,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 .child(when(
                     move || {
                         mobile
-                            && t_mhelp_cond.mobile.mobile_gesture_help.get()
+                            && t_mhelp_cond.popover_is(SessionPopover::MobileGestureHelp)
                             && t_mhelp_cond.term.terminal_mode.get() != TerminalMode::Full
                             && !t_mhelp_cond.files.show_files.get()
                             && t_mhelp_cond.disconnected.get().is_none()
@@ -436,7 +436,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 .child(when(
                     move || {
                         mobile
-                            && t_mmore_cond.mobile.mobile_more_menu.get()
+                            && t_mmore_cond.popover_is(SessionPopover::MobileMore)
                             && t_mmore_cond.term.terminal_mode.get() != TerminalMode::Full
                             && !t_mmore_cond.files.show_files.get()
                             && t_mmore_cond.disconnected.get().is_none()
@@ -483,7 +483,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 // Connection details popover
                 .child(when(
                     move || {
-                        t_info_cond.show_conn_info.get()
+                        t_info_cond.popover_is(SessionPopover::ConnInfo)
                             && (!mobile
                                 || (!t_info_cond.files.show_files.get()
                                     && t_info_cond.term.terminal_mode.get() != TerminalMode::Full
@@ -501,7 +501,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 // Resolution picker popover
                 .child(when(
                     move || {
-                        t_res_cond.show_res_menu.get()
+                        t_res_cond.popover_is(SessionPopover::Resolution)
                             && (!mobile
                                 || (!t_res_cond.files.show_files.get()
                                     && t_res_cond.term.terminal_mode.get() != TerminalMode::Full
@@ -518,7 +518,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                 ))
                 // Desktop-only TCP Tunnels popover (Android omits local TCP port forwarding)
                 .child(when(
-                    move || !mobile && t_tun_cond.show_tunnels.get(),
+                    move || !mobile && t_tun_cond.popover_is(SessionPopover::Tunnels),
                     move || tunnels_popover(st_tun.clone(), t_tun.clone(), mobile),
                 ))
                 // Remote Files Drawer (mkdir input mounted ONCE; entries & transfers update locally)

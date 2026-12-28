@@ -3,7 +3,7 @@
 use super::ime::{IME_CENTER, IME_GRID, LiveImeAction, LiveImeResult, MobileLiveImeState};
 use super::touch_router::{MobileTouchUiState, MobileWidgetKind};
 use crate::icons::{Icon, icon_view};
-use crate::state::{AppState, SessionTab, TerminalMode};
+use crate::state::{AppState, SessionPopover, SessionTab, TerminalMode};
 use crate::theme::{Palette, WEIGHT_HEADING, WEIGHT_REGULAR, action_btn};
 use nsh_core::{KeyboardDismissMode, KeyboardTaps, TouchEvent, element::Selection, prelude::*};
 use relaydesk_proto::{ControlMsg, UnifiedKeyCode};
@@ -666,8 +666,10 @@ pub fn mobile_floating_virtual_mouse(
             move || {
                 t_lr_vis.mobile.mobile_show_lr_buttons.get()
                     && !t_lr_vis.mobile.mobile_input_active.get()
-                    && !t_lr_vis.mobile.mobile_gesture_help.get()
-                    && !t_lr_vis.mobile.mobile_more_menu.get()
+                    && !matches!(
+                        t_lr_vis.active_popover.get(),
+                        Some(SessionPopover::MobileGestureHelp | SessionPopover::MobileMore)
+                    )
             },
             move || {
                 let tc = t_lr_cleanup.clone();
@@ -901,7 +903,7 @@ pub fn mobile_gesture_help_sheet(st: AppState, tab: SessionTab) -> impl IntoElem
                                 .items_center()
                                 .justify_center()
                                 .on_press(move |_: &PressEvent| {
-                                    t_close.mobile.mobile_gesture_help.set(false);
+                                    t_close.close_popover(SessionPopover::MobileGestureHelp);
                                 })
                                 .child(icon_view(Icon::Close, 15.0, rgb(0xe2e8f0))),
                         ),
@@ -1023,7 +1025,9 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                         .rounded(px(6.0))
                         .items_center()
                         .justify_center()
-                        .on_press(move |_: &PressEvent| t_close.mobile.mobile_more_menu.set(false))
+                        .on_press(move |_: &PressEvent| {
+                            t_close.close_popover(SessionPopover::MobileMore);
+                        })
                         .child(icon_view(Icon::Close, 15.0, pal.muted)),
                 ),
         )
@@ -1049,7 +1053,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                         move || {
                             t_d.active_display.set(idx);
                             t_d.handle.select_display(idx);
-                            t_d.mobile.mobile_more_menu.set(false);
+                            t_d.close_popover(SessionPopover::MobileMore);
                         },
                     )
                     .test_id(&format!("mobile-display-{idx}"))
@@ -1066,7 +1070,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     pal.fg,
                     Some(pal.border),
                     move || {
-                        t_back.mobile.mobile_more_menu.set(false);
+                        t_back.close_popover(SessionPopover::MobileMore);
                         st_back.active_tab.set(None);
                     },
                 ))
@@ -1076,9 +1080,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     pal.fg,
                     Some(pal.border),
                     move || {
-                        t_res.mobile.mobile_more_menu.set(false);
-                        t_res.show_conn_info.set(false);
-                        t_res.show_res_menu.update(|v| *v = !*v);
+                        t_res.toggle_popover(SessionPopover::Resolution);
                     },
                 ))
                 .child(action_btn(
@@ -1098,9 +1100,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     pal.fg,
                     Some(pal.border),
                     move || {
-                        t_info.mobile.mobile_more_menu.set(false);
-                        t_info.show_res_menu.set(false);
-                        t_info.show_conn_info.update(|v| *v = !*v);
+                        t_info.toggle_popover(SessionPopover::ConnInfo);
                     },
                 ))
                 .child(action_btn(
@@ -1110,7 +1110,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     Some(pal.border),
                     move || {
                         t_idr.handle.request_keyframe();
-                        t_idr.mobile.mobile_more_menu.set(false);
+                        t_idr.close_popover(SessionPopover::MobileMore);
                     },
                 ))
                 .child(action_btn(
@@ -1123,7 +1123,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                         t_zoom.pan_x.set(0.0);
                         t_zoom.pan_y.set(0.0);
                         t_zoom.sync_video_transform();
-                        t_zoom.mobile.mobile_more_menu.set(false);
+                        t_zoom.close_popover(SessionPopover::MobileMore);
                     },
                 ))
                 .child(action_btn(
@@ -1133,7 +1133,7 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     Some(pal.border),
                     move || {
                         t_cad.handle.send_control(ControlMsg::SendCtrlAltDel);
-                        t_cad.mobile.mobile_more_menu.set(false);
+                        t_cad.close_popover(SessionPopover::MobileMore);
                     },
                 ))
                 .child(action_btn(
@@ -1157,10 +1157,10 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
 pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
     let tr = st.tr();
     let input_active = tab.mobile.mobile_input_active.get();
-    let gesture_open = tab.mobile.mobile_gesture_help.get();
+    let gesture_open = tab.popover_is(SessionPopover::MobileGestureHelp);
     let term_open = tab.term.terminal_mode.get() != TerminalMode::Closed;
     let files_open = tab.files.show_files.get();
-    let more_open = tab.mobile.mobile_more_menu.get();
+    let more_open = tab.popover_is(SessionPopover::MobileMore);
 
     let t_ime = tab.clone();
     let t_mouse = tab.clone();
@@ -1231,9 +1231,7 @@ pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
                     tr.mobile_dock_mouse_mode(),
                     gesture_open,
                     Box::new(move || {
-                        let next = !t_mouse.mobile.mobile_gesture_help.get_untracked();
-                        t_mouse.clear_transient_overlays();
-                        t_mouse.mobile.mobile_gesture_help.set(next);
+                        let next = t_mouse.toggle_popover(SessionPopover::MobileGestureHelp);
                         if next && t_mouse.mobile.mobile_input_active.get_untracked() {
                             deactivate_mobile_input(&t_mouse);
                         }
@@ -1284,9 +1282,7 @@ pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
                     tr.mobile_dock_more(),
                     more_open,
                     Box::new(move || {
-                        let next = !t_more.mobile.mobile_more_menu.get_untracked();
-                        t_more.clear_transient_overlays();
-                        t_more.mobile.mobile_more_menu.set(next);
+                        let next = t_more.toggle_popover(SessionPopover::MobileMore);
                         if next && t_more.mobile.mobile_input_active.get_untracked() {
                             deactivate_mobile_input(&t_more);
                         }
@@ -1298,8 +1294,12 @@ pub fn mobile_bottom_bar(st: AppState, tab: SessionTab) -> impl IntoElement {
                     false,
                     Box::new(move || {
                         t_coll.mobile.mobile_toolbar_expanded.set(false);
-                        t_coll.mobile.mobile_gesture_help.set(false);
-                        t_coll.mobile.mobile_more_menu.set(false);
+                        if matches!(
+                            t_coll.active_popover.get_untracked(),
+                            Some(SessionPopover::MobileGestureHelp | SessionPopover::MobileMore)
+                        ) {
+                            t_coll.active_popover.set(None);
+                        }
                     }),
                 )),
         )

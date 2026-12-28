@@ -41,6 +41,16 @@ pub enum TerminalMode {
     Full,
 }
 
+/// Mutually exclusive transient session popovers and mobile bottom sheets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPopover {
+    ConnInfo,
+    Resolution,
+    Tunnels,
+    MobileMore,
+    MobileGestureHelp,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferItem {
     pub id: u64,
@@ -90,9 +100,7 @@ pub struct MobileState {
     pub mobile_keys_fn: Signal<bool>,
     pub mobile_show_virtual_mouse: Signal<bool>,
     pub mobile_show_lr_buttons: Signal<bool>,
-    pub mobile_gesture_help: Signal<bool>,
     pub mobile_toolbar_expanded: Signal<bool>,
-    pub mobile_more_menu: Signal<bool>,
     pub mobile_wheel_offset_y: Signal<f32>,
     pub virtual_ctrl: Signal<bool>,
     pub virtual_alt: Signal<bool>,
@@ -136,10 +144,8 @@ pub struct SessionTab {
     // Toolbar & panel visibility
     pub scale_mode: Signal<ScaleMode>,
     pub quality_preset: Signal<QualityPreset>,
-    pub show_conn_info: Signal<bool>,
-    pub show_res_menu: Signal<bool>,
+    pub active_popover: Signal<Option<SessionPopover>>,
     pub show_shortcuts: Signal<bool>,
-    pub show_tunnels: Signal<bool>,
     pub toolbar_collapsed: Signal<bool>,
     pub fullscreen: Signal<bool>,
     pub key_grab_enabled: Signal<bool>,
@@ -369,13 +375,26 @@ impl SessionTab {
         self.handle.disconnect();
     }
 
-    /// Close mutually exclusive transient mobile overlay sheets and popovers without
+    pub fn popover_is(&self, kind: SessionPopover) -> bool {
+        self.active_popover.get() == Some(kind)
+    }
+
+    pub fn toggle_popover(&self, kind: SessionPopover) -> bool {
+        let opening = self.active_popover.get_untracked() != Some(kind);
+        self.active_popover.set(opening.then_some(kind));
+        opening
+    }
+
+    pub fn close_popover(&self, kind: SessionPopover) {
+        if self.active_popover.get_untracked() == Some(kind) {
+            self.active_popover.set(None);
+        }
+    }
+
+    /// Close any mutually exclusive transient popover or mobile bottom sheet without
     /// altering `show_files`, `renaming_path`, or `terminal_mode`.
     pub fn clear_transient_overlays(&self) {
-        self.mobile.mobile_gesture_help.set(false);
-        self.mobile.mobile_more_menu.set(false);
-        self.show_conn_info.set(false);
-        self.show_res_menu.set(false);
+        self.active_popover.set(None);
     }
 
     pub fn sync_video_transform(&self) {
@@ -400,9 +419,14 @@ impl SessionTab {
     pub fn has_desktop_blocking_overlay(&self, settings_open: bool) -> bool {
         settings_open
             || self.files.show_files.get()
-            || self.show_tunnels.get()
-            || self.show_res_menu.get()
-            || self.show_conn_info.get()
+            || matches!(
+                self.active_popover.get(),
+                Some(
+                    SessionPopover::Tunnels
+                        | SessionPopover::Resolution
+                        | SessionPopover::ConnInfo
+                )
+            )
             || self.term.terminal_mode.get() == TerminalMode::Full
             || !self.connected.get()
             || self.reconnecting.get().is_some()
@@ -412,9 +436,14 @@ impl SessionTab {
     pub fn has_desktop_blocking_overlay_untracked(&self, settings_open: bool) -> bool {
         settings_open
             || self.files.show_files.get_untracked()
-            || self.show_tunnels.get_untracked()
-            || self.show_res_menu.get_untracked()
-            || self.show_conn_info.get_untracked()
+            || matches!(
+                self.active_popover.get_untracked(),
+                Some(
+                    SessionPopover::Tunnels
+                        | SessionPopover::Resolution
+                        | SessionPopover::ConnInfo
+                )
+            )
             || self.term.terminal_mode.get_untracked() == TerminalMode::Full
             || !self.connected.get_untracked()
             || self.reconnecting.get_untracked().is_some()
@@ -523,13 +552,15 @@ impl AppState {
         }
 
         let bridge = platform_bridge();
-        let svc_cfg_path = bridge.running_windows_service_config_path();
-        let initial_service_running =
-            svc_cfg_path.is_some() || bridge.is_windows_service_running();
-        let cfg_path = svc_cfg_path.unwrap_or_else(|| bridge.initial_config_path());
+        let initial_poll = bridge.poll_host_state(true);
+        let initial_service_running = initial_poll.service_running;
+        let cfg_path = initial_poll
+            .service_config_path
+            .unwrap_or_else(|| bridge.initial_config_path());
         let cfg = AppConfig::load_or_default(&cfg_path);
-        let initial_host_status = bridge.host_status();
+        let initial_host_status = initial_poll.host_status;
         let initial_host_running = matches!(initial_host_status, HostStatus::Running { .. });
+        let initial_vdd_installed = initial_poll.vdd_installed.unwrap_or(false);
 
         let app_owner = Owner::current();
         let dark_mode = signal(cfg.dark_mode);
@@ -583,7 +614,7 @@ impl AppState {
             copied_pin_gen: Rc::new(Cell::new(0)),
             pin_revealed: signal(false),
             service_running: signal(initial_service_running),
-            vdd_installed: signal(bridge.is_windows_vdd_installed()),
+            vdd_installed: signal(initial_vdd_installed),
             main_window: Rc::new(RefCell::new(None)),
             win_poll_gen: Rc::new(Cell::new(0)),
             config_data: Rc::new(RefCell::new(cfg)),
@@ -612,15 +643,15 @@ impl AppState {
                         let cur_path = st.config_path.get_untracked();
                         let fallback_path = bridge.initial_config_path();
                         let poll = tokio::task::spawn_blocking(move || {
-                            let (status, svc_running, svc_cfg) = bridge.poll_host_state();
-                            let target_path = svc_cfg.unwrap_or(fallback_path);
+                            let snap = bridge.poll_host_state(false);
+                            let target_path = snap.service_config_path.unwrap_or(fallback_path);
                             let switched_cfg = if target_path != cur_path {
                                 let loaded = AppConfig::load_or_default(&target_path);
                                 Some((target_path, loaded))
                             } else {
                                 None
                             };
-                            (status, svc_running, switched_cfg)
+                            (snap.host_status, snap.service_running, switched_cfg)
                         })
                         .await;
                         if let Ok((status, svc_running, switched_cfg)) = poll {
@@ -1231,16 +1262,20 @@ impl AppState {
         let cur_path = self.config_path.get_untracked();
         let fallback_path = bridge.initial_config_path();
         let res = tokio::task::spawn_blocking(move || {
-            let (status, svc_running, svc_cfg) = bridge.poll_host_state();
-            let target_path = svc_cfg.unwrap_or(fallback_path);
+            let snap = bridge.poll_host_state(true);
+            let target_path = snap.service_config_path.unwrap_or(fallback_path);
             let switched_cfg = if target_path != cur_path {
                 let loaded = AppConfig::load_or_default(&target_path);
                 Some((target_path, loaded))
             } else {
                 None
             };
-            let vdd_installed = bridge.is_windows_vdd_installed();
-            (status, svc_running, switched_cfg, vdd_installed)
+            (
+                snap.host_status,
+                snap.service_running,
+                switched_cfg,
+                snap.vdd_installed.unwrap_or(false),
+            )
         })
         .await;
         if let Ok((status, svc_running, switched_cfg, vdd_installed)) = res {
@@ -1480,10 +1515,8 @@ impl AppState {
             auto_res_tried: signal(false),
             scale_mode: signal(ScaleMode::Fit),
             quality_preset: signal(QualityPreset::AutoAbr),
-            show_conn_info: signal(false),
-            show_res_menu: signal(false),
+            active_popover: signal(None),
             show_shortcuts: signal(false),
-            show_tunnels: signal(false),
             toolbar_collapsed: signal(false),
             fullscreen: signal(false),
             key_grab_enabled: signal(false),
@@ -1527,9 +1560,7 @@ impl AppState {
                 mobile_keys_fn: signal(false),
                 mobile_show_virtual_mouse: signal(true),
                 mobile_show_lr_buttons: signal(false),
-                mobile_gesture_help: signal(false),
                 mobile_toolbar_expanded: signal(true),
-                mobile_more_menu: signal(false),
                 mobile_wheel_offset_y: signal(0.0),
                 virtual_ctrl: signal(false),
                 virtual_alt: signal(false),
