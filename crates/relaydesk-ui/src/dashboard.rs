@@ -823,9 +823,11 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                                 return;
                             }
                             if !pin_ok {
-                                st_conn.show_toast(
+                                let tr_toast = crate::i18n::Tr(st_conn.language.get_untracked());
+                                st_conn.show_toast(tr_toast.pick(
                                     "被控端未设置局域网 PIN，请先在被控端首页配置 PIN 码",
-                                );
+                                    "Remote host has no LAN PIN set; configure a PIN on its Devices page first",
+                                ));
                                 return;
                             }
                             if let Some(pin) = saved_pin.clone() {

@@ -203,17 +203,11 @@ impl SessionTab {
         let rows = self.term.term_rows.get_untracked();
         match next {
             TerminalMode::Closed => {
-                if prev == TerminalMode::Full {
-                    // Only unpause if no other condition keeps this tab paused (e.g. background tab).
-                    // The root effect in `lib.rs` also enforces this reactively.
-                    self.stream_paused_sent.set(false);
-                }
+                // Leave `stream_paused_sent` untouched so `lib.rs`'s reactive `sync_stream_paused`
+                // effect observes `true -> false` and actually resumes streaming on active tabs
+                // while keeping background keepalive tabs paused.
             }
             TerminalMode::Split => {
-                if prev == TerminalMode::Full {
-                    self.stream_paused_sent.set(false);
-                    self.handle.set_stream_paused(false);
-                }
                 if self.connected.get_untracked() && !self.term.term_open_sent.get_untracked() {
                     self.open_or_restart_terminal(cols, rows);
                 }
@@ -512,7 +506,7 @@ pub struct AppState {
     pub pin_revealed: Signal<bool>,
     pub service_running: Signal<bool>,
     pub vdd_installed: Signal<bool>,
-    pub vdd_count: Signal<usize>,
+    pub main_window: Rc<RefCell<Option<nsh_core::element::desktop::WindowRef>>>,
     win_poll_gen: Rc<Cell<u64>>,
 }
 
@@ -590,7 +584,7 @@ impl AppState {
             pin_revealed: signal(false),
             service_running: signal(initial_service_running),
             vdd_installed: signal(bridge.is_windows_vdd_installed()),
-            vdd_count: signal(bridge.active_windows_vdd_count()),
+            main_window: Rc::new(RefCell::new(None)),
             win_poll_gen: Rc::new(Cell::new(0)),
             config_data: Rc::new(RefCell::new(cfg)),
             config_rev: signal(0),
@@ -1246,14 +1240,12 @@ impl AppState {
                 None
             };
             let vdd_installed = bridge.is_windows_vdd_installed();
-            let vdd_count = bridge.active_windows_vdd_count();
-            (status, svc_running, switched_cfg, vdd_installed, vdd_count)
+            (status, svc_running, switched_cfg, vdd_installed)
         })
         .await;
-        if let Ok((status, svc_running, switched_cfg, vdd_installed, vdd_count)) = res {
+        if let Ok((status, svc_running, switched_cfg, vdd_installed)) = res {
             self.apply_host_poll_result(status, svc_running, switched_cfg);
             self.vdd_installed.set(vdd_installed);
-            self.vdd_count.set(vdd_count);
             Some((svc_running, vdd_installed))
         } else {
             None
@@ -1693,6 +1685,7 @@ impl AppState {
                         // size (not the default 1160x740 window bounds), and warn once when the host
                         // driver only exposes low modes such as 640x480.
                         let target = viewer_physical_display_size_untracked(
+                            st.main_window.borrow().as_ref(),
                             tab_ev.canvas_bounds.get_untracked(),
                         );
                         match decide_headless_auto_res(
@@ -2993,6 +2986,56 @@ mod tests {
             Some(true),
             "session Owner must be disposed after close_session"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_full_terminal_resumes_active_tab_and_keeps_background_paused() {
+        use nsh_core::element::Os;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let _guard = crate::tests::test_config_lock();
+        let dir = crate::tests::reset_isolated_test_config_dir("term-unpause");
+
+        #[component]
+        fn TermPauseHarness() -> impl IntoElement {
+            let st = AppState::init();
+            st.connect_lan("127.0.0.1".into(), 1, "1234".into(), None);
+            let tab = st.sessions.get_untracked()[0].clone();
+            let tid = tab.id;
+
+            // Enter Full terminal -> pauses stream.
+            tab.set_terminal_mode(TerminalMode::Full);
+            assert!(tab.stream_paused_sent.get());
+
+            // Closing Full terminal must leave `stream_paused_sent == true` so the root
+            // `sync_stream_paused` effect detects `true -> false` and actually resumes streaming.
+            tab.set_terminal_mode(TerminalMode::Closed);
+            assert!(tab.stream_paused_sent.get());
+
+            // Background tab stays paused; active tab resumes (`stream_paused_sent` flips false).
+            tab.sync_stream_paused(Some(tid + 999));
+            assert!(tab.stream_paused_sent.get());
+            tab.sync_stream_paused(Some(tid));
+            assert!(!tab.stream_paused_sent.get());
+
+            // Same contract for `Full -> Split`.
+            tab.set_terminal_mode(TerminalMode::Full);
+            assert!(tab.stream_paused_sent.get());
+            tab.set_terminal_mode(TerminalMode::Split);
+            assert!(tab.stream_paused_sent.get());
+            tab.sync_stream_paused(Some(tid));
+            assert!(!tab.stream_paused_sent.get());
+
+            st.shutdown_all();
+            view().child(text("term-unpause-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<TermPauseHarness>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("headless starts");
+        app.wait_for("term-unpause-ok").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

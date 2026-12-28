@@ -392,10 +392,8 @@ pub(super) fn resolution_popover(
     ];
 
     let card = scroll()
-        .when(!mobile, |v| v.w(px(310.0)))
-        .when(mobile, |v| v.w_full())
-        .max_h(px(480.0))
-        .max_h_full()
+        .when(!mobile, |v| v.w(px(310.0)).max_h(px(480.0)))
+        .when(mobile, |v| v.w_full().max_h_full())
         .p(px(14.0))
         .rounded(px(12.0))
         .bg(pal.surface)

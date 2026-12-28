@@ -193,15 +193,7 @@ pub trait PlatformBridge: Send + Sync + 'static {
         false
     }
 
-    fn active_windows_vdd_count(&self) -> usize {
-        0
-    }
-
     fn launch_windows_vdd_uac(&self, _flag: &str) -> Result<()> {
-        anyhow::bail!("Windows Virtual Display is only supported on Windows")
-    }
-
-    fn plug_windows_vdd(&self, _plug_in: bool) -> Result<()> {
         anyhow::bail!("Windows Virtual Display is only supported on Windows")
     }
 }

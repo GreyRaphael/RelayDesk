@@ -443,17 +443,6 @@ impl PlatformBridge for DesktopPlatformBridge {
         }
     }
 
-    fn active_windows_vdd_count(&self) -> usize {
-        #[cfg(target_os = "windows")]
-        {
-            relaydesk_core::platform::windows_vdd::active_virtual_monitor_count()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            0
-        }
-    }
-
     fn launch_windows_vdd_uac(&self, flag: &str) -> Result<()> {
         #[cfg(target_os = "windows")]
         {
@@ -462,22 +451,6 @@ impl PlatformBridge for DesktopPlatformBridge {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = flag;
-            anyhow::bail!("Windows Virtual Display is only supported on Windows")
-        }
-    }
-
-    fn plug_windows_vdd(&self, plug_in: bool) -> Result<()> {
-        #[cfg(target_os = "windows")]
-        {
-            if plug_in {
-                relaydesk_core::platform::windows_vdd::plug_in_virtual_monitor()
-            } else {
-                relaydesk_core::platform::windows_vdd::plug_out_virtual_monitor()
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = plug_in;
             anyhow::bail!("Windows Virtual Display is only supported on Windows")
         }
     }

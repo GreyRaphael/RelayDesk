@@ -864,10 +864,18 @@ pub fn resolve_viewer_physical_display_size(
 }
 
 /// Query the viewer's physical display size without subscribing (safe inside async event loops).
-pub fn viewer_physical_display_size_untracked(canvas_bounds: (f32, f32)) -> (u32, u32) {
+/// Pass the `WindowRef` captured inside `app_window("main")` so multi-monitor desktops read the
+/// visible main window's active display rather than falling back to the hidden host window.
+pub fn viewer_physical_display_size_untracked(
+    window_ref: Option<&nsh_core::element::desktop::WindowRef>,
+    canvas_bounds: (f32, f32),
+) -> (u32, u32) {
     nsh_core::element::reactive::untracked(|| {
         let displays = nsh_core::element::desktop::displays();
-        let active_id = nsh_core::element::desktop::window_state().and_then(|s| s.display);
+        let active_id = window_ref
+            .and_then(|w| w.state())
+            .or_else(nsh_core::element::desktop::window_state)
+            .and_then(|s| s.display);
         let sf = nsh_core::prelude::pixel_ratio().max(1.0);
         resolve_viewer_physical_display_size(&displays, active_id, canvas_bounds, sf)
     })

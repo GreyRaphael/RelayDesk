@@ -72,6 +72,7 @@ pub fn RelayDeskApp() -> impl IntoElement {
 
 fn root_shell(st: AppState) -> impl IntoElement {
     let win = current_window();
+    *st.main_window.borrow_mut() = Some(win.clone());
 
     // Desktop fullscreen state tracking shared by `on_close_press`, tray Quit, startup reset,
     // session fullscreen drive `effect`, and OS/WM `on_mode_change` reverse sync.
