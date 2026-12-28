@@ -264,28 +264,19 @@ impl HostEngine {
 
         // Relay agent registration & invite loop (when server + token are configured)
         if let (Some(endpoint), Some(auth_token)) = (cfg.server.clone(), cfg.auth_token.clone()) {
-            let sd = shutdown_rx.clone();
-            let rc = Arc::clone(&relay_connected);
-            let sc = Arc::clone(&active_sessions);
-            let pc = Arc::clone(&privacy_coord);
-            let listener = direct_listener.clone();
-            let b = Arc::clone(&backend);
-            let agent_cfg = cfg.clone();
-            tokio::spawn(async move {
-                run_agent_loop(
-                    agent_cfg,
-                    endpoint,
-                    auth_token,
-                    actual_port,
-                    listener,
-                    b,
-                    rc,
-                    sc,
-                    pc,
-                    sd,
-                )
-                .await;
-            });
+            let ctx = AgentLoopCtx {
+                cfg: cfg.clone(),
+                endpoint,
+                auth_token,
+                actual_port,
+                direct_listener: direct_listener.clone(),
+                backend: Arc::clone(&backend),
+                relay_connected: Arc::clone(&relay_connected),
+                active_sessions: Arc::clone(&active_sessions),
+                privacy_coord: Arc::clone(&privacy_coord),
+                shutdown: shutdown_rx.clone(),
+            };
+            tokio::spawn(run_agent_loop(ctx));
         }
 
         Ok(Self {
@@ -413,8 +404,7 @@ impl InProcessHostRuntime {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_agent_loop(
+struct AgentLoopCtx {
     cfg: HostConfig,
     endpoint: ServerEndpoint,
     auth_token: String,
@@ -424,27 +414,73 @@ async fn run_agent_loop(
     relay_connected: Arc<AtomicBool>,
     active_sessions: Arc<AtomicUsize>,
     privacy_coord: Arc<PrivacyCoordinator>,
-    mut shutdown: watch::Receiver<bool>,
-) {
+    shutdown: watch::Receiver<bool>,
+}
+
+struct InvitedSession {
+    endpoint: ServerEndpoint,
+    direct_listener: DirectTcpListener,
+    session_id: String,
+    session_token: String,
+    backend: Arc<dyn HostBackendFactory>,
+    enc_cfg: EncoderConfig,
+    hostname: String,
+    privacy_notice: Option<String>,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl AgentLoopCtx {
+    fn spawn_invited_session(&self, session_id: String, session_token: String) {
+        let sc = Arc::clone(&self.active_sessions);
+        let pc = Arc::clone(&self.privacy_coord);
+        let endpoint = self.endpoint.clone();
+        let direct_listener = self.direct_listener.clone();
+        let backend = Arc::clone(&self.backend);
+        let enc_cfg = self.cfg.encoder_cfg;
+        let hostname = self.cfg.device_name.clone();
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            sc.fetch_add(1, Ordering::Relaxed);
+            let (_privacy_guard, privacy_notice) = pc.acquire().await;
+            let invite = InvitedSession {
+                endpoint,
+                direct_listener,
+                session_id,
+                session_token,
+                backend,
+                enc_cfg,
+                hostname,
+                privacy_notice,
+                shutdown,
+            };
+            if let Err(e) = accept_invited_session(invite).await {
+                warn!(error = %e, "invited session ended");
+            }
+            sc.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+}
+
+async fn run_agent_loop(mut ctx: AgentLoopCtx) {
     let mut backoff = Duration::from_secs(1);
 
     loop {
-        if *shutdown.borrow() {
+        if *ctx.shutdown.borrow() {
             break;
         }
-        match connect_ws_endpoint(&endpoint, "/ws/agent", Some(&auth_token)).await {
+        match connect_ws_endpoint(&ctx.endpoint, "/ws/agent", Some(&ctx.auth_token)).await {
             Ok(mut ws) => {
                 backoff = Duration::from_secs(1);
                 let register = AgentToServer::Register {
-                    device_id: cfg.device_id.clone(),
-                    name: cfg.device_name.clone(),
+                    device_id: ctx.cfg.device_id.clone(),
+                    name: ctx.cfg.device_name.clone(),
                     os: std::env::consts::OS.to_string(),
-                    lan_addrs: if cfg.advertise_lan {
+                    lan_addrs: if ctx.cfg.advertise_lan {
                         local_lan_ipv4s()
                     } else {
                         Vec::new()
                     },
-                    direct_port: cfg.advertise_lan.then_some(actual_port),
+                    direct_port: ctx.cfg.advertise_lan.then_some(ctx.actual_port),
                 };
                 if let Ok(text) = serde_json::to_string(&register) {
                     if ws.send(Message::Text(text.into())).await.is_err() {
@@ -452,8 +488,8 @@ async fn run_agent_loop(
                     }
                     let _ = ws.flush().await;
                 }
-                relay_connected.store(true, Ordering::Relaxed);
-                info!(device = %cfg.device_name, "host connected to relay");
+                ctx.relay_connected.store(true, Ordering::Relaxed);
+                info!(device = %ctx.cfg.device_name, "host connected to relay");
 
                 let mut hb = tokio::time::interval(HEARTBEAT_INTERVAL);
                 hb.tick().await;
@@ -461,9 +497,9 @@ async fn run_agent_loop(
 
                 loop {
                     tokio::select! {
-                        _ = shutdown.changed() => {
+                        _ = ctx.shutdown.changed() => {
                             let _ = ws.close(None).await;
-                            relay_connected.store(false, Ordering::Relaxed);
+                            ctx.relay_connected.store(false, Ordering::Relaxed);
                             return;
                         }
                         _ = hb.tick() => {
@@ -495,35 +531,7 @@ async fn run_agent_loop(
                                             viewer_name,
                                         }) => {
                                             info!(%session_id, %viewer_name, "received session invite");
-                                            let ep = endpoint.clone();
-                                            let dl = direct_listener.clone();
-                                            let b = Arc::clone(&backend);
-                                            let sc = Arc::clone(&active_sessions);
-                                            let pc = Arc::clone(&privacy_coord);
-                                            let enc_cfg = cfg.encoder_cfg;
-                                            let hn = cfg.device_name.clone();
-                                            let sess_sd = shutdown.clone();
-                                            tokio::spawn(async move {
-                                                sc.fetch_add(1, Ordering::Relaxed);
-                                                let (_privacy_guard, privacy_notice) =
-                                                    pc.acquire().await;
-                                                if let Err(e) = accept_invited_session(
-                                                    ep,
-                                                    dl,
-                                                    session_id,
-                                                    session_token,
-                                                    b,
-                                                    enc_cfg,
-                                                    &hn,
-                                                    privacy_notice,
-                                                    sess_sd,
-                                                )
-                                                .await
-                                                {
-                                                    warn!(error = %e, "invited session ended");
-                                                }
-                                                sc.fetch_sub(1, Ordering::Relaxed);
-                                            });
+                                            ctx.spawn_invited_session(session_id, session_token);
                                         }
                                         Ok(ServerToAgent::Error { message }) => {
                                             warn!(%message, "relay error message");
@@ -543,7 +551,7 @@ async fn run_agent_loop(
                         }
                     }
                 }
-                relay_connected.store(false, Ordering::Relaxed);
+                ctx.relay_connected.store(false, Ordering::Relaxed);
             }
             Err(e) => {
                 warn!(error = %e, retry_secs = backoff.as_secs(), "failed to connect to relay");
@@ -551,7 +559,7 @@ async fn run_agent_loop(
         }
 
         tokio::select! {
-            _ = shutdown.changed() => break,
+            _ = ctx.shutdown.changed() => break,
             _ = tokio::time::sleep(backoff) => {}
         }
         backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -560,40 +568,35 @@ async fn run_agent_loop(
 
 /// Race LAN direct upgrade vs WSS relay so LAN traffic stays off the VPS while
 /// off-LAN viewers connect over WSS without any extra round-trip.
-#[allow(clippy::too_many_arguments)]
-async fn accept_invited_session(
-    endpoint: ServerEndpoint,
-    direct_listener: DirectTcpListener,
-    session_id: String,
-    session_token: String,
-    backend: Arc<dyn HostBackendFactory>,
-    enc_cfg: EncoderConfig,
-    hostname: &str,
-    privacy_notice: Option<String>,
-    shutdown: watch::Receiver<bool>,
-) -> Result<()> {
-    let lan_rx = direct_listener
-        .register_invite_token(session_token.clone())
+async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
+    let lan_rx = invite
+        .direct_listener
+        .register_invite_token(invite.session_token.clone())
         .await;
 
-    let mut relay_transport =
-        connect_relay_session(&endpoint, &session_id, &session_token, "host").await?;
+    let mut relay_transport = connect_relay_session(
+        &invite.endpoint,
+        &invite.session_id,
+        &invite.session_token,
+        "host",
+    )
+    .await?;
 
     // Wait for either a LAN direct viewer OR the first control message arriving on the relay channel.
     let chosen: DualSessionTransport = tokio::select! {
         lan_res = lan_rx => {
             if let Ok(lan_t) = lan_res {
-                info!(%session_id, "session upgraded to LAN direct");
+                info!(session_id = %invite.session_id, "session upgraded to LAN direct");
                 lan_t
             } else {
                 relay_transport
             }
         }
         first_ctrl = tokio::time::timeout(Duration::from_secs(15), relay_transport.ctrl.rx.recv()) => {
-            direct_listener.remove_invite_token(&session_token).await;
+            invite.direct_listener.remove_invite_token(&invite.session_token).await;
             match first_ctrl {
                 Ok(Ok(Some(_first_msg))) => {
-                    info!(%session_id, "session running over WSS relay");
+                    info!(session_id = %invite.session_id, "session running over WSS relay");
                     relay_transport
                 }
                 _ => {
@@ -605,23 +608,13 @@ async fn accept_invited_session(
 
     run_host_session_with_shutdown(
         chosen,
-        backend,
-        enc_cfg,
-        hostname,
-        privacy_notice,
-        shutdown,
+        invite.backend,
+        invite.enc_cfg,
+        &invite.hostname,
+        invite.privacy_notice,
+        invite.shutdown,
     )
     .await
-}
-
-pub async fn run_host_session(
-    transport: DualSessionTransport,
-    backend: Arc<dyn HostBackendFactory>,
-    enc_cfg: EncoderConfig,
-    hostname: &str,
-) -> Result<()> {
-    let (_tx, rx) = watch::channel(false);
-    run_host_session_with_shutdown(transport, backend, enc_cfg, hostname, None, rx).await
 }
 
 fn build_display_list(capturer: &dyn ScreenCapturer) -> ControlMsg {

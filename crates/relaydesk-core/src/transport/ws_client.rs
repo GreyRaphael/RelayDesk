@@ -366,41 +366,6 @@ pub async fn connect_ws_endpoint(
     Ok(ws)
 }
 
-/// Connect a WebSocket (`ws://` or `wss://`) using default TLS settings and optional HTTP proxy.
-pub async fn connect_ws(
-    ws_url: &str,
-    bearer_token: Option<&str>,
-    http_proxy: Option<&str>,
-) -> Result<WebSocketStream<TransportStream>> {
-    let parsed = Url::parse(ws_url).with_context(|| format!("invalid ws url: {ws_url}"))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow!("ws url missing host: {ws_url}"))?;
-    let use_tls = match parsed.scheme() {
-        "wss" => true,
-        "ws" => false,
-        other => bail!("unsupported ws scheme: {other}"),
-    };
-    let host_port = match parsed.port() {
-        Some(p) => format!("{host}:{p}"),
-        None => host.to_string(),
-    };
-    let mut path = parsed.path().to_string();
-    if let Some(q) = parsed.query() {
-        path.push('?');
-        path.push_str(q);
-    }
-    let endpoint = ServerEndpoint {
-        host: host_port,
-        use_tls,
-        http_proxy: http_proxy.map(str::to_owned),
-        tls_sni_override: None,
-        tls_cert_sha256: None,
-        tls_insecure_skip_verify: false,
-    };
-    connect_ws_endpoint(&endpoint, &path, bearer_token).await
-}
-
 async fn connect_via_http_proxy(
     proxy_url: &str,
     target_host: &str,

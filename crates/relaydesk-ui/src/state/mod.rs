@@ -22,7 +22,7 @@ pub use session::{
 use crate::bridge::{AutoConnectRequest, PlatformBridge, platform_bridge};
 use crate::i18n::Tr;
 use crate::video_renderer::{
-    HeadlessAutoResAction, ScaleMode, VideoFrameHub, decide_headless_auto_res,
+    HeadlessAutoResAction, VideoFrameHub, decide_headless_auto_res,
     viewer_physical_display_size_untracked,
 };
 use nsh_core::prelude::*;
@@ -30,21 +30,20 @@ use relaydesk_core::{
     HostStatus,
     codec::CodecPreference,
     config::{AppConfig, SavedDeviceKind, UiLanguage},
-    file_transfer::default_downloads_dir,
     transport::{
         api_client::RelayApiClient,
         lan::{DiscoveredLanPeer, local_lan_ipv4s, scan_lan_peers},
         ws_client::ServerEndpoint,
     },
-    viewer::{ConnectTarget, QualityPreset, ViewerEvent, ViewerSession},
+    viewer::{ConnectTarget, ViewerEvent, ViewerSession},
 };
-use relaydesk_proto::{DeviceInfo, FileConflictPolicy};
+use relaydesk_proto::DeviceInfo;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -432,10 +431,7 @@ impl AppState {
     }
 
     pub fn toggle_language(&self) {
-        let next = match self.language.get_untracked() {
-            UiLanguage::Zh => UiLanguage::En,
-            UiLanguage::En => UiLanguage::Zh,
-        };
+        let next = self.language.get_untracked().toggle();
         self.language.set(next);
         self.update_config(|c| c.language = next);
         self.save_config();
@@ -1024,88 +1020,8 @@ impl AppState {
         // caller's transient `when(...)`/`dynamic(...)` owner). `close_session()` disposes this
         // root after unmounting so closed sessions leak zero signals or spawned event tasks.
         let (session_owner, tab) = self.app_owner.run(|| {
-            nsh_core::element::reactive::create_root(|| SessionTab {
-            owner: Owner::current(),
-            id,
-            target_key: target_key.clone(),
-            title: signal(title),
-            remote_os: signal(os),
-            handle: handle.clone(),
-            video_hub: Arc::clone(&video_hub),
-            connected: signal(false),
-            transport: signal(None),
-            decoder_backend: signal(String::new()),
-            remote_size: signal((0, 0)),
-            fps: signal(0.0),
-            rtt_ms: signal(0),
-            kbps: signal(0),
-            reconnecting: signal(None),
-            disconnected: signal(None),
-            notice: signal(None),
-            displays: signal(Vec::new()),
-            active_display: signal(0),
-            modes: signal(Vec::new()),
-            is_headless: signal(false),
-            initial_res: signal(None),
-            auto_res_tried: signal(false),
-            scale_mode: signal(ScaleMode::Fit),
-            quality_preset: signal(QualityPreset::AutoAbr),
-            active_popover: signal(None),
-            show_shortcuts: signal(false),
-            toolbar_collapsed: signal(false),
-            fullscreen: signal(false),
-            key_grab_enabled: signal(false),
-            stream_paused_sent: Rc::new(Cell::new(false)),
-            zoom: signal(1.0),
-            pan_x: signal(0.0),
-            pan_y: signal(0.0),
-            canvas_bounds: signal((1280.0, 720.0)),
-            has_remote_cursor: signal(false),
-            last_local_mouse_at: Rc::new(Cell::new(None)),
-            desktop_mouse_up_hook: Rc::new(RefCell::new(None)),
-            closing: Arc::new(AtomicBool::new(false)),
-            files: FilesState {
-                show_files: signal(false),
-                remote_path: signal(String::new()),
-                remote_parent: signal(None),
-                remote_entries: signal(Vec::new()),
-                files_loading: signal(false),
-                files_error: signal(None),
-                transfers: signal(Vec::new()),
-                conflict_policy: signal(FileConflictPolicy::Rename),
-                local_download_dir: signal(default_downloads_dir()),
-                mkdir_text: signal(String::new()),
-                renaming_path: signal(None),
-                rename_text: signal(String::new()),
-                staged_temp_uploads: Rc::new(RefCell::new(HashMap::new())),
-            },
-            term: TerminalState {
-                terminal_mode: signal(TerminalMode::Closed),
-                term_id: signal(0),
-                term_ref: component_ref(),
-                term_open_sent: signal(false),
-                term_exit_msg: signal(None),
-                term_cols: signal(if crate::theme::is_mobile() { 48 } else { 100 }),
-                term_rows: signal(24),
-                term_pending: Rc::new(RefCell::new(Vec::new())),
-                term_history: Rc::new(RefCell::new(Vec::new())),
-            },
-            mobile: MobileState {
-                mobile_input_active: signal(false),
-                mobile_keys_fn: signal(false),
-                mobile_show_virtual_mouse: signal(true),
-                mobile_show_lr_buttons: signal(false),
-                mobile_toolbar_expanded: signal(true),
-                mobile_wheel_offset_y: signal(0.0),
-                virtual_ctrl: signal(false),
-                virtual_alt: signal(false),
-                virtual_shift: signal(false),
-                virtual_meta: signal(false),
-            },
-            tunnels: signal(Vec::new()),
-            tunnel_local_port: signal("18080".to_string()),
-            tunnel_target_host: signal("127.0.0.1".to_string()),
-            tunnel_target_port: signal("8080".to_string()),
+            nsh_core::element::reactive::create_root(|| {
+                SessionTab::new(id, target_key, title, os, handle, video_hub)
             })
         });
 
@@ -1122,374 +1038,19 @@ impl AppState {
                 tokio::spawn(driver_fut);
                 let mut headless_warned = false;
                 while let Some(ev) = event_rx.recv().await {
-                if tab_ev.closing.load(Ordering::Acquire) {
-                    break;
-                }
-                match ev {
-                    ViewerEvent::Connected {
-                        transport,
-                        hostname,
-                        os,
-                        width,
-                        height,
-                        decoder_backend,
-                    } => {
-                        tab_ev.connected.set(true);
-                        tab_ev.transport.set(Some(transport));
-                        tab_ev.decoder_backend.set(decoder_backend.to_string());
-                        if !hostname.is_empty() {
-                            tab_ev.title.set(hostname.clone());
-                        }
-                        if !os.is_empty() {
-                            tab_ev.remote_os.set(os.clone());
-                        }
-                        if !os.is_empty() || !hostname.is_empty() {
-                            let mut changed = false;
-                            st.update_config(|c| {
-                                changed = backfill_saved_device_meta(
-                                    &mut c.saved_devices,
-                                    &tab_ev.target_key,
-                                    &os,
-                                    &hostname,
-                                );
-                            });
-                            if changed {
-                                st.save_config();
-                            }
-                        }
-                        tab_ev.remote_size.set((width, height));
-                        if tab_ev.initial_res.get_untracked().is_none() && width > 0 && height > 0 {
-                            tab_ev.initial_res.set(Some((width, height)));
-                        }
-                        tab_ev.auto_res_tried.set(false);
-                        headless_warned = false;
-                        tab_ev.reconnecting.set(None);
-                        tab_ev.disconnected.set(None);
-                        let pause = should_pause_stream_for(
-                            st.active_tab.get_untracked(),
-                            tab_ev.id,
-                            tab_ev.term.terminal_mode.get_untracked(),
-                        );
-                        tab_ev.stream_paused_sent.set(pause);
-                        if pause {
-                            tab_ev.handle.set_stream_paused(true);
-                        }
-                        if tab_ev.term.terminal_mode.get_untracked() != TerminalMode::Closed
-                            && !tab_ev.term.term_open_sent.get_untracked()
-                        {
-                            let c = tab_ev.term.term_cols.get_untracked();
-                            let r = tab_ev.term.term_rows.get_untracked();
-                            tab_ev.open_or_restart_terminal(c, r);
-                        }
-                        info!(session = id, %hostname, width, height, "viewer connected");
+                    if tab_ev.closing.load(Ordering::Acquire) {
+                        break;
                     }
-                    ViewerEvent::Frame(bgra) => {
-                        let (w, h) = (bgra.width, bgra.height);
-                        if tab_ev.remote_size.get_untracked() != (w, h) {
-                            tab_ev.remote_size.set((w, h));
-                        }
-                        tab_ev.video_hub.push_frame(bgra);
-                    }
-                    ViewerEvent::CursorShape {
-                        width,
-                        height,
-                        hotspot_x,
-                        hotspot_y,
-                        bgra,
-                    } => {
-                        tab_ev.video_hub.set_cursor_shape(
-                            width,
-                            height,
-                            hotspot_x.max(0) as u32,
-                            hotspot_y.max(0) as u32,
-                            bgra,
-                        );
-                        if !tab_ev.has_remote_cursor.get_untracked() {
-                            tab_ev.has_remote_cursor.set(true);
-                        }
-                    }
-                    ViewerEvent::CursorPos {
-                        x_norm,
-                        y_norm,
-                        visible,
-                    } => {
-                        // On mobile Mouse Mode, the local touch gesture engine owns the pointer.
-                        // On desktop, suppress delayed remote cursor echoes for 150ms after local
-                        // mouse movement so the rendered remote cursor stays locked at 0ms latency
-                        // with zero backward snap/ghosting.
-                        if !crate::theme::is_mobile() {
-                            let recently_moved = tab_ev
-                                .last_local_mouse_at
-                                .get()
-                                .is_some_and(|t| t.elapsed() < Duration::from_millis(150));
-                            if !recently_moved {
-                                tab_ev.video_hub.set_cursor_pos(x_norm, y_norm, visible);
-                            }
-                        }
-                    }
-                    ViewerEvent::Displays {
-                        displays,
-                        active_index,
-                        modes,
-                        is_headless,
-                    } => {
-                        let (cur_w, cur_h) = displays
-                            .iter()
-                            .find(|d| d.index == active_index)
-                            .map(|d| (d.width, d.height))
-                            .filter(|&(w, h)| w > 0 && h > 0)
-                            .unwrap_or_else(|| tab_ev.remote_size.get_untracked());
-                        tab_ev.displays.set(displays);
-                        tab_ev.active_display.set(active_index);
-                        tab_ev.modes.set(modes.clone());
-                        tab_ev.is_headless.set(is_headless);
-                        if tab_ev.initial_res.get_untracked().is_none() && cur_w > 0 && cur_h > 0 {
-                            tab_ev.initial_res.set(Some((cur_w, cur_h)));
-                        }
-
-                        // Auto-upgrade tiny headless resolution using the viewer's physical monitor
-                        // size (not the default 1160x740 window bounds), and warn once when the host
-                        // driver only exposes low modes such as 640x480.
-                        let target = viewer_physical_display_size_untracked(
-                            st.main_window.borrow().as_ref(),
-                            tab_ev.canvas_bounds.get_untracked(),
-                        );
-                        match decide_headless_auto_res(
-                            is_headless,
-                            (cur_w, cur_h),
-                            target,
-                            &modes,
-                            tab_ev.auto_res_tried.get_untracked(),
-                            headless_warned,
-                        ) {
-                            HeadlessAutoResAction::Switch(best) => {
-                                tab_ev.auto_res_tried.set(true);
-                                tab_ev.handle.set_resolution(best.width, best.height);
-                            }
-                            HeadlessAutoResAction::WarnOnly => {
-                                headless_warned = true;
-                                let tr = Tr(st.language.get_untracked());
-                                tab_ev.notice.set(Some(if tr.is_zh() {
-                                    format!(
-                                        "远端无头主机驱动仅提供 {cur_w}×{cur_h}，请在远端安装虚拟显示器驱动或插入 HDMI 欺骗器以解锁 1080P/2K"
-                                    )
-                                } else {
-                                    format!(
-                                        "Headless host driver only exposes {cur_w}×{cur_h}; install the Virtual Display Driver or plug in an HDMI dummy plug for 1080p/2K"
-                                    )
-                                }));
-                            }
-                            HeadlessAutoResAction::None => {}
-                        }
-                    }
-                    ViewerEvent::ResolutionChanged {
-                        ok,
-                        width,
-                        height,
-                        error,
-                    } => {
-                        let tr = Tr(st.language.get_untracked());
-                        if ok {
-                            tab_ev.remote_size.set((width, height));
-                            tab_ev.notice.set(Some(if tr.is_zh() {
-                                format!("分辨率已切换至 {width}×{height}")
-                            } else {
-                                format!("Resolution changed to {width}×{height}")
-                            }));
-                        } else if let Some(err) = error {
-                            tab_ev.notice.set(Some(if tr.is_zh() {
-                                format!("切换分辨率失败：{err}")
-                            } else {
-                                format!("Failed to change resolution: {err}")
-                            }));
-                        }
-                    }
-                    ViewerEvent::Clipboard(text) => {
-                        // Sync remote clipboard text directly into NSH's cross-platform clipboard (works on Android too!).
-                        drop(set_clipboard_text(text));
-                    }
-                    ViewerEvent::FileList {
-                        path,
-                        parent,
-                        entries,
-                        error,
-                    } => {
-                        tab_ev.files.files_loading.set(false);
-                        tab_ev.files.remote_path.set(path);
-                        tab_ev.files.remote_parent.set(parent);
-                        tab_ev.files.remote_entries.set(entries);
-                        tab_ev.files.files_error.set(error);
-                    }
-                    ViewerEvent::TransferProgress {
-                        id: tid,
-                        name,
-                        done_bytes,
-                        total_bytes,
-                        is_upload,
-                    } => {
-                        tab_ev.files.transfers.update(|list| {
-                            if let Some(item) = list.iter_mut().find(|t| t.id == tid) {
-                                item.done_bytes = done_bytes;
-                                item.total_bytes = total_bytes;
-                            } else {
-                                list.insert(
-                                    0,
-                                    TransferItem {
-                                        id: tid,
-                                        name,
-                                        done_bytes,
-                                        total_bytes,
-                                        is_upload,
-                                        finished: None,
-                                    },
-                                );
-                                prune_transfers(list, 20);
-                            }
-                        });
-                    }
-                    ViewerEvent::TransferFinished {
-                        id: tid,
-                        name,
-                        ok,
-                        detail,
-                        is_upload,
-                    } => {
-                        tab_ev.files.transfers.update(|list| {
-                            if let Some(item) = list.iter_mut().find(|t| t.id == tid) {
-                                item.finished = Some((ok, detail.clone()));
-                                if ok {
-                                    item.done_bytes = item.total_bytes;
-                                }
-                            } else {
-                                list.insert(
-                                    0,
-                                    TransferItem {
-                                        id: tid,
-                                        name: name.clone(),
-                                        done_bytes: if ok { 1 } else { 0 },
-                                        total_bytes: 1,
-                                        is_upload,
-                                        finished: Some((ok, detail.clone())),
-                                    },
-                                );
-                                prune_transfers(list, 20);
-                            }
-                        });
-                        if is_upload {
-                            tab_ev.take_and_remove_temp_upload(&name);
-                            if ok && tab_ev.files.show_files.get_untracked() {
-                                tab_ev
-                                    .handle
-                                    .list_files(tab_ev.files.remote_path.get_untracked());
-                            }
-                        } else {
-                            let tr = Tr(st.language.get_untracked());
-                            let msg = if ok {
-                                if tr.is_zh() {
-                                    format!("下载完成：{name} ({detail})")
-                                } else {
-                                    format!("Downloaded: {name} ({detail})")
-                                }
-                            } else if tr.is_zh() {
-                                format!("下载失败：{name} ({detail})")
-                            } else {
-                                format!("Download failed: {name} ({detail})")
-                            };
-                            tab_ev.notice.set(Some(msg));
-                        }
-                    }
-                    ViewerEvent::TerminalOutput { id: tid, data } => {
-                        if tid == tab_ev.term.term_id.get_untracked() {
-                            tab_ev.push_terminal_output(data);
-                        }
-                    }
-                    ViewerEvent::TerminalClosed {
-                        id: tid,
-                        exit_code,
-                        error,
-                    } => {
-                        if tid == tab_ev.term.term_id.get_untracked() {
-                            tab_ev.term.term_open_sent.set(false);
-                            let tr = Tr(st.language.get_untracked());
-                            let msg = match (exit_code, error) {
-                                (_, Some(err)) => {
-                                    if tr.is_zh() {
-                                        format!("终端启动失败：{err}")
-                                    } else {
-                                        format!("Terminal failed to start: {err}")
-                                    }
-                                }
-                                (Some(code), None) => {
-                                    if tr.is_zh() {
-                                        format!("终端已退出 (exit {code})")
-                                    } else {
-                                        format!("Terminal exited (exit {code})")
-                                    }
-                                }
-                                (None, None) => tr
-                                    .pick("终端会话已结束", "Terminal session ended")
-                                    .to_string(),
-                            };
-                            tab_ev.term.term_exit_msg.set(Some(msg));
-                        }
-                    }
-                    ViewerEvent::TunnelsUpdated(rules) => {
-                        tab_ev.tunnels.set(rules);
-                    }
-                    ViewerEvent::Notice(msg) => {
-                        tab_ev.notice.set(Some(msg));
-                    }
-                    ViewerEvent::DecoderChanged(label) => {
-                        tab_ev.decoder_backend.set(label.to_string());
-                    }
-                    ViewerEvent::Stats { fps, rtt_ms, kbps } => {
-                        tab_ev.fps.set(fps);
-                        tab_ev.rtt_ms.set(rtt_ms);
-                        tab_ev.kbps.set(kbps);
-                    }
-                    ViewerEvent::Reconnecting {
-                        attempt,
-                        delay_secs,
-                        reason,
-                    } => {
-                        tab_ev.connected.set(false);
-                        tab_ev.has_remote_cursor.set(false);
-                        if !crate::theme::is_mobile() {
-                            tab_ev.video_hub.set_cursor_pos(0.5, 0.5, false);
-                        }
-                        tab_ev.tunnels.set(Vec::new());
-                        tab_ev.term.term_open_sent.set(false);
-                        tab_ev.handle_reconnect_transfers(&reason, st.language.get_untracked());
-                        tab_ev.reconnecting.set(Some((attempt, delay_secs, reason)));
-                    }
-                    ViewerEvent::Disconnected(reason) => {
-                        tab_ev.connected.set(false);
-                        tab_ev.has_remote_cursor.set(false);
-                        if !crate::theme::is_mobile() {
-                            tab_ev.video_hub.set_cursor_pos(0.5, 0.5, false);
-                        }
-                        tab_ev.tunnels.set(Vec::new());
-                        tab_ev.reconnecting.set(None);
-                        tab_ev.disconnected.set(Some(reason.clone()));
-                        if crate::theme::is_mobile() {
-                            crate::mobile_controls::clear_mobile_overlays_on_disconnect(&tab_ev);
-                        }
-                        tab_ev.handle_reconnect_transfers(&reason, st.language.get_untracked());
-                        if let Some(pk) = &lan_pin_key
-                            && reason.contains("PIN") {
-                                st.remembered_lan_pins.borrow_mut().remove(pk);
-                                let mut cleared = false;
-                                st.update_config(|c| {
-                                    cleared = clear_saved_lan_pin(c, pk);
-                                });
-                                if cleared {
-                                    st.save_config();
-                                }
-                            }
+                    if !handle_viewer_event(
+                        &st,
+                        &tab_ev,
+                        ev,
+                        lan_pin_key.as_deref(),
+                        &mut headless_warned,
+                    ) {
                         break;
                     }
                 }
-            }
             });
         });
     }
@@ -1547,5 +1108,379 @@ impl AppState {
             self.bridge.stop_host();
         }
     }
+}
+
+/// Apply one incoming [`ViewerEvent`] to `tab` / `st`. Returns `false` when the session ended.
+fn handle_viewer_event(
+    st: &AppState,
+    tab: &SessionTab,
+    ev: ViewerEvent,
+    lan_pin_key: Option<&str>,
+    headless_warned: &mut bool,
+) -> bool {
+    match ev {
+        ViewerEvent::Connected {
+            transport,
+            hostname,
+            os,
+            width,
+            height,
+            decoder_backend,
+        } => {
+            tab.connected.set(true);
+            tab.transport.set(Some(transport));
+            tab.decoder_backend.set(decoder_backend.to_string());
+            if !hostname.is_empty() {
+                tab.title.set(hostname.clone());
+            }
+            if !os.is_empty() {
+                tab.remote_os.set(os.clone());
+            }
+            if !os.is_empty() || !hostname.is_empty() {
+                let mut changed = false;
+                st.update_config(|c| {
+                    changed = backfill_saved_device_meta(
+                        &mut c.saved_devices,
+                        &tab.target_key,
+                        &os,
+                        &hostname,
+                    );
+                });
+                if changed {
+                    st.save_config();
+                }
+            }
+            tab.remote_size.set((width, height));
+            if tab.initial_res.get_untracked().is_none() && width > 0 && height > 0 {
+                tab.initial_res.set(Some((width, height)));
+            }
+            tab.auto_res_tried.set(false);
+            *headless_warned = false;
+            tab.reconnecting.set(None);
+            tab.disconnected.set(None);
+            let pause = should_pause_stream_for(
+                st.active_tab.get_untracked(),
+                tab.id,
+                tab.term.terminal_mode.get_untracked(),
+            );
+            tab.stream_paused_sent.set(pause);
+            if pause {
+                tab.handle.set_stream_paused(true);
+            }
+            if tab.term.terminal_mode.get_untracked() != TerminalMode::Closed
+                && !tab.term.term_open_sent.get_untracked()
+            {
+                let c = tab.term.term_cols.get_untracked();
+                let r = tab.term.term_rows.get_untracked();
+                tab.open_or_restart_terminal(c, r);
+            }
+            info!(session = tab.id, %hostname, width, height, "viewer connected");
+        }
+        ViewerEvent::Frame(bgra) => {
+            let (w, h) = (bgra.width, bgra.height);
+            if tab.remote_size.get_untracked() != (w, h) {
+                tab.remote_size.set((w, h));
+            }
+            tab.video_hub.push_frame(bgra);
+        }
+        ViewerEvent::CursorShape {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            bgra,
+        } => {
+            tab.video_hub.set_cursor_shape(
+                width,
+                height,
+                hotspot_x.max(0) as u32,
+                hotspot_y.max(0) as u32,
+                bgra,
+            );
+            if !tab.has_remote_cursor.get_untracked() {
+                tab.has_remote_cursor.set(true);
+            }
+        }
+        ViewerEvent::CursorPos {
+            x_norm,
+            y_norm,
+            visible,
+        } => {
+            // On mobile Mouse Mode, the local touch gesture engine owns the pointer.
+            // On desktop, suppress delayed remote cursor echoes for 150ms after local
+            // mouse movement so the rendered remote cursor stays locked at 0ms latency
+            // with zero backward snap/ghosting.
+            if !crate::theme::is_mobile() {
+                let recently_moved = tab
+                    .last_local_mouse_at
+                    .get()
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(150));
+                if !recently_moved {
+                    tab.video_hub.set_cursor_pos(x_norm, y_norm, visible);
+                }
+            }
+        }
+        ViewerEvent::Displays {
+            displays,
+            active_index,
+            modes,
+            is_headless,
+        } => {
+            let (cur_w, cur_h) = displays
+                .iter()
+                .find(|d| d.index == active_index)
+                .map(|d| (d.width, d.height))
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unwrap_or_else(|| tab.remote_size.get_untracked());
+            tab.displays.set(displays);
+            tab.active_display.set(active_index);
+            tab.modes.set(modes.clone());
+            tab.is_headless.set(is_headless);
+            if tab.initial_res.get_untracked().is_none() && cur_w > 0 && cur_h > 0 {
+                tab.initial_res.set(Some((cur_w, cur_h)));
+            }
+
+            // Auto-upgrade tiny headless resolution using the viewer's physical monitor
+            // size (not the default 1160x740 window bounds), and warn once when the host
+            // driver only exposes low modes such as 640x480.
+            let target = viewer_physical_display_size_untracked(
+                st.main_window.borrow().as_ref(),
+                tab.canvas_bounds.get_untracked(),
+            );
+            match decide_headless_auto_res(
+                is_headless,
+                (cur_w, cur_h),
+                target,
+                &modes,
+                tab.auto_res_tried.get_untracked(),
+                *headless_warned,
+            ) {
+                HeadlessAutoResAction::Switch(best) => {
+                    tab.auto_res_tried.set(true);
+                    tab.handle.set_resolution(best.width, best.height);
+                }
+                HeadlessAutoResAction::WarnOnly => {
+                    *headless_warned = true;
+                    let tr = Tr(st.language.get_untracked());
+                    tab.notice.set(Some(if tr.is_zh() {
+                        format!(
+                            "远端无头主机驱动仅提供 {cur_w}×{cur_h}，请在远端安装虚拟显示器驱动或插入 HDMI 欺骗器以解锁 1080P/2K"
+                        )
+                    } else {
+                        format!(
+                            "Headless host driver only exposes {cur_w}×{cur_h}; install the Virtual Display Driver or plug in an HDMI dummy plug for 1080p/2K"
+                        )
+                    }));
+                }
+                HeadlessAutoResAction::None => {}
+            }
+        }
+        ViewerEvent::ResolutionChanged {
+            ok,
+            width,
+            height,
+            error,
+        } => {
+            let tr = Tr(st.language.get_untracked());
+            if ok {
+                tab.remote_size.set((width, height));
+                tab.notice.set(Some(if tr.is_zh() {
+                    format!("分辨率已切换至 {width}×{height}")
+                } else {
+                    format!("Resolution changed to {width}×{height}")
+                }));
+            } else if let Some(err) = error {
+                tab.notice.set(Some(if tr.is_zh() {
+                    format!("切换分辨率失败：{err}")
+                } else {
+                    format!("Failed to change resolution: {err}")
+                }));
+            }
+        }
+        ViewerEvent::Clipboard(text) => {
+            // Sync remote clipboard text directly into NSH's cross-platform clipboard (works on Android too!).
+            drop(set_clipboard_text(text));
+        }
+        ViewerEvent::FileList {
+            path,
+            parent,
+            entries,
+            error,
+        } => {
+            tab.files.files_loading.set(false);
+            tab.files.remote_path.set(path);
+            tab.files.remote_parent.set(parent);
+            tab.files.remote_entries.set(entries);
+            tab.files.files_error.set(error);
+        }
+        ViewerEvent::TransferProgress {
+            id: tid,
+            name,
+            done_bytes,
+            total_bytes,
+            is_upload,
+        } => {
+            tab.files.transfers.update(|list| {
+                if let Some(item) = list.iter_mut().find(|t| t.id == tid) {
+                    item.done_bytes = done_bytes;
+                    item.total_bytes = total_bytes;
+                } else {
+                    list.insert(
+                        0,
+                        TransferItem {
+                            id: tid,
+                            name,
+                            done_bytes,
+                            total_bytes,
+                            is_upload,
+                            finished: None,
+                        },
+                    );
+                    prune_transfers(list, 20);
+                }
+            });
+        }
+        ViewerEvent::TransferFinished {
+            id: tid,
+            name,
+            ok,
+            detail,
+            is_upload,
+        } => {
+            tab.files.transfers.update(|list| {
+                if let Some(item) = list.iter_mut().find(|t| t.id == tid) {
+                    item.finished = Some((ok, detail.clone()));
+                    if ok {
+                        item.done_bytes = item.total_bytes;
+                    }
+                } else {
+                    list.insert(
+                        0,
+                        TransferItem {
+                            id: tid,
+                            name: name.clone(),
+                            done_bytes: if ok { 1 } else { 0 },
+                            total_bytes: 1,
+                            is_upload,
+                            finished: Some((ok, detail.clone())),
+                        },
+                    );
+                    prune_transfers(list, 20);
+                }
+            });
+            if is_upload {
+                tab.take_and_remove_temp_upload(&name);
+                if ok && tab.files.show_files.get_untracked() {
+                    tab.handle.list_files(tab.files.remote_path.get_untracked());
+                }
+            } else {
+                let tr = Tr(st.language.get_untracked());
+                let msg = if ok {
+                    if tr.is_zh() {
+                        format!("下载完成：{name} ({detail})")
+                    } else {
+                        format!("Downloaded: {name} ({detail})")
+                    }
+                } else if tr.is_zh() {
+                    format!("下载失败：{name} ({detail})")
+                } else {
+                    format!("Download failed: {name} ({detail})")
+                };
+                tab.notice.set(Some(msg));
+            }
+        }
+        ViewerEvent::TerminalOutput { id: tid, data } => {
+            if tid == tab.term.term_id.get_untracked() {
+                tab.push_terminal_output(data);
+            }
+        }
+        ViewerEvent::TerminalClosed {
+            id: tid,
+            exit_code,
+            error,
+        } => {
+            if tid == tab.term.term_id.get_untracked() {
+                tab.term.term_open_sent.set(false);
+                let tr = Tr(st.language.get_untracked());
+                let msg = match (exit_code, error) {
+                    (_, Some(err)) => {
+                        if tr.is_zh() {
+                            format!("终端启动失败：{err}")
+                        } else {
+                            format!("Terminal failed to start: {err}")
+                        }
+                    }
+                    (Some(code), None) => {
+                        if tr.is_zh() {
+                            format!("终端已退出 (exit {code})")
+                        } else {
+                            format!("Terminal exited (exit {code})")
+                        }
+                    }
+                    (None, None) => tr
+                        .pick("终端会话已结束", "Terminal session ended")
+                        .to_string(),
+                };
+                tab.term.term_exit_msg.set(Some(msg));
+            }
+        }
+        ViewerEvent::TunnelsUpdated(rules) => {
+            tab.tunnels.set(rules);
+        }
+        ViewerEvent::Notice(msg) => {
+            tab.notice.set(Some(msg));
+        }
+        ViewerEvent::DecoderChanged(label) => {
+            tab.decoder_backend.set(label.to_string());
+        }
+        ViewerEvent::Stats { fps, rtt_ms, kbps } => {
+            tab.fps.set(fps);
+            tab.rtt_ms.set(rtt_ms);
+            tab.kbps.set(kbps);
+        }
+        ViewerEvent::Reconnecting {
+            attempt,
+            delay_secs,
+            reason,
+        } => {
+            tab.connected.set(false);
+            tab.has_remote_cursor.set(false);
+            if !crate::theme::is_mobile() {
+                tab.video_hub.set_cursor_pos(0.5, 0.5, false);
+            }
+            tab.tunnels.set(Vec::new());
+            tab.term.term_open_sent.set(false);
+            tab.handle_reconnect_transfers(&reason, st.language.get_untracked());
+            tab.reconnecting.set(Some((attempt, delay_secs, reason)));
+        }
+        ViewerEvent::Disconnected(reason) => {
+            tab.connected.set(false);
+            tab.has_remote_cursor.set(false);
+            if !crate::theme::is_mobile() {
+                tab.video_hub.set_cursor_pos(0.5, 0.5, false);
+            }
+            tab.tunnels.set(Vec::new());
+            tab.reconnecting.set(None);
+            tab.disconnected.set(Some(reason.clone()));
+            if crate::theme::is_mobile() {
+                crate::mobile_controls::clear_mobile_overlays_on_disconnect(tab);
+            }
+            tab.handle_reconnect_transfers(&reason, st.language.get_untracked());
+            if let Some(pk) = lan_pin_key
+                && reason.contains("PIN")
+            {
+                st.remembered_lan_pins.borrow_mut().remove(pk);
+                let mut cleared = false;
+                st.update_config(|c| {
+                    cleared = clear_saved_lan_pin(c, pk);
+                });
+                if cleared {
+                    st.save_config();
+                }
+            }
+            return false;
+        }
+    }
+    true
 }
 

@@ -248,8 +248,56 @@ pub struct ViewerHandle {
     pending_releases: Arc<Mutex<VecDeque<ControlMsg>>>,
     release_wake: Arc<Notify>,
     closed: Arc<AtomicBool>,
-    auto_reconnect: Arc<AtomicBool>,
     reconnect_wake: Arc<Notify>,
+}
+
+struct ViewerDriverChannels {
+    event_tx: mpsc::Sender<ViewerEvent>,
+    cmd_tx: mpsc::Sender<ViewerCommand>,
+    latest_mouse: Arc<Mutex<Option<(f32, f32)>>>,
+    mouse_wake: Arc<Notify>,
+    pending_releases: Arc<Mutex<VecDeque<ControlMsg>>>,
+    release_wake: Arc<Notify>,
+    closed: Arc<AtomicBool>,
+    reconnect_wake: Arc<Notify>,
+}
+
+impl ViewerDriverChannels {
+    fn pair() -> (
+        ViewerHandle,
+        mpsc::Receiver<ViewerEvent>,
+        mpsc::Receiver<ViewerCommand>,
+        Self,
+    ) {
+        let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<ViewerCommand>(256);
+        let latest_mouse = Arc::new(Mutex::new(None));
+        let mouse_wake = Arc::new(Notify::new());
+        let pending_releases = Arc::new(Mutex::new(VecDeque::new()));
+        let release_wake = Arc::new(Notify::new());
+        let closed = Arc::new(AtomicBool::new(false));
+        let reconnect_wake = Arc::new(Notify::new());
+        let handle = ViewerHandle {
+            cmd_tx: cmd_tx.clone(),
+            latest_mouse: Arc::clone(&latest_mouse),
+            mouse_wake: Arc::clone(&mouse_wake),
+            pending_releases: Arc::clone(&pending_releases),
+            release_wake: Arc::clone(&release_wake),
+            closed: Arc::clone(&closed),
+            reconnect_wake: Arc::clone(&reconnect_wake),
+        };
+        let channels = Self {
+            event_tx,
+            cmd_tx,
+            latest_mouse,
+            mouse_wake,
+            pending_releases,
+            release_wake,
+            closed,
+            reconnect_wake,
+        };
+        (handle, event_rx, cmd_rx, channels)
+    }
 }
 
 fn is_release_event(msg: &ControlMsg) -> bool {
@@ -340,12 +388,6 @@ impl ViewerHandle {
         }
     }
 
-    pub fn send_clipboard_text(&self, text: String) {
-        if !text.is_empty() {
-            self.send_control(ControlMsg::ClipboardText { text });
-        }
-    }
-
     pub fn request_keyframe(&self) {
         self.send_control(ControlMsg::RequestKeyframe);
     }
@@ -368,13 +410,6 @@ impl ViewerHandle {
     pub fn set_quality_preset(&self, preset: QualityPreset) {
         if !self.closed.load(Ordering::Relaxed) {
             let _ = self.cmd_tx.try_send(ViewerCommand::SetQualityPreset(preset));
-        }
-    }
-
-    pub fn set_auto_reconnect(&self, enabled: bool) {
-        self.auto_reconnect.store(enabled, Ordering::Release);
-        if !enabled {
-            self.reconnect_wake.notify_one();
         }
     }
 
@@ -471,7 +506,6 @@ impl ViewerHandle {
     }
 
     pub fn disconnect(&self) {
-        self.auto_reconnect.store(false, Ordering::Release);
         self.closed.store(true, Ordering::Release);
         self.reconnect_wake.notify_one();
     }
@@ -493,33 +527,16 @@ impl ViewerSession {
         mpsc::Receiver<ViewerEvent>,
         impl std::future::Future<Output = ()> + Send + 'static,
     ) {
-        let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(64);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ViewerCommand>(256);
-        let latest_mouse = Arc::new(Mutex::new(None));
-        let mouse_wake = Arc::new(Notify::new());
-        let pending_releases = Arc::new(Mutex::new(VecDeque::new()));
-        let release_wake = Arc::new(Notify::new());
-        let closed = Arc::new(AtomicBool::new(false));
-        let auto_reconnect = Arc::new(AtomicBool::new(true));
-        let reconnect_wake = Arc::new(Notify::new());
-        let handle = ViewerHandle {
-            cmd_tx: cmd_tx.clone(),
-            latest_mouse: Arc::clone(&latest_mouse),
-            mouse_wake: Arc::clone(&mouse_wake),
-            pending_releases: Arc::clone(&pending_releases),
-            release_wake: Arc::clone(&release_wake),
-            closed: Arc::clone(&closed),
-            auto_reconnect: Arc::clone(&auto_reconnect),
-            reconnect_wake: Arc::clone(&reconnect_wake),
-        };
+        let (handle, event_rx, mut cmd_rx, channels) = ViewerDriverChannels::pair();
 
         let driver = async move {
             let mut quality_preset = QualityPreset::AutoAbr;
             let mut attempt: u32 = 0;
 
             loop {
-                if closed.load(Ordering::Acquire) {
-                    let _ = event_tx
+                if channels.closed.load(Ordering::Acquire) {
+                    let _ = channels
+                        .event_tx
                         .send(ViewerEvent::Disconnected("disconnected by user".into()))
                         .await;
                     break;
@@ -532,14 +549,8 @@ impl ViewerSession {
                         let r = run_viewer_transport(
                             transport,
                             codec_pref,
-                            &event_tx,
-                            &cmd_tx,
+                            &channels,
                             &mut cmd_rx,
-                            &latest_mouse,
-                            &mouse_wake,
-                            &pending_releases,
-                            &release_wake,
-                            &closed,
                             &mut quality_preset,
                         )
                         .await;
@@ -554,11 +565,9 @@ impl ViewerSession {
                     }
                 };
 
-                if fatal_rejection
-                    || closed.load(Ordering::Acquire)
-                    || !auto_reconnect.load(Ordering::Acquire)
-                {
-                    let _ = event_tx
+                if fatal_rejection || channels.closed.load(Ordering::Acquire) {
+                    let _ = channels
+                        .event_tx
                         .send(ViewerEvent::Disconnected(disconnect_reason))
                         .await;
                     break;
@@ -571,7 +580,8 @@ impl ViewerSession {
                     3 => 8,
                     _ => 15,
                 };
-                let _ = event_tx
+                let _ = channels
+                    .event_tx
                     .send(ViewerEvent::Reconnecting {
                         attempt,
                         delay_secs,
@@ -586,14 +596,14 @@ impl ViewerSession {
                 loop {
                     tokio::select! {
                         _ = &mut sleep => break,
-                        _ = reconnect_wake.notified() => break,
+                        _ = channels.reconnect_wake.notified() => break,
                         Some(cmd) = cmd_rx.recv() => {
                             if let ViewerCommand::SetQualityPreset(p) = cmd {
                                 quality_preset = p;
                             }
                         }
                     }
-                    if closed.load(Ordering::Acquire) {
+                    if channels.closed.load(Ordering::Acquire) {
                         break;
                     }
                 }
@@ -627,44 +637,23 @@ impl ViewerSession {
         transport: DualSessionTransport,
         codec_pref: CodecPreference,
     ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
-        let (event_tx, event_rx) = mpsc::channel::<ViewerEvent>(64);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ViewerCommand>(256);
-        let latest_mouse = Arc::new(Mutex::new(None));
-        let mouse_wake = Arc::new(Notify::new());
-        let pending_releases = Arc::new(Mutex::new(VecDeque::new()));
-        let release_wake = Arc::new(Notify::new());
-        let closed = Arc::new(AtomicBool::new(false));
-        let auto_reconnect = Arc::new(AtomicBool::new(false));
-        let reconnect_wake = Arc::new(Notify::new());
-        let handle = ViewerHandle {
-            cmd_tx: cmd_tx.clone(),
-            latest_mouse: Arc::clone(&latest_mouse),
-            mouse_wake: Arc::clone(&mouse_wake),
-            pending_releases: Arc::clone(&pending_releases),
-            release_wake: Arc::clone(&release_wake),
-            closed: Arc::clone(&closed),
-            auto_reconnect,
-            reconnect_wake,
-        };
+        let (handle, event_rx, mut cmd_rx, channels) = ViewerDriverChannels::pair();
 
         tokio::spawn(async move {
             let mut preset = QualityPreset::AutoAbr;
             let reason = run_viewer_transport(
                 transport,
                 codec_pref,
-                &event_tx,
-                &cmd_tx,
+                &channels,
                 &mut cmd_rx,
-                &latest_mouse,
-                &mouse_wake,
-                &pending_releases,
-                &release_wake,
-                &closed,
                 &mut preset,
             )
             .await;
-            closed.store(true, Ordering::Release);
-            let _ = event_tx.send(ViewerEvent::Disconnected(reason)).await;
+            channels.closed.store(true, Ordering::Release);
+            let _ = channels
+                .event_tx
+                .send(ViewerEvent::Disconnected(reason))
+                .await;
         });
 
         (handle, event_rx)
@@ -1381,20 +1370,20 @@ async fn handle_viewer_clipboard_change(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_viewer_transport(
     transport: DualSessionTransport,
     codec_pref: CodecPreference,
-    event_tx: &mpsc::Sender<ViewerEvent>,
-    cmd_tx: &mpsc::Sender<ViewerCommand>,
+    channels: &ViewerDriverChannels,
     cmd_rx: &mut mpsc::Receiver<ViewerCommand>,
-    latest_mouse: &Arc<Mutex<Option<(f32, f32)>>>,
-    mouse_wake: &Arc<Notify>,
-    pending_releases: &Arc<Mutex<VecDeque<ControlMsg>>>,
-    release_wake: &Arc<Notify>,
-    closed: &Arc<AtomicBool>,
     quality_preset: &mut QualityPreset,
 ) -> String {
+    let event_tx = &channels.event_tx;
+    let cmd_tx = &channels.cmd_tx;
+    let latest_mouse = &channels.latest_mouse;
+    let mouse_wake = &channels.mouse_wake;
+    let pending_releases = &channels.pending_releases;
+    let release_wake = &channels.release_wake;
+    let closed = &channels.closed;
     let kind = transport.kind;
     let mut video_rx = transport.video.rx;
     let mut ctrl_tx = transport.ctrl.tx;
@@ -1763,7 +1752,6 @@ mod tests {
             pending_releases: Arc::clone(&pending_releases),
             release_wake: Arc::new(Notify::new()),
             closed: Arc::new(AtomicBool::new(false)),
-            auto_reconnect: Arc::new(AtomicBool::new(false)),
             reconnect_wake: Arc::new(Notify::new()),
         };
         // Fill cmd_tx so subsequent sends hit TrySendError::Full.
@@ -1824,7 +1812,6 @@ mod tests {
             pending_releases: Arc::clone(&pending_releases),
             release_wake: Arc::new(Notify::new()),
             closed: Arc::new(AtomicBool::new(false)),
-            auto_reconnect: Arc::new(AtomicBool::new(false)),
             reconnect_wake: Arc::new(Notify::new()),
         };
 

@@ -159,10 +159,6 @@ impl FileTransferEngine {
         }
     }
 
-    pub fn set_default_download_dir(&mut self, dir: PathBuf) {
-        self.default_download_dir = Some(dir);
-    }
-
     pub fn set_download_conflict(&mut self, conflict: FileConflictPolicy) {
         self.download_conflict = conflict;
     }
@@ -508,10 +504,7 @@ impl FileTransferEngine {
         match msg {
             ControlMsg::FileListRequest { path } => (vec![list_directory(&path)], Vec::new()),
             ControlMsg::FileMkdirRequest { path } => {
-                if path.trim().is_empty()
-                    || is_windows_drive_root_or_virtual(&path)
-                    || is_under_virtual_drives(&path)
-                {
+                if is_protected_remote_path(&path) {
                     return (
                         vec![protected_drives_error_response(
                             &path,
@@ -521,25 +514,13 @@ impl FileTransferEngine {
                     );
                 }
                 let target = PathBuf::from(&path);
-                let parent = target
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let mut resp = list_directory(&parent);
-                if let Err(e) = fs::create_dir_all(&target) {
-                    if let ControlMsg::FileListResponse { error, .. } = &mut resp {
-                        *error = Some(format!("mkdir failed: {e}"));
-                    }
-                } else {
-                    resp = list_directory(&parent);
-                }
-                (vec![resp], Vec::new())
+                let err = fs::create_dir_all(&target)
+                    .err()
+                    .map(|e| format!("mkdir failed: {e}"));
+                (vec![list_parent_with_error(&target, err)], Vec::new())
             }
             ControlMsg::FileRenameRequest { old_path, new_path } => {
-                if old_path.trim().is_empty()
-                    || is_windows_drive_root_or_virtual(&old_path)
-                    || is_under_virtual_drives(&old_path)
-                {
+                if is_protected_remote_path(&old_path) {
                     return (
                         vec![protected_drives_error_response(
                             &old_path,
@@ -549,37 +530,17 @@ impl FileTransferEngine {
                     );
                 }
                 let src = PathBuf::from(&old_path);
-                let dst = PathBuf::from(&new_path);
-                let parent = src
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if new_path.trim().is_empty()
-                    || is_windows_drive_root_or_virtual(&new_path)
-                    || is_under_virtual_drives(&new_path)
-                {
-                    let mut resp = list_directory(&parent);
-                    if let ControlMsg::FileListResponse { error, .. } = &mut resp {
-                        *error = Some(
-                            "rename refused: destination cannot be a drive root or virtual path"
-                                .into(),
-                        );
-                    }
-                    return (vec![resp], Vec::new());
-                }
-                let res = fs::rename(&src, &dst);
-                let mut resp = list_directory(&parent);
-                if let Err(e) = res
-                    && let ControlMsg::FileListResponse { error, .. } = &mut resp {
-                        *error = Some(format!("rename failed: {e}"));
-                    }
-                (vec![resp], Vec::new())
+                let err = if is_protected_remote_path(&new_path) {
+                    Some("rename refused: destination cannot be a drive root or virtual path".into())
+                } else {
+                    fs::rename(&src, Path::new(&new_path))
+                        .err()
+                        .map(|e| format!("rename failed: {e}"))
+                };
+                (vec![list_parent_with_error(&src, err)], Vec::new())
             }
             ControlMsg::FileDeleteRequest { path } => {
-                if path.trim().is_empty()
-                    || is_windows_drive_root_or_virtual(&path)
-                    || is_under_virtual_drives(&path)
-                {
+                if is_protected_remote_path(&path) {
                     return (
                         vec![protected_drives_error_response(
                             &path,
@@ -589,26 +550,16 @@ impl FileTransferEngine {
                     );
                 }
                 let target = PathBuf::from(&path);
-                let parent = target
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let res = remove_path_clearing_readonly(&target);
-                let mut resp = list_directory(&parent);
-                if let Err(e) = res
-                    && let ControlMsg::FileListResponse { error, .. } = &mut resp {
-                        *error = Some(format!("delete failed: {e}"));
-                    }
-                (vec![resp], Vec::new())
+                let err = remove_path_clearing_readonly(&target)
+                    .err()
+                    .map(|e| format!("delete failed: {e}"));
+                (vec![list_parent_with_error(&target, err)], Vec::new())
             }
             ControlMsg::FileDownloadRequest {
                 remote_path,
                 transfer_id,
             } => {
-                if remote_path.trim().is_empty()
-                    || is_windows_drive_root_or_virtual(&remote_path)
-                    || is_under_virtual_drives(&remote_path)
-                {
+                if is_protected_remote_path(&remote_path) {
                     let err = "download refused: cannot download drive root or virtual path"
                         .to_string();
                     return (
@@ -1325,5 +1276,25 @@ impl Drop for FileTransferEngine {
             let _ = fs::remove_dir(clipboard_batch_dir(batch_id));
         }
     }
+}
+
+fn is_protected_remote_path(path: &str) -> bool {
+    path.trim().is_empty()
+        || is_windows_drive_root_or_virtual(path)
+        || is_under_virtual_drives(path)
+}
+
+fn list_parent_with_error(path: &Path, err: Option<String>) -> ControlMsg {
+    let parent = path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut resp = list_directory(&parent);
+    if let Some(msg) = err
+        && let ControlMsg::FileListResponse { error, .. } = &mut resp
+    {
+        *error = Some(msg);
+    }
+    resp
 }
 

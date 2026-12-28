@@ -28,13 +28,6 @@ impl UiLanguage {
             Self::En => Self::Zh,
         }
     }
-
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::Zh => "中文",
-            Self::En => "EN",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

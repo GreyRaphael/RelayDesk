@@ -138,15 +138,6 @@ impl Db {
         Ok(n.max(0) as usize)
     }
 
-    pub fn active_admin_count(&self) -> Result<usize> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM users WHERE is_admin != 0 AND disabled = 0",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(n.max(0) as usize)
-    }
-
     pub fn get_user(&self, username: &str) -> Result<Option<UserRecord>> {
         self.conn
             .query_row(
