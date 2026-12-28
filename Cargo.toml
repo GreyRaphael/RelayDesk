@@ -30,3 +30,11 @@ tokio-tungstenite = "0.30"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 yuvutils-rs = { version = "0.8", features = ["fast_mode"] }
+
+[profile.release]
+# Prioritize runtime performance (`opt-level = 3` + ThinLTO cross-crate inlining)
+# while reclaiming dead code, duplicate monomorphizations, and unstripped symbol tables.
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
