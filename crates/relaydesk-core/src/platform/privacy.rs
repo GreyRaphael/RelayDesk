@@ -15,6 +15,7 @@ pub struct PrivacyBlackoutGuard {
     _inner: Option<linux_blackout::X11GammaBlackout>,
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     _unsupported: (),
+    failure_reason: Option<String>,
 }
 
 impl PrivacyBlackoutGuard {
@@ -29,11 +30,15 @@ impl PrivacyBlackoutGuard {
                     );
                     Self {
                         _inner: Some(inner),
+                        failure_reason: None,
                     }
                 }
                 Err(e) => {
                     warn!(error = %e, "failed to activate Windows privacy blackout");
-                    Self { _inner: None }
+                    Self {
+                        _inner: None,
+                        failure_reason: Some(e.to_string()),
+                    }
                 }
             }
         }
@@ -44,19 +49,31 @@ impl PrivacyBlackoutGuard {
                     info!("host privacy blackout activated (Linux X11 RandR gamma)");
                     Self {
                         _inner: Some(inner),
+                        failure_reason: None,
                     }
                 }
                 Err(e) => {
                     debug!(error = %e, "Linux privacy blackout unavailable on current session");
-                    Self { _inner: None }
+                    Self {
+                        _inner: None,
+                        failure_reason: Some(e.to_string()),
+                    }
                 }
             }
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             debug!("privacy blackout is not supported on this platform");
-            Self { _unsupported: () }
+            Self {
+                _unsupported: (),
+                failure_reason: Some("privacy blackout is not supported on this OS".to_string()),
+            }
         }
+    }
+
+    /// Human-readable error message when privacy blackout failed to activate on the host.
+    pub fn failure_reason(&self) -> Option<&str> {
+        self.failure_reason.as_deref()
     }
 }
 

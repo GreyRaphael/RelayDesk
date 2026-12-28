@@ -40,6 +40,10 @@ struct Cli {
     #[arg(long, hide = true)]
     service_worker: bool,
 
+    /// Internal Win32 named event signaled by RelayDeskService for graceful worker shutdown.
+    #[arg(long, hide = true)]
+    stop_event: Option<String>,
+
     /// Run as Windows Session-0 Service (`RelayDeskService`, invoked by Windows SCM).
     #[arg(long)]
     service: bool,
@@ -493,7 +497,12 @@ fn main() -> Result<()> {
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
 
     if cli.host_only || cli.service_worker {
-        return run_host_only(rt, effective_startup_config_path(&config_path), cli.test_pattern);
+        return run_host_only(
+            rt,
+            effective_startup_config_path(&config_path),
+            cli.test_pattern,
+            cli.stop_event,
+        );
     }
 
     let auto_connect = if let Some(raw) = cli.connect_lan {
@@ -586,6 +595,7 @@ fn run_host_only(
     rt: Arc<tokio::runtime::Runtime>,
     config_path: PathBuf,
     test_pattern: bool,
+    stop_event: Option<String>,
 ) -> Result<()> {
     let config = AppConfig::load_or_default(&config_path);
     let save_path = config_path.clone();
@@ -613,8 +623,26 @@ fn run_host_only(
             config = %config_path.display(),
             "RelayDesk host-only worker running (press Ctrl+C to stop)"
         );
-        tokio::signal::ctrl_c().await?;
-        engine.stop();
+        #[cfg(target_os = "windows")]
+        if let Some(ev_name) = stop_event {
+            let stop_wait = tokio::task::spawn_blocking(move || {
+                relaydesk_core::platform::windows_service::wait_for_stop_event(&ev_name);
+            });
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = stop_wait => {
+                    info!("received graceful stop event from RelayDeskService");
+                }
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = stop_event;
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        engine.stop_and_wait().await;
         Ok(())
     })
 }

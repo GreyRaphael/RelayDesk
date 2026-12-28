@@ -1085,7 +1085,7 @@ impl WindowsDxgiCapturer {
             }
         }
 
-        if init_res.is_ok() && vdd_lease.is_none() {
+        if vdd_lease.is_none() {
             vdd_lease = windows_vdd::AutoVddLease::attach_if_active();
         }
 

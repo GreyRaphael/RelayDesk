@@ -22,7 +22,7 @@ use tokio_tungstenite::{
 };
 use url::Url;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerEndpoint {
     /// Domain or `host:port`, e.g. `remote.gewei.fun`, `1.2.3.4:443`, or `127.0.0.1:9000`.
     pub host: String,

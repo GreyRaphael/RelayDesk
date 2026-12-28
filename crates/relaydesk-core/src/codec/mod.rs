@@ -140,7 +140,7 @@ impl EncodedPacket {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EncoderConfig {
     pub bitrate_bps: u32,
     pub max_fps: f32,

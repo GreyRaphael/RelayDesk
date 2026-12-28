@@ -279,6 +279,12 @@ impl DirectTcpListener {
         self.local_addr.port()
     }
 
+    /// Update the static LAN direct PIN/token live without restarting the TCP listener or
+    /// interrupting existing viewer sessions.
+    pub async fn set_static_token(&self, token: Option<String>) {
+        self.registry.lock().await.static_token = token;
+    }
+
     /// Authorize a one-shot session token for LAN direct upgrade.
     pub async fn register_invite_token(
         &self,
@@ -570,15 +576,28 @@ impl Drop for DiscoverySocketGuard {
     }
 }
 
+struct DiscoveryMeta {
+    name: String,
+    pin_configured: bool,
+}
+
 /// Handle owning the UDP LAN discovery responder task so shutdown can wait until socket release.
 pub struct LanDiscoveryHandle {
     abort_handle: tokio::task::AbortHandle,
     closed_rx: watch::Receiver<bool>,
+    meta: Arc<Mutex<DiscoveryMeta>>,
 }
 
 impl LanDiscoveryHandle {
     pub fn abort(&self) {
         self.abort_handle.abort();
+    }
+
+    /// Update the advertised LAN device name and PIN-configured flag live without rebinding UDP.
+    pub async fn update_meta(&self, name: String, pin_configured: bool) {
+        let mut g = self.meta.lock().await;
+        g.name = name;
+        g.pin_configured = pin_configured;
     }
 
     pub async fn shutdown_and_wait(&self) {
@@ -642,6 +661,11 @@ async fn spawn_lan_discovery_responder_on(
     }
 
     let (closed_tx, closed_rx) = watch::channel(false);
+    let meta = Arc::new(Mutex::new(DiscoveryMeta {
+        name,
+        pin_configured,
+    }));
+    let meta_task = Arc::clone(&meta);
     let guard = DiscoverySocketGuard {
         socket: Some(socket),
         closed_tx,
@@ -660,12 +684,16 @@ async fn spawn_lan_discovery_responder_on(
                 if sender == device_id {
                     continue;
                 }
+                let (cur_name, cur_pin_configured) = {
+                    let m = meta_task.lock().await;
+                    (m.name.clone(), m.pin_configured)
+                };
                 let pong = LanBeacon::Pong {
                     device_id: device_id.clone(),
-                    name: name.clone(),
+                    name: cur_name,
                     os: os.clone(),
                     direct_port,
-                    pin_configured,
+                    pin_configured: cur_pin_configured,
                 };
                 if let Ok(encoded) = pong.encode() {
                     let _ = socket.send_to(&encoded, from).await;
@@ -677,6 +705,7 @@ async fn spawn_lan_discovery_responder_on(
         LanDiscoveryHandle {
             abort_handle: handle.abort_handle(),
             closed_rx,
+            meta,
         },
         bound_port,
     ))

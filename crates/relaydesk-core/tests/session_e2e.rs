@@ -1167,3 +1167,125 @@ async fn e2e_tls_sni_override_with_cert_pinning_and_skip_verify() {
     host.stop();
     server_task.abort();
 }
+
+#[tokio::test]
+async fn e2e_live_config_hot_reload_preserves_active_session_and_rotates_pin() {
+    let factory = Arc::new(MockFactory {
+        recorded: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut cfg = HostConfig {
+        device_id: "live-reload-host".into(),
+        device_name: "OldName".into(),
+        server: None,
+        auth_token: None,
+        direct_port: 0,
+        direct_token: Some("old-pin-1111".into()),
+        encoder_cfg: EncoderConfig {
+            bitrate_bps: 1_500_000,
+            max_fps: 30.0,
+            skip_identical_frames: false,
+            preference: CodecPreference::SoftwareOnly,
+        },
+        enable_lan_discovery: false,
+        advertise_lan: false,
+        privacy_blackout: false,
+    };
+
+    let mut host = HostEngine::start(cfg.clone(), factory).await.unwrap();
+    let port = host.direct_port();
+
+    // 1. Connect viewer 1 with the original PIN.
+    let (v1, mut ev1) = ViewerSession::connect_once(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port,
+            direct_token: "old-pin-1111".into(),
+        },
+        CodecPreference::SoftwareOnly,
+    )
+    .await
+    .unwrap();
+
+    let mut v1_saw_frame = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ViewerEvent::Frame(_))) = tokio::time::timeout_at(deadline, ev1.recv()).await
+        {
+            v1_saw_frame = true;
+            break;
+        }
+    }
+    assert!(v1_saw_frame, "viewer 1 should receive initial frame");
+
+    // 2. Rotate LAN PIN & device name live — must succeed without dropping viewer 1.
+    cfg.direct_token = Some("new-pin-2222".into());
+    cfg.device_name = "NewName".into();
+    assert!(
+        host.try_update_live_config(&cfg).await,
+        "PIN + LAN device_name change should hot-update without restart"
+    );
+
+    // 3. Old PIN is now rejected, while new PIN connects cleanly.
+    let old_pin_res = ViewerSession::connect_once(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port,
+            direct_token: "old-pin-1111".into(),
+        },
+        CodecPreference::SoftwareOnly,
+    )
+    .await;
+    assert!(old_pin_res.is_err(), "old PIN must be rejected after rotation");
+
+    let (v2, mut ev2) = ViewerSession::connect_once(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port,
+            direct_token: "new-pin-2222".into(),
+        },
+        CodecPreference::SoftwareOnly,
+    )
+    .await
+    .unwrap();
+
+    // Verify viewer 2 gets the updated hostname and viewer 1 is still streaming frames (never disconnected).
+    let mut v2_hostname = None;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(Some(ViewerEvent::Connected { hostname, .. })) =
+            tokio::time::timeout_at(deadline2, ev2.recv()).await
+        {
+            v2_hostname = Some(hostname);
+            break;
+        }
+    }
+    assert_eq!(v2_hostname.as_deref(), Some("NewName"));
+
+    let mut v1_still_alive = false;
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline3 {
+        match tokio::time::timeout_at(deadline3, ev1.recv()).await {
+            Ok(Some(ViewerEvent::Frame(_))) => {
+                v1_still_alive = true;
+                break;
+            }
+            Ok(Some(ViewerEvent::Disconnected(reason))) => {
+                panic!("viewer 1 was disconnected during live hot-reload: {reason}");
+            }
+            _ => {}
+        }
+    }
+    assert!(v1_still_alive, "viewer 1 should continue receiving frames");
+
+    // 4. Changing direct_port must signal restart required (`false`).
+    let mut port_cfg = cfg.clone();
+    port_cfg.direct_port = port.wrapping_add(1);
+    assert!(
+        !host.try_update_live_config(&port_cfg).await,
+        "direct_port change must require full restart"
+    );
+
+    v1.disconnect();
+    v2.disconnect();
+    host.stop_and_wait().await;
+}

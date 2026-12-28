@@ -12,7 +12,7 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -35,9 +35,10 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessAsUserW, DETACHED_PROCESS, OpenProcess, OpenProcessToken,
-    PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
-    TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, DETACHED_PROCESS, INFINITE, OpenEventW,
+    OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
+    STARTF_USESHOWWINDOW, STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -283,8 +284,26 @@ fn run_service_inner() -> Result<()> {
     Ok(())
 }
 
+static STOP_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Block until the parent `RelayDeskService` signals the named graceful-shutdown Win32 event.
+pub fn wait_for_stop_event(name: &str) {
+    let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if let Ok(handle) = OpenEventW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            PCWSTR(name_w.as_ptr()),
+        ) {
+            let _ = WaitForSingleObject(handle, INFINITE);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
 struct ManagedWorker {
     handle: HANDLE,
+    stop_event: Option<HANDLE>,
     pid: u32,
     session_id: u32,
 }
@@ -296,8 +315,20 @@ impl ManagedWorker {
 
     fn terminate(self) {
         unsafe {
-            let _ = TerminateProcess(self.handle, 0);
-            let _ = WaitForSingleObject(self.handle, 2000);
+            // Signal the worker to shut down gracefully first so `HostEngine::stop_and_wait`,
+            // `AutoVddLease::drop`, and `PrivacyBlackoutGuard::drop` run before exit.
+            let mut exited = false;
+            if let Some(ev) = self.stop_event {
+                let _ = SetEvent(ev);
+                if WaitForSingleObject(self.handle, 1500) == WAIT_OBJECT_0 {
+                    exited = true;
+                }
+                let _ = CloseHandle(ev);
+            }
+            if !exited {
+                let _ = TerminateProcess(self.handle, 0);
+                let _ = WaitForSingleObject(self.handle, 2000);
+            }
             let _ = CloseHandle(self.handle);
         }
     }
@@ -333,11 +364,31 @@ fn spawn_system_worker_in_session(
         let _ = CloseHandle(raw_token);
         dup_res.context("DuplicateTokenEx failed")?;
 
-        let cmd = format!(
-            "\"{}\" --host-only --service-worker --config \"{}\"",
-            exe_path.display(),
-            config_path.display()
+        let stop_event_name = format!(
+            "Global\\RelayDeskWorkerStop-{}-{}",
+            std::process::id(),
+            STOP_EVENT_SEQ.fetch_add(1, Ordering::Relaxed)
         );
+        let stop_event_w: Vec<u16> = stop_event_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let stop_event = CreateEventW(None, true, false, PCWSTR(stop_event_w.as_ptr())).ok();
+
+        let cmd = if stop_event.is_some() {
+            format!(
+                "\"{}\" --host-only --service-worker --config \"{}\" --stop-event \"{}\"",
+                exe_path.display(),
+                config_path.display(),
+                stop_event_name
+            )
+        } else {
+            format!(
+                "\"{}\" --host-only --service-worker --config \"{}\"",
+                exe_path.display(),
+                config_path.display()
+            )
+        };
         let mut cmd_w: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
         let mut desktop_w: Vec<u16> = "winsta0\\default"
             .encode_utf16()
@@ -367,11 +418,17 @@ fn spawn_system_worker_in_session(
             &mut pi,
         );
         let _ = CloseHandle(dup_token);
-        launch_res.context("CreateProcessAsUserW failed")?;
+        if let Err(e) = launch_res {
+            if let Some(ev) = stop_event {
+                let _ = CloseHandle(ev);
+            }
+            return Err(e).context("CreateProcessAsUserW failed");
+        }
 
         let _ = CloseHandle(pi.hThread);
         Ok(ManagedWorker {
             handle: pi.hProcess,
+            stop_event,
             pid: pi.dwProcessId,
             session_id: target_session,
         })

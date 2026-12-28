@@ -45,31 +45,107 @@ pub struct HostConfig {
     pub privacy_blackout: bool,
 }
 
+impl HostConfig {
+    /// True when transitioning from `self` to `next` requires restarting listeners or the
+    /// relay WebSocket registration (as opposed to live in-place hot update).
+    fn requires_restart(&self, next: &Self) -> bool {
+        let relay_active = self.server.is_some() && self.auth_token.is_some();
+        self.device_id != next.device_id
+            || self.server != next.server
+            || self.auth_token != next.auth_token
+            || self.direct_port != next.direct_port
+            || self.encoder_cfg != next.encoder_cfg
+            || self.enable_lan_discovery != next.enable_lan_discovery
+            || self.advertise_lan != next.advertise_lan
+            || (relay_active && self.device_name != next.device_name)
+    }
+}
+
 /// Reference-counted RAII coordinator ensuring privacy blackout activates when the first
-/// viewer connects and immediately restores the physical screen when the last viewer leaves.
+/// viewer connects (or when toggled on mid-session) and restores the physical screen when
+/// the last viewer leaves or privacy blackout is disabled — without blocking Tokio workers.
 struct PrivacyCoordinator {
-    enabled: bool,
+    enabled: AtomicBool,
     state: Mutex<(usize, Option<PrivacyBlackoutGuard>)>,
 }
 
 impl PrivacyCoordinator {
     fn new(enabled: bool) -> Arc<Self> {
         Arc::new(Self {
-            enabled,
+            enabled: AtomicBool::new(enabled),
             state: Mutex::new((0, None)),
         })
     }
 
-    fn acquire(self: &Arc<Self>) -> SessionPrivacyGuard {
-        if self.enabled
-            && let Ok(mut g) = self.state.lock() {
-                g.0 += 1;
-                if g.0 == 1 && g.1.is_none() {
-                    g.1 = Some(PrivacyBlackoutGuard::activate());
-                }
+    async fn acquire(self: &Arc<Self>) -> (SessionPrivacyGuard, Option<String>) {
+        let should_activate = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 += 1;
+            self.enabled.load(Ordering::Acquire) && g.1.is_none()
+        };
+        let mut failure_notice = None;
+        if should_activate
+            && let Ok(guard) = tokio::task::spawn_blocking(PrivacyBlackoutGuard::activate).await
+        {
+            if let Some(reason) = guard.failure_reason() {
+                failure_notice = Some(format!(
+                    "防偷窥黑屏未生效 / Privacy blackout inactive: {reason}"
+                ));
             }
-        SessionPrivacyGuard {
-            coord: Arc::clone(self),
+            let extra = {
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if self.enabled.load(Ordering::Acquire) && g.0 > 0 && g.1.is_none() {
+                    g.1 = Some(guard);
+                    None
+                } else {
+                    Some(guard)
+                }
+            };
+            if let Some(extra) = extra {
+                let _ = tokio::task::spawn_blocking(move || drop(extra)).await;
+            }
+        }
+        (
+            SessionPrivacyGuard {
+                coord: Arc::clone(self),
+            },
+            failure_notice,
+        )
+    }
+
+    async fn set_enabled(self: &Arc<Self>, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            let old = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+                .take();
+            if let Some(guard) = old {
+                let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+            }
+            return;
+        }
+        let need_activate = {
+            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 > 0 && g.1.is_none()
+        };
+        if need_activate
+            && let Ok(guard) = tokio::task::spawn_blocking(PrivacyBlackoutGuard::activate).await
+        {
+            let extra = {
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if self.enabled.load(Ordering::Acquire) && g.0 > 0 && g.1.is_none() {
+                    g.1 = Some(guard);
+                    None
+                } else {
+                    Some(guard)
+                }
+            };
+            if let Some(extra) = extra {
+                let _ = tokio::task::spawn_blocking(move || drop(extra)).await;
+            }
         }
     }
 }
@@ -80,13 +156,18 @@ struct SessionPrivacyGuard {
 
 impl Drop for SessionPrivacyGuard {
     fn drop(&mut self) {
-        if self.coord.enabled
-            && let Ok(mut g) = self.coord.state.lock() {
-                g.0 = g.0.saturating_sub(1);
-                if g.0 == 0 {
-                    g.1 = None;
-                }
+        let dropped = {
+            let mut g = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 = g.0.saturating_sub(1);
+            if g.0 == 0 { g.1.take() } else { None }
+        };
+        if let Some(guard) = dropped {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || drop(guard));
+            } else {
+                drop(guard);
             }
+        }
     }
 }
 
@@ -99,6 +180,9 @@ pub trait HostBackendFactory: Send + Sync + 'static {
 
 /// Running host engine handle; dropping or calling `stop()` cleanly shuts down background tasks.
 pub struct HostEngine {
+    live_cfg: HostConfig,
+    device_name: Arc<Mutex<String>>,
+    privacy_coord: Arc<PrivacyCoordinator>,
     direct_port: u16,
     direct_listener: DirectTcpListener,
     discovery: Option<crate::transport::lan::LanDiscoveryHandle>,
@@ -116,6 +200,7 @@ impl HostEngine {
         let relay_connected = Arc::new(AtomicBool::new(false));
         let active_sessions = Arc::new(AtomicUsize::new(0));
         let privacy_coord = PrivacyCoordinator::new(cfg.privacy_blackout);
+        let device_name = Arc::new(Mutex::new(cfg.device_name.clone()));
 
         // Optional UDP LAN discovery responder (owned directly so stop_and_wait awaits socket drop).
         let discovery = if cfg.enable_lan_discovery {
@@ -139,7 +224,7 @@ impl HostEngine {
             let sessions_cnt = Arc::clone(&active_sessions);
             let privacy_lan = Arc::clone(&privacy_coord);
             let cfg_enc = cfg.encoder_cfg;
-            let host_name = cfg.device_name.clone();
+            let host_name = Arc::clone(&device_name);
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -149,12 +234,24 @@ impl HostEngine {
                             let b = Arc::clone(&backend_lan);
                             let sc = Arc::clone(&sessions_cnt);
                             let pc = Arc::clone(&privacy_lan);
-                            let hn = host_name.clone();
+                            let hn = host_name
+                                .lock()
+                                .map(|s| s.clone())
+                                .unwrap_or_else(|e| e.into_inner().clone());
                             let sess_sd = sd.clone();
                             tokio::spawn(async move {
                                 sc.fetch_add(1, Ordering::Relaxed);
-                                let _privacy_guard = pc.acquire();
-                                if let Err(e) = run_host_session_with_shutdown(transport, b, cfg_enc, &hn, sess_sd).await {
+                                let (_privacy_guard, privacy_notice) = pc.acquire().await;
+                                if let Err(e) = run_host_session_with_shutdown(
+                                    transport,
+                                    b,
+                                    cfg_enc,
+                                    &hn,
+                                    privacy_notice,
+                                    sess_sd,
+                                )
+                                .await
+                                {
                                     warn!(error = %e, "LAN direct host session ended with error");
                                 }
                                 sc.fetch_sub(1, Ordering::Relaxed);
@@ -173,13 +270,28 @@ impl HostEngine {
             let pc = Arc::clone(&privacy_coord);
             let listener = direct_listener.clone();
             let b = Arc::clone(&backend);
+            let agent_cfg = cfg.clone();
             tokio::spawn(async move {
-                run_agent_loop(cfg, endpoint, auth_token, actual_port, listener, b, rc, sc, pc, sd)
-                    .await;
+                run_agent_loop(
+                    agent_cfg,
+                    endpoint,
+                    auth_token,
+                    actual_port,
+                    listener,
+                    b,
+                    rc,
+                    sc,
+                    pc,
+                    sd,
+                )
+                .await;
             });
         }
 
         Ok(Self {
+            live_cfg: cfg,
+            device_name,
+            privacy_coord,
             direct_port: actual_port,
             direct_listener,
             discovery,
@@ -187,6 +299,29 @@ impl HostEngine {
             relay_connected,
             active_sessions,
         })
+    }
+
+    /// Apply lightweight config updates (`direct_token`, `privacy_blackout`, and LAN-only
+    /// `device_name`) in place without restarting listeners or dropping active sessions.
+    /// Returns `false` when a full restart is required (e.g. port, server, auth, or codec changed).
+    pub async fn try_update_live_config(&mut self, next: &HostConfig) -> bool {
+        if *self.shutdown_tx.borrow() || self.live_cfg.requires_restart(next) {
+            return false;
+        }
+        self.direct_listener
+            .set_static_token(next.direct_token.clone())
+            .await;
+        if let Ok(mut name_slot) = self.device_name.lock() {
+            *name_slot = next.device_name.clone();
+        }
+        if let Some(d) = &self.discovery {
+            let pin_configured = next.direct_token.as_deref().is_some_and(|t| !t.is_empty());
+            d.update_meta(next.device_name.clone(), pin_configured)
+                .await;
+        }
+        self.privacy_coord.set_enabled(next.privacy_blackout).await;
+        self.live_cfg = next.clone();
+        true
     }
 
     pub fn direct_port(&self) -> u16 {
@@ -247,6 +382,11 @@ impl InProcessHostRuntime {
     }
 
     pub fn start(&mut self, cfg: HostConfig) -> Result<()> {
+        if let Some(engine) = self.engine.as_mut()
+            && self.rt.block_on(engine.try_update_live_config(&cfg))
+        {
+            return Ok(());
+        }
         let old = self.engine.take();
         let backend = Arc::clone(&self.backend);
         let engine = self.rt.block_on(async move {
@@ -365,10 +505,21 @@ async fn run_agent_loop(
                                             let sess_sd = shutdown.clone();
                                             tokio::spawn(async move {
                                                 sc.fetch_add(1, Ordering::Relaxed);
-                                                let _privacy_guard = pc.acquire();
+                                                let (_privacy_guard, privacy_notice) =
+                                                    pc.acquire().await;
                                                 if let Err(e) = accept_invited_session(
-                                                    ep, dl, session_id, session_token, b, enc_cfg, &hn, sess_sd
-                                                ).await {
+                                                    ep,
+                                                    dl,
+                                                    session_id,
+                                                    session_token,
+                                                    b,
+                                                    enc_cfg,
+                                                    &hn,
+                                                    privacy_notice,
+                                                    sess_sd,
+                                                )
+                                                .await
+                                                {
                                                     warn!(error = %e, "invited session ended");
                                                 }
                                                 sc.fetch_sub(1, Ordering::Relaxed);
@@ -418,6 +569,7 @@ async fn accept_invited_session(
     backend: Arc<dyn HostBackendFactory>,
     enc_cfg: EncoderConfig,
     hostname: &str,
+    privacy_notice: Option<String>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let lan_rx = direct_listener
@@ -451,7 +603,15 @@ async fn accept_invited_session(
         }
     };
 
-    run_host_session_with_shutdown(chosen, backend, enc_cfg, hostname, shutdown).await
+    run_host_session_with_shutdown(
+        chosen,
+        backend,
+        enc_cfg,
+        hostname,
+        privacy_notice,
+        shutdown,
+    )
+    .await
 }
 
 pub async fn run_host_session(
@@ -461,7 +621,7 @@ pub async fn run_host_session(
     hostname: &str,
 ) -> Result<()> {
     let (_tx, rx) = watch::channel(false);
-    run_host_session_with_shutdown(transport, backend, enc_cfg, hostname, rx).await
+    run_host_session_with_shutdown(transport, backend, enc_cfg, hostname, None, rx).await
 }
 
 fn build_display_list(capturer: &dyn ScreenCapturer) -> ControlMsg {
@@ -478,6 +638,7 @@ async fn run_host_session_with_shutdown(
     backend: Arc<dyn HostBackendFactory>,
     enc_cfg: EncoderConfig,
     hostname: &str,
+    privacy_notice: Option<String>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     // Run platform backend initialization on a blocking thread so neither Linux Wayland
@@ -512,6 +673,13 @@ async fn run_host_session_with_shutdown(
         .tx
         .send(&WireFrame::Control(init_display_list))
         .await?;
+    if let Some(message) = privacy_notice {
+        let _ = transport
+            .ctrl
+            .tx
+            .send(&WireFrame::Control(ControlMsg::HostNotice { message }))
+            .await;
+    }
 
     let force_idr = Arc::new(AtomicBool::new(true));
     let target_bitrate = Arc::new(AtomicU32::new(enc_cfg.bitrate_bps));
@@ -789,6 +957,7 @@ async fn run_host_session_with_shutdown(
             break;
         }
         tokio::select! {
+            biased;
             _ = shutdown.changed() => break,
             maybe_cap = cap_ctrl_rx.recv(), if cap_ctrl_open => {
                 let Some(cap_msg) = maybe_cap else {
@@ -797,75 +966,6 @@ async fn run_host_session_with_shutdown(
                 };
                 if ctrl_tx.send(&WireFrame::Control(cap_msg)).await.is_err() {
                     break;
-                }
-            }
-            maybe_aux = aux_ctrl_rx.recv(), if aux_ctrl_open => {
-                let Some(aux_msg) = maybe_aux else {
-                    aux_ctrl_open = false;
-                    continue;
-                };
-                if ctrl_tx.send(&WireFrame::Control(aux_msg)).await.is_err() {
-                    break;
-                }
-            }
-            maybe_change = clip_rx.recv(), if clip_open => {
-                let Some(change) = maybe_change else {
-                    clip_open = false;
-                    continue;
-                };
-                match change {
-                    ClipboardChange::Text(text) => {
-                        if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardText { text })).await.is_err() {
-                            break;
-                        }
-                    }
-                    ClipboardChange::ImagePng(png) => {
-                        if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardImage { png })).await.is_err() {
-                            break;
-                        }
-                    }
-                    ClipboardChange::Files { paths, truncated } => {
-                        if truncated > 0 {
-                            warn!(
-                                kept = paths.len(),
-                                skipped = truncated,
-                                "host clipboard file selection truncated at 20 files"
-                            );
-                        }
-                        let batch_id = now_ms();
-                        let batch_total = paths.len() as u32;
-                        let purpose = FileTransferPurpose::ClipboardStage {
-                            batch_id,
-                            batch_total,
-                        };
-                        let mut failed = false;
-                        for path in paths {
-                            let mut alloc = || {
-                                next_transfer_id += 1;
-                                next_transfer_id
-                            };
-                            let (msgs, _) = file_engine.enqueue_outgoing_path(
-                                &mut alloc,
-                                &path,
-                                String::new(),
-                                purpose,
-                                relaydesk_proto::FileConflictPolicy::Rename,
-                                false,
-                            );
-                            for m in msgs {
-                                if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
-                                    failed = true;
-                                    break;
-                                }
-                            }
-                            if failed {
-                                break;
-                            }
-                        }
-                        if failed {
-                            break;
-                        }
-                    }
                 }
             }
             incoming = ctrl_rx.recv() => {
@@ -976,6 +1076,75 @@ async fn run_host_session_with_shutdown(
                     },
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => break,
+                }
+            }
+            maybe_aux = aux_ctrl_rx.recv(), if aux_ctrl_open => {
+                let Some(aux_msg) = maybe_aux else {
+                    aux_ctrl_open = false;
+                    continue;
+                };
+                if ctrl_tx.send(&WireFrame::Control(aux_msg)).await.is_err() {
+                    break;
+                }
+            }
+            maybe_change = clip_rx.recv(), if clip_open => {
+                let Some(change) = maybe_change else {
+                    clip_open = false;
+                    continue;
+                };
+                match change {
+                    ClipboardChange::Text(text) => {
+                        if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardText { text })).await.is_err() {
+                            break;
+                        }
+                    }
+                    ClipboardChange::ImagePng(png) => {
+                        if ctrl_tx.send(&WireFrame::Control(ControlMsg::ClipboardImage { png })).await.is_err() {
+                            break;
+                        }
+                    }
+                    ClipboardChange::Files { paths, truncated } => {
+                        if truncated > 0 {
+                            warn!(
+                                kept = paths.len(),
+                                skipped = truncated,
+                                "host clipboard file selection truncated at 20 files"
+                            );
+                        }
+                        let batch_id = now_ms();
+                        let batch_total = paths.len() as u32;
+                        let purpose = FileTransferPurpose::ClipboardStage {
+                            batch_id,
+                            batch_total,
+                        };
+                        let mut failed = false;
+                        for path in paths {
+                            let mut alloc = || {
+                                next_transfer_id += 1;
+                                next_transfer_id
+                            };
+                            let (msgs, _) = file_engine.enqueue_outgoing_path(
+                                &mut alloc,
+                                &path,
+                                String::new(),
+                                purpose,
+                                relaydesk_proto::FileConflictPolicy::Rename,
+                                false,
+                            );
+                            for m in msgs {
+                                if ctrl_tx.send(&WireFrame::Control(m)).await.is_err() {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            if failed {
+                                break;
+                            }
+                        }
+                        if failed {
+                            break;
+                        }
+                    }
                 }
             }
         }
