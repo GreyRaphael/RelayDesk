@@ -510,13 +510,13 @@ fn root_shell(st: AppState) -> impl IntoElement {
 
 fn handle_android_back(st: &AppState) -> bool {
     if st.settings_open.get_untracked() {
-        st.settings_open.set(false);
+        st.close_settings();
         dismiss_keyboard();
         return true;
     }
 
     let Some(active_id) = st.active_tab.get_untracked() else {
-        if !st.is_signed_in() && st.show_login.get_untracked() {
+        if st.show_login.get_untracked() {
             st.dismiss_login();
             dismiss_keyboard();
             return true;
@@ -580,13 +580,10 @@ fn handle_android_back(st: &AppState) -> bool {
 fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
     let tr = st.tr();
     let mobile = is_mobile();
-    let dark = st.dark_mode.get();
     let active_id = st.active_tab.get();
     let sessions = st.sessions.get();
 
     let st_home = st.clone();
-    let st_lang = st.clone();
-    let st_theme = st.clone();
     let st_set = st.clone();
 
     view()
@@ -706,82 +703,38 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                     })),
             ),
         )
-        // Right: Language, Theme, Settings
+        // Right: Settings entry only (language & theme live in Settings)
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .child(
-                    view()
-                        .px(px(8.0))
-                        .h(px(30.0))
-                        .rounded(px(8.0))
-                        .bg(pal.surface_alt)
-                        .border_1()
-                        .border_color(pal.border)
-                        .items_center()
-                        .justify_center()
-                        .cursor(Cursor::Pointer)
-                        .hover(move |s| s.bg(pal.hover_surface))
-                        .active(|s| s.opacity(0.75))
-                        .tooltip(tip(tr.tip_switch_lang()))
-                        .role(AccessibilityRole::Button)
-                        .on_press(move |_: &PressEvent| st_lang.toggle_language())
-                        .child(
-                            text(if tr.is_zh() { "中文" } else { "EN" })
-                                .text_size(px(12.5))
-                                .font_weight(WEIGHT_REGULAR)
-                                .text_color(pal.fg),
-                        ),
-                )
-                .child(
-                    view()
-                        .size(px(30.0))
-                        .rounded(px(8.0))
-                        .bg(pal.surface_alt)
-                        .border_1()
-                        .border_color(pal.border)
-                        .items_center()
-                        .justify_center()
-                        .cursor(Cursor::Pointer)
-                        .hover(move |s| s.bg(pal.hover_surface))
-                        .active(|s| s.opacity(0.75))
-                        .tooltip(tip(tr.tip_switch_theme()))
-                        .role(AccessibilityRole::Button)
-                        .on_press(move |_: &PressEvent| st_theme.toggle_dark_mode())
-                        .child(icon_view(
-                            if dark { Icon::Sun } else { Icon::Moon },
-                            15.0,
-                            pal.fg,
-                        )),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .px(px(9.0))
-                        .h(px(30.0))
-                        .rounded(px(8.0))
-                        .bg(pal.surface_alt)
-                        .border_1()
-                        .border_color(pal.border)
-                        .cursor(Cursor::Pointer)
-                        .hover(move |s| s.bg(pal.hover_surface))
-                        .active(|s| s.opacity(0.75))
-                        .tooltip(tip(tr.tip_open_settings()))
-                        .role(AccessibilityRole::Button)
-                        .label(tr.settings())
-                        .on_press(move |_: &PressEvent| st_set.settings_open.update(|v| *v = !*v))
-                        .child(icon_view(Icon::Settings, 14.0, pal.fg))
-                        .children((!mobile).then(|| {
-                            text(tr.settings())
-                                .text_size(px(12.5))
-                                .font_weight(WEIGHT_REGULAR)
-                                .text_color(pal.fg)
-                        })),
-                ),
+                .px(px(9.0))
+                .h(px(30.0))
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(pal.border)
+                .cursor(Cursor::Pointer)
+                .hover(move |s| s.bg(pal.hover_surface))
+                .active(|s| s.opacity(0.75))
+                .tooltip(tip(tr.tip_open_settings()))
+                .role(AccessibilityRole::Button)
+                .label(tr.settings())
+                .on_press(move |_: &PressEvent| {
+                    if st_set.settings_open.get_untracked() {
+                        st_set.close_settings();
+                    } else {
+                        st_set.settings_open.set(true);
+                    }
+                })
+                .child(icon_view(Icon::Settings, 14.0, pal.fg))
+                .children((!mobile).then(|| {
+                    text(tr.settings())
+                        .text_size(px(12.5))
+                        .font_weight(WEIGHT_REGULAR)
+                        .text_color(pal.fg)
+                })),
         )
 }
 
@@ -844,11 +797,26 @@ pub(crate) mod tests {
         app.press("返回设备列表（局域网直连）")
             .expect("returns to devices dashboard");
         app.wait_for("局域网直连").expect("back on dashboard");
+        app.wait_for("刷新").expect("unified refresh button visible");
+        assert!(
+            !app.screen().texts().contains(&"扫描局域网"),
+            "redundant Scan LAN button must be merged into Refresh"
+        );
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "中文" || *t == "EN"),
+            "top chrome bar must omit duplicate language toggle"
+        );
 
-        // Settings drawer includes sticky save footer and live language toggle
+        // Settings drawer has zero Save & Apply footer; all toggles apply immediately
         app.press("设置").expect("opens settings drawer");
         app.wait_for("应用设置").expect("shows settings title");
-        app.wait_for("保存并应用").expect("shows sticky settings save footer");
+        assert!(
+            !app.screen().texts().contains(&"保存并应用"),
+            "Settings drawer must omit redundant Save & Apply footer"
+        );
         assert!(
             !app.screen()
                 .texts()
@@ -858,8 +826,10 @@ pub(crate) mod tests {
         );
         app.press("简体中文").expect("switches language to English");
         app.wait_for("Settings").expect("UI switches to English");
-        app.wait_for("Save & Apply")
-            .expect("sticky save footer switches to English");
+        assert!(
+            !app.screen().texts().contains(&"Save & Apply"),
+            "Settings drawer must omit Save & Apply footer in English too"
+        );
         app.press("English").expect("switches back to Chinese");
         app.wait_for("应用设置").expect("UI switches back to Chinese");
         app.press("关闭").expect("closes settings drawer");
@@ -887,10 +857,14 @@ pub(crate) mod tests {
         let mut cfg = EngineConfig::new(Root::of::<RelayDeskApp>());
         cfg.environment.os = Os::Android;
         let mut app = Headless::start(cfg).expect("headless Android engine starts");
-        app.wait_for("扫描局域网")
+        app.wait_for("刷新")
             .expect("opens directly to LAN dashboard on Android");
 
         let texts = app.screen().texts();
+        assert!(
+            !texts.iter().any(|t| *t == "中文" || *t == "EN"),
+            "top chrome bar must omit duplicate language toggle on Android"
+        );
         assert!(
             !texts.iter().any(|t| t.contains("允许远程控制")),
             "Android must be viewer-only and never render desktop host toggle; got: {texts:?}"
@@ -999,7 +973,7 @@ pub(crate) mod tests {
         let mut cfg = EngineConfig::new(Root::of::<RelayDeskApp>());
         cfg.environment.os = Os::Android;
         let mut app = Headless::start(cfg).expect("headless Android engine starts");
-        app.wait_for("扫描局域网").expect("opens dashboard");
+        app.wait_for("刷新").expect("opens dashboard");
 
         let back_requested = |app: &Headless| {
             app.screen()
@@ -1033,7 +1007,7 @@ pub(crate) mod tests {
         app.clear_commands();
         app.back().expect("Back closes relay sign-in card");
         assert!(!back_requested(&app), "login Back must be consumed");
-        app.wait_for("扫描局域网").expect("returned to LAN dashboard");
+        app.wait_for("刷新").expect("returned to LAN dashboard");
 
         // Enter a session and layer: More sheet -> Mobile input -> Terminal -> Files -> Dashboard.
         app.press("局域网直连").expect("opens LAN direct form");
@@ -1090,7 +1064,7 @@ pub(crate) mod tests {
         app.clear_commands();
         app.back().expect("Back returns to dashboard");
         assert!(!back_requested(&app), "session exit Back must be consumed");
-        app.wait_for("扫描局域网").expect("back on dashboard");
+        app.wait_for("刷新").expect("back on dashboard");
         app.clear_commands();
         app.back().expect("dispatches Back on dashboard after unwinding");
         assert!(

@@ -2,7 +2,7 @@ use crate::icons::{Icon, icon_view};
 use crate::state::AppState;
 use crate::theme::{
     ADAPTIVE_HOVER_SURFACE, Palette, WEIGHT_HEADING, action_btn, badge, icon_btn, is_mobile,
-    labeled_field, styled_input, toggle_row,
+    labeled_field, styled_input, tip, toggle_row,
 };
 use nsh_core::prelude::*;
 use relaydesk_core::{HostStatus, config::SavedDeviceKind};
@@ -108,7 +108,7 @@ pub fn dashboard_view(st: AppState) -> impl IntoElement {
     let st_login = st.clone();
     let st_dash = st.clone();
     when(
-        move || !st_cond.is_signed_in() && st_cond.show_login.get(),
+        move || st_cond.show_login.get(),
         move || login_card(st_login.clone()),
     )
     .otherwise(move || devices_dashboard(st_dash.clone()))
@@ -123,6 +123,7 @@ fn login_card(st: AppState) -> impl IntoElement {
     let st_submit2 = st.clone();
     let st_proxy = st.clone();
     let st_skip = st.clone();
+    let st_skip_lbl = st.clone();
     let st_err = st.clone();
     let st_proxy_in = st.clone();
     let signing_sig = st.signing_in;
@@ -342,12 +343,20 @@ fn login_card(st: AppState) -> impl IntoElement {
                                         .active(|s| s.opacity(0.75))
                                         .role(AccessibilityRole::Button)
                                         .on_press(move |_: &PressEvent| {
+                                            let was_signed_in = st_skip.is_signed_in();
                                             st_skip.dismiss_login();
-                                            st_skip.scan_lan();
+                                            if !was_signed_in {
+                                                st_skip.scan_lan();
+                                            }
                                         })
                                         .child(
                                             text(move || {
-                                                crate::i18n::Tr(lang.get()).use_lan_only()
+                                                let tr = crate::i18n::Tr(lang.get());
+                                                if st_skip_lbl.is_signed_in() {
+                                                    tr.cancel()
+                                                } else {
+                                                    tr.use_lan_only()
+                                                }
                                             })
                                             .text_size(px(13.0))
                                             .text_color(move || {
@@ -449,46 +458,44 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                             let pal = Palette::for_dark(st_actions.dark_mode.get());
                             let tr = st_actions.tr();
                             let signed_in = st_actions.is_signed_in();
+                            let refreshing = st_actions.devices_loading.get()
+                                || st_actions.lan_scanning.get();
                             let is_direct_open = direct_open.get();
                             let st_ref = st_actions.clone();
                             let st_sign_in_back = st_actions.clone();
-                            let st_scan = st_actions.clone();
 
                             view()
                                 .flex_row()
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .children(signed_in.then(|| {
-                                    let loading = st_actions.devices_loading.get();
-                                    action_btn(
-                                        if loading { "..." } else { tr.refresh() },
-                                        pal.surface,
-                                        pal.fg,
-                                        Some(pal.border),
-                                        move || st_ref.refresh_devices(),
-                                    )
-                                }))
-                                .children((!signed_in).then(|| {
-                                    action_btn(
-                                        tr.back_to_sign_in(),
-                                        pal.surface,
-                                        pal.primary,
-                                        Some(pal.border),
-                                        move || st_sign_in_back.show_login.set(true),
-                                    )
-                                }))
-                                .child(action_btn(
-                                    if st_actions.lan_scanning.get() {
-                                        "..."
-                                    } else {
-                                        tr.scan_lan()
-                                    },
-                                    pal.surface,
-                                    pal.fg,
-                                    Some(pal.border),
-                                    move || st_scan.scan_lan(),
-                                ))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(5.0))
+                                        .px(px(11.0))
+                                        .h(px(32.0))
+                                        .rounded(px(8.0))
+                                        .bg(pal.surface)
+                                        .border_1()
+                                        .border_color(pal.border)
+                                        .cursor(Cursor::Pointer)
+                                        .hover(|s| s.opacity(0.88))
+                                        .active(|s| s.opacity(0.72))
+                                        .tooltip(tip(tr.tip_refresh_all()))
+                                        .role(AccessibilityRole::Button)
+                                        .on_press(move |_: &PressEvent| {
+                                            st_ref.refresh_all_devices()
+                                        })
+                                        .child(icon_view(Icon::Refresh, 13.5, pal.fg))
+                                        .child(
+                                            text(if refreshing { "..." } else { tr.refresh() })
+                                                .text_size(px(13.0))
+                                                .text_color(pal.fg),
+                                        ),
+                                )
                                 .child(action_btn(
                                     tr.direct_connect_btn(),
                                     if is_direct_open { pal.primary } else { pal.surface },
@@ -496,6 +503,15 @@ fn devices_dashboard(st: AppState) -> impl IntoElement {
                                     Some(pal.border),
                                     move || direct_open.update(|v| *v = !*v),
                                 ))
+                                .children((!signed_in).then(|| {
+                                    action_btn(
+                                        tr.back_to_sign_in(),
+                                        pal.surface,
+                                        pal.primary,
+                                        Some(pal.border),
+                                        move || st_sign_in_back.open_relay_login(),
+                                    )
+                                }))
                         })),
                 )
                 // Collapsible LAN Direct IP:Port + PIN Bar (statically mounted while open)
@@ -1263,17 +1279,18 @@ fn host_hero_card(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap_2()
+                        .gap_1()
                         .child(
                             text(format!("{}：{primary_lan}", tr.lan_address_label()))
                                 .text_size(px(12.5))
                                 .text_color(pal.fg),
                         )
-                        .child(action_btn(
-                            if copied_lan { tr.copied() } else { tr.copy() },
-                            pal.surface,
-                            pal.fg,
-                            Some(pal.border),
+                        .child(icon_btn(
+                            if copied_lan { Icon::Check } else { Icon::Copy },
+                            14.0,
+                            if copied_lan { pal.success } else { pal.muted },
+                            pal.hover_surface,
+                            Some(if copied_lan { tr.copied() } else { tr.copy() }),
                             {
                                 let hu_copy = host_ui.clone();
                                 move || {
@@ -1308,28 +1325,34 @@ fn host_hero_card(
                             .flex_row()
                             .flex_wrap()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
                             .child(
                                 text(format!("{}：{masked_or_plain}", tr.lan_pin_short()))
                                     .text_size(px(12.5))
                                     .text_color(pal.fg),
                             )
-                            .child(action_btn(
+                            .child(icon_btn(
                                 if pin_revealed {
+                                    Icon::EyeOff
+                                } else {
+                                    Icon::Eye
+                                },
+                                14.0,
+                                pal.muted,
+                                pal.hover_surface,
+                                Some(if pin_revealed {
                                     tr.hide_pin()
                                 } else {
                                     tr.show_pin()
-                                },
-                                pal.surface,
-                                pal.muted,
-                                Some(pal.border),
+                                }),
                                 move || hu_vis.pin_revealed.update(|v| *v = !*v),
                             ))
-                            .child(action_btn(
-                                if copied_pin { tr.copied() } else { tr.copy() },
-                                pal.surface,
-                                pal.fg,
-                                Some(pal.border),
+                            .child(icon_btn(
+                                if copied_pin { Icon::Check } else { Icon::Copy },
+                                14.0,
+                                if copied_pin { pal.success } else { pal.muted },
+                                pal.hover_surface,
+                                Some(if copied_pin { tr.copied() } else { tr.copy() }),
                                 move || {
                                     drop(set_clipboard_text(pin_copy.clone()));
                                     flash_copied(
@@ -1339,20 +1362,22 @@ fn host_hero_card(
                                     );
                                 },
                             ))
-                            .child(action_btn(
-                                tr.edit_pin_btn(),
-                                pal.surface,
+                            .child(icon_btn(
+                                Icon::Edit,
+                                14.0,
                                 pal.muted,
-                                Some(pal.border),
+                                pal.hover_surface,
+                                Some(tr.edit_pin_btn()),
                                 move || {
                                     ps_ed.open_edit_local(def_val.clone());
                                 },
                             ))
-                            .child(action_btn(
-                                tr.regenerate_pin_btn(),
-                                pal.surface,
+                            .child(icon_btn(
+                                Icon::Refresh,
+                                14.0,
                                 pal.muted,
-                                Some(pal.border),
+                                pal.hover_surface,
+                                Some(tr.regenerate_pin_btn()),
                                 move || {
                                     let (pin, ok) = st_regen.generate_random_lan_pin_checked();
                                     if ok {
@@ -1403,11 +1428,12 @@ fn host_hero_card(
                                     }
                                 },
                             ))
-                            .child(action_btn(
-                                tr.edit_pin_btn(),
-                                pal.surface,
+                            .child(icon_btn(
+                                Icon::Edit,
+                                14.0,
                                 pal.muted,
-                                Some(pal.border),
+                                pal.hover_surface,
+                                Some(tr.edit_pin_btn()),
                                 move || {
                                     ps_ed.open_edit_local(String::new());
                                 },

@@ -355,7 +355,7 @@ fn refresh_devices_discards_stale_response_after_sign_out_and_handles_401() {
 }
 
 #[test]
-fn save_settings_rejects_invalid_server_syncs_normalized_host_and_toast_seq_advances() {
+fn commit_device_name_auto_saves_rejects_empty_and_toast_seq_advances() {
     use nsh_core::element::Os;
     use nsh_engine::EngineConfig;
     use nsh_testing::Headless;
@@ -376,21 +376,29 @@ fn save_settings_rejects_invalid_server_syncs_normalized_host_and_toast_seq_adva
         st.config_path.set(p);
         st.set_config(AppConfig::default());
 
-        // 1. Invalid `https://` is rejected and does NOT overwrite saved `server_host`.
-        let orig_host = st.get_config_untracked().server_host;
-        st.server_input.set("https://".to_string());
-        st.save_settings_inputs();
-        assert_eq!(st.get_config_untracked().server_host, orig_host);
-        assert_eq!(st.toast.get_untracked().as_deref(), Some("无效的服务器地址"));
+        // 1. Blank device name is rejected, reverts input, and preserves saved name.
+        let orig_name = st.get_config_untracked().device_name;
+        st.device_name_input.set("   ".to_string());
+        assert!(!st.commit_device_name(true));
+        assert_eq!(st.get_config_untracked().device_name, orig_name);
+        assert_eq!(st.device_name_input.get_untracked(), orig_name);
+        assert_eq!(st.toast.get_untracked().as_deref(), Some("设备名称不能为空"));
 
-        // 2. Normalized URL syncs `server_input` back so `has_unsaved_settings()` clears cleanly.
-        st.server_input.set("https://relay.example.com/".to_string());
-        st.save_settings_inputs();
-        assert_eq!(st.get_config_untracked().server_host, "relay.example.com");
-        assert_eq!(st.server_input.get_untracked(), "relay.example.com");
-        assert!(!st.has_unsaved_settings());
+        // 2. Valid trimmed name persists immediately on commit.
+        st.device_name_input.set("  Workstation-01  ".to_string());
+        assert!(st.commit_device_name(true));
+        assert_eq!(st.get_config_untracked().device_name, "Workstation-01");
+        assert_eq!(st.device_name_input.get_untracked(), "Workstation-01");
+        assert!(!st.is_device_name_dirty_untracked());
 
-        // 3. Repeated identical toasts increment generation counter monotonically.
+        // 3. Closing Settings auto-commits a pending edited device name.
+        st.settings_open.set(true);
+        st.device_name_input.set("Office-Box".to_string());
+        st.close_settings();
+        assert!(!st.settings_open.get_untracked());
+        assert_eq!(st.get_config_untracked().device_name, "Office-Box");
+
+        // 4. Repeated identical toasts increment generation counter monotonically.
         let g0 = st.toast_gen.get();
         st.show_toast("same");
         let g1 = st.toast_gen.get();
@@ -401,9 +409,9 @@ fn save_settings_rejects_invalid_server_syncs_normalized_host_and_toast_seq_adva
         assert_eq!(g3, g0 + 3);
 
         *CHECK_OBS.lock().unwrap() = Some((
-            st.get_config_untracked().server_host,
-            st.server_input.get_untracked(),
-            st.has_unsaved_settings(),
+            st.get_config_untracked().device_name,
+            st.device_name_input.get_untracked(),
+            st.settings_open.get_untracked(),
             g3 - g0,
             st.toast.get_untracked(),
         ));
@@ -416,8 +424,8 @@ fn save_settings_rejects_invalid_server_syncs_normalized_host_and_toast_seq_adva
     let mut app = Headless::start(cfg).expect("headless starts");
     app.wait_for("settings-val-done").expect("component mounted");
     let obs = CHECK_OBS.lock().unwrap().clone().expect("assertions ran");
-    assert_eq!(obs.0, "relay.example.com");
-    assert_eq!(obs.1, "relay.example.com");
+    assert_eq!(obs.0, "Office-Box");
+    assert_eq!(obs.1, "Office-Box");
     assert!(!obs.2);
     assert_eq!(obs.3, 3);
     assert_eq!(obs.4.as_deref(), Some("same"));
@@ -851,9 +859,14 @@ fn devices_req_gen_server_change_login_dismiss_and_lan_pin_error() {
                 view()
                     .role(AccessibilityRole::Button)
                     .on_press(move |_: &PressEvent| {
-                        // 3. Changing server host clears old auth_token & devices.
-                        st_srv.server_input.set("https://other.example.com".into());
-                        st_srv.save_settings_inputs();
+                        // 3. Opening relay login while signed in preserves login on cancel; sign_out clears token & devices.
+                        st_srv.open_relay_login();
+                        assert!(st_srv.show_login.get_untracked());
+                        assert!(st_srv.is_signed_in());
+                        st_srv.dismiss_login();
+                        assert!(!st_srv.show_login.get_untracked());
+                        assert!(st_srv.is_signed_in());
+                        st_srv.sign_out();
                         assert!(!st_srv.is_signed_in());
                         assert!(st_srv.devices.get_untracked().is_empty());
                         // 4. Failing `save_config()` makes `set_lan_pin()` return false.

@@ -21,14 +21,11 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
 
     let st_close_bg = st.clone();
     let st_close_btn = st.clone();
+    let st_name_submit = st.clone();
     let st_privacy = st.clone();
-    let st_server_meta = st.clone();
-    let st_server_adv = st.clone();
-    let st_server_adv_toggle = st.clone();
-    let st_server_btns = st.clone();
+    let st_server = st.clone();
     let st_video = st.clone();
     let st_win = st.clone();
-    let st_footer = st.clone();
     let cfg_path_sig = st.config_path;
     let close_ref = element_ref();
 
@@ -42,7 +39,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
     if !mobile {
         let st_esc_key = st.clone();
         nsh_core::element::on_key("escape", move |_| {
-            st_esc_key.settings_open.set(false);
+            st_esc_key.close_settings();
         });
         let st_focus = st.clone();
         st.app_owner.run(|| {
@@ -61,12 +58,12 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
         let s = st_esc_inp.clone();
         inp.on_key_press(move |k: &str| {
             if k == "Escape" {
-                s.settings_open.set(false);
+                s.close_settings();
             }
         })
     };
 
-    // Full-screen dimmed backdrop + right-aligned scrollable sheet
+    // Full-screen dimmed backdrop + right-aligned scrollable sheet (every setting auto-applies!)
     view()
         .absolute()
         .inset_0()
@@ -75,13 +72,13 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
         .bg(rgba(0x00000077))
         .on_key_down(move |ev: &KeyEvent| {
             if ev.key.as_ref() == "Escape" && !ev.is_composing {
-                st_esc_down.settings_open.set(false);
+                st_esc_down.close_settings();
             }
         })
         .child(
             view()
                 .flex_1()
-                .on_press(move |_: &PressEvent| st_close_bg.settings_open.set(false)),
+                .on_press(move |_: &PressEvent| st_close_bg.close_settings()),
         )
         .child(
             view()
@@ -126,7 +123,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                 .role(AccessibilityRole::Button)
                                 .label(move || crate::i18n::Tr(lang.get()).close())
                                 .on_press(move |_: &PressEvent| {
-                                    st_close_btn.settings_open.set(false);
+                                    st_close_btn.close_settings();
                                 })
                                 .child(icon_view(Icon::Close, 16.0, move || {
                                     Palette::for_dark(dark.get()).fg
@@ -146,20 +143,43 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                     move || crate::i18n::Tr(lang.get()).group_device(),
                                     view()
                                         .gap_3()
-                                        .child(labeled_field(
-                                            move || crate::i18n::Tr(lang.get()).device_name_label(),
-                                            esc_input(styled_input(
-                                                st.device_name_input,
-                                                move || {
-                                                    crate::i18n::Tr(lang.get())
-                                                        .device_name_placeholder()
-                                                        .to_string()
-                                                },
-                                                false,
-                                                dark,
-                                            )),
-                                            dark,
-                                        ))
+                                        .child(
+                                            view()
+                                                .gap_1()
+                                                .child(labeled_field(
+                                                    move || {
+                                                        crate::i18n::Tr(lang.get())
+                                                            .device_name_label()
+                                                    },
+                                                    esc_input(
+                                                        styled_input(
+                                                            st.device_name_input,
+                                                            move || {
+                                                                crate::i18n::Tr(lang.get())
+                                                                    .device_name_placeholder()
+                                                                    .to_string()
+                                                            },
+                                                            false,
+                                                            dark,
+                                                        )
+                                                        .on_submit(move |_: &str| {
+                                                            st_name_submit
+                                                                .commit_device_name(true);
+                                                        }),
+                                                    ),
+                                                    dark,
+                                                ))
+                                                .child(
+                                                    text(move || {
+                                                        crate::i18n::Tr(lang.get())
+                                                            .device_name_autosave_hint()
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(move || {
+                                                        Palette::for_dark(dark.get()).muted
+                                                    }),
+                                                ),
+                                        )
                                         .child(dynamic(move || {
                                             let pal = Palette::for_dark(st_privacy.dark_mode.get());
                                             let tr = st_privacy.tr();
@@ -182,153 +202,87 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                     dark,
                                 )
                             }))
-                            // Section 2: Relay Server & Account (All platforms)
-                            .child(settings_group(
-                                move || crate::i18n::Tr(lang.get()).group_server(),
-                                view()
-                                    .gap_3()
-                                    .child(
-                                        text(move || {
-                                            let tr = st_server_meta.tr();
-                                            let cfg = st_server_meta.get_config();
-                                            if cfg.auth_token.is_some() {
+                            // Section 2: Relay Server & Account (configured on Login screen; no Save button needed)
+                            .child(dynamic(move || {
+                                let pal = Palette::for_dark(st_server.dark_mode.get());
+                                let tr = st_server.tr();
+                                let cfg = st_server.get_config();
+                                let signed_in = cfg.auth_token.is_some();
+                                let st_switch = st_server.clone();
+                                let st_signout = st_server.clone();
+                                let st_signin = st_server.clone();
+
+                                let mut net_parts = Vec::new();
+                                if let Some(p) = cfg.http_proxy.as_deref().filter(|s| !s.is_empty())
+                                {
+                                    net_parts.push(format!("Proxy: {p}"));
+                                }
+                                if let Some(s) =
+                                    cfg.tls_sni_override.as_deref().filter(|s| !s.is_empty())
+                                {
+                                    net_parts.push(format!("SNI: {s}"));
+                                }
+                                let net_summary =
+                                    (!net_parts.is_empty()).then(|| net_parts.join(" · "));
+
+                                settings_group_static(
+                                    tr.group_server(),
+                                    view()
+                                        .gap_2()
+                                        .child(
+                                            text(if signed_in {
                                                 tr.signed_in_as(&cfg.username, &cfg.server_host)
                                             } else {
                                                 tr.not_signed_in().to_string()
-                                            }
-                                        })
-                                        .text_size(px(12.5))
-                                        .text_color(move || Palette::for_dark(dark.get()).muted),
-                                    )
-                                    .child(labeled_field(
-                                        move || crate::i18n::Tr(lang.get()).server_address(),
-                                        esc_input(styled_input(
-                                            st.server_input,
-                                            move || {
-                                                crate::i18n::Tr(lang.get())
-                                                    .server_placeholder()
-                                                    .to_string()
-                                            },
-                                            false,
-                                            dark,
-                                        )),
-                                        dark,
-                                    ))
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .cursor(Cursor::Pointer)
-                                            .hover(|s| s.opacity(0.8))
-                                            .on_press(move |_: &PressEvent| {
-                                                st_server_adv_toggle.show_proxy.update(|v| *v = !*v);
                                             })
-                                            .child(
-                                                text(move || {
-                                                    crate::i18n::Tr(lang.get()).advanced_network()
-                                                })
-                                                .text_size(px(12.0))
-                                                .text_color(move || {
-                                                    Palette::for_dark(dark.get()).primary
-                                                }),
-                                            ),
-                                    )
-                                    .child(when(
-                                        move || st_server_adv.show_proxy.get(),
-                                        move || {
+                                            .text_size(px(12.5))
+                                            .text_color(pal.fg),
+                                        )
+                                        .children(net_summary.map(|summary| {
+                                            text(summary)
+                                                .text_size(px(11.5))
+                                                .text_color(pal.muted)
+                                        }))
+                                        .child(
                                             view()
-                                                .gap_3()
-                                                .child(labeled_field(
-                                                    move || crate::i18n::Tr(lang.get()).http_proxy(),
-                                                    esc_input(styled_input(
-                                                        st.proxy_input,
-                                                        move || {
-                                                            crate::i18n::Tr(lang.get())
-                                                                .http_proxy_placeholder()
-                                                                .to_string()
-                                                        },
-                                                        false,
-                                                        dark,
-                                                    )),
-                                                    dark,
-                                                ))
-                                                .child(labeled_field(
-                                                    move || {
-                                                        crate::i18n::Tr(lang.get()).tls_sni_label()
-                                                    },
-                                                    esc_input(styled_input(
-                                                        st.tls_sni_input,
-                                                        move || {
-                                                            crate::i18n::Tr(lang.get())
-                                                                .tls_sni_placeholder()
-                                                                .to_string()
-                                                        },
-                                                        false,
-                                                        dark,
-                                                    )),
-                                                    dark,
-                                                ))
-                                                .child(dynamic({
-                                                    let st_warn = st_server_adv.clone();
-                                                    move || {
-                                                        let has_sni = !st_warn
-                                                            .tls_sni_input
-                                                            .get()
-                                                            .trim()
-                                                            .is_empty();
-                                                        let has_pin = st_warn
-                                                            .get_config()
-                                                            .tls_cert_sha256
-                                                            .as_deref()
-                                                            .is_some_and(|s| !s.trim().is_empty());
-                                                        (has_sni && !has_pin).then(|| {
-                                                            let pal = Palette::for_dark(dark.get());
-                                                            let tr = crate::i18n::Tr(lang.get());
-                                                            text(tr.tls_sni_warn())
-                                                                .text_size(px(11.5))
-                                                                .text_color(pal.warning)
-                                                        })
-                                                    }
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .pt(px(2.0))
+                                                .children(signed_in.then(|| {
+                                                    action_btn(
+                                                        tr.switch_server(),
+                                                        pal.surface,
+                                                        pal.fg,
+                                                        Some(pal.border),
+                                                        move || st_switch.open_relay_login(),
+                                                    )
                                                 }))
-                                        },
-                                    ))
-                                    .child(dynamic(move || {
-                                        let pal = Palette::for_dark(st_server_btns.dark_mode.get());
-                                        let tr = st_server_btns.tr();
-                                        let signed_in = st_server_btns.is_signed_in();
-                                        let st_signout = st_server_btns.clone();
-                                        let st_signin = st_server_btns.clone();
-                                        view()
-                                            .flex_row()
-                                            .gap_2()
-                                            .children(signed_in.then(|| {
-                                                action_btn(
-                                                    tr.sign_out(),
-                                                    pal.danger_bg,
-                                                    pal.danger,
-                                                    None,
-                                                    move || {
-                                                        st_signout.sign_out();
-                                                        st_signout.settings_open.set(false);
-                                                    },
-                                                )
-                                            }))
-                                            .children((!signed_in).then(|| {
-                                                action_btn(
-                                                    tr.sign_in(),
-                                                    pal.surface_alt,
-                                                    pal.primary,
-                                                    Some(pal.border),
-                                                    move || {
-                                                        st_signin.active_tab.set(None);
-                                                        st_signin.show_login.set(true);
-                                                        st_signin.settings_open.set(false);
-                                                    },
-                                                )
-                                            }))
-                                    })),
-                                dark,
-                            ))
+                                                .children(signed_in.then(|| {
+                                                    action_btn(
+                                                        tr.sign_out(),
+                                                        pal.danger_bg,
+                                                        pal.danger,
+                                                        None,
+                                                        move || {
+                                                            st_signout.sign_out();
+                                                            st_signout.close_settings();
+                                                        },
+                                                    )
+                                                }))
+                                                .children((!signed_in).then(|| {
+                                                    action_btn(
+                                                        tr.sign_in(),
+                                                        pal.primary,
+                                                        pal.primary_fg,
+                                                        None,
+                                                        move || st_signin.open_relay_login(),
+                                                    )
+                                                })),
+                                        ),
+                                    pal,
+                                )
+                            }))
                             // Section 3: Video & Appearance (All platforms)
                             .child(dynamic(move || {
                                 let pal = Palette::for_dark(st_video.dark_mode.get());
@@ -422,50 +376,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                     .text_color(move || Palette::for_dark(dark.get()).muted),
                             ),
                     ),
-                )
-                // Sticky bottom save footer: memoize `has_unsaved_settings()` so typing in fields
-                // only rebuilds the footer when dirty state flips between clean and unsaved.
-                .child({
-                    let st_dirty = st_footer.clone();
-                    let is_dirty = nsh_core::element::reactive::computed(move || {
-                        st_dirty.has_unsaved_settings()
-                    });
-                    dynamic(move || {
-                        let pal = Palette::for_dark(st_footer.dark_mode.get());
-                        let tr = st_footer.tr();
-                        let dirty = is_dirty.get();
-                        let st_save = st_footer.clone();
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .px(px(16.0))
-                            .pt(px(12.0))
-                            .when(mobile, |v| v.pb_safe_area_plus(px(12.0)))
-                            .when(!mobile, |v| v.pb(px(12.0)))
-                            .bg(pal.surface)
-                            .border_t_1()
-                            .border_color(pal.border)
-                            .child(
-                                text(if dirty {
-                                    tr.settings_unsaved_hint()
-                                } else {
-                                    tr.settings_autosave_hint()
-                                })
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .text_color(if dirty { pal.warning } else { pal.muted }),
-                            )
-                            .child(action_btn(
-                                tr.save_apply(),
-                                if dirty { pal.primary } else { pal.surface_alt },
-                                if dirty { pal.primary_fg } else { pal.fg },
-                                if dirty { None } else { Some(pal.border) },
-                                move || st_save.save_settings_inputs(),
-                            ))
-                    })
-                }),
+                ),
         )
 }
 

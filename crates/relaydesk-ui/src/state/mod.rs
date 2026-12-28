@@ -335,7 +335,7 @@ impl AppState {
                 .trim()
                 .eq_ignore_ascii_case(new_cfg.server_host.trim())
             || prev_cfg.use_tls != new_cfg.use_tls;
-        let dirty = self.has_unsaved_settings_untracked();
+        let dirty = self.is_device_name_dirty_untracked();
         self.config_path.set(new_path);
         self.set_config(new_cfg.clone());
         if auth_changed {
@@ -446,32 +446,75 @@ impl AppState {
         self.save_config();
     }
 
-    pub fn has_unsaved_settings(&self) -> bool {
-        let cfg = self.get_config();
-        let name = self.device_name_input.get();
-        let server = self.server_input.get();
-        let proxy = self.proxy_input.get();
-        let sni = self.tls_sni_input.get();
-        let saved_proxy = cfg.http_proxy.as_deref().unwrap_or("");
-        let saved_sni = cfg.tls_sni_override.as_deref().unwrap_or("");
-        name.trim() != cfg.device_name.trim()
-            || server.trim() != cfg.server_host.trim()
-            || proxy.trim() != saved_proxy.trim()
-            || sni.trim() != saved_sni.trim()
+    fn is_device_name_dirty_untracked(&self) -> bool {
+        let cfg = self.get_config_untracked();
+        self.device_name_input.get_untracked().trim() != cfg.device_name.trim()
     }
 
-    pub fn has_unsaved_settings_untracked(&self) -> bool {
+    /// Persist a changed local display name (called on Enter or when closing Settings).
+    /// Empty input reverts to the saved name (optionally showing a validation toast).
+    pub fn commit_device_name(&self, warn_if_empty: bool) -> bool {
+        let prev = self.get_config_untracked().device_name;
+        let next = self.device_name_input.get_untracked().trim().to_string();
+        if next.is_empty() {
+            self.device_name_input.set(prev);
+            if warn_if_empty {
+                let tr = Tr(self.language.get_untracked());
+                self.show_toast(tr.pick("设备名称不能为空", "Device name cannot be empty"));
+            }
+            return false;
+        }
+        if next == prev.trim() {
+            if self.device_name_input.get_untracked() != next {
+                self.device_name_input.set(next);
+            }
+            return true;
+        }
+        self.device_name_input.set(next.clone());
+        self.update_config(|c| c.device_name = next);
+        if !self.save_config() {
+            self.update_config(|c| c.device_name = prev.clone());
+            self.device_name_input.set(prev);
+            return false;
+        }
+        if self.reload_running_host() {
+            let tr = Tr(self.language.get_untracked());
+            self.show_toast(tr.pick("设备名称已保存", "Device name saved"));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Close the Settings drawer after committing any edited local device name.
+    pub fn close_settings(&self) {
+        self.commit_device_name(false);
+        self.settings_open.set(false);
+    }
+
+    /// Open the Relay Sign-In / Server & Proxy configuration card pre-filled with current settings.
+    pub fn open_relay_login(&self) {
         let cfg = self.get_config_untracked();
-        let name = self.device_name_input.get_untracked();
-        let server = self.server_input.get_untracked();
-        let proxy = self.proxy_input.get_untracked();
-        let sni = self.tls_sni_input.get_untracked();
-        let saved_proxy = cfg.http_proxy.as_deref().unwrap_or("");
-        let saved_sni = cfg.tls_sni_override.as_deref().unwrap_or("");
-        name.trim() != cfg.device_name.trim()
-            || server.trim() != cfg.server_host.trim()
-            || proxy.trim() != saved_proxy.trim()
-            || sni.trim() != saved_sni.trim()
+        self.server_input.set(cfg.server_host);
+        self.username_input.set(cfg.username);
+        self.password_input.set(String::new());
+        self.proxy_input.set(cfg.http_proxy.clone().unwrap_or_default());
+        self.tls_sni_input
+            .set(cfg.tls_sni_override.clone().unwrap_or_default());
+        self.show_proxy
+            .set(cfg.http_proxy.is_some() || cfg.tls_sni_override.is_some());
+        self.login_error.set(None);
+        self.close_settings();
+        self.active_tab.set(None);
+        self.show_login.set(true);
+    }
+
+    /// Unified dashboard refresh: scans LAN peers and (when signed in) refreshes relay devices.
+    pub fn refresh_all_devices(&self) {
+        self.scan_lan();
+        if self.is_signed_in() {
+            self.refresh_devices();
+        }
     }
 
     pub fn set_lan_pin(&self, pin: String) -> bool {
@@ -499,73 +542,6 @@ impl AppState {
         let pin = random_6_digit_pin();
         let ok = self.set_lan_pin(pin.clone());
         (pin, ok)
-    }
-
-    pub fn save_settings_inputs(&self) {
-        let name = self.device_name_input.get_untracked().trim().to_string();
-        let server = self.server_input.get_untracked().trim().to_string();
-        let proxy = self.proxy_input.get_untracked().trim().to_string();
-        let sni = self.tls_sni_input.get_untracked().trim().to_string();
-        let tr = Tr(self.language.get_untracked());
-
-        if self.is_host_capable() && name.is_empty() {
-            self.show_toast(tr.pick("设备名称不能为空", "Device name cannot be empty"));
-            return;
-        }
-        let parsed_server = if server.is_empty() {
-            self.show_toast(tr.pick("服务器地址不能为空", "Server address cannot be empty"));
-            return;
-        } else if let Some(pair) = ServerEndpoint::parse_user_input(&server) {
-            pair
-        } else {
-            self.show_toast(tr.pick("无效的服务器地址", "Invalid server address"));
-            return;
-        };
-
-        let (norm_host, tls) = parsed_server;
-        let prev_cfg = self.get_config_untracked();
-        let server_changed = !prev_cfg
-            .server_host
-            .trim()
-            .eq_ignore_ascii_case(norm_host.trim())
-            || prev_cfg.use_tls != tls;
-        let cleared_auth = prev_cfg.auth_token.is_some() && server_changed;
-        if cleared_auth {
-            self.auth_gen.set(self.auth_gen.get().wrapping_add(1));
-            self.devices_loading.set(false);
-            self.devices.set(Vec::new());
-        }
-        self.server_input.set(norm_host.clone());
-        self.update_config(|c| {
-            if !name.is_empty() {
-                c.device_name = name;
-            }
-            c.server_host = norm_host;
-            c.use_tls = tls;
-            if cleared_auth {
-                c.auth_token = None;
-            }
-            c.http_proxy = if proxy.is_empty() { None } else { Some(proxy) };
-            c.tls_sni_override = if sni.is_empty() { None } else { Some(sni) };
-            if server_changed {
-                c.tls_cert_sha256 = None;
-                c.tls_insecure_skip_verify = false;
-            }
-        });
-        if !self.save_config() {
-            return;
-        }
-
-        if self.reload_running_host() {
-            if cleared_auth {
-                self.show_toast(tr.pick(
-                    "设置已保存，因服务器地址已变更，请重新登录",
-                    "Settings saved; server changed, please sign in again",
-                ));
-            } else {
-                self.show_toast(tr.pick("设置已保存", "Settings saved"));
-            }
-        }
     }
 
     pub fn sign_in(&self) {
@@ -649,6 +625,11 @@ impl AppState {
                                 c.tls_insecure_skip_verify = false;
                             }
                         });
+                        if server_changed {
+                            st.devices_req_gen
+                                .set(st.devices_req_gen.get().wrapping_add(1));
+                            st.devices.set(Vec::new());
+                        }
                         st.password_input.set(String::new());
                         st.show_login.set(false);
                         st.save_config();

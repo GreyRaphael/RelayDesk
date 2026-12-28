@@ -277,10 +277,6 @@ impl SessionTab {
         }
     }
 
-    pub fn register_temp_upload(&self, remote_name: String, path: PathBuf) {
-        self.register_temp_upload_if_enqueued(true, remote_name, path);
-    }
-
     /// Record `path` ONLY when `upload_path` succeeded (`enqueued == true`). When `false`,
     /// delete `path` directly instead of calling `take_and_remove_temp_upload` (`pop_front`),
     /// which would delete an unrelated in-flight upload sharing the same filename.
