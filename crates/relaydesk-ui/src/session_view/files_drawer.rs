@@ -540,13 +540,25 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                         let size_label = (!is_dir).then(|| format_file_size(entry.size));
 
                         let name_row = view()
-                            .flex_1()
-                            .min_w(px(0.0))
+                            .when(!mobile, |v| {
+                                v.flex_1().min_w(px(0.0)).min_h(px(32.0)).py(px(4.0))
+                            })
+                            .when(mobile, |v| {
+                                v.w_full()
+                                    .min_h(px(44.0))
+                                    .py(px(8.0))
+                                    .px(px(4.0))
+                                    .rounded(px(6.0))
+                            })
                             .overflow_hidden()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .when(is_dir, |v| v.cursor(Cursor::Pointer))
+                            .when(is_dir, |v| {
+                                v.cursor(Cursor::Pointer)
+                                    .role(AccessibilityRole::Button)
+                                    .active(|s| s.opacity(0.72))
+                            })
                             .on_press(move |_: &PressEvent| {
                                 if is_dir {
                                     t_open.files.files_loading.set(true);
@@ -555,7 +567,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                             })
                             .child(icon_view(
                                 if is_dir { Icon::Folder } else { Icon::File },
-                                15.0,
+                                if mobile { 18.0 } else { 15.0 },
                                 if is_dir {
                                     rgb(0xf59e0b)
                                 } else {
@@ -566,17 +578,26 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> impl 
                                 text(ename)
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .text_size(px(12.5))
+                                    .text_size(px(if mobile { 14.0 } else { 12.5 }))
                                     .text_color(pal.fg),
                             )
                             .children(size_label.map(|sz| {
-                                text(sz).text_size(px(11.0)).text_color(pal.muted)
+                                text(sz)
+                                    .text_size(px(if mobile { 12.0 } else { 11.0 }))
+                                    .text_color(pal.muted)
                             }));
 
                         let actions_row = view()
                             .flex_row()
                             .flex_shrink(0.0)
-                            .gap_1()
+                            .when(mobile, |v| {
+                                v.w_full()
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(pal.border)
+                                    .gap_2()
+                            })
+                            .when(!mobile, |v| v.gap_1())
                             .child(action_btn(
                                 tr.download(),
                                 pal.surface,
