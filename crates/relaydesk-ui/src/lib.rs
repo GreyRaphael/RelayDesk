@@ -862,7 +862,10 @@ pub(crate) mod tests {
         app.press("显示").expect("opens Display & Quality popover");
         app.wait_for("画质模式").expect("shows Quality selector in Display popover");
         app.wait_for("画面缩放").expect("shows Scale selector in Display popover");
-        app.wait_for("刷新画面").expect("shows Refresh Frame inside Display popover");
+        assert!(
+            !app.screen().texts().contains(&"刷新画面"),
+            "Display popover must no longer render removed Refresh Frame action"
+        );
         app.press("收起顶部工具栏").expect("collapses desktop toolbar");
         app.wait_for("展开工具栏")
             .expect("shows centered top expand pull-tab when toolbar collapsed");
@@ -951,12 +954,16 @@ pub(crate) mod tests {
         app.wait_for("L")
             .expect("returns to Input-Inactive Mouse Mode with enabled virtual buttons");
 
-        // Verify Android More menu omits desktop-only TCP Tunnels
+        // Verify Android More menu omits desktop-only TCP Tunnels and removed Refresh Frame
         app.press("更多操作").expect("opens mobile More sheet");
         app.wait_for("Ctrl+Alt+Del").expect("shows Ctrl+Alt+Del in More sheet");
         assert!(
             !app.screen().texts().iter().any(|t| *t == "隧道" || *t == "Tunnels"),
             "Android More sheet must omit desktop-only TCP Tunnels"
+        );
+        assert!(
+            !app.screen().texts().contains(&"刷新画面"),
+            "Android More sheet must omit removed Refresh Frame action"
         );
         app.press("更多操作").expect("closes mobile More sheet");
 

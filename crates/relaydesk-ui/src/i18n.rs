@@ -244,7 +244,7 @@ tr_strings! {
     // Remote Viewer Toolbar & Overlays
     connecting => ("正在连接...", "Connecting..."),
     viewer_display => ("显示", "Display"),
-    tip_display_menu => ("分辨率、画质、缩放比例与刷新画面", "Resolution, Quality, Scale & Refresh Frame"),
+    tip_display_menu => ("分辨率、画质与缩放比例", "Resolution, Quality & Scale"),
     display_quality_section => ("画质模式", "Quality"),
     display_scale_section => ("画面缩放", "Scaling"),
     viewer_fit => ("适应窗口", "Fit Window"),
@@ -253,7 +253,6 @@ tr_strings! {
     viewer_terminal => ("终端", "Term"),
     viewer_tunnels => ("隧道", "Tunnel"),
     viewer_files => ("文件", "Files"),
-    viewer_keyframe => ("刷新画面", "Refresh Frame"),
     viewer_disconnect => ("断开", "Disconnect"),
     viewer_expand_toolbar => ("展开工具栏", "Show Toolbar"),
     resolution_title => ("远端分辨率", "Remote Resolution"),

@@ -388,10 +388,6 @@ impl ViewerHandle {
         }
     }
 
-    pub fn request_keyframe(&self) {
-        self.send_control(ControlMsg::RequestKeyframe);
-    }
-
     pub fn set_stream_paused(&self, paused: bool) {
         self.send_control(ControlMsg::SetStreamPaused { paused });
         if !paused {

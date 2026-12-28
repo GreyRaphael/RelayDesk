@@ -376,7 +376,6 @@ pub(super) fn resolution_popover(
     let t_restore = tab.clone();
     let t_fit = tab.clone();
     let t_orig = tab.clone();
-    let t_idr = tab.clone();
 
     let presets = [
         QualityPreset::AutoAbr,
@@ -596,23 +595,6 @@ pub(super) fn resolution_popover(
                         .text_color(pal.warning)
                 })),
         )
-        // Troubleshooting: Refresh full keyframe (tucked cleanly inside Display menu)
-        .children((!mobile).then(|| {
-            view()
-                .pt(px(4.0))
-                .border_t_1()
-                .border_color(pal.border)
-                .child(action_btn(
-                    tr.viewer_keyframe(),
-                    pal.surface_alt,
-                    pal.fg,
-                    Some(pal.border),
-                    move || {
-                        t_idr.handle.request_keyframe();
-                        t_idr.close_popover(SessionPopover::Resolution);
-                    },
-                ))
-        }))
         );
 
     view()
