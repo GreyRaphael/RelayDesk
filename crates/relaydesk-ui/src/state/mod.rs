@@ -1180,6 +1180,7 @@ fn handle_viewer_event(
             let (w, h) = (bgra.width, bgra.height);
             if tab.remote_size.get_untracked() != (w, h) {
                 tab.remote_size.set((w, h));
+                tab.clamp_pan_for_remote_size(w, h);
             }
             tab.video_hub.push_frame(bgra);
         }
@@ -1284,6 +1285,7 @@ fn handle_viewer_event(
             let tr = Tr(st.language.get_untracked());
             if ok {
                 tab.remote_size.set((width, height));
+                tab.clamp_pan_for_remote_size(width, height);
                 tab.notice.set(Some(if tr.is_zh() {
                     format!("分辨率已切换至 {width}×{height}")
                 } else {

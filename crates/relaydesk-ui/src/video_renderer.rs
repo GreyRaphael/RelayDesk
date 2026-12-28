@@ -69,8 +69,8 @@ impl VideoViewportRect {
 
         let w = base_w * zoom;
         let h = base_h * zoom;
-        let max_pan_x = (w - cw).abs() * 0.5;
-        let max_pan_y = (h - ch).abs() * 0.5;
+        let max_pan_x = (w - cw).max(0.0) * 0.5;
+        let max_pan_y = (h - ch).max(0.0) * 0.5;
         let clamped_px = p.pan_x.clamp(-max_pan_x, max_pan_x);
         let clamped_py = p.pan_y.clamp(-max_pan_y, max_pan_y);
         let x = (cw - w) * 0.5 + clamped_px;
@@ -93,12 +93,50 @@ impl VideoViewportRect {
             }
             ScaleMode::Original1to1 => (rw / scale, rh / scale),
         };
-        let max_pan_x = (base_w * zoom - cw).abs() * 0.5;
-        let max_pan_y = (base_h * zoom - ch).abs() * 0.5;
+        let max_pan_x = (base_w * zoom - cw).max(0.0) * 0.5;
+        let max_pan_y = (base_h * zoom - ch).max(0.0) * 0.5;
         (
             p.pan_x.clamp(-max_pan_x, max_pan_x),
             p.pan_y.clamp(-max_pan_y, max_pan_y),
         )
+    }
+
+    /// Apply a pinch-zoom (`scale_factor`) anchored around the canvas-local focal point
+    /// `(focal_x, focal_y)` plus a two-finger translation `(pan_dx, pan_dy)`.
+    ///
+    /// Keeps the remote-desktop pixel under `(focal_x - pan_dx, focal_y - pan_dy)` pinned to
+    /// `(focal_x, focal_y)` after scaling, then clamps `(pan_x, pan_y)` to valid bounds.
+    /// Returns `(new_zoom, clamped_pan_x, clamped_pan_y)`.
+    pub fn zoom_pan_around_focal(
+        params: ViewportParams,
+        scale_factor: f32,
+        focal_x: f32,
+        focal_y: f32,
+        pan_dx: f32,
+        pan_dy: f32,
+    ) -> (f32, f32, f32) {
+        let old_zoom = params.zoom.clamp(1.0, 5.0);
+        let new_zoom = (old_zoom * scale_factor).clamp(1.0, 5.0);
+        let ratio = new_zoom / old_zoom;
+
+        let cw = params.canvas_w.max(1.0);
+        let ch = params.canvas_h.max(1.0);
+        let old_vp = Self::compute(params);
+        let old_img_cx = old_vp.x + old_vp.w * 0.5;
+        let old_img_cy = old_vp.y + old_vp.h * 0.5;
+
+        let prev_fx = focal_x - pan_dx;
+        let prev_fy = focal_y - pan_dy;
+        let new_img_cx = focal_x - (prev_fx - old_img_cx) * ratio;
+        let new_img_cy = focal_y - (prev_fy - old_img_cy) * ratio;
+
+        let (clamped_x, clamped_y) = Self::clamp_pan(ViewportParams {
+            zoom: new_zoom,
+            pan_x: new_img_cx - cw * 0.5,
+            pan_y: new_img_cy - ch * 0.5,
+            ..params
+        });
+        (new_zoom, clamped_x, clamped_y)
     }
 
     /// Map a canvas-local point `(px, py)` (in points) into normalized remote coordinates `[0.0, 1.0]`.
@@ -962,6 +1000,120 @@ mod tests {
         let (nx, ny) = r.point_to_norm(800.0, 500.0);
         assert!((nx - 0.5).abs() < 0.001);
         assert!((ny - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn focal_zoom_pan_pins_bottom_left_point_and_clamps_edges() {
+        // 1. Landscape phone (800x400) viewing 1920x1080 remote screen:
+        //    at 2x zoom both axes overflow, so pinching around (u=0.2, v=0.85) pins both X and Y.
+        let land = ViewportParams {
+            canvas_w: 800.0,
+            canvas_h: 400.0,
+            scale: 3.0,
+            remote_w: 1920,
+            remote_h: 1080,
+            mode: ScaleMode::Fit,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        };
+        let old_land = VideoViewportRect::compute(land);
+        let lfx = old_land.x + 0.2 * old_land.w;
+        let lfy = old_land.y + 0.85 * old_land.h;
+        let (nz, npx, npy) =
+            VideoViewportRect::zoom_pan_around_focal(land, 2.0, lfx, lfy, 0.0, 0.0);
+        assert!((nz - 2.0).abs() < 1e-4);
+        let new_land = VideoViewportRect::compute(ViewportParams {
+            zoom: nz,
+            pan_x: npx,
+            pan_y: npy,
+            ..land
+        });
+        let (u_after, v_after) = new_land.point_to_norm(lfx, lfy);
+        assert!(
+            (u_after - 0.2).abs() < 1e-3 && (v_after - 0.85).abs() < 1e-3,
+            "landscape bottom-left focal point must stay pinned, got ({u_after}, {v_after})"
+        );
+
+        // 2. Simultaneous pinch + pan carries the original pixel to the new midpoint.
+        let (nz3, npx3, npy3) =
+            VideoViewportRect::zoom_pan_around_focal(land, 2.0, lfx + 15.0, lfy - 20.0, 15.0, -20.0);
+        let vp3 = VideoViewportRect::compute(ViewportParams {
+            zoom: nz3,
+            pan_x: npx3,
+            pan_y: npy3,
+            ..land
+        });
+        let (u3, v3) = vp3.point_to_norm(lfx + 15.0, lfy - 20.0);
+        assert!(
+            (u3 - 0.2).abs() < 1e-3 && (v3 - 0.85).abs() < 1e-3,
+            "pinch+pan must carry original remote point to new midpoint, got ({u3}, {v3})"
+        );
+
+        // 3. Portrait phone (400x800, 16:9 base=400x225):
+        //    - At 1x (unzoomed), pan stays locked at (0, 0) (no black-bar drift).
+        //    - Zooming smoothly across h == ch (~3.55x) keeps pan_y monotonic with zero snap-back,
+        //      and pins horizontal X at u=0.1 throughout.
+        let port = ViewportParams {
+            canvas_w: 400.0,
+            canvas_h: 800.0,
+            scale: 3.0,
+            remote_w: 1920,
+            remote_h: 1080,
+            mode: ScaleMode::Fit,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        };
+        assert_eq!(
+            VideoViewportRect::clamp_pan(ViewportParams {
+                pan_x: 50.0,
+                pan_y: 120.0,
+                ..port
+            }),
+            (0.0, 0.0),
+            "unzoomed 1x portrait must stay centered with zero letterbox drift"
+        );
+        let mut cur = port;
+        let pfx = 40.0; // u = 0.1
+        let pfy = 500.0; // bottom area
+        let mut prev_py = 0.0_f32;
+        for _ in 0..8 {
+            let (z, px_n, py_n) =
+                VideoViewportRect::zoom_pan_around_focal(cur, 1.2, pfx, pfy, 0.0, 0.0);
+            // Once h > ch, pan_y grows strictly negative (towards bottom) without snapping back to 0.
+            assert!(
+                py_n <= prev_py + 1e-3,
+                "portrait pan_y must be monotonic across h == ch (prev={prev_py}, next={py_n}, z={z})"
+            );
+            prev_py = py_n;
+            cur = ViewportParams {
+                zoom: z,
+                pan_x: px_n,
+                pan_y: py_n,
+                ..cur
+            };
+        }
+        assert!(cur.zoom > 4.0 && cur.pan_y < -10.0);
+        let port_vp = VideoViewportRect::compute(cur);
+        let (u_port, _) = port_vp.point_to_norm(pfx, pfy);
+        assert!(
+            (u_port - 0.1).abs() < 1e-2,
+            "portrait horizontal bottom-left focal point must stay pinned, got u={u_port}"
+        );
+
+        // 4. Pinching further past max zoom (5.0) with pan=0 must NOT drift pan.
+        let at_max = ViewportParams {
+            zoom: 5.0,
+            pan_x: 100.0,
+            pan_y: -50.0,
+            ..land
+        };
+        let (nz2, npx2, npy2) =
+            VideoViewportRect::zoom_pan_around_focal(at_max, 1.2, 120.0, 340.0, 0.0, 0.0);
+        assert!((nz2 - 5.0).abs() < 1e-4);
+        assert!((npx2 - 100.0).abs() < 1e-3);
+        assert!((npy2 - (-50.0)).abs() < 1e-3);
     }
 
     #[test]

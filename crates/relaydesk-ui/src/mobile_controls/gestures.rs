@@ -28,9 +28,11 @@ pub enum MobileGestureAction {
     },
     /// Send remote scroll wheel delta (`dy > 0` scrolls up, `dy < 0` scrolls down).
     MouseWheel { dx: f32, dy: f32 },
-    /// Pinch-zoom and/or two-finger pan the local remote-desktop viewport.
+    /// Pinch-zoom around canvas-local `(focal_x, focal_y)` and/or two-finger pan the viewport.
     ZoomPan {
         scale_factor: f32,
+        focal_x: f32,
+        focal_y: f32,
         pan_dx: f32,
         pan_dy: f32,
     },
@@ -189,7 +191,9 @@ impl MobileMouseGestureState {
                     let (center, dist) = two_finger_metrics(points[0], points[1]);
                     let dx = center.0 - self.last_two_center.0;
                     let dy = center.1 - self.last_two_center.1;
-                    let scale_factor = (dist / self.last_two_dist.max(1.0)).clamp(0.82, 1.22);
+                    let prev_dist = self.last_two_dist.max(12.0);
+                    let cur_dist = dist.max(12.0);
+                    let scale_factor = (cur_dist / prev_dist).clamp(0.5, 2.0);
 
                     if (center.0 - self.two_start_center.0).hypot(center.1 - self.two_start_center.1)
                         > 8.0
@@ -200,12 +204,18 @@ impl MobileMouseGestureState {
                     if self.two_moved {
                         out.push(MobileGestureAction::ZoomPan {
                             scale_factor,
+                            focal_x: center.0,
+                            focal_y: center.1,
                             pan_dx: dx,
                             pan_dy: dy,
                         });
+                        // Advance `last_two_dist` by the actually emitted factor so a fast
+                        // pinch that hits the safety clamp carries its remainder smoothly.
+                        self.last_two_dist = prev_dist * scale_factor;
+                    } else {
+                        self.last_two_dist = dist;
                     }
                     self.last_two_center = center;
-                    self.last_two_dist = dist;
                 } else if count == 1 && self.max_fingers == 1 && !self.long_press_fired {
                     // Lock strictly to `primary_pointer_id` so pointer array reordering or an
                     // unexpected finger swap can never cause a cursor jump.
@@ -559,8 +569,11 @@ mod tests {
         );
         assert!(matches!(
             out.as_slice(),
-            [MobileGestureAction::ZoomPan { scale_factor, pan_dy, .. }]
-            if *scale_factor > 1.1 && *pan_dy > 15.0
+            [MobileGestureAction::ZoomPan { scale_factor, focal_x, focal_y, pan_dy, .. }]
+            if (*scale_factor - 1.6).abs() < 0.01
+                && (*focal_x - 160.0).abs() < 0.01
+                && (*focal_y - 220.0).abs() < 0.01
+                && *pan_dy > 15.0
         ));
         out.clear();
         // Lift both fingers one by one (Android TouchTracker includes lifted finger with changed=true)

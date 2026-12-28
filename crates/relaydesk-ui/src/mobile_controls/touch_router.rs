@@ -297,6 +297,12 @@ impl MobileTouchRouter {
         fx
     }
 
+    pub fn is_wheel_grip_pointer(&self, id: u32) -> bool {
+        self.widget_owners
+            .iter()
+            .any(|&(pid, kind)| pid == id && kind == MobileWidgetKind::WheelGrip)
+    }
+
     pub fn release_lr(&mut self) -> MobileTouchEffects {
         let mut fx = MobileTouchEffects::default();
         self.widget_owners
@@ -474,16 +480,32 @@ impl MobileTouchUiState {
         source: Option<MobileWidgetKind>,
         ev: &TouchEvent,
     ) {
-        let samples: Vec<TouchSample> = ev
-            .points
-            .iter()
-            .map(|p| TouchSample {
-                id: p.id,
-                x: p.page.x.0,
-                y: p.page.y.0,
-                changed: p.changed,
-            })
-            .collect();
+        let samples: Vec<TouchSample> = {
+            let router = self.router.borrow();
+            ev.points
+                .iter()
+                .map(|p| {
+                    // Use surface/page coordinates for the draggable floating WheelGrip so moving
+                    // it does not shift its own frame; use canvas-local `location` for video canvas
+                    // pointers so focal-point pinch-zoom matches `canvas_bounds` even when a top
+                    // shortcut/notice bar offsets the video canvas vertically.
+                    let is_grip = (matches!(source, Some(MobileWidgetKind::WheelGrip))
+                        && p.changed)
+                        || router.is_wheel_grip_pointer(p.id);
+                    let (x, y) = if is_grip {
+                        (p.page.x.0, p.page.y.0)
+                    } else {
+                        (p.location.x.0, p.location.y.0)
+                    };
+                    TouchSample {
+                        id: p.id,
+                        x,
+                        y,
+                        changed: p.changed,
+                    }
+                })
+                .collect()
+        };
         let (cw, ch) = tab.canvas_bounds.get_untracked();
         let (rw, rh) = tab.video_hub.remote_dimensions();
         let (mode, zoom, pan_x, pan_y) = tab.video_hub.view_transform();
@@ -525,26 +547,33 @@ pub fn apply_mobile_gesture_actions(t: &SessionTab, actions: &[MobileGestureActi
             }
             MobileGestureAction::ZoomPan {
                 scale_factor,
+                focal_x,
+                focal_y,
                 pan_dx,
                 pan_dy,
             } => {
-                let new_zoom = (t.zoom.get_untracked() * scale_factor).clamp(1.0, 5.0);
                 let (cw, ch) = t.canvas_bounds.get_untracked();
                 let (rw, rh) = t.video_hub.remote_dimensions();
                 let mode = t.scale_mode.get_untracked();
-                let (clamped_x, clamped_y) = crate::video_renderer::VideoViewportRect::clamp_pan(
-                    crate::video_renderer::ViewportParams {
-                        canvas_w: cw,
-                        canvas_h: ch,
-                        scale: pixel_ratio().max(1.0),
-                        remote_w: rw,
-                        remote_h: rh,
-                        mode,
-                        zoom: new_zoom,
-                        pan_x: t.pan_x.get_untracked() + pan_dx,
-                        pan_y: t.pan_y.get_untracked() + pan_dy,
-                    },
-                );
+                let (new_zoom, clamped_x, clamped_y) =
+                    crate::video_renderer::VideoViewportRect::zoom_pan_around_focal(
+                        crate::video_renderer::ViewportParams {
+                            canvas_w: cw,
+                            canvas_h: ch,
+                            scale: pixel_ratio().max(1.0),
+                            remote_w: rw,
+                            remote_h: rh,
+                            mode,
+                            zoom: t.zoom.get_untracked(),
+                            pan_x: t.pan_x.get_untracked(),
+                            pan_y: t.pan_y.get_untracked(),
+                        },
+                        scale_factor,
+                        focal_x,
+                        focal_y,
+                        pan_dx,
+                        pan_dy,
+                    );
                 t.zoom.set(new_zoom);
                 t.pan_x.set(clamped_x);
                 t.pan_y.set(clamped_y);

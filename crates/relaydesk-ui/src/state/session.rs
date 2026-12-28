@@ -484,6 +484,35 @@ impl SessionTab {
         );
     }
 
+    /// Re-clamp `(pan_x, pan_y)` after the remote frame dimensions change (e.g. display switch
+    /// or resolution change) so stored pan signals never retain stale out-of-bounds dead zones.
+    pub fn clamp_pan_for_remote_size(&self, rw: u32, rh: u32) {
+        if rw == 0 || rh == 0 {
+            return;
+        }
+        let (cw, ch) = self.canvas_bounds.get_untracked();
+        let px_cur = self.pan_x.get_untracked();
+        let py_cur = self.pan_y.get_untracked();
+        let (cx, cy) = crate::video_renderer::VideoViewportRect::clamp_pan(
+            crate::video_renderer::ViewportParams {
+                canvas_w: cw,
+                canvas_h: ch,
+                scale: pixel_ratio().max(1.0),
+                remote_w: rw,
+                remote_h: rh,
+                mode: self.scale_mode.get_untracked(),
+                zoom: self.zoom.get_untracked(),
+                pan_x: px_cur,
+                pan_y: py_cur,
+            },
+        );
+        if (cx - px_cur).abs() > 0.5 || (cy - py_cur).abs() > 0.5 {
+            self.pan_x.set(cx);
+            self.pan_y.set(cy);
+            self.sync_video_transform();
+        }
+    }
+
     pub fn active_transfer_count(&self) -> usize {
         self.files.transfers
             .get()
