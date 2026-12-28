@@ -1,5 +1,26 @@
 # 更新日志 (Changelog)
 
+## v0.6.16
+
+发布 **RelayDesk v0.6.16**（2026-12-28）—— 修复关闭全屏远程终端后视频流无法恢复的高优先级回归，并补齐多会话自动虚拟屏租约挂接、多屏桌面主窗口显示器读取、桌面分辨率弹窗高度上限与国际化和冗余代码清理。
+
+### 本次修复
+
+- **修复关闭/退出全屏终端后远端画面永久暂停回归**：移除 `SessionTab::set_terminal_mode` 在 `Closed`/`Split` 分支中提前清零 `stream_paused_sent` 的逻辑，统一由根级 `sync_stream_paused` 响应式 `effect` 识别 `true → false` 并真正向被控端发送恢复推流指令（同时保持后台保活 Tab 暂停）；新增无头回归测试 `closing_full_terminal_resumes_active_tab_and_keeps_background_paused`。
+- **补齐并发会话自动虚拟屏引用计数挂接**：在 `windows_vdd.rs` 新增 `AutoVddLease::attach_if_active()` 并在 `WindowsDxgiCapturer` DXGI 初始化成功且尚无租约时挂接已有活跃租约，避免多控制端并发接入无头 Win10 时先断开的一方误拔另一方的虚拟显示器。
+- **修复多屏桌面无头自动分辨率误读隐藏宿主窗口**：在 `root_shell` 缓存 `app_window("main")` 的 `WindowRef`，使 `viewer_physical_display_size_untracked` 优先读取主窗口所在副屏/显示器物理尺寸而非回退到隐藏宿主窗口。
+- **补齐国际化、弹窗布局与死代码清理**：局域网设备未配置 PIN 的提示 Toast 接入双语 `i18n`；修复桌面端分辨率弹窗 `.max_h(480px)` 被 `.max_h_full()` 覆盖的问题；清理未再使用的 `AppState::vdd_count` 与 `PlatformBridge::{active_windows_vdd_count, plug_windows_vdd}`，消除设置与 UAC 轮询中的无效 Win32 枚举。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.16-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，附带 Caddyfile 与 systemd 模板） |
+| `relaydesk-app-v0.6.16-windows-x86_64.zip` | Windows 10/11 客户端（含多会话自动虚拟屏租约补齐、全屏终端恢复推流与多屏分辨率读取修复） |
+| `relaydesk-app-v0.6.16-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含全屏终端恢复推流与多屏分辨率读取修复） |
+| `relaydesk-app-v0.6.16-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（修复退出远程终端后画面无法恢复推流的回归，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.15
 
 发布 **RelayDesk v0.6.15**（2026-12-27）—— 修复 `v0.6.14` Windows 编译遗漏 `pub` 可见性错误（`v0.6.14` 的 Linux 与 Android NDK `MediaCodec` 构建均已一次通过；本版本包含 `v0.6.14` 全部 P0/P1/P2 修复并恢复三端发布）。
