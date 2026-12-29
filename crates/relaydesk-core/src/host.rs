@@ -620,12 +620,115 @@ struct PrewarmedSession {
     io_meta_task: tokio::task::JoinHandle<Result<PrewarmedIoMeta>>,
     start_tx: Option<std::sync::mpsc::SyncSender<CaptureStartParams>>,
     worker_thread: Option<std::thread::JoinHandle<()>>,
+    preencoded_idr_ready: Arc<AtomicBool>,
+}
+
+struct PrewarmedInitialFrame {
+    cached_frame: Option<crate::codec::BgraFrame>,
+    initial_idr: Option<crate::codec::EncodedPacket>,
+}
+
+/// Capture and encode the first IDR keyframe during the WSS/LAN handshake window so the host
+/// emits frame #1 immediately on `PrewarmedSession::attach` instead of paying capture + encode
+/// latency serially after `SessionHello`.
+fn preencode_initial_idr(
+    capturer: &mut Box<dyn ScreenCapturer>,
+    encoder: &mut Box<dyn crate::codec::VideoEncoder>,
+    backend_kind: &mut crate::codec::CodecBackend,
+    effective_enc_cfg: EncoderConfig,
+) -> PrewarmedInitialFrame {
+    let mut cached_frame = None;
+    for attempt in 0..2 {
+        match capturer.capture_frame() {
+            Ok(Some(bgra)) => {
+                cached_frame = Some(bgra);
+                break;
+            }
+            Ok(None) if attempt == 0 => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(None) => break,
+            Err(e) => {
+                debug!(error = %e, "prewarm initial capture skipped; will retry in main loop");
+                break;
+            }
+        }
+    }
+
+    let Some(ref bgra) = cached_frame else {
+        return PrewarmedInitialFrame {
+            cached_frame: None,
+            initial_idr: None,
+        };
+    };
+
+    let mut encode_res = encoder.encode(bgra, true);
+    if let Err(ref e) = encode_res
+        && effective_enc_cfg.preference == crate::codec::CodecPreference::Auto
+        && *backend_kind != crate::codec::CodecBackend::OpenH264
+    {
+        warn!(
+            encoder = backend_kind.label(),
+            error = %e,
+            "hardware H.264 encoder failed during prewarm IDR; falling back to OpenH264"
+        );
+        *encoder = Box::new(crate::codec::OpenH264Encoder::new(effective_enc_cfg));
+        *backend_kind = crate::codec::CodecBackend::OpenH264;
+        encode_res = encoder.encode(bgra, true);
+    }
+
+    let mut initial_idr = match encode_res {
+        Ok(Some(pkt)) => Some(pkt),
+        Ok(None) => {
+            // Async hardware MFTs may buffer the initial IDR until 1–3 repeat frames are fed.
+            let mut pkt_out = None;
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(2));
+                match encoder.encode_repeat(bgra) {
+                    Ok(Some(pkt)) => {
+                        pkt_out = Some(pkt);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        debug!(error = %e, "prewarm async IDR prime stopped");
+                        break;
+                    }
+                }
+            }
+            pkt_out
+        }
+        Err(e) => {
+            debug!(error = %e, "prewarm initial IDR encode deferred to main loop");
+            None
+        }
+    };
+
+    if let Some(ref pkt) = initial_idr {
+        debug!(
+            bytes = pkt.data.len(),
+            width = pkt.width,
+            height = pkt.height,
+            keyframe = pkt.keyframe,
+            "pre-encoded initial H.264 IDR frame during handshake window"
+        );
+        if !pkt.keyframe {
+            initial_idr = None;
+        }
+    }
+
+    PrewarmedInitialFrame {
+        cached_frame,
+        initial_idr,
+    }
 }
 
 impl PrewarmedSession {
     fn spawn(backend: Arc<dyn HostBackendFactory>, enc_cfg: EncoderConfig) -> Self {
         let (cap_tx, cap_rx) = std::sync::mpsc::sync_channel::<PrewarmedCapturePayload>(1);
         let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<CaptureStartParams>(1);
+        let preencoded_idr_ready = Arc::new(AtomicBool::new(false));
+        let preencoded_idr_ready_worker = Arc::clone(&preencoded_idr_ready);
 
         let worker_thread = std::thread::spawn(move || {
             let mut effective_enc_cfg = enc_cfg;
@@ -642,7 +745,7 @@ impl PrewarmedSession {
             };
             info!(encoder = backend_kind.label(), "host H.264 encoder started");
 
-            let Ok((capturer, init)) = cap_rx.recv() else {
+            let Ok((mut capturer, init)) = cap_rx.recv() else {
                 return;
             };
 
@@ -675,6 +778,16 @@ impl PrewarmedSession {
                 }
             }
 
+            let preencoded = preencode_initial_idr(
+                &mut capturer,
+                &mut encoder,
+                &mut backend_kind,
+                effective_enc_cfg,
+            );
+            if preencoded.initial_idr.is_some() {
+                preencoded_idr_ready_worker.store(true, Ordering::Release);
+            }
+
             let Ok(start) = start_rx.recv() else {
                 return;
             };
@@ -686,6 +799,7 @@ impl PrewarmedSession {
                 effective_enc_cfg,
                 reports_idle,
                 init,
+                preencoded,
                 start.ctrl,
                 start.video_tx,
                 start.cap_ctrl_tx,
@@ -720,7 +834,12 @@ impl PrewarmedSession {
             io_meta_task,
             start_tx: Some(start_tx),
             worker_thread: Some(worker_thread),
+            preencoded_idr_ready,
         }
+    }
+
+    fn preencoded_idr_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.preencoded_idr_ready)
     }
 
     async fn await_io_meta(&mut self) -> Result<PrewarmedIoMeta> {
@@ -889,6 +1008,8 @@ fn build_display_list(capturer: &dyn ScreenCapturer) -> ControlMsg {
 /// blocking capture/encode OS thread (replaces seven separate `Arc<Atomic*>` / `Arc<Mutex<...>>`).
 struct CaptureControl {
     force_idr: AtomicBool,
+    preencoded_idr_ready: Arc<AtomicBool>,
+    startup_keyframe_seen: AtomicBool,
     target_bitrate: AtomicU32,
     target_fps: AtomicU8,
     pending_display: AtomicI32,
@@ -898,9 +1019,11 @@ struct CaptureControl {
 }
 
 impl CaptureControl {
-    fn new(enc_cfg: EncoderConfig) -> Arc<Self> {
+    fn new(enc_cfg: EncoderConfig, preencoded_idr_ready: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             force_idr: AtomicBool::new(true),
+            preencoded_idr_ready,
+            startup_keyframe_seen: AtomicBool::new(false),
             target_bitrate: AtomicU32::new(enc_cfg.bitrate_bps),
             target_fps: AtomicU8::new((enc_cfg.max_fps.round() as u8).clamp(5, 120)),
             pending_display: AtomicI32::new(-1),
@@ -912,6 +1035,17 @@ impl CaptureControl {
 
     fn request_keyframe(&self) {
         self.force_idr.store(true, Ordering::Release);
+    }
+
+    /// Deduplicate the viewer's initial pipelined `RequestKeyframe` sent immediately behind
+    /// `SessionHello` when the host already pre-encoded and emitted an initial IDR frame.
+    fn request_keyframe_from_peer(&self) {
+        if !self.startup_keyframe_seen.swap(true, Ordering::AcqRel)
+            && self.preencoded_idr_ready.load(Ordering::Acquire)
+        {
+            return;
+        }
+        self.request_keyframe();
     }
 
     fn set_paused(&self, paused: bool) {
@@ -1112,12 +1246,13 @@ fn run_capture_encode_loop(
     effective_enc_cfg: EncoderConfig,
     reports_idle: bool,
     init: InitialDisplaySnapshot,
+    preencoded: PrewarmedInitialFrame,
     ctrl: Arc<CaptureControl>,
     video_tx: mpsc::Sender<WireFrame>,
     cap_ctrl_tx: mpsc::Sender<ControlMsg>,
 ) {
     let mut applied_bitrate = effective_enc_cfg.bitrate_bps;
-    let mut cached_frame: Option<crate::codec::BgraFrame> = None;
+    let mut cached_frame: Option<crate::codec::BgraFrame> = preencoded.cached_frame;
     let mut emitted_any_packet = false;
     let mut consecutive_encode_errors: u32 = 0;
     let mut prime_frames_left: u8 = 0;
@@ -1126,6 +1261,18 @@ fn run_capture_encode_loop(
     let mut last_dims = init.dims;
     let mut last_display_count = init.display_count;
     let mut last_display_count_check = Instant::now();
+
+    if let Some(pkt) = preencoded.initial_idr {
+        ctrl.force_idr.store(false, Ordering::Release);
+        emitted_any_packet = true;
+        if reports_idle {
+            refinement.on_real_frame(Instant::now());
+        }
+        let wf = WireFrame::Video(pkt.into_video_frame(now_ms()));
+        if video_tx.try_send(wf).is_err() {
+            ctrl.request_keyframe();
+        }
+    }
 
     while !ctrl.stop.load(Ordering::Relaxed) {
             if ctrl.stream_paused.load(Ordering::Acquire) {
@@ -1371,8 +1518,8 @@ fn run_capture_encode_loop(
                 }
             }
 
-            let target_interval = if prime_frames_left > 0 {
-                Duration::from_millis(4)
+            let target_interval = if !emitted_any_packet || prime_frames_left > 0 {
+                Duration::from_millis(2)
             } else if matches!(
                 frame_origin,
                 Some(FrameOrigin::Refine(RefinementKind::AsyncDrain))
@@ -1420,7 +1567,7 @@ async fn handle_host_control_msg(
                 return HostControlStep::ProtocolMismatch(reason);
             }
         }
-        ControlMsg::RequestKeyframe => state.capture.request_keyframe(),
+        ControlMsg::RequestKeyframe => state.capture.request_keyframe_from_peer(),
         ControlMsg::SetStreamPaused { paused } => state.capture.set_paused(paused),
         ControlMsg::SelectDisplay { index } => state.capture.select_display(index),
         ControlMsg::SetResolution { width, height } => {
@@ -1601,7 +1748,7 @@ async fn run_host_session_with_shutdown(
             .await;
     }
 
-    let capture = CaptureControl::new(enc_cfg);
+    let capture = CaptureControl::new(enc_cfg, prewarm.preencoded_idr_flag());
     let (video_tx, mut video_rx) = mpsc::channel::<WireFrame>(4);
     let (cap_ctrl_tx, mut cap_ctrl_rx) = mpsc::channel::<ControlMsg>(64);
     let capture_thread = prewarm.attach(Arc::clone(&capture), video_tx, cap_ctrl_tx)?;
@@ -1863,7 +2010,8 @@ mod tests {
             .unwrap();
         assert!(dropped.load(Ordering::SeqCst), "abandoned capturer must be dropped");
 
-        // 2. Normal attach: emits an encoded video keyframe promptly and stops cleanly.
+        // 2. Normal attach: pre-encodes initial IDR before attach, emits immediately, and deduplicates
+        //    the single pipelined startup RequestKeyframe while honoring subsequent ones.
         let dropped2 = Arc::new(AtomicBool::new(false));
         let mut active = PrewarmedSession::spawn(
             Arc::new(DummyPrewarmFactory {
@@ -1873,7 +2021,16 @@ mod tests {
         );
         let meta = active.await_io_meta().await.unwrap();
         assert_eq!(meta.init_dims, (320, 180));
-        let ctrl = CaptureControl::new(enc_cfg);
+        let ready_flag = active.preencoded_idr_flag();
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while !ready_flag.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            ready_flag.load(Ordering::Acquire),
+            "PrewarmedSession should pre-encode initial IDR before attach"
+        );
+        let ctrl = CaptureControl::new(enc_cfg, ready_flag);
         let (video_tx, mut video_rx) = mpsc::channel(4);
         let (cap_ctrl_tx, _cap_ctrl_rx) = mpsc::channel(8);
         let handle = active.attach(Arc::clone(&ctrl), video_tx, cap_ctrl_tx).unwrap();
@@ -1882,6 +2039,12 @@ mod tests {
             .expect("first frame should arrive")
             .expect("video channel open");
         assert!(matches!(first, WireFrame::Video(vf) if vf.keyframe && vf.width == 320));
+        // Startup peer RequestKeyframe is deduplicated once; second peer request sets force_idr.
+        ctrl.force_idr.store(false, Ordering::Release);
+        ctrl.request_keyframe_from_peer();
+        assert!(!ctrl.force_idr.load(Ordering::Acquire));
+        ctrl.request_keyframe_from_peer();
+        assert!(ctrl.force_idr.load(Ordering::Acquire));
         ctrl.request_stop();
         tokio::task::spawn_blocking(move || handle.join().unwrap())
             .await

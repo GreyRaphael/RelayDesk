@@ -458,8 +458,10 @@ const XBUTTON1_DATA: u32 = 0x0001;
 const XBUTTON2_DATA: u32 = 0x0002;
 const WHEEL_DELTA: f32 = 120.0;
 /// Short wait before seeding a static active DXGI display (initial connect or secondary monitor
-/// switch) with a one-shot GDI snapshot while keeping DXGI live for subsequent updates.
-const DXGI_STATIC_SEED_GRACE: Duration = Duration::from_millis(45);
+/// switch) with a one-shot GDI snapshot while keeping DXGI live for subsequent updates. Sized
+/// slightly below the initial 20 ms `AcquireNextFrame` timeout so a single timeout immediately
+/// yields the static seed frame without paying a second wait cycle.
+const DXGI_STATIC_SEED_GRACE: Duration = Duration::from_millis(16);
 /// If DXGI Desktop Duplication yields zero real frames within this window after startup or
 /// display switch (typical on headless Win10 hosts or sleeping monitors), switch to GDI fallback.
 const DXGI_FIRST_FRAME_GRACE: Duration = Duration::from_millis(250);
