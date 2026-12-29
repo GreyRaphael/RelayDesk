@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["linux-gui"]
+default = ["linux-gui", "wayland-pipewire"]
 # Enable native GTK 4 desktop GUI on Linux via `nsh-platform-linux` (requires `libgtk-4-dev` >= 4.14).
 # Disable with `--no-default-features` to build a headless Linux `--host-only` binary without GTK 4.
 linux-gui = ["dep:nsh-platform-linux"]
@@ -15,7 +15,7 @@ wayland-pipewire = ["relaydesk-core/wayland-pipewire"]
 [dependencies]
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
-relaydesk-core.workspace = true
+relaydesk-core = { workspace = true, default-features = false, features = ["host"] }
 relaydesk-proto.workspace = true
 relaydesk-ui = { path = "../relaydesk-ui" }
 tokio = { workspace = true, features = ["signal"] }
@@ -25,15 +25,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "=0.11.1", default-features = false, features = ["shader", "term", "svg"], optional = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "=0.11.1", default-features = false, features = ["shader", "term", "svg"] }
-
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "=0.11.1", default-features = false, features = ["shader", "term", "svg"] }
-windows = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_UI_WindowsAndMessaging",
-] }
 
 [build-dependencies]
 embed-resource = "3.0"

@@ -18,8 +18,85 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  test:
+    name: Pre-release Verify & Test Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify release tag matches Cargo.toml and nsh.json versions
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys, tomllib
+
+          tag = os.environ["TAG"].strip()
+          if not tag.startswith("v"):
+              sys.exit(f"ERROR: Release tag '{tag}' must start with 'v'")
+          tag_ver = tag[1:]
+
+          cargo_toml = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_ver = cargo_toml["workspace"]["package"]["version"]
+
+          nsh_json = json.loads(
+              pathlib.Path("crates/relaydesk-ui/nsh.json").read_text(encoding="utf-8")
+          )
+          nsh_ver = nsh_json["version"]
+
+          errors = []
+          if cargo_ver != tag_ver:
+              errors.append(
+                  f"Cargo.toml workspace.package.version ({cargo_ver}) != tag version ({tag_ver})"
+              )
+          if nsh_ver != tag_ver:
+              errors.append(
+                  f"crates/relaydesk-ui/nsh.json version ({nsh_ver}) != tag version ({tag_ver})"
+              )
+          if errors:
+              sys.exit("ERROR: Release version mismatch:\n  - " + "\n  - ".join(errors))
+          print(f"Release version check passed: tag={tag}, Cargo.toml={cargo_ver}, nsh.json={nsh_ver}")
+          PY
+
+      - name: Install Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            clang \
+            pkg-config \
+            nasm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run clippy & test gate
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p relaydesk-core --no-default-features --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo check -p relaydesk-core --no-default-features --all-targets --locked
+          cargo test -p relaydesk-app --no-default-features --features wayland-pipewire --locked
+
   build:
     name: Build (${{ matrix.target_name }})
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -56,15 +133,16 @@ jobs:
             musl-tools \
             nasm
 
-      - name: Install NASM on Windows (optional OpenH264 SIMD acceleration)
+      - name: Install NASM on Windows (OpenH264 SIMD acceleration)
         if: runner.os == 'Windows'
-        continue-on-error: true
         shell: pwsh
         run: |
           choco install nasm -y --no-progress
           if (Test-Path "C:\Program Files\NASM") {
             Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\NASM"
+            $env:PATH = "C:\Program Files\NASM;$env:PATH"
           }
+          nasm -v
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -77,8 +155,8 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
-          cargo build --release -p relaydesk-app --features wayland-pipewire
-          cargo build --release -p relaydesk-server --target x86_64-unknown-linux-musl
+          cargo build --release --locked -p relaydesk-app
+          cargo build --release --locked -p relaydesk-server --target x86_64-unknown-linux-musl
           file target/x86_64-unknown-linux-musl/release/relaydesk-server
 
       - name: Package Linux archives
@@ -99,7 +177,7 @@ jobs:
       - name: Build Windows client (NSH Win32/Direct2D + wgpu)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cargo build --release -p relaydesk-app
+        run: cargo build --release --locked -p relaydesk-app
 
       - name: Bundle Windows Virtual Display Driver (usbmmidd_v2)
         if: runner.os == 'Windows'
@@ -134,9 +212,28 @@ jobs:
 
   build-android:
     name: Build (android-arm64-v8a)
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify Android release signing secrets are configured
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] || missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -n "${ANDROID_KEY_ALIAS:-}" ] || missing+=("ANDROID_KEY_ALIAS")
+          [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] || missing+=("ANDROID_KEYSTORE_PASSWORD")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "ERROR: Missing required Android release signing secret(s): ${missing[*]}" >&2
+            echo "Refusing to build or publish an unsigned/debug-signed release APK." >&2
+            exit 1
+          fi
 
       - name: Determine release tag & Android version
         id: meta
@@ -229,12 +326,16 @@ jobs:
           NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${NSH_KEYSTORE_PASSWORD:-}" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS, and ANDROID_KEYSTORE_PASSWORD are all required for release APK signing." >&2
+            exit 1
+          fi
           mkdir -p ../../dist-android ../../dist
-          SIGN_ARGS=()
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${NSH_KEYSTORE_PASSWORD:-}" ]; then
-            KEYSTORE_FILE="${RUNNER_TEMP}/relaydesk-release.jks"
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
-            SIGN_ARGS+=(--keystore "$KEYSTORE_FILE" --key-alias "$ANDROID_KEY_ALIAS")
+          KEYSTORE_FILE="${RUNNER_TEMP}/relaydesk-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "ERROR: Decoded Android keystore file is empty." >&2
+            exit 1
           fi
           nsh package \
             --target android \
@@ -242,7 +343,8 @@ jobs:
             --app-version "$APP_VER" \
             --build "$BUILD_NUM" \
             --out ../../dist-android \
-            "${SIGN_ARGS[@]}"
+            --keystore "$KEYSTORE_FILE" \
+            --key-alias "$ANDROID_KEY_ALIAS"
           APK_SRC="$(find ../../dist-android -maxdepth 2 -name '*.apk' | head -n 1)"
           if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
             echo "Expected APK output in dist-android/ was not produced" >&2
@@ -301,7 +403,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build, build-android]
+    needs: [test, build, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

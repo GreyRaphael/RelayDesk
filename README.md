@@ -1,13 +1,13 @@
 # RelayDesk
 
-基于 Rust 开发的轻量级跨平台远程桌面软件（支持 Windows、Linux 与 Android ARMv8 控制端），专为**仅开放 443 端口的企业/内网环境**设计：
+基于 Rust 开发的轻量级跨平台远程桌面软件（支持 Windows、Linux（X11 与默认启用的 Wayland PipeWire）以及 Android ARMv8 纯控制端；暂不支持 macOS），专为**仅开放 443 端口的企业/内网环境**设计：
 
 - **原生 HTTPS / WSS 穿透**：被控端与控制端全部主动出站连接 `wss://remote.gewei.fun`（支持 `443` 或自定义端口如 `https://remote.gewei.fun:8443`，通过 VPS 上 Caddy 反代），无需额外部署 `wstunnel` 或配置端口转发；同时支持企业 HTTP `CONNECT` 代理。
 - **局域网免中继直连**：同局域网自动探测直连 TCP（400ms 超时自动回落 WSS 中继），并支持纯局域网 UDP 发现及手动 `IP:Port` 直连。
 - **视频编解码（硬编硬解 + 自动回落）**：H.264 支持平台硬件加速（Windows Media Foundation NVENC/QSV/AMF/DXVA、Linux 运行时动态探测 VA-API、Android `MediaCodec` 硬解），不可用时自动无缝回落至 `OpenH264` + SIMD `yuvutils-rs` 软编软解；默认 `Auto (HW -> SW)`，可在设置中切换 `Software (OpenH264)` / `Hardware Only`。
 - **桌面双平台互控 + Android 控制端**：
   - **Windows 10+（控制端 + 被控端）**：DXGI Desktop Duplication 多显示器抓屏 + GDI 无头兜底 + 硬件光标同步渲染 + 虚拟桌面坐标 `SendInput` 注入；内置 **Windows 虚拟显示器（usbmmidd_v2，无头主机接入时自动启用）**、**被控端黑屏防偷窥**，并支持以 **Windows Service (`LocalSystem`)** 托管运行，实现**远程锁屏解锁、`Ctrl+Alt+Del` (`SendSAS`) 与 UAC 安全桌面穿透**。
-  - **Linux（控制端 + 被控端，Wayland / X11）**：基于 `xdg-desktop-portal`（`RemoteDesktop` + `ScreenCast` 多屏联合会话 + `restore_token` 持久化）+ PipeWire 画面采集，以及 X11 `x11rb` 兜底，无需 root 权限。
+  - **Linux（控制端 + 被控端，X11 + 默认启用 Wayland PipeWire）**：基于 `xdg-desktop-portal`（`RemoteDesktop` + `ScreenCast` 多屏联合会话 + `restore_token` 持久化）+ 默认启用的 PipeWire 画面采集，以及 X11 `x11rb` 兜底，无需 root 权限。
   - **Android（ARMv8 `arm64-v8a`，纯控制端）**：仅作为远程控制端（不包含任何被控端后台服务、抓屏或输入注入代码），支持 `MediaCodec` H.264 硬解、鼠标模式（单指移动/轻触左键/长按右键/双击拖选/三指滚轮/双指缩放与平移、可选右侧滚轮与底部 L/R 键）与激活输入两态交互、多显示器切换、快捷组合键与 `Fn → F1–F12`、中文 IME 输入条、文件上传下载与全屏远端原生终端。
 - **远程原生终端与 TCP 端口转发**：内嵌原生 PTY 终端（支持分屏/全屏及 Windows ConPTY / Linux PTY），桌面端内置远端 TCP 隧道转发（无需额外 SSH 客户端）。
 - **文件传输与富剪贴板**：内置折叠式远端文件浏览器（上传/下载/拖拽上传/目录递归传输/冲突策略/新建目录/重命名/删除，64KB 流控分块不阻塞键鼠），桌面端支持**文本、PNG 截图图片、以及跨机 `Ctrl+C` / `Ctrl+V` 文件剪贴板自动同步**。
@@ -21,7 +21,7 @@
 - `crates/relaydesk-server` — VPS 中继服务端（SQLite 账号管理、Argon2/JWT 认证、双通道 `video`/`ctrl` WSS 转发与有界丢帧）
 - `crates/relaydesk-core` — 客户端核心（无 UI 依赖：WSS/LAN 传输、OpenH264/MF/VA-API 编解码、Win10/Wayland/X11 平台后端、Android 纯控制端适配、剪贴板、PTY、TCP 隧道、`HostEngine`/`ViewerSession`）
 - `crates/relaydesk-ui` — 纯 Rust `nsh` 跨平台 UI 与 Android 打包入口（`nsh.json`、`wgpu` 视频画布、原生终端、文件管理、TCP 隧道、Desktop & Android 响应式界面）
-- `crates/relaydesk-app` — 桌面端入口（接入 `nsh-platform-{windows,linux,macos}`、Windows Service/VDD/系统键捕获、以及 `--host-only` 无头被控模式）
+- `crates/relaydesk-app` — 桌面端入口（接入 `nsh-platform-{windows,linux}`、Windows Service/VDD/系统键捕获、以及 `--host-only` 无头被控模式）
 - `deploy/Caddyfile` — Caddy 443 自动 HTTPS 反代配置示例
 
 ---
@@ -202,17 +202,22 @@ cargo build --release -p relaydesk-app
 .\relaydesk-app.exe --uninstall-vdd       # 卸载虚拟显示器驱动
 ```
 
-### Linux（GTK 4.14+ 桌面）
-编译桌面 GUI 与 PipeWire 实时抓屏需要安装对应开发库：
+### Linux（GTK 4.14+ 桌面，默认启用 Wayland PipeWire）
+Linux 默认已启用 `wayland-pipewire` 特性（同时支持 X11 与 Wayland PipeWire 实时抓屏），编译默认桌面版需要安装对应开发库（包含 `libpipewire-0.3-dev` / `pipewire-devel`）：
 - Ubuntu 24.04+ / Debian 13+: `sudo apt install libgtk-4-dev libpipewire-0.3-dev libclang-dev clang pkg-config nasm`
 - Fedora: `sudo dnf install gtk4-devel pipewire-devel clang-devel clang pkg-config nasm`
 
 > 硬件编解码采用运行时动态加载 `libva.so.2`（无需编译期 `libva-dev`）。在安装了 VA-API 驱动（如 Intel `intel-media-driver` / AMD `mesa-va-drivers`）的机器上会自动启用硬编硬解，否则自动回落 `OpenH264`。
 
 ```bash
-cargo build --release -p relaydesk-app --features wayland-pipewire
+# 默认已包含 GTK 4 桌面与 Wayland PipeWire 采集
+cargo build --release -p relaydesk-app
 ./target/release/relaydesk-app
 ```
+
+> 若在未安装 `libpipewire-0.3-dev` 的环境构建（仅使用 X11 采集）：
+> - 桌面客户端（不含 PipeWire）：`cargo build --release -p relaydesk-app --no-default-features --features linux-gui`
+> - 核心库（不含 PipeWire）：`cargo build --release -p relaydesk-core --no-default-features --features host`
 
 > **桌面图标与启动器集成**：Windows 可执行文件构建时已自动内嵌 `crates/relaydesk-app/assets/icon.ico`（资源 ID `1`），发行包同时携带 `icon.ico` 供通知使用。Linux 发行包附带 `io.relaydesk.app.png`、`io.relaydesk.app.svg` 与 `io.relaydesk.app.desktop`；如需在应用菜单与任务栏显示图标，可将图标与 `.desktop` 文件安装到用户目录：
 > ```bash
@@ -224,7 +229,10 @@ cargo build --release -p relaydesk-app --features wayland-pipewire
 
 ### 无头被控模式（`--host-only`，无需 GTK 4）
 ```bash
+# 含 Wayland PipeWire 采集（需 libpipewire-0.3-dev）
 cargo build --release -p relaydesk-app --no-default-features --features wayland-pipewire
+# 仅 X11 采集（无需 GTK 4 与 PipeWire）
+cargo build --release -p relaydesk-app --no-default-features
 ./target/release/relaydesk-app --host-only
 ```
 
@@ -245,5 +253,6 @@ nsh package --target android --abi arm64-v8a --out ../../dist-android
 ```bash
 # 无需 GTK 4 即可完整运行核心协议、服务端、无头 NSH UI（桌面 + Android 纯控制端）及桌面桥接单测
 cargo test -p relaydesk-proto -p relaydesk-core -p relaydesk-server -p relaydesk-ui
-cargo test -p relaydesk-app --no-default-features
+cargo test -p relaydesk-app --no-default-features --features wayland-pipewire
+# 若未安装 libpipewire-0.3-dev，可用 `--no-default-features --features host` 测试 relaydesk-core，用 `--no-default-features` 测试 relaydesk-app
 ```

@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["host"]
+default = ["host", "wayland-pipewire"]
 # Desktop remote-control host agent (screen capture, input injection, PTY host, Windows Service/VDD).
 # Disabled by `relaydesk-ui` (so Android viewer-only APK excludes all host code) and enabled by `relaydesk-app`.
 host = ["dep:ashpd", "dep:x11rb", "dep:portable-pty", "dep:windows-service"]
@@ -92,3 +92,7 @@ arboard = { version = "3", default-features = false, features = ["image-data"] }
 [dev-dependencies]
 relaydesk-server = { path = "../relaydesk-server" }
 axum = { version = "0.8", features = ["ws"] }
+
+[[test]]
+name = "session_e2e"
+required-features = ["host"]

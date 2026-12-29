@@ -30,35 +30,49 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run full workspace tests (with wayland-pipewire)
-        run: cargo test --workspace --features wayland-pipewire
+      - name: Run clippy (default workspace with wayland-pipewire)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Check headless Linux relaydesk-app (no GTK 4)
-        run: cargo check -p relaydesk-app --no-default-features
+      - name: Run clippy (relaydesk-core viewer-only --no-default-features)
+        run: cargo clippy -p relaydesk-core --no-default-features --all-targets --locked -- -D warnings
+
+      - name: Run full workspace tests (default with wayland-pipewire)
+        run: cargo test --workspace --locked
+
+      - name: Check viewer-only relaydesk-core (--no-default-features)
+        run: cargo check -p relaydesk-core --no-default-features --all-targets --locked
+
+      - name: Check headless Linux relaydesk-app (no GTK 4, no PipeWire)
+        run: cargo check -p relaydesk-app --no-default-features --locked
+
+      - name: Test headless Linux relaydesk-app (with wayland-pipewire)
+        run: cargo test -p relaydesk-app --no-default-features --features wayland-pipewire --locked
 
       - name: Verify static musl server build
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
-        run: cargo build -p relaydesk-server --target x86_64-unknown-linux-musl
+        run: cargo build -p relaydesk-server --target x86_64-unknown-linux-musl --locked
 
   windows:
-    name: Windows Client (x86_64-msvc)
+    name: Windows (x86_64-msvc)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run client-side tests
-        run: |
-          cargo test -p relaydesk-proto
-          cargo test -p relaydesk-core --lib
-          cargo test -p relaydesk-ui
-          cargo test -p relaydesk-app
+      - name: Run clippy (Windows workspace)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run full workspace tests (including session_e2e & relaydesk-server)
+        run: cargo test --workspace --locked
 
   android:
     name: Android Viewer APK (arm64-v8a + ELF check)

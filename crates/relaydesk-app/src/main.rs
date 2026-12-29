@@ -538,8 +538,6 @@ fn main() -> Result<()> {
 use nsh_platform_windows as desktop_platform;
 #[cfg(all(target_os = "linux", feature = "linux-gui"))]
 use nsh_platform_linux as desktop_platform;
-#[cfg(target_os = "macos")]
-use nsh_platform_macos as desktop_platform;
 
 #[cfg(target_os = "windows")]
 fn windows_runtime_icon_path() -> Option<PathBuf> {
@@ -551,7 +549,6 @@ fn windows_runtime_icon_path() -> Option<PathBuf> {
 fn run_desktop_gui(initial_dark: bool) -> Result<()> {
     #[cfg(any(
         target_os = "windows",
-        target_os = "macos",
         all(target_os = "linux", feature = "linux-gui")
     ))]
     {
@@ -564,7 +561,6 @@ fn run_desktop_gui(initial_dark: bool) -> Result<()> {
                 app_id: "io.relaydesk.app".to_owned(),
                 #[cfg(target_os = "windows")]
                 icon: windows_runtime_icon_path(),
-                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 single_instance: true,
                 size: (1160, 740),
                 appearance: if initial_dark {
@@ -578,15 +574,19 @@ fn run_desktop_gui(initial_dark: bool) -> Result<()> {
         );
         Ok(())
     }
-    #[cfg(not(any(
-        target_os = "windows",
-        target_os = "macos",
-        all(target_os = "linux", feature = "linux-gui")
-    )))]
+    #[cfg(all(target_os = "linux", not(feature = "linux-gui")))]
     {
         let _ = initial_dark;
         anyhow::bail!(
             "relaydesk-app was built without a desktop GUI backend. On Linux, run with `--host-only` or rebuild with `--features linux-gui`."
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = initial_dark;
+        anyhow::bail!(
+            "RelayDesk desktop GUI is currently supported on Windows and Linux only (OS '{}' is unsupported).",
+            std::env::consts::OS
         )
     }
 }

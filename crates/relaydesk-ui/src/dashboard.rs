@@ -371,6 +371,7 @@ fn login_card(st: AppState) -> impl IntoElement {
 
 #[derive(Clone)]
 struct HostCardUiState {
+    owner: Owner,
     copied_lan: Signal<bool>,
     copied_pin: Signal<bool>,
     copied_lan_gen: std::rc::Rc<std::cell::Cell<u64>>,
@@ -381,6 +382,7 @@ struct HostCardUiState {
 impl HostCardUiState {
     fn new() -> Self {
         Self {
+            owner: Owner::current(),
             copied_lan: signal(false),
             copied_pin: signal(false),
             copied_lan_gen: std::rc::Rc::new(std::cell::Cell::new(0)),
@@ -1173,7 +1175,6 @@ fn host_hero_card(
         .map(str::to_string);
 
     let st_toggle = st.clone();
-    let st_copy = st.clone();
     let copy_addr = primary_lan.clone();
     let st_gen = st.clone();
     let ps_edit = pin_prompt;
@@ -1285,24 +1286,27 @@ fn host_hero_card(
                                 .text_size(px(12.5))
                                 .text_color(pal.fg),
                         )
-                        .child(icon_btn(
-                            if copied_lan { Icon::Check } else { Icon::Copy },
-                            14.0,
-                            if copied_lan { pal.success } else { pal.muted },
-                            pal.hover_surface,
-                            Some(if copied_lan { tr.copied() } else { tr.copy() }),
-                            {
-                                let hu_copy = host_ui.clone();
-                                move || {
-                                    drop(set_clipboard_text(copy_addr.clone()));
-                                    flash_copied(
-                                        &st_copy,
-                                        hu_copy.copied_lan,
-                                        &hu_copy.copied_lan_gen,
-                                    );
-                                }
-                            },
-                        )),
+                        .child(
+                            icon_btn(
+                                if copied_lan { Icon::Check } else { Icon::Copy },
+                                14.0,
+                                if copied_lan { pal.success } else { pal.muted },
+                                pal.hover_surface,
+                                Some(if copied_lan { tr.copied() } else { tr.copy() }),
+                                {
+                                    let hu_copy = host_ui.clone();
+                                    move || {
+                                        drop(set_clipboard_text(copy_addr.clone()));
+                                        flash_copied(
+                                            hu_copy.owner,
+                                            hu_copy.copied_lan,
+                                            &hu_copy.copied_lan_gen,
+                                        );
+                                    }
+                                },
+                            )
+                            .test_id("host-copy-lan-btn"),
+                        ),
                 )
                 .child(view().w(px(1.0)).h(px(18.0)).bg(pal.border))
                 // Inline LAN PIN block
@@ -1311,7 +1315,6 @@ fn host_hero_card(
                         let hu_vis = host_ui.clone();
                         let hu_cpin = host_ui.clone();
                         let hu_regen = host_ui.clone();
-                        let st_cpin = st.clone();
                         let pin_copy = pin_val.clone();
                         let st_regen = st.clone();
                         let ps_ed = ps_edit.clone();
@@ -1347,21 +1350,24 @@ fn host_hero_card(
                                 }),
                                 move || hu_vis.pin_revealed.update(|v| *v = !*v),
                             ))
-                            .child(icon_btn(
-                                if copied_pin { Icon::Check } else { Icon::Copy },
-                                14.0,
-                                if copied_pin { pal.success } else { pal.muted },
-                                pal.hover_surface,
-                                Some(if copied_pin { tr.copied() } else { tr.copy() }),
-                                move || {
-                                    drop(set_clipboard_text(pin_copy.clone()));
-                                    flash_copied(
-                                        &st_cpin,
-                                        hu_cpin.copied_pin,
-                                        &hu_cpin.copied_pin_gen,
-                                    );
-                                },
-                            ))
+                            .child(
+                                icon_btn(
+                                    if copied_pin { Icon::Check } else { Icon::Copy },
+                                    14.0,
+                                    if copied_pin { pal.success } else { pal.muted },
+                                    pal.hover_surface,
+                                    Some(if copied_pin { tr.copied() } else { tr.copy() }),
+                                    move || {
+                                        drop(set_clipboard_text(pin_copy.clone()));
+                                        flash_copied(
+                                            hu_cpin.owner,
+                                            hu_cpin.copied_pin,
+                                            &hu_cpin.copied_pin_gen,
+                                        );
+                                    },
+                                )
+                                .test_id("host-copy-pin-btn"),
+                            )
                             .child(icon_btn(
                                 Icon::Edit,
                                 14.0,
@@ -1444,18 +1450,20 @@ fn host_hero_card(
 }
 
 fn flash_copied(
-    st: &AppState,
+    owner: Owner,
     sig: Signal<bool>,
     gen_cell: &std::rc::Rc<std::cell::Cell<u64>>,
 ) {
+    if !owner.is_live() {
+        return;
+    }
     let seq = gen_cell.get().wrapping_add(1);
     gen_cell.set(seq);
     sig.set(true);
     let gen_clone = std::rc::Rc::clone(gen_cell);
-    st.app_owner.run(|| {
-        spawn(async move {
-            timer(std::time::Duration::from_secs(2)).await;
-            if gen_clone.get() == seq {
+    owner.run(|| {
+        set_timeout(std::time::Duration::from_secs(2), move || {
+            if owner.is_live() && gen_clone.get() == seq {
                 sig.set(false);
             }
         });
@@ -1935,6 +1943,122 @@ mod tests {
         assert!(
             !app2.screen().texts().contains(&"输入 Lab PC 的访问 PIN"),
             "dismissed PIN modal must not reappear after returning from auto-connect tab"
+        );
+    }
+
+    #[test]
+    fn headless_flash_copied_unmount_before_timer_fire_does_not_panic() {
+        let _guard = crate::tests::test_config_lock();
+        let _ = isolated_config_path("dashboard-flash-copied-unmount");
+
+        static FLASH_OBS: Mutex<(bool, bool)> = Mutex::new((false, false));
+        static OWNER_LIVE: Mutex<Option<bool>> = Mutex::new(None);
+        *FLASH_OBS.lock().unwrap() = (false, false);
+        *OWNER_LIVE.lock().unwrap() = None;
+
+        #[component]
+        fn FlashUnmountHarness() -> impl IntoElement {
+            let st = AppState::init();
+            st.set_config(AppConfig {
+                direct_token: Some("111222".to_string()),
+                ..Default::default()
+            });
+            let st_cond = st.clone();
+            let st_login = st.clone();
+            let st_dash = st.clone();
+
+            when(
+                move || st_cond.show_login.get(),
+                move || login_card(st_login.clone()),
+            )
+            .otherwise(move || {
+                let hu = HostCardUiState::new();
+                let owner = hu.owner;
+                *OWNER_LIVE.lock().unwrap() = Some(owner.is_live());
+                let st_track = st_dash.clone();
+                cleanup(move || {
+                    let o = owner;
+                    st_track.app_owner.run(|| {
+                        spawn(async move {
+                            next_frame().await;
+                            *OWNER_LIVE.lock().unwrap() = Some(o.is_live());
+                        });
+                    });
+                });
+                let hu_obs = hu.clone();
+                effect(move || {
+                    *FLASH_OBS.lock().unwrap() =
+                        (hu_obs.copied_lan.get(), hu_obs.copied_pin.get());
+                });
+
+                let st_card = st_dash.clone();
+                let ps_card = st_dash.pin_prompt.clone();
+                let hu_card = hu.clone();
+                let st_open_login = st_dash.clone();
+                view()
+                    .flex_1()
+                    .gap_2()
+                    .child(dynamic(move || {
+                        let pal = Palette::for_dark(st_card.dark_mode.get());
+                        host_hero_card(st_card.clone(), ps_card.clone(), hu_card.clone(), pal)
+                    }))
+                    .child(
+                        view()
+                            .test_id("unmount-to-login-btn")
+                            .role(AccessibilityRole::Button)
+                            .on_press(move |_: &PressEvent| st_open_login.open_relay_login())
+                            .child(text("切换到登录")),
+                    )
+            })
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<FlashUnmountHarness>());
+        cfg.environment.os = Os::Linux;
+        cfg.clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(cfg).expect("headless engine starts");
+        app.wait_for("切换到登录").expect("host hero card mounted");
+        assert_eq!(*OWNER_LIVE.lock().unwrap(), Some(true));
+
+        // Trigger both 2-second copy feedback timers, then unmount before they fire.
+        app.press("id:host-copy-lan-btn")
+            .expect("clicks copy LAN address");
+        app.press("id:host-copy-pin-btn")
+            .expect("clicks copy LAN PIN");
+        assert_eq!(
+            *FLASH_OBS.lock().unwrap(),
+            (true, true),
+            "both LAN and PIN copy flags must activate immediately"
+        );
+
+        // Unmount the dashboard branch by opening the login card within 2s.
+        app.press("id:unmount-to-login-btn")
+            .expect("switches to login view");
+        app.wait_for("返回设备列表（局域网直连）")
+            .expect("login card mounted");
+
+        // Advance virtual clock well past the 2-second timer deadline: must NOT panic or error.
+        app.fast_forward(std::time::Duration::from_secs(3))
+            .expect("advancing past 2s flash timer after unmount must not panic");
+        assert_eq!(
+            *OWNER_LIVE.lock().unwrap(),
+            Some(false),
+            "HostCardUiState Owner must be disposed after unmount"
+        );
+
+        // Remount dashboard and verify the 2s timer still resets cleanly when staying mounted.
+        app.press("返回设备列表（局域网直连）")
+            .expect("returns to dashboard");
+        app.wait_for("切换到登录").expect("host hero card remounted");
+        assert_eq!(*OWNER_LIVE.lock().unwrap(), Some(true));
+        app.press("id:host-copy-lan-btn")
+            .expect("clicks copy LAN address after remount");
+        assert_eq!(*FLASH_OBS.lock().unwrap(), (true, false));
+        app.fast_forward(std::time::Duration::from_secs(3))
+            .expect("advancing 3s while mounted resets copied_lan cleanly");
+        assert_eq!(
+            *FLASH_OBS.lock().unwrap(),
+            (false, false),
+            "copied_lan must reset to false after 2s when dashboard stays mounted"
         );
     }
 }
