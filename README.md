@@ -2,26 +2,26 @@
 
 基于 Rust 开发的轻量级跨平台远程桌面软件（支持 Windows、Linux（X11 与默认启用的 Wayland PipeWire）以及 Android ARMv8 纯控制端；暂不支持 macOS），专为**仅开放 443 端口的企业/内网环境**设计：
 
-- **原生 HTTPS / WSS 穿透**：被控端与控制端全部主动出站连接 `wss://remote.gewei.fun`（支持 `443` 或自定义端口如 `https://remote.gewei.fun:8443`，通过 VPS 上 Caddy 反代），无需额外部署 `wstunnel` 或配置端口转发；同时支持企业 HTTP `CONNECT` 代理。
-- **局域网免中继直连**：同局域网自动探测直连 TCP（400ms 超时自动回落 WSS 中继），并支持纯局域网 UDP 发现及手动 `IP:Port` 直连。
-- **视频编解码（硬编硬解 + 自动回落）**：H.264 支持平台硬件加速（Windows Media Foundation NVENC/QSV/AMF/DXVA、Linux 运行时动态探测 VA-API、Android `MediaCodec` 硬解），不可用时自动无缝回落至 `OpenH264` + SIMD `yuvutils-rs` 软编软解；默认 `Auto (HW -> SW)`，可在设置中切换 `Software (OpenH264)` / `Hardware Only`。
+- **原生 HTTPS / WSS 穿透**：被控端与控制端全部主动出站连接 `wss://remote.gewei.fun`（支持 `443` 或自定义端口如 `https://remote.gewei.fun:8443`，通过 VPS 上 Caddy 反代；启用 TLS 会话复用与 HTTP 长连接池），无需额外部署 `wstunnel` 或配置端口转发；同时支持企业 HTTP `CONNECT` 代理。
+- **智能局域网免中继直连**：服务端按被控端与控制端公网源 IP 自动比对过滤不可达内网候选（跨网 0 ms 直接发起 WSS 中继）；同公网/同网段下并发竞速直连 TCP（仅匹配本地子网时给予 35 ms 优先窗口，否则 0 ms 并发，400 ms 超时回落 WSS 中继），并支持纯局域网 UDP 发现及手动 `IP:Port` 直连。
+- **低首帧硬编硬解与自适应画质**：H.264 支持平台硬件加速（Windows Media Foundation NVENC/QSV/AMF/DXVA、Linux 运行时动态探测 VA-API、Android `MediaCodec` 硬解），不可用时自动无缝回落至 `OpenH264` + SIMD `yuvutils-rs` 软编软解。结合**跨会话 D3D11/MFT 预热缓存、握手期预抓预编首帧 IDR、控制端并行预创建解码器、相对 RTT 基准 ABR 与滚动静止后清晰度精修补帧**，大幅压低首帧与重连延迟。可在「设置 → 画质与外观」统一配置**默认画质模式**（`自动 / 流畅 / 均衡 / 高清`，持久化并实时生效）与**编解码后端**（`Auto (HW -> SW)` / `Software (OpenH264)` / `Hardware Only`）。
 - **桌面双平台互控 + Android 控制端**：
-  - **Windows 10+（控制端 + 被控端）**：DXGI Desktop Duplication 多显示器抓屏 + GDI 无头兜底 + 硬件光标同步渲染 + 虚拟桌面坐标 `SendInput` 注入；内置 **Windows 虚拟显示器（usbmmidd_v2，无头主机接入时自动启用）**、**被控端黑屏防偷窥**，并支持以 **Windows Service (`LocalSystem`)** 托管运行，实现**远程锁屏解锁、`Ctrl+Alt+Del` (`SendSAS`) 与 UAC 安全桌面穿透**。
+  - **Windows 10+（控制端 + 被控端）**：DXGI Desktop Duplication 多显示器抓屏 + GDI 静止首帧/无头兜底 + 硬件光标同步渲染 + 虚拟桌面坐标 `SendInput` 注入；内置 **Windows 虚拟显示器（usbmmidd_v2，无头主机接入时自动启用）**、**被控端黑屏防偷窥**，并支持以 **Windows Service (`LocalSystem`)** 托管运行，实现**远程锁屏解锁、`Ctrl+Alt+Del` (`SendSAS`) 与 UAC 安全桌面穿透**。
   - **Linux（控制端 + 被控端，X11 + 默认启用 Wayland PipeWire）**：基于 `xdg-desktop-portal`（`RemoteDesktop` + `ScreenCast` 多屏联合会话 + `restore_token` 持久化）+ 默认启用的 PipeWire 画面采集，以及 X11 `x11rb` 兜底，无需 root 权限。
-  - **Android（ARMv8 `arm64-v8a`，纯控制端）**：仅作为远程控制端（不包含任何被控端后台服务、抓屏或输入注入代码），支持 `MediaCodec` H.264 硬解、鼠标模式（单指移动/轻触左键/长按右键/双击拖选/三指滚轮/双指缩放与平移、可选右侧滚轮与底部 L/R 键）与激活输入两态交互、多显示器切换、快捷组合键与 `Fn → F1–F12`、中文 IME 输入条、文件上传下载与全屏远端原生终端。
-- **远程原生终端与 TCP 端口转发**：内嵌原生 PTY 终端（支持分屏/全屏及 Windows ConPTY / Linux PTY），桌面端内置远端 TCP 隧道转发（无需额外 SSH 客户端）。
-- **文件传输与富剪贴板**：内置折叠式远端文件浏览器（上传/下载/拖拽上传/目录递归传输/冲突策略/新建目录/重命名/删除，64KB 流控分块不阻塞键鼠），桌面端支持**文本、PNG 截图图片、以及跨机 `Ctrl+C` / `Ctrl+V` 文件剪贴板自动同步**。
+  - **Android（ARMv8 `arm64-v8a`，纯控制端）**：仅作为远程控制端（不包含任何被控端后台服务、抓屏或输入注入代码），支持 `MediaCodec` H.264 硬解与并行预热、鼠标模式（单指移动/轻触左键/长按右键/双击拖选/三指滚轮/双指缩放与平移、可选右侧滚轮与底部 L/R 键）与激活输入两态交互、多显示器切换、快捷组合键与 `Fn → F1–F12`、中文 IME 输入条、新版远端文件浏览（右侧竖三点操作菜单）与全屏远端原生终端。
+- **远程原生终端与 TCP 端口转发**：内嵌原生 PTY 终端（支持分屏/全屏及 Windows 原生 ConPTY / Linux PTY，自动处理重定向父进程 stdio 隔离与退出尾包刷新），桌面端内置远端 TCP 隧道转发（无需额外 SSH 客户端）。
+- **文件传输、富剪贴板与诊断信息**：内置折叠式远端文件浏览器（右侧竖三点行操作菜单支持下载/重命名/删除，以及上传/拖拽上传/目录递归传输/冲突策略/新建目录，64KB 流控分块不阻塞键鼠）；桌面端支持**文本、PNG 截图图片、以及跨机 `Ctrl+C` / `Ctrl+V` 文件剪贴板自动同步**；会话内「连接详情」支持**一键复制全部诊断信息**及文本选中，便于排查网络与编解码状态。
 - **纯 Rust 原生 GUI（`nsh` + `wgpu`）**：采用 [Native Shell (`nsh`)](https://github.com/longbridge/nsh) 构建统一纯 Rust UI（Windows 原生 Win32/Direct2D、Linux 原生 GTK 4、Android 原生 View + JNI），远端画面通过 `nsh-gpu` (`wgpu`) 直接在 GPU 渲染并叠加软件光标，无 QuickJS/WebView 运行时开销。
 
 ---
 
 ## 目录结构
 
-- `crates/relaydesk-proto` — 紧凑二进制帧协议、统一键码表、REST/WS 信令 DTO
-- `crates/relaydesk-server` — VPS 中继服务端（SQLite 账号管理、Argon2/JWT 认证、双通道 `video`/`ctrl` WSS 转发与有界丢帧）
-- `crates/relaydesk-core` — 客户端核心（无 UI 依赖：WSS/LAN 传输、OpenH264/MF/VA-API 编解码、Win10/Wayland/X11 平台后端、Android 纯控制端适配、剪贴板、PTY、TCP 隧道、`HostEngine`/`ViewerSession`）
+- `crates/relaydesk-proto` — 紧凑二进制帧协议（协议 v2 握手校验）、统一键码表、REST/WS 信令 DTO
+- `crates/relaydesk-server` — VPS 中继服务端（SQLite 账号管理、Argon2/JWT 认证、源 IP 比对过滤内网候选、双通道 `video`/`ctrl` WSS 转发与有界丢帧）
+- `crates/relaydesk-core` — 客户端核心（无 UI 依赖：WSS/LAN 并发竞速传输、OpenH264/MF/VA-API/MediaCodec 编解码与预热缓存、Win10/Wayland/X11 平台后端、Android 纯控制端适配、剪贴板、PTY、TCP 隧道、`HostEngine`/`ViewerSession`）
 - `crates/relaydesk-ui` — 纯 Rust `nsh` 跨平台 UI 与 Android 打包入口（`nsh.json`、`wgpu` 视频画布、原生终端、文件管理、TCP 隧道、Desktop & Android 响应式界面）
-- `crates/relaydesk-app` — 桌面端入口（接入 `nsh-platform-{windows,linux}`、Windows Service/VDD/系统键捕获、以及 `--host-only` 无头被控模式）
+- `crates/relaydesk-app` — 桌面端入口（接入 `nsh-platform-{windows,linux}`、Windows `relaydesk-app.com` 控制台包装器、Windows Service/VDD/系统键捕获、以及 `--host-only` 无头被控模式）
 - `deploy/Caddyfile` — Caddy 443 自动 HTTPS 反代配置示例
 
 ---
@@ -135,7 +135,10 @@ systemctl restart relaydesk-server   # 替换新版二进制后重启
 | `--tls-self-signed` | `RELAYDESK_TLS_SELF_SIGNED` | `false` | 启用自签原生 TLS（持久化至 SQLite，支持任意 SNI） |
 | `--tls-cert <路径>` | `RELAYDESK_TLS_CERT` | 无 | 原生 TLS PEM 证书链文件（需与 `--tls-key` 成对使用） |
 | `--tls-key <路径>` | `RELAYDESK_TLS_KEY` | 无 | 原生 TLS PEM 私钥文件（需与 `--tls-cert` 成对使用） |
-| — | `RUST_LOG` | `relaydesk_server=info` | 日志级别（如 `relaydesk_server=debug`） |
+| `--trust-proxy` | `RELAYDESK_TRUST_PROXY` | `false` | 信任非回环反代传入的 `X-Real-IP` / `X-Forwarded-For`（本地回环 Caddy 默认已自动信任，用于限流与跨公网源 IP 比对） |
+| `--log-level <级别>` | `RELAYDESK_LOG_LEVEL` | `info` | 日志级别（`off`/`error`/`warn`/`info`/`debug`/`trace` 或完整 `RUST_LOG` 表达式，优先级高于 `RUST_LOG`，全局参数） |
+| `-V` / `--version` | — | — | 打印服务端版本号并退出 |
+| — | `RUST_LOG` | `relaydesk_server=info` | 标准日志过滤表达式（未指定 `--log-level` 时生效） |
 
 ### 账号管理（`/admin` WebUI + CLI）
 首次部署打开浏览器访问 `https://你的域名(或IP)/admin`，按引导页面创建首个管理员账号后，即可在 Web 控制台新建用户、重置密码、启用/禁用账号与强制下线在线设备。若需关闭 Web 管理入口，启动时加 `--no-admin-ui`（或 `RELAYDESK_NO_ADMIN_UI=1`）。
@@ -228,13 +231,23 @@ cargo build --release -p relaydesk-app
 > ```
 > （若二进制不在 `PATH` 中，请将 `.desktop` 文件里的 `Exec=relaydesk-app` 改为实际绝对路径。）
 
+### 常用客户端命令行参数（Windows / Linux）
+
+```bash
+relaydesk-app --host-only --log-level debug       # 无头被控端并开启调试日志（off/error/warn/info/debug/trace 或 RUST_LOG 表达式）
+relaydesk-app --config /path/to/config.json       # 指定自定义配置文件路径
+relaydesk-app --connect-lan 192.168.1.50:21121 --pin <PIN>  # 启动时自动直连指定局域网主机
+relaydesk-app --connect-relay <DEVICE_ID>         # 启动时自动通过中继连接指定设备
+relaydesk-app -V                                  # 查看版本号
+```
+
 ### 无头被控模式（`--host-only`，无需 GTK 4）
 ```bash
 # 含 Wayland PipeWire 采集（需 libpipewire-0.3-dev）
 cargo build --release -p relaydesk-app --no-default-features --features wayland-pipewire
 # 仅 X11 采集（无需 GTK 4 与 PipeWire）
 cargo build --release -p relaydesk-app --no-default-features
-./target/release/relaydesk-app --host-only
+./target/release/relaydesk-app --host-only --log-level info
 ```
 
 ### Android 控制端（ARMv8 `arm64-v8a` APK）
@@ -249,11 +262,15 @@ nsh package --target android --abi arm64-v8a --out ../../dist-android
 
 ---
 
-## 3. 运行测试
+## 3. 运行检查与测试
 
 ```bash
-# 无需 GTK 4 即可完整运行核心协议、服务端、无头 NSH UI（桌面 + Android 纯控制端）及桌面桥接单测
-cargo test -p relaydesk-proto -p relaydesk-core -p relaydesk-server -p relaydesk-ui
-cargo test -p relaydesk-app --no-default-features --features wayland-pipewire
+# 与 CI 一致的严格 Clippy 与全量工作区测试（含 session_e2e、relaydesk-server、无头 NSH UI）
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+
+# 无 GTK 4 环境下可单独测试无头桌面入口及核心 crate
+cargo test -p relaydesk-proto -p relaydesk-core -p relaydesk-server -p relaydesk-ui --locked
+cargo test -p relaydesk-app --no-default-features --features wayland-pipewire --locked
 # 若未安装 libpipewire-0.3-dev，可用 `--no-default-features --features host` 测试 relaydesk-core，用 `--no-default-features` 测试 relaydesk-app
 ```
