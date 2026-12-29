@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use relaydesk_server::{build_router_with_options, db::Db, state::ServerState, tls};
+use relaydesk_server::{build_router_with_options, db::Db, serve_http, state::ServerState, tls};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,6 +44,11 @@ enum Commands {
         /// Path to a PEM private key file for direct TLS termination (requires `--tls-cert`).
         #[arg(long, env = "RELAYDESK_TLS_KEY")]
         tls_key: Option<PathBuf>,
+
+        /// Trust `X-Real-IP` / `X-Forwarded-For` headers from non-loopback peers
+        /// (loopback reverse proxies such as local Caddy are trusted automatically).
+        #[arg(long, env = "RELAYDESK_TRUST_PROXY", default_value_t = false)]
+        trust_proxy: bool,
     },
     /// Manage user accounts in the local SQLite database.
     User {
@@ -139,6 +144,7 @@ async fn main() -> Result<()> {
             tls_self_signed,
             tls_cert,
             tls_key,
+            trust_proxy,
         } => {
             let tls_material = match (tls_cert, tls_key, tls_self_signed) {
                 (Some(cert), Some(key), _) => Some(tls::load_from_pem_files(&cert, &key)?),
@@ -153,7 +159,7 @@ async fn main() -> Result<()> {
                 Some(s) if !s.is_empty() => s.into_bytes(),
                 _ => db.load_or_create_jwt_secret()?,
             };
-            let state = Arc::new(ServerState::new(db, secret));
+            let state = Arc::new(ServerState::new(db, secret).with_trust_proxy(trust_proxy));
             let app = build_router_with_options(state, !no_admin_ui);
 
             let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -162,6 +168,7 @@ async fn main() -> Result<()> {
                     %listen,
                     db = %cli.db.display(),
                     admin_ui = !no_admin_ui,
+                    trust_proxy,
                     tls_sha256 = %mat.sha256_hex,
                     "relaydesk-server listening with native TLS (accepts any SNI)"
                 );
@@ -175,11 +182,10 @@ async fn main() -> Result<()> {
                     %listen,
                     db = %cli.db.display(),
                     admin_ui = !no_admin_ui,
+                    trust_proxy,
                     "relaydesk-server listening (plain HTTP; place behind Caddy/Nginx for TLS)"
                 );
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(shutdown_signal())
-                    .await?;
+                serve_http(listener, app, shutdown_signal()).await?;
             }
             info!("relaydesk-server stopped cleanly");
         }

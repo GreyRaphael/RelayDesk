@@ -12,7 +12,7 @@ bytes.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 futures-util.workspace = true
 hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 relaydesk-proto.workspace = true

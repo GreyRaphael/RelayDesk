@@ -83,14 +83,18 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
         let claims = verify_token(&token, &state.jwt_secret)
             .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid or expired token"))?;
 
-        let user = {
-            let db = state
-                .db
+        let db = Arc::clone(&state.db);
+        let username = claims.sub;
+        let user = tokio::task::spawn_blocking(move || {
+            let guard = db
                 .lock()
                 .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned"))?;
-            db.get_user(&claims.sub)
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
-        };
+            guard
+                .get_user(&username)
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))
+        })
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "auth task failed"))??;
 
         let Some(user) = user else {
             return Err((StatusCode::UNAUTHORIZED, "user no longer exists"));

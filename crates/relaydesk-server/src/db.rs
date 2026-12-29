@@ -161,10 +161,21 @@ impl Db {
     ) -> Result<()> {
         validate_credentials(username, password)?;
         let hash = hash_password(password)?;
+        self.create_user_with_hash(username, &hash, is_admin)
+    }
+
+    /// Inserts a user using an already-computed Argon2 hash (fast SQL-only write; run
+    /// [`hash_password`] outside the DB mutex).
+    pub fn create_user_with_hash(
+        &self,
+        username: &str,
+        password_hash: &str,
+        is_admin: bool,
+    ) -> Result<()> {
         let now = unix_secs();
         let inserted = self.conn.execute(
             "INSERT OR IGNORE INTO users (username, password_hash, created_at, is_admin, disabled, token_version) VALUES (?1, ?2, ?3, ?4, 0, 1)",
-            params![username, hash, now, i64::from(is_admin)],
+            params![username, password_hash, now, i64::from(is_admin)],
         )?;
         if inserted == 0 {
             bail!("user '{username}' already exists");
@@ -177,6 +188,15 @@ impl Db {
     pub fn bootstrap_first_admin(&mut self, username: &str, password: &str) -> Result<UserRecord> {
         validate_credentials(username, password)?;
         let hash = hash_password(password)?;
+        self.bootstrap_first_admin_with_hash(username, &hash)
+    }
+
+    /// Atomically creates the first administrator account using a precomputed Argon2 hash.
+    pub fn bootstrap_first_admin_with_hash(
+        &mut self,
+        username: &str,
+        password_hash: &str,
+    ) -> Result<UserRecord> {
         let now = unix_secs();
 
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -186,7 +206,7 @@ impl Db {
         }
         tx.execute(
             "INSERT INTO users (username, password_hash, created_at, is_admin, disabled, token_version) VALUES (?1, ?2, ?3, 1, 0, 1)",
-            params![username, hash, now],
+            params![username, password_hash, now],
         )?;
         tx.commit()?;
 
@@ -203,9 +223,15 @@ impl Db {
     pub fn update_password(&self, username: &str, password: &str) -> Result<u64> {
         validate_credentials(username, password)?;
         let hash = hash_password(password)?;
+        self.update_password_hash(username, &hash)
+    }
+
+    /// Updates password hash and bumps `token_version` (fast SQL-only write; run
+    /// [`validate_credentials`] and [`hash_password`] outside the DB mutex).
+    pub fn update_password_hash(&self, username: &str, password_hash: &str) -> Result<u64> {
         let updated = self.conn.execute(
             "UPDATE users SET password_hash = ?2, token_version = token_version + 1 WHERE username = ?1",
-            params![username, hash],
+            params![username, password_hash],
         )?;
         if updated == 0 {
             bail!("user '{username}' does not exist");
@@ -344,9 +370,13 @@ impl Db {
         Ok(rows)
     }
 
-    pub fn verify_user(&self, username: &str, password: &str) -> Result<VerifyOutcome> {
-        let Some((stored_hash, rec)) = self
-            .conn
+    /// Fast SQL-only read of a user's stored password hash and metadata so callers can release
+    /// the DB mutex before running CPU-intensive Argon2 verification.
+    pub fn get_user_with_password_hash(
+        &self,
+        username: &str,
+    ) -> Result<Option<(String, UserRecord)>> {
+        self.conn
             .query_row(
                 "SELECT password_hash, username, is_admin, disabled, token_version, created_at FROM users WHERE username = ?1",
                 params![username],
@@ -362,24 +392,36 @@ impl Db {
                     Ok((hash, rec))
                 },
             )
-            .optional()?
-        else {
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn verify_user(&self, username: &str, password: &str) -> Result<VerifyOutcome> {
+        let Some((stored_hash, rec)) = self.get_user_with_password_hash(username)? else {
             return Ok(VerifyOutcome::InvalidCredentials);
         };
-
-        let parsed = PasswordHash::new(&stored_hash)
-            .map_err(|e| anyhow::anyhow!("corrupted password hash: {e}"))?;
-        if Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_err()
-        {
-            return Ok(VerifyOutcome::InvalidCredentials);
-        }
-        if rec.disabled {
-            return Ok(VerifyOutcome::Disabled);
-        }
-        Ok(VerifyOutcome::Ok(rec))
+        verify_user_record(&stored_hash, rec, password)
     }
+}
+
+/// CPU-bound Argon2 verification of a fetched user record (call outside the DB mutex).
+pub fn verify_user_record(
+    stored_hash: &str,
+    rec: UserRecord,
+    password: &str,
+) -> Result<VerifyOutcome> {
+    let parsed = PasswordHash::new(stored_hash)
+        .map_err(|e| anyhow::anyhow!("corrupted password hash: {e}"))?;
+    if Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_err()
+    {
+        return Ok(VerifyOutcome::InvalidCredentials);
+    }
+    if rec.disabled {
+        return Ok(VerifyOutcome::Disabled);
+    }
+    Ok(VerifyOutcome::Ok(rec))
 }
 
 fn row_to_user_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
@@ -414,7 +456,7 @@ pub fn validate_credentials(username: &str, password: &str) -> Result<()> {
     Ok(())
 }
 
-fn hash_password(password: &str) -> Result<String> {
+pub fn hash_password(password: &str) -> Result<String> {
     let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
         .hash_password(password.as_bytes(), &salt)

@@ -1,5 +1,5 @@
 use crate::auth::{AdminUser, AuthUser, issue_token};
-use crate::db::VerifyOutcome;
+use crate::db::{VerifyOutcome, hash_password, validate_credentials, verify_user_record};
 use crate::state::ServerState;
 use axum::{
     Json,
@@ -75,10 +75,20 @@ pub async fn bootstrap(
     let db = Arc::clone(&state.db);
 
     let created = tokio::task::spawn_blocking(move || {
+        validate_credentials(&username, &password)?;
+        {
+            let guard = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+            if guard.user_count()? > 0 {
+                anyhow::bail!("server is already initialized");
+            }
+        }
+        let hash = hash_password(&password)?;
         let mut guard = db
             .lock()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
-        guard.bootstrap_first_admin(&username, &password)
+        guard.bootstrap_first_admin_with_hash(&username, &hash)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -145,23 +155,40 @@ pub async fn change_my_password(
     let next = req.new_password;
 
     let new_ver = tokio::task::spawn_blocking(move || -> Result<u64, (StatusCode, String)> {
+        // Hold the DB mutex only for fast SQL reads/writes; run Argon2 verify & hash lock-free.
+        let row = {
+            let guard = db
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+            guard
+                .get_user_with_password_hash(&username)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        };
+        let Some((stored_hash, rec)) = row else {
+            return Err((StatusCode::UNAUTHORIZED, "current password is incorrect".into()));
+        };
+        match verify_user_record(&stored_hash, rec, &cur)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            VerifyOutcome::Ok(_) => {}
+            VerifyOutcome::Disabled => {
+                return Err((StatusCode::FORBIDDEN, "account is disabled".into()));
+            }
+            VerifyOutcome::InvalidCredentials => {
+                return Err((StatusCode::UNAUTHORIZED, "current password is incorrect".into()));
+            }
+        }
+        validate_credentials(&username, &next)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let new_hash = hash_password(&next)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
         let guard = db
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
-        match guard
-            .verify_user(&username, &cur)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        {
-            VerifyOutcome::Ok(_) => guard
-                .update_password(&username, &next)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string())),
-            VerifyOutcome::Disabled => {
-                Err((StatusCode::FORBIDDEN, "account is disabled".into()))
-            }
-            VerifyOutcome::InvalidCredentials => {
-                Err((StatusCode::UNAUTHORIZED, "current password is incorrect".into()))
-            }
-        }
+        guard
+            .update_password_hash(&username, &new_hash)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
@@ -293,10 +320,12 @@ pub async fn create_user(
     let db = Arc::clone(&state.db);
 
     let rec = tokio::task::spawn_blocking(move || {
+        validate_credentials(&username, &password)?;
+        let hash = hash_password(&password)?;
         let guard = db
             .lock()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
-        guard.create_user_with_role(&username, &password, is_admin)?;
+        guard.create_user_with_hash(&username, &hash, is_admin)?;
         guard
             .get_user(&username)?
             .ok_or_else(|| anyhow::anyhow!("failed to reload created user"))
@@ -349,10 +378,12 @@ pub async fn reset_password(
     let password = req.password;
 
     let new_ver = tokio::task::spawn_blocking(move || {
+        validate_credentials(&target, &password)?;
+        let hash = hash_password(&password)?;
         let guard = db
             .lock()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
-        guard.update_password(&target, &password)
+        guard.update_password_hash(&target, &hash)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?

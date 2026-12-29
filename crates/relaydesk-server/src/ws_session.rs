@@ -9,15 +9,18 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use relaydesk_proto::SessionChannel;
+use relaydesk_proto::{FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD, SessionChannel};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::sync::{Notify, oneshot};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, oneshot, watch};
 use tracing::{debug, info, warn};
 
 const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
+const CANCEL_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
+/// Exact max wire frame size (`FRAME_HEADER_LEN` + `MAX_FRAME_PAYLOAD` = 16 MiB + 5 B).
+const WS_SESSION_MAX_MESSAGE_SIZE: usize = MAX_FRAME_PAYLOAD + FRAME_HEADER_LEN;
 /// Max queued video frames per direction when the viewer falls behind.
 /// Stale frames are evicted instead of accumulating latency or OOMing the relay.
 const VIDEO_QUEUE_CAP: usize = 8;
@@ -27,6 +30,21 @@ pub struct SessionQuery {
     pub role: String,
     pub ch: SessionChannel,
     pub token: String,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&c| c).await;
 }
 
 pub async fn ws_session_handler(
@@ -41,37 +59,106 @@ pub async fn ws_session_handler(
         _ => return Err((StatusCode::BAD_REQUEST, "role must be 'host' or 'viewer'")),
     };
 
-    {
-        let sessions = state.sessions.read().await;
-        let Some(session) = sessions.get(&session_id) else {
+    let (owner, device_id) = {
+        let now = Instant::now();
+        let mut sessions = state.sessions.write().await;
+        let Some(session) = sessions.get_mut(&session_id) else {
             return Err((StatusCode::NOT_FOUND, "session not found or expired"));
         };
-        if session.session_token != query.token {
+        if session.is_expired(now) {
+            sessions.remove(&session_id);
+            return Err((StatusCode::NOT_FOUND, "session not found or expired"));
+        }
+        if !constant_time_eq(session.session_token.as_bytes(), query.token.as_bytes()) {
             return Err((StatusCode::UNAUTHORIZED, "invalid session token"));
         }
-    }
+        let ch_state = session.channel_mut(query.ch);
+        if ch_state.paired || !ch_state.claim_role(role) {
+            return Err((
+                StatusCode::CONFLICT,
+                "session channel already paired or in use",
+            ));
+        }
+        (session.owner.clone(), session.target_device_id.clone())
+    };
 
-    Ok(ws.on_upgrade(move |socket| {
-        handle_session_socket(socket, state, session_id, role, query.ch)
-    }))
+    Ok(ws
+        .max_message_size(WS_SESSION_MAX_MESSAGE_SIZE)
+        .max_frame_size(WS_SESSION_MAX_MESSAGE_SIZE)
+        .on_upgrade(move |socket| {
+            handle_session_socket(socket, state, session_id, owner, device_id, role, query.ch)
+        }))
+}
+
+struct BridgeRegistrationGuard {
+    state: Arc<ServerState>,
+    bridge_id: u64,
+    counted_active: bool,
+}
+
+impl BridgeRegistrationGuard {
+    fn mark_active(&mut self) {
+        if !self.counted_active {
+            self.state
+                .active_relay_channels
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.counted_active = true;
+        }
+    }
+}
+
+impl Drop for BridgeRegistrationGuard {
+    fn drop(&mut self) {
+        self.state.unregister_active_bridge(self.bridge_id);
+        if self.counted_active {
+            self.state
+                .active_relay_channels
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 async fn handle_session_socket(
     socket: WebSocket,
     state: Arc<ServerState>,
     session_id: String,
+    owner: String,
+    device_id: String,
     role: PeerRole,
     ch: SessionChannel,
 ) {
+    // Register bridge cancellation handle BEFORE pairing so no kick/revocation can slip between
+    // PendingSession removal and bridge startup.
+    let (bridge_id, mut cancel_rx) = state.register_active_bridge(owner, device_id);
+    let mut guard = BridgeRegistrationGuard {
+        state: Arc::clone(&state),
+        bridge_id,
+        counted_active: false,
+    };
+
     let partner_rx: Option<oneshot::Receiver<WebSocket>> = {
+        let now = Instant::now();
         let mut sessions = state.sessions.write().await;
         let Some(session) = sessions.get_mut(&session_id) else {
             return;
         };
-        let slot = ServerState::channel_slot(session, ch);
-        match slot.take() {
+        if session.is_expired(now) {
+            sessions.remove(&session_id);
+            return;
+        }
+        let ch_state = session.channel_mut(ch);
+        if ch_state.paired {
+            return;
+        }
+        match ch_state.waiting.take() {
             Some(waiting) if waiting.role != role => {
-                // Partner is already waiting — hand over our socket so the waiter drives the bridge.
+                // Partner is already waiting — mark channel paired, evict session once both
+                // channels are paired, and hand our socket over to the waiter's bridge task.
+                ch_state.paired = true;
+                if session.is_fully_paired() {
+                    sessions.remove(&session_id);
+                }
+                drop(sessions);
                 if waiting.partner_tx.send(socket).is_err() {
                     warn!(%session_id, ?ch, "partner dropped before handoff");
                 }
@@ -79,13 +166,13 @@ async fn handle_session_socket(
             }
             Some(duplicate) => {
                 // Same role reconnected; put it back and reject duplicate.
-                *slot = Some(duplicate);
+                ch_state.waiting = Some(duplicate);
                 warn!(%session_id, ?role, ?ch, "duplicate role connection rejected");
                 return;
             }
             None => {
                 let (tx, rx) = oneshot::channel();
-                *slot = Some(WaitingPeer {
+                ch_state.waiting = Some(WaitingPeer {
                     role,
                     partner_tx: tx,
                 });
@@ -98,84 +185,104 @@ async fn handle_session_socket(
         return;
     };
 
-    let partner_socket = match tokio::time::timeout(PAIR_TIMEOUT, rx).await {
-        Ok(Ok(partner)) => partner,
-        _ => {
-            warn!(%session_id, ?role, ?ch, "timed out waiting for peer on session channel");
+    let partner_socket = tokio::select! {
+        _ = wait_cancelled(&mut cancel_rx) => {
+            info!(%session_id, ?role, ?ch, "waiting session cancelled");
             let mut sessions = state.sessions.write().await;
             if let Some(session) = sessions.get_mut(&session_id) {
-                let slot = ServerState::channel_slot(session, ch);
-                if slot.as_ref().is_some_and(|w| w.role == role) {
-                    *slot = None;
+                let ch_state = session.channel_mut(ch);
+                if ch_state.waiting.as_ref().is_some_and(|w| w.role == role) {
+                    ch_state.waiting = None;
                 }
             }
             return;
         }
+        res = tokio::time::timeout(PAIR_TIMEOUT, rx) => match res {
+            Ok(Ok(partner)) => partner,
+            _ => {
+                warn!(%session_id, ?role, ?ch, "timed out waiting for peer on session channel");
+                let mut sessions = state.sessions.write().await;
+                if let Some(session) = sessions.get_mut(&session_id) {
+                    let ch_state = session.channel_mut(ch);
+                    if ch_state.waiting.as_ref().is_some_and(|w| w.role == role) {
+                        ch_state.waiting = None;
+                    }
+                }
+                return;
+            }
+        }
     };
+
+    if *cancel_rx.borrow() {
+        return;
+    }
 
     let (host_ws, viewer_ws) = match role {
         PeerRole::Host => (socket, partner_socket),
         PeerRole::Viewer => (partner_socket, socket),
     };
 
-    struct ActiveChannelGuard(Arc<ServerState>);
-    impl Drop for ActiveChannelGuard {
-        fn drop(&mut self) {
-            self.0
-                .active_relay_channels
-                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    state
-        .active_relay_channels
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let _channel_guard = ActiveChannelGuard(Arc::clone(&state));
+    guard.mark_active();
 
     info!(%session_id, ?ch, "relay channel paired");
     match ch {
-        SessionChannel::Ctrl => bridge_reliable(host_ws, viewer_ws).await,
-        SessionChannel::Video => bridge_video_drop_stale(host_ws, viewer_ws).await,
+        SessionChannel::Ctrl => bridge_reliable(host_ws, viewer_ws, cancel_rx).await,
+        SessionChannel::Video => bridge_video_drop_stale(host_ws, viewer_ws, cancel_rx).await,
     }
     debug!(%session_id, ?ch, "relay channel closed");
 }
 
 /// Low-latency bidirectional forwarding for control messages (mouse, keyboard, clipboard).
-async fn bridge_reliable(host_ws: WebSocket, viewer_ws: WebSocket) {
+async fn bridge_reliable(
+    host_ws: WebSocket,
+    viewer_ws: WebSocket,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
     let (mut h_tx, mut h_rx) = host_ws.split();
     let (mut v_tx, mut v_rx) = viewer_ws.split();
 
-    let h_to_v = async {
-        while let Some(Ok(msg)) = h_rx.next().await {
-            match msg {
-                Message::Binary(_) | Message::Text(_) => {
-                    if v_tx.send(msg).await.is_err() {
-                        break;
+    let cancelled = {
+        let h_to_v = async {
+            while let Some(Ok(msg)) = h_rx.next().await {
+                match msg {
+                    Message::Binary(_) | Message::Text(_) => {
+                        if v_tx.send(msg).await.is_err() {
+                            break;
+                        }
                     }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
-                Message::Close(_) => break,
-                _ => {}
             }
+        };
+
+        let v_to_h = async {
+            while let Some(Ok(msg)) = v_rx.next().await {
+                match msg {
+                    Message::Binary(_) | Message::Text(_) => {
+                        if h_tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        };
+
+        tokio::select! {
+            _ = wait_cancelled(&mut cancel_rx) => true,
+            _ = h_to_v => false,
+            _ = v_to_h => false,
         }
     };
 
-    let v_to_h = async {
-        while let Some(Ok(msg)) = v_rx.next().await {
-            match msg {
-                Message::Binary(_) | Message::Text(_) => {
-                    if h_tx.send(msg).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Close(_) => break,
-                _ => {}
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = h_to_v => {},
-        _ = v_to_h => {},
+    if cancelled {
+        let _ = tokio::time::timeout(CANCEL_CLOSE_TIMEOUT, async {
+            let _ = h_tx.send(Message::Close(None)).await;
+            let _ = v_tx.send(Message::Close(None)).await;
+        })
+        .await;
     }
 }
 
@@ -226,7 +333,11 @@ impl VideoRelayQueue {
 
 /// Bounded IDR-aware forwarding for the video channel.
 /// Protects VPS RAM, avoids H.264 P-frame corruption, and keeps latency low on slow links.
-async fn bridge_video_drop_stale(host_ws: WebSocket, viewer_ws: WebSocket) {
+async fn bridge_video_drop_stale(
+    host_ws: WebSocket,
+    viewer_ws: WebSocket,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
     let (mut h_tx, mut h_rx) = host_ws.split();
     let (mut v_tx, mut v_rx) = viewer_ws.split();
 
@@ -238,61 +349,80 @@ async fn bridge_video_drop_stale(host_ws: WebSocket, viewer_ws: WebSocket) {
     let n_in = Arc::clone(&notify);
     let c_in = Arc::clone(&closed);
 
-    let host_reader = async move {
-        while let Some(Ok(msg)) = h_rx.next().await {
-            match msg {
-                Message::Binary(data) => {
-                    if let Ok(mut guard) = q_in.lock() {
-                        guard.push(data);
-                    }
-                    n_in.notify_one();
-                }
-                Message::Close(_) => break,
-                _ => {}
-            }
-        }
-        c_in.store(true, std::sync::atomic::Ordering::Release);
-        n_in.notify_one();
-    };
-
     let q_out = Arc::clone(&queue);
     let n_out = Arc::clone(&notify);
     let c_out = Arc::clone(&closed);
 
-    let viewer_writer = async move {
-        loop {
-            let next_frame = q_out.lock().ok().and_then(|mut guard| guard.pop());
-            if let Some(frame) = next_frame {
-                if v_tx.send(Message::Binary(frame)).await.is_err() {
-                    break;
+    let cancelled = {
+        let host_reader = async {
+            while let Some(Ok(msg)) = h_rx.next().await {
+                match msg {
+                    Message::Binary(data) => {
+                        if let Ok(mut guard) = q_in.lock() {
+                            guard.push(data);
+                        }
+                        n_in.notify_one();
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
-                continue;
             }
-            if c_out.load(std::sync::atomic::Ordering::Acquire) {
-                break;
-            }
-            n_out.notified().await;
-        }
-    };
+            c_in.store(true, std::sync::atomic::Ordering::Release);
+            n_in.notify_one();
+        };
 
-    // Viewer -> Host on the video channel is normally idle, just observe close/reverse packets.
-    let viewer_reader = async move {
-        while let Some(Ok(msg)) = v_rx.next().await {
-            match msg {
-                Message::Binary(data) => {
-                    if h_tx.send(Message::Binary(data)).await.is_err() {
+        let viewer_writer = async {
+            loop {
+                let next_frame = q_out.lock().ok().and_then(|mut guard| guard.pop());
+                if let Some(frame) = next_frame {
+                    if v_tx.send(Message::Binary(frame)).await.is_err() {
                         break;
                     }
+                    continue;
                 }
-                Message::Close(_) => break,
-                _ => {}
+                if c_out.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                n_out.notified().await;
             }
+        };
+
+        // Viewer -> Host on the video channel is normally idle, just observe close/reverse packets.
+        let viewer_reader = async {
+            while let Some(Ok(msg)) = v_rx.next().await {
+                match msg {
+                    Message::Binary(data) => {
+                        if h_tx.send(Message::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        };
+
+        tokio::select! {
+            _ = wait_cancelled(&mut cancel_rx) => true,
+            _ = async {
+                tokio::select! {
+                    _ = async {
+                        host_reader.await;
+                        std::future::pending::<()>().await;
+                    } => {},
+                    _ = viewer_writer => {},
+                }
+            } => false,
+            _ = viewer_reader => false,
         }
     };
 
-    tokio::select! {
-        _ = async { tokio::join!(host_reader, viewer_writer) } => {},
-        _ = viewer_reader => {},
+    if cancelled {
+        let _ = tokio::time::timeout(CANCEL_CLOSE_TIMEOUT, async {
+            let _ = h_tx.send(Message::Close(None)).await;
+            let _ = v_tx.send(Message::Close(None)).await;
+        })
+        .await;
     }
 }
 

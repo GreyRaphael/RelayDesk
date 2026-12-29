@@ -13,12 +13,16 @@ use std::sync::Arc;
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
+const WS_AGENT_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+
 pub async fn ws_agent_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<ServerState>>,
     user: AuthUser,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_agent_socket(socket, state, user.username))
+    ws.max_message_size(WS_AGENT_MAX_MESSAGE_SIZE)
+        .max_frame_size(WS_AGENT_MAX_MESSAGE_SIZE)
+        .on_upgrade(move |socket| handle_agent_socket(socket, state, user.username))
 }
 
 async fn handle_agent_socket(socket: WebSocket, state: Arc<ServerState>, username: String) {
@@ -73,6 +77,20 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<ServerState>, usernam
                         };
                         let displaced = {
                             let mut agents = state.agents.write().await;
+                            if let Some(prev_id) = registered_device_id.as_ref()
+                                && prev_id != &device_id
+                                && agents
+                                    .get(&(username.clone(), prev_id.clone()))
+                                    .is_some_and(|a| a.conn_id == conn_id)
+                            {
+                                agents.remove(&(username.clone(), prev_id.clone()));
+                                info!(
+                                    %username,
+                                    old_device_id = %prev_id,
+                                    new_device_id = %device_id,
+                                    "removed previous device_id on re-register"
+                                );
+                            }
                             agents.insert(
                                 (username.clone(), device_id.clone()),
                                 OnlineAgent {
@@ -83,7 +101,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<ServerState>, usernam
                                 },
                             )
                         };
-                        if let Some(prev) = displaced {
+                        if let Some(prev) = displaced
+                            && prev.conn_id != conn_id
+                        {
                             prev.kick.notify_one();
                         }
                         registered_device_id = Some(device_id.clone());
@@ -104,7 +124,10 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<ServerState>, usernam
                     }
                     Ok(AgentToServer::SessionRejected { session_id, reason }) => {
                         warn!(%username, %session_id, %reason, "agent rejected session");
-                        state.sessions.write().await.remove(&session_id);
+                        let mut sessions = state.sessions.write().await;
+                        if sessions.get(&session_id).is_some_and(|s| s.owner == username) {
+                            sessions.remove(&session_id);
+                        }
                     }
                     Err(e) => {
                         let _ = outbound_tx

@@ -1,6 +1,6 @@
 use crate::db::Db;
 use anyhow::{Context, Result, anyhow, bail};
-use axum::Router;
+use axum::{Router, extract::ConnectInfo};
 use hyper_util::rt::TokioIo;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::{
@@ -154,7 +154,8 @@ where
 
             let io = TokioIo::new(tls_stream);
             let hyper_svc = hyper::service::service_fn(
-                move |req: hyper::Request<hyper::body::Incoming>| {
+                move |mut req: hyper::Request<hyper::body::Incoming>| {
+                    req.extensions_mut().insert(ConnectInfo(peer_addr));
                     let mut svc = router.clone();
                     async move { svc.call(req).await }
                 },

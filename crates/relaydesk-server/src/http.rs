@@ -1,15 +1,17 @@
 use crate::auth::{AuthUser, issue_token};
-use crate::db::VerifyOutcome;
-use crate::state::{PendingSession, ServerState};
+use crate::db::{VerifyOutcome, verify_user_record};
+use crate::state::{ChannelState, PendingSession, ServerState};
 use axum::{
     Json,
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    extract::{ConnectInfo, FromRequestParts, State},
+    http::{HeaderMap, StatusCode, request::Parts},
 };
 use relaydesk_proto::{
     CreateSessionRequest, CreateSessionResponse, DeviceListResponse, LoginRequest, LoginResponse,
     ServerToAgent,
 };
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
@@ -18,33 +20,78 @@ pub async fn healthz() -> &'static str {
     "ok"
 }
 
-pub fn client_ip_from_headers(headers: &HeaderMap) -> String {
-    if let Some(ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return ip.to_string();
+/// Optional peer [`SocketAddr`] extractor backed by [`ConnectInfo<SocketAddr>`] request extensions.
+/// Works seamlessly across `into_make_service_with_connect_info`, native TLS (`serve_tls`), and
+/// bare `Router` test servers without panicking when `ConnectInfo` is absent.
+pub struct MaybeConnectInfo(pub Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybeConnectInfo {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0);
+        Ok(Self(addr))
     }
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return xff.to_string();
+}
+
+fn parse_header_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    "direct".to_string()
+    trimmed
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| trimmed.parse::<SocketAddr>().ok().map(|sa| sa.ip()))
+        .map(|ip| ip.to_canonical())
+}
+
+/// Resolve the client IP used for login rate limiting.
+///
+/// Only trusts `X-Real-IP` / `X-Forwarded-For` when `trust_proxy == true` OR the direct TCP peer
+/// is a loopback address (so local reverse proxies like Caddy work automatically while direct TLS
+/// deployments cannot be spoofed or globally locked out under a shared `"direct"` bucket).
+pub fn resolve_client_ip(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trust_proxy: bool,
+) -> String {
+    let peer_ip = peer.map(|addr| addr.ip().to_canonical());
+    let allow_proxy_headers = trust_proxy || peer_ip.is_some_and(|ip| ip.is_loopback());
+
+    if allow_proxy_headers {
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_header_ip)
+        {
+            return ip.to_string();
+        }
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(parse_header_ip)
+        {
+            return ip.to_string();
+        }
+    }
+
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "direct".to_string())
 }
 
 pub async fn login(
     State(state): State<Arc<ServerState>>,
+    MaybeConnectInfo(peer): MaybeConnectInfo,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, (StatusCode, String)> {
-    let client_ip = client_ip_from_headers(&headers);
+    let client_ip = resolve_client_ip(&headers, peer, state.trust_proxy);
     let username = req.username.trim().to_string();
 
     {
@@ -64,11 +111,18 @@ pub async fn login(
     let user_for_db = username.clone();
     let password = req.password;
 
-    let outcome = tokio::task::spawn_blocking(move || {
-        let guard = db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
-        guard.verify_user(&user_for_db, &password)
+    let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<VerifyOutcome> {
+        // Hold the SQLite mutex only for the fast primary-key lookup; run Argon2 lock-free.
+        let row = {
+            let guard = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+            guard.get_user_with_password_hash(&user_for_db)?
+        };
+        match row {
+            Some((stored_hash, rec)) => verify_user_record(&stored_hash, rec, &password),
+            None => Ok(VerifyOutcome::InvalidCredentials),
+        }
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -153,10 +207,11 @@ pub async fn create_session(
             session_id.clone(),
             PendingSession {
                 owner: user.username.clone(),
+                target_device_id: req.target_device_id,
                 session_token: session_token.clone(),
                 created_at: Instant::now(),
-                video: None,
-                ctrl: None,
+                video: ChannelState::default(),
+                ctrl: ChannelState::default(),
             },
         );
     }
@@ -178,4 +233,54 @@ pub async fn create_session(
         target_lan_addrs,
         target_direct_port,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn direct_non_loopback_peer_ignores_spoofed_proxy_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", HeaderValue::from_static("1.2.3.4"));
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("5.6.7.8, 9.10.11.12"),
+        );
+
+        let peer_a: SocketAddr = "198.51.100.10:50001".parse().unwrap();
+        let peer_b: SocketAddr = "198.51.100.20:50002".parse().unwrap();
+        assert_eq!(resolve_client_ip(&headers, Some(peer_a), false), "198.51.100.10");
+        assert_eq!(resolve_client_ip(&headers, Some(peer_b), false), "198.51.100.20");
+    }
+
+    #[test]
+    fn loopback_peer_automatically_trusts_proxy_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.9"));
+
+        let v4_loopback: SocketAddr = "127.0.0.1:43210".parse().unwrap();
+        let v6_loopback: SocketAddr = "[::1]:43210".parse().unwrap();
+        let v4_mapped: SocketAddr = "[::ffff:127.0.0.1]:43210".parse().unwrap();
+        assert_eq!(resolve_client_ip(&headers, Some(v4_loopback), false), "203.0.113.9");
+        assert_eq!(resolve_client_ip(&headers, Some(v6_loopback), false), "203.0.113.9");
+        assert_eq!(resolve_client_ip(&headers, Some(v4_mapped), false), "203.0.113.9");
+
+        // Without proxy headers, loopback resolves to the real loopback IP (never shared "direct").
+        let empty = HeaderMap::new();
+        assert_eq!(resolve_client_ip(&empty, Some(v4_loopback), false), "127.0.0.1");
+    }
+
+    #[test]
+    fn trust_proxy_flag_enables_proxy_headers_from_non_loopback_proxies() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.42, 10.0.0.5"),
+        );
+        let remote_proxy: SocketAddr = "10.0.0.5:39120".parse().unwrap();
+        assert_eq!(resolve_client_ip(&headers, Some(remote_proxy), false), "10.0.0.5");
+        assert_eq!(resolve_client_ip(&headers, Some(remote_proxy), true), "203.0.113.42");
+    }
 }
