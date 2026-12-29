@@ -1074,7 +1074,8 @@ impl WindowsDxgiCapturer {
 
         let mut vdd_lease = None;
         let mut tried_auto_vdd = false;
-        let mut init_res = init_duplication(0, None);
+        let mut init_res =
+            init_duplication(0, crate::codec::mf_codec::acquire_shared_d3d11_device());
         // Only auto-plug a virtual monitor when DXGI confirms zero attached outputs — never
         // on lock-screen `E_ACCESSDENIED` or RDP `DXGI_ERROR_UNSUPPORTED`.
         if init_res
@@ -1223,7 +1224,9 @@ impl WindowsDxgiCapturer {
         }
         self.last_dxgi_reprobe_at = Some(Instant::now());
         let _ = sync_thread_to_input_desktop();
-        match init_duplication(self.active_index, existing_device) {
+        let reuse_device =
+            existing_device.or_else(crate::codec::mf_codec::acquire_shared_d3d11_device);
+        match init_duplication(self.active_index, reuse_device) {
             Ok(rebuilt) => {
                 self.last_dims = (rebuilt.width, rebuilt.height);
                 self.active_rect = rebuilt.rect;
@@ -1485,10 +1488,20 @@ fn init_duplication(
     existing_device: Option<(ID3D11Device, ID3D11DeviceContext)>,
 ) -> Result<DuplicationState> {
     if let Some((device, context)) = existing_device {
-        if let Ok(state) = open_duplication_on_device(device, context, requested_index) {
-            return Ok(state);
+        let probe_dev = device.clone();
+        match open_duplication_on_device(device, context, requested_index) {
+            Ok(state) => return Ok(state),
+            Err(e) => {
+                if unsafe { probe_dev.GetDeviceRemovedReason().is_err() } {
+                    crate::codec::mf_codec::invalidate_shared_d3d11_device();
+                }
+                debug!(
+                    requested_index,
+                    error = %e,
+                    "DXGI device reuse failed (multi-GPU/desktop switch/TDR); creating fresh D3D11 device"
+                );
+            }
         }
-        debug!(requested_index, "DXGI device reuse failed; creating fresh D3D11 device");
     }
     let (device, context) = create_d3d11_device()?;
     open_duplication_on_device(device, context, requested_index)

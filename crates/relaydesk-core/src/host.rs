@@ -178,6 +178,8 @@ pub trait HostBackendFactory: Send + Sync + 'static {
     fn create_session_io(&self) -> Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>)>;
 }
 
+static ACTIVE_HOST_ENGINES: AtomicUsize = AtomicUsize::new(0);
+
 /// Running host engine handle; dropping or calling `stop()` cleanly shuts down background tasks.
 pub struct HostEngine {
     live_cfg: HostConfig,
@@ -189,6 +191,7 @@ pub struct HostEngine {
     shutdown_tx: watch::Sender<bool>,
     relay_connected: Arc<AtomicBool>,
     active_sessions: Arc<AtomicUsize>,
+    hw_cache_released: AtomicBool,
 }
 
 impl HostEngine {
@@ -249,13 +252,19 @@ impl HostEngine {
                                     cfg_enc,
                                     &hn,
                                     privacy_notice,
-                                    sess_sd,
+                                    sess_sd.clone(),
                                 )
                                 .await
                                 {
                                     warn!(error = %e, "LAN direct host session ended with error");
                                 }
                                 sc.fetch_sub(1, Ordering::Relaxed);
+                                if !*sess_sd.borrow() {
+                                    let pref = cfg_enc.preference;
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::codec::replenish_host_hw_cache(pref);
+                                    });
+                                }
                             });
                         }
                     }
@@ -280,6 +289,12 @@ impl HostEngine {
             tokio::spawn(run_agent_loop(ctx));
         }
 
+        ACTIVE_HOST_ENGINES.fetch_add(1, Ordering::AcqRel);
+        let prewarm_pref = cfg.encoder_cfg.preference;
+        tokio::task::spawn_blocking(move || {
+            crate::codec::prewarm_host_hw_cache(prewarm_pref);
+        });
+
         Ok(Self {
             live_cfg: cfg,
             device_name,
@@ -290,6 +305,7 @@ impl HostEngine {
             shutdown_tx,
             relay_connected,
             active_sessions,
+            hw_cache_released: AtomicBool::new(false),
         })
     }
 
@@ -332,12 +348,21 @@ impl HostEngine {
         }
     }
 
+    fn release_hw_cache_once(&self) {
+        if !self.hw_cache_released.swap(true, Ordering::AcqRel)
+            && ACTIVE_HOST_ENGINES.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            crate::codec::clear_host_hw_cache();
+        }
+    }
+
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
         self.direct_listener.shutdown();
         if let Some(d) = &self.discovery {
             d.abort();
         }
+        self.release_hw_cache_once();
     }
 
     /// Stop the engine and wait until both TCP direct and UDP discovery sockets have closed.
@@ -348,6 +373,7 @@ impl HostEngine {
         } else {
             self.direct_listener.shutdown_and_wait().await;
         }
+        self.release_hw_cache_once();
     }
 }
 
@@ -452,12 +478,18 @@ impl AgentLoopCtx {
                 enc_cfg,
                 hostname,
                 privacy_notice,
-                shutdown,
+                shutdown: shutdown.clone(),
             };
             if let Err(e) = accept_invited_session(invite).await {
                 warn!(error = %e, "invited session ended");
             }
             sc.fetch_sub(1, Ordering::Relaxed);
+            if !*shutdown.borrow() {
+                let pref = enc_cfg.preference;
+                tokio::task::spawn_blocking(move || {
+                    crate::codec::replenish_host_hw_cache(pref);
+                });
+            }
         });
     }
 }
@@ -1855,5 +1887,38 @@ mod tests {
             .await
             .unwrap();
         assert!(dropped2.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn host_engine_hw_cache_refcount_is_idempotent_across_stop_and_drop() {
+        let base = ACTIVE_HOST_ENGINES.load(Ordering::SeqCst);
+        let cfg = HostConfig {
+            device_id: "test-host-id".to_string(),
+            device_name: "test-host".to_string(),
+            server: None,
+            auth_token: None,
+            direct_port: 0,
+            direct_token: None,
+            encoder_cfg: EncoderConfig {
+                preference: crate::codec::CodecPreference::SoftwareOnly,
+                ..Default::default()
+            },
+            enable_lan_discovery: false,
+            advertise_lan: false,
+            privacy_blackout: false,
+        };
+        let backend = Arc::new(DummyPrewarmFactory {
+            dropped: Arc::new(AtomicBool::new(false)),
+        });
+        let engine = HostEngine::start(cfg, backend).await.unwrap();
+        assert_eq!(ACTIVE_HOST_ENGINES.load(Ordering::SeqCst), base + 1);
+
+        // Calling stop(), stop_and_wait(), and Drop must only decrement once.
+        engine.stop();
+        assert_eq!(ACTIVE_HOST_ENGINES.load(Ordering::SeqCst), base);
+        engine.stop_and_wait().await;
+        assert_eq!(ACTIVE_HOST_ENGINES.load(Ordering::SeqCst), base);
+        drop(engine);
+        assert_eq!(ACTIVE_HOST_ENGINES.load(Ordering::SeqCst), base);
     }
 }

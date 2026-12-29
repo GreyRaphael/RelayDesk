@@ -1,7 +1,7 @@
 #[cfg(any(target_os = "android", test))]
 mod mediacodec_codec;
 #[cfg(target_os = "windows")]
-mod mf_codec;
+pub(crate) mod mf_codec;
 mod openh264_codec;
 #[cfg(target_os = "linux")]
 mod vaapi_codec;
@@ -346,6 +346,36 @@ pub(crate) fn update_if_changed(prev: &mut Vec<u8>, curr: &[u8]) -> bool {
     prev.clear();
     prev.extend_from_slice(curr);
     true
+}
+
+/// Pre-warm platform hardware GPU/MFT probe caches while the host is idle so incoming
+/// sessions skip redundant device/MFT enumeration without holding active GPU encoder sessions.
+#[cfg(feature = "host")]
+pub(crate) fn prewarm_host_hw_cache(pref: CodecPreference) {
+    #[cfg(target_os = "windows")]
+    if pref != CodecPreference::SoftwareOnly {
+        mf_codec::prewarm_host_hw_cache();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = pref;
+}
+
+/// Replenish the standby unactivated hardware encoder probe after a session ends.
+#[cfg(feature = "host")]
+pub(crate) fn replenish_host_hw_cache(pref: CodecPreference) {
+    #[cfg(target_os = "windows")]
+    if pref != CodecPreference::SoftwareOnly {
+        mf_codec::replenish_host_hw_cache();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = pref;
+}
+
+/// Release cached host GPU/MFT probe handles when the host engine stops.
+#[cfg(feature = "host")]
+pub(crate) fn clear_host_hw_cache() {
+    #[cfg(target_os = "windows")]
+    mf_codec::clear_host_hw_cache();
 }
 
 /// Convert BGRA frame (even width/height) directly into a single contiguous NV12 buffer

@@ -7,6 +7,7 @@ use crate::codec::{
 use bytes::Bytes;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -181,6 +182,203 @@ impl MfAsyncEventWaiter {
         };
         Ok(Some(ev))
     }
+}
+
+struct SharedD3d11 {
+    // Release `IMFDXGIDeviceManager` before D3D11 immediate context and device.
+    manager: SendCom<IMFDXGIDeviceManager>,
+    context: SendCom<ID3D11DeviceContext>,
+    device: SendCom<ID3D11Device>,
+}
+
+struct SharedHwCache {
+    d3d11: Option<SharedD3d11>,
+    /// Standby *unactivated* `IMFActivate` (holds no GPU memory or hardware encode session until
+    /// `ActivateObject()` is called by a live session).
+    standby_activate: Option<SendCom<IMFActivate>>,
+}
+
+static HOST_CACHE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static D3D11_INIT_LOCK: Mutex<()> = Mutex::new(());
+static SHARED_HW_CACHE: Mutex<SharedHwCache> = Mutex::new(SharedHwCache {
+    d3d11: None,
+    standby_activate: None,
+});
+
+#[inline]
+fn is_d3d11_healthy(device: &ID3D11Device) -> bool {
+    unsafe { device.GetDeviceRemovedReason().is_ok() }
+}
+
+/// Acquire a healthy multithread-protected D3D11 device + DXGI device manager.
+/// When the host engine is active, shares one cached device across DXGI capture and Media
+/// Foundation encoding (eliminating competing `D3D11CreateDevice` WDDM locks and ~150-250ms
+/// cold-start latency on first connect & reconnect). Outside host mode, creates a local device
+/// without retaining global state.
+fn acquire_shared_d3d11_and_manager()
+-> Result<(ID3D11Device, ID3D11DeviceContext, IMFDXGIDeviceManager), CodecError> {
+    ensure_com_and_mf()?;
+    if !HOST_CACHE_ACTIVE.load(Ordering::Acquire) {
+        return create_dxgi_manager();
+    }
+
+    let stale = {
+        let mut cache = SHARED_HW_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(shared) = &cache.d3d11 {
+            if is_d3d11_healthy(&shared.device.0) {
+                return Ok((
+                    shared.device.0.clone(),
+                    shared.context.0.clone(),
+                    shared.manager.0.clone(),
+                ));
+            }
+            debug!("cached shared D3D11 device was removed (TDR/resume); rebuilding");
+            cache.d3d11.take()
+        } else {
+            None
+        }
+    };
+    drop(stale);
+
+    let _init_guard = D3D11_INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    {
+        let cache = SHARED_HW_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(shared) = &cache.d3d11
+            && is_d3d11_healthy(&shared.device.0)
+        {
+            return Ok((
+                shared.device.0.clone(),
+                shared.context.0.clone(),
+                shared.manager.0.clone(),
+            ));
+        }
+    }
+
+    let (device, context, manager) = create_dxgi_manager()?;
+    if HOST_CACHE_ACTIVE.load(Ordering::Acquire) {
+        let old = {
+            let mut cache = SHARED_HW_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if HOST_CACHE_ACTIVE.load(Ordering::Acquire) {
+                cache.d3d11.replace(SharedD3d11 {
+                    device: SendCom(device.clone()),
+                    context: SendCom(context.clone()),
+                    manager: SendCom(manager.clone()),
+                })
+            } else {
+                None
+            }
+        };
+        drop(old);
+    }
+    Ok((device, context, manager))
+}
+
+fn take_or_enumerate_hw_h264_encoder_activate() -> Result<IMFActivate, CodecError> {
+    let cached = {
+        let mut cache = SHARED_HW_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.standby_activate.take()
+    };
+    if let Some(SendCom(activate)) = cached {
+        return Ok(activate);
+    }
+    enumerate_hw_h264_encoder_activate()
+}
+
+/// Evict the cached shared D3D11 device (e.g. after GPU reset / TDR).
+pub(crate) fn invalidate_shared_d3d11_device() {
+    let old = {
+        let mut cache = SHARED_HW_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.d3d11.take()
+    };
+    drop(old);
+}
+
+/// Borrow a clone of the shared multithread-protected D3D11 device for Windows DXGI capture.
+#[cfg(feature = "host")]
+pub(crate) fn acquire_shared_d3d11_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    acquire_shared_d3d11_and_manager()
+        .ok()
+        .map(|(device, context, _)| (device, context))
+}
+
+/// Pre-warm the host's shared D3D11 device and one standby unactivated `IMFActivate` while idle.
+#[cfg(feature = "host")]
+pub(crate) fn prewarm_host_hw_cache() {
+    HOST_CACHE_ACTIVE.store(true, Ordering::Release);
+    replenish_host_hw_cache();
+}
+
+/// Replenish the standby unactivated `IMFActivate` (and refresh D3D11 if TDR occurred) while the
+/// host engine is active.
+#[cfg(feature = "host")]
+pub(crate) fn replenish_host_hw_cache() {
+    if !HOST_CACHE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Err(e) = ensure_com_and_mf() {
+        debug!(error = %e, "host HW cache prewarm skipped (MF unavailable)");
+        return;
+    }
+    if let Err(e) = acquire_shared_d3d11_and_manager() {
+        debug!(error = %e, "host shared D3D11 prewarm unavailable");
+        return;
+    }
+    let need_activate = {
+        let cache = SHARED_HW_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.standby_activate.is_none()
+    };
+    if need_activate && HOST_CACHE_ACTIVE.load(Ordering::Acquire) {
+        match enumerate_hw_h264_encoder_activate() {
+            Ok(activate) => {
+                let extra = {
+                    let mut cache = SHARED_HW_CACHE
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if HOST_CACHE_ACTIVE.load(Ordering::Acquire) && cache.standby_activate.is_none()
+                    {
+                        cache.standby_activate = Some(SendCom(activate));
+                        None
+                    } else {
+                        Some(SendCom(activate))
+                    }
+                };
+                drop(extra);
+                debug!("prewarmed Windows shared D3D11 device and standby MF H.264 encoder probe");
+            }
+            Err(e) => {
+                debug!(error = %e, "standby MF H.264 encoder probe unavailable");
+            }
+        }
+    }
+}
+
+/// Release all cached host GPU/MFT handles immediately when the host stops (allows laptop dGPU
+/// power-down and leaves zero stale handles across restarts).
+#[cfg(feature = "host")]
+pub(crate) fn clear_host_hw_cache() {
+    HOST_CACHE_ACTIVE.store(false, Ordering::Release);
+    let (old_d3d11, old_activate) = {
+        let mut cache = SHARED_HW_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (cache.d3d11.take(), cache.standby_activate.take())
+    };
+    drop(old_activate);
+    drop(old_d3d11);
 }
 
 #[inline]
@@ -955,10 +1153,10 @@ pub struct MfH264Encoder {
 impl MfH264Encoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self, CodecError> {
         ensure_com_and_mf()?;
-        // Probe D3D11 + hardware H.264 encoder MFT once and keep both handles for first
-        // activation instead of discarding and repeating ~140ms of init on frame 1.
-        let (device, context, manager) = create_dxgi_manager()?;
-        let activate = enumerate_hw_h264_encoder_activate()?;
+        // Reuse the host's pre-warmed D3D11 device and standby unactivated `IMFActivate` when
+        // available, avoiding ~150-250ms of redundant device/MFT probing on every session.
+        let (device, context, manager) = acquire_shared_d3d11_and_manager()?;
+        let activate = take_or_enumerate_hw_h264_encoder_activate()?;
         info!("detected Windows Media Foundation hardware H.264 encoder");
         Ok(Self {
             cfg,
@@ -984,34 +1182,55 @@ impl MfH264Encoder {
             return Ok(());
         }
 
-        // Reuse the probed D3D11 device/MFT on initial setup, and reuse the D3D11 device/DXGI
-        // manager across resolution or monitor changes after releasing the old MFT transform.
+        // Reuse the probed D3D11 device/MFT on initial setup, and reuse healthy D3D11 device +
+        // DXGI manager across resolution or monitor changes after releasing the old MFT transform.
         let (device, context, manager, activate) = if let Some(probed) = self.probed.take() {
-            (
-                probed.device,
-                probed.context,
-                probed.manager,
-                probed.activate,
-            )
+            if is_d3d11_healthy(&probed.device) {
+                (
+                    probed.device,
+                    probed.context,
+                    probed.manager,
+                    probed.activate,
+                )
+            } else {
+                invalidate_shared_d3d11_device();
+                let (device, context, manager) = acquire_shared_d3d11_and_manager()?;
+                (device, context, manager, probed.activate)
+            }
         } else if let Some(old) = self.active.take() {
-            let device = old.device.clone();
-            let context = old.context.clone();
-            let manager = old.manager.clone();
+            let healthy = is_d3d11_healthy(&old.device);
+            let reused =
+                healthy.then(|| (old.device.clone(), old.context.clone(), old.manager.clone()));
             // Explicitly drop `old` first so `IMFActivate::ShutdownObject()` releases the old
             // NVENC/QSV/AMF hardware session before activating a new encoder MFT.
             drop(old);
-            let activate = enumerate_hw_h264_encoder_activate()?;
+            let (device, context, manager) = match reused {
+                Some(handles) => handles,
+                None => {
+                    invalidate_shared_d3d11_device();
+                    acquire_shared_d3d11_and_manager()?
+                }
+            };
+            let activate = take_or_enumerate_hw_h264_encoder_activate()?;
             (device, context, manager, activate)
         } else {
-            let (device, context, manager) = create_dxgi_manager()?;
-            let activate = enumerate_hw_h264_encoder_activate()?;
+            let (device, context, manager) = acquire_shared_d3d11_and_manager()?;
+            let activate = take_or_enumerate_hw_h264_encoder_activate()?;
             (device, context, manager, activate)
         };
 
         unsafe {
-            let transform: IMFTransform = activate
-                .ActivateObject()
-                .map_err(|e| CodecError::H264(format!("ActivateObject H.264 MFT failed: {e}")))?;
+            let transform: IMFTransform = match activate.ActivateObject() {
+                Ok(t) => t,
+                Err(e) => {
+                    if !is_d3d11_healthy(&device) {
+                        invalidate_shared_d3d11_device();
+                    }
+                    return Err(CodecError::H264(format!(
+                        "ActivateObject H.264 MFT failed: {e}"
+                    )));
+                }
+            };
             // Guarantee `IMFActivate::ShutdownObject()` runs if setup fails before `self.active`
             // takes ownership.
             let activate_guard = ActivateShutdownGuard(Some(activate));
