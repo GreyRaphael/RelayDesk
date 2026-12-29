@@ -7,6 +7,9 @@ use crate::theme::{
 use crate::video_renderer::{ScaleMode, choose_best_resolution, viewer_physical_display_size};
 use nsh_core::prelude::*;
 use relaydesk_proto::{ControlMsg, UnifiedKeyCode};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
 
 pub(super) fn desktop_toolbar(st: AppState, tab: SessionTab, pal: Palette) -> impl IntoElement {
     let tr = st.tr();
@@ -300,44 +303,246 @@ pub(super) fn desktop_shortcuts_bar(st: AppState, tab: SessionTab, pal: Palette)
         }))
 }
 
-pub(super) fn connection_info_popover(
-    tab: SessionTab,
+#[derive(Debug, Clone)]
+struct ConnectionDetailsSnapshot {
+    app_version: &'static str,
+    client_os: &'static str,
+    device_title: String,
+    remote_os: String,
+    transport: Option<relaydesk_core::transport::TransportKind>,
+    decoder: String,
+    quality: relaydesk_core::viewer::QualityPreset,
+    width: u32,
+    height: u32,
+    display_index: u32,
+    display_count: usize,
+    fps: f32,
+    rtt_ms: u64,
+    kbps: u32,
+}
+
+fn current_client_os_label() -> &'static str {
+    match os() {
+        nsh_core::element::Os::Android => "Android",
+        nsh_core::element::Os::Ios => "iOS",
+        nsh_core::element::Os::Windows => "Windows",
+        nsh_core::element::Os::MacOs => "macOS",
+        nsh_core::element::Os::Linux => "Linux",
+        _ => "Unknown",
+    }
+}
+
+fn format_connection_details_report(
+    snap: &ConnectionDetailsSnapshot,
     tr: crate::i18n::Tr,
-    pal: Palette,
+) -> String {
+    let mut lines = Vec::with_capacity(8);
+    lines.push(format!(
+        "RelayDesk v{} ({})",
+        snap.app_version, snap.client_os
+    ));
+    if !snap.device_title.trim().is_empty() {
+        let dev = if snap.remote_os.trim().is_empty() {
+            snap.device_title.clone()
+        } else {
+            format!("{} ({})", snap.device_title, tr.format_os(&snap.remote_os))
+        };
+        lines.push(format!("{}: {dev}", tr.conn_device()));
+    }
+    lines.push(format!(
+        "{}: {}",
+        tr.conn_transport(),
+        tr.transport_label(snap.transport)
+    ));
+    let decoder = if snap.decoder.trim().is_empty() {
+        "-"
+    } else {
+        snap.decoder.trim()
+    };
+    lines.push(format!("{}: {decoder}", tr.conn_decoder()));
+    lines.push(format!(
+        "{}: {}",
+        tr.conn_quality(),
+        tr.quality_short(snap.quality)
+    ));
+    let res = if snap.display_count > 1 {
+        format!(
+            "{}x{} ({}/{})",
+            snap.width,
+            snap.height,
+            snap.display_index + 1,
+            snap.display_count
+        )
+    } else {
+        format!("{}x{}", snap.width, snap.height)
+    };
+    lines.push(format!("{}: {res}", tr.conn_resolution()));
+    lines.push(format!(
+        "{}: {:.1} fps / {} ms",
+        tr.conn_fps_rtt(),
+        snap.fps,
+        snap.rtt_ms
+    ));
+    lines.push(format!("{}: {} kbps", tr.conn_bitrate(), snap.kbps));
+    lines.join("\n")
+}
+
+pub(super) fn connection_info_popover(
+    st: AppState,
+    tab: SessionTab,
     mobile: bool,
 ) -> impl IntoElement {
-    let (rw, rh) = tab.remote_size.get();
-    let t_close = tab.clone();
+    let dark = st.dark_mode;
+    let lang = st.language;
+    let popover_owner = Owner::current();
+    let copied = signal(false);
+    let copied_gen = Rc::new(Cell::new(0u64));
+
+    let t_hdr = tab.clone();
+    let t_body = tab.clone();
+    let t_copy = tab.clone();
+    let st_copy = st.clone();
+    let copy_gen = Rc::clone(&copied_gen);
+
     let card = view()
-        .when(!mobile, |v| v.w(px(280.0)))
+        .when(!mobile, |v| v.w(px(308.0)))
         .when(mobile, |v| v.w_full())
         .p(px(14.0))
-        .rounded(px(12.0))
-        .bg(pal.surface)
+        .rounded(px(14.0))
+        .bg(move || Palette::for_dark(dark.get()).surface)
         .border_1()
-        .border_color(pal.border)
+        .border_color(move || Palette::for_dark(dark.get()).border)
         .shadow_xl()
         .gap_2()
-        .child(popover_header(tr.conn_info_title(), pal, move || {
-            t_close.close_popover(SessionPopover::ConnInfo);
+        .child(dynamic(move || {
+            let pal = Palette::for_dark(dark.get());
+            let tr = crate::i18n::Tr(lang.get());
+            let t_close = t_hdr.clone();
+            popover_header(tr.conn_info_title(), pal, move || {
+                t_close.close_popover(SessionPopover::ConnInfo);
+            })
         }))
-        .child(kv_row(
-            tr.conn_transport(),
-            tr.transport_label(tab.transport.get()).to_string(),
-            pal,
-        ))
-        .child(kv_row(tr.conn_decoder(), tab.decoder_backend.get(), pal))
-        .child(kv_row(tr.conn_resolution(), format!("{rw}×{rh}"), pal))
-        .child(kv_row(
-            tr.conn_fps_rtt(),
-            format!("{:.1} fps / {} ms", tab.fps.get(), tab.rtt_ms.get()),
-            pal,
-        ))
-        .child(kv_row(
-            tr.conn_bitrate(),
-            format!("{} kbps", tab.kbps.get()),
-            pal,
-        ));
+        .child(dynamic(move || {
+            let pal = Palette::for_dark(dark.get());
+            let tr = crate::i18n::Tr(lang.get());
+            let (rw, rh) = t_body.remote_size.get();
+            let decoder_raw = t_body.decoder_backend.get();
+            let decoder = if decoder_raw.trim().is_empty() {
+                "-".to_string()
+            } else {
+                decoder_raw
+            };
+            view()
+                .gap(px(6.0))
+                .child(kv_row(
+                    tr.conn_transport(),
+                    tr.transport_label(t_body.transport.get()).to_string(),
+                    pal,
+                ))
+                .child(kv_row(tr.conn_decoder(), decoder, pal))
+                .child(kv_row(
+                    tr.conn_quality(),
+                    tr.quality_short(t_body.quality_preset.get()).to_string(),
+                    pal,
+                ))
+                .child(kv_row(tr.conn_resolution(), format!("{rw}×{rh}"), pal))
+                .child(kv_row(
+                    tr.conn_fps_rtt(),
+                    format!("{:.1} fps / {} ms", t_body.fps.get(), t_body.rtt_ms.get()),
+                    pal,
+                ))
+                .child(kv_row(
+                    tr.conn_bitrate(),
+                    format!("{} kbps", t_body.kbps.get()),
+                    pal,
+                ))
+        }))
+        .child(
+            view()
+                .w_full()
+                .h(px(1.0))
+                .my(px(2.0))
+                .bg(move || Palette::for_dark(dark.get()).border),
+        )
+        .child(dynamic(move || {
+            let pal = Palette::for_dark(dark.get());
+            let tr = crate::i18n::Tr(lang.get());
+            let is_copied = copied.get();
+            let t_c = t_copy.clone();
+            let st_c = st_copy.clone();
+            let gen_c = Rc::clone(&copy_gen);
+            view()
+                .test_id("conn-info-copy-btn")
+                .w_full()
+                .h(px(if mobile { 36.0 } else { 32.0 }))
+                .px(px(12.0))
+                .rounded(px(9.0))
+                .bg(if is_copied {
+                    pal.badge_bg
+                } else {
+                    pal.surface_alt
+                })
+                .border_1()
+                .border_color(if is_copied { pal.success } else { pal.border })
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .cursor(Cursor::Pointer)
+                .hover(move |s| s.bg(pal.hover_surface))
+                .active(|s| s.opacity(0.75))
+                .role(AccessibilityRole::Button)
+                .on_press(move |_: &PressEvent| {
+                    let tr_now = crate::i18n::Tr(st_c.language.get_untracked());
+                    let (w, h) = t_c.remote_size.get_untracked();
+                    let snap = ConnectionDetailsSnapshot {
+                        app_version: env!("CARGO_PKG_VERSION"),
+                        client_os: current_client_os_label(),
+                        device_title: t_c.title.get_untracked(),
+                        remote_os: t_c.remote_os.get_untracked(),
+                        transport: t_c.transport.get_untracked(),
+                        decoder: t_c.decoder_backend.get_untracked(),
+                        quality: t_c.quality_preset.get_untracked(),
+                        width: w,
+                        height: h,
+                        display_index: t_c.active_display.get_untracked(),
+                        display_count: t_c.displays.get_untracked().len(),
+                        fps: t_c.fps.get_untracked(),
+                        rtt_ms: t_c.rtt_ms.get_untracked(),
+                        kbps: t_c.kbps.get_untracked(),
+                    };
+                    let report = format_connection_details_report(&snap, tr_now);
+                    drop(set_clipboard_text(report));
+                    st_c.show_toast(tr_now.copied());
+
+                    let next = gen_c.get().wrapping_add(1);
+                    gen_c.set(next);
+                    copied.set(true);
+                    let gen_reset = Rc::clone(&gen_c);
+                    popover_owner.run(|| {
+                        set_timeout(Duration::from_millis(1800), move || {
+                            if popover_owner.is_live() && gen_reset.get() == next {
+                                copied.set(false);
+                            }
+                        });
+                    });
+                })
+                .child(icon_view(
+                    if is_copied { Icon::Check } else { Icon::Copy },
+                    14.0,
+                    if is_copied { pal.success } else { pal.muted },
+                ))
+                .child(
+                    text(if is_copied {
+                        tr.copied()
+                    } else {
+                        tr.conn_copy_details()
+                    })
+                    .text_size(px(12.5))
+                    .font_weight(WEIGHT_REGULAR)
+                    .text_color(if is_copied { pal.success } else { pal.fg }),
+                )
+        }));
 
     view()
         .absolute()
@@ -790,8 +995,96 @@ fn kv_row(label: &'static str, val: String, pal: Palette) -> impl IntoElement {
         .child(text(label).text_size(px(12.0)).text_color(pal.muted))
         .child(
             text(val)
+                .select_text()
                 .text_size(px(12.0))
                 .font_weight(WEIGHT_REGULAR)
                 .text_color(pal.fg),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Tr;
+    use relaydesk_core::{
+        config::UiLanguage, transport::TransportKind, viewer::QualityPreset,
+    };
+
+    #[test]
+    fn formats_connection_details_report_for_debug_copy() {
+        let snap = ConnectionDetailsSnapshot {
+            app_version: "0.6.20",
+            client_os: "Android",
+            device_title: "YSP-HLW-29410".to_string(),
+            remote_os: "windows".to_string(),
+            transport: Some(TransportKind::RelayWss),
+            decoder: "HW: MediaCodec".to_string(),
+            quality: QualityPreset::AutoAbr,
+            width: 1920,
+            height: 1080,
+            display_index: 1,
+            display_count: 2,
+            fps: 8.0,
+            rtt_ms: 30,
+            kbps: 400,
+        };
+
+        let zh = format_connection_details_report(&snap, Tr(UiLanguage::Zh));
+        assert!(zh.contains("RelayDesk v0.6.20 (Android)"));
+        assert!(zh.contains("目标设备: YSP-HLW-29410 (Windows)"));
+        assert!(zh.contains("传输通道: WSS 中继"));
+        assert!(zh.contains("解码后端: HW: MediaCodec"));
+        assert!(zh.contains("画质模式: 自动"));
+        assert!(zh.contains("画面分辨率: 1920x1080 (2/2)"));
+        assert!(zh.contains("帧率 / 延迟: 8.0 fps / 30 ms"));
+        assert!(zh.contains("实时码率: 400 kbps"));
+
+        let en = format_connection_details_report(&snap, Tr(UiLanguage::En));
+        assert!(en.contains("Device: YSP-HLW-29410 (Windows)"));
+        assert!(en.contains("Transport: WSS Relay"));
+        assert!(en.contains("Decoder: HW: MediaCodec"));
+        assert!(en.contains("Quality: Auto"));
+        assert!(en.contains("Resolution: 1920x1080 (2/2)"));
+        assert!(en.contains("FPS / Latency: 8.0 fps / 30 ms"));
+        assert!(en.contains("Bitrate: 400 kbps"));
+    }
+
+    #[test]
+    fn headless_connection_info_copy_button_copies_and_flashes_feedback() {
+        use nsh_core::element::Os;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let _guard = crate::tests::test_config_lock();
+        let dir = crate::tests::reset_isolated_test_config_dir("conn-info-copy");
+
+        #[component]
+        fn ConnInfoHarness() -> impl IntoElement {
+            let st = AppState::init();
+            st.connect_lan("127.0.0.1".into(), 1, "123456".into(), None);
+            let tab = st.sessions.get_untracked()[0].clone();
+            tab.transport.set(Some(TransportKind::RelayWss));
+            tab.decoder_backend.set("HW: MediaCodec".to_string());
+            tab.remote_size.set((1920, 1080));
+            tab.fps.set(8.0);
+            tab.rtt_ms.set(30);
+            tab.kbps.set(400);
+            tab.active_popover.set(Some(SessionPopover::ConnInfo));
+            crate::root_shell(st)
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<ConnInfoHarness>());
+        cfg.environment.os = Os::Android;
+        let mut app = Headless::start(cfg).expect("headless starts");
+        app.wait_for("连接详情").expect("conn info visible");
+        app.wait_for("HW: MediaCodec").expect("decoder visible");
+        app.wait_for("复制连接详情").expect("copy button visible");
+
+        app.press("id:conn-info-copy-btn")
+            .expect("clicks copy connection details");
+        app.wait_for("已复制")
+            .expect("shows copied feedback after pressing copy");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

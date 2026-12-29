@@ -258,11 +258,14 @@ tr_strings! {
     resolution_title => ("远端分辨率", "Remote Resolution"),
     resolution_headless_hint => ("远端未连接物理显示器且显卡驱动未暴露更高模式。如需 1080P/2K，请在远端安装虚拟显示器驱动或插入 HDMI 欺骗器。", "Remote host has no physical monitor and exposes no higher GPU mode. Install the Virtual Display Driver on the host to unlock 1080p/2K."),
     conn_info_title => ("连接详情", "Connection Details"),
+    conn_device => ("目标设备", "Device"),
     conn_transport => ("传输通道", "Transport"),
     conn_decoder => ("解码后端", "Decoder"),
+    conn_quality => ("画质模式", "Quality"),
     conn_resolution => ("画面分辨率", "Resolution"),
     conn_fps_rtt => ("帧率 / 延迟", "FPS / Latency"),
     conn_bitrate => ("实时码率", "Bitrate"),
+    conn_copy_details => ("复制连接详情", "Copy Details"),
 
     // Shortcuts & Mobile Controls (RustDesk Mouse Mode + 2-state Input)
     send_shortcut => ("快捷键：", "Shortcuts:"),

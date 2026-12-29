@@ -480,7 +480,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                             .child(dynamic(move || mobile_bottom_bar(s.clone(), t.clone())))
                     },
                 ))
-                // Connection details popover
+                // Connection details popover (shell mounts once so copy feedback survives 1s FPS/RTT ticks)
                 .child(when(
                     move || {
                         t_info_cond.popover_is(SessionPopover::ConnInfo)
@@ -489,14 +489,7 @@ pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
                                     && t_info_cond.term.terminal_mode.get() != TerminalMode::Full
                                     && t_info_cond.disconnected.get().is_none()))
                     },
-                    move || {
-                        let s = st_info.clone();
-                        let t = t_info.clone();
-                        dynamic(move || {
-                            let pal = Palette::for_dark(s.dark_mode.get());
-                            connection_info_popover(t.clone(), s.tr(), pal, mobile)
-                        })
-                    },
+                    move || connection_info_popover(st_info.clone(), t_info.clone(), mobile),
                 ))
                 // Resolution picker popover
                 .child(when(
