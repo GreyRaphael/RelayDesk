@@ -15,7 +15,10 @@ use relaydesk_proto::{DisplayInfo, DisplayResolution, MouseButton, UnifiedKeyCod
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::mem::size_of;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{
@@ -25,7 +28,7 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_L
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -1076,9 +1079,9 @@ impl WindowsDxgiCapturer {
 
         let mut vdd_lease = None;
         let mut tried_auto_vdd = false;
-        // Keep DXGI capture on its own D3D11 device so `CopyResource` + synchronous
-        // `Map(D3D11_MAP_READ)` never contend on `ID3D11Multithread` / `IMFDXGIDeviceManager`
-        // with the async Media Foundation H.264 encoder thread.
+        // Keep DXGI capture on its own dedicated (cached) D3D11 device so `CopyResource` +
+        // synchronous `Map(D3D11_MAP_READ)` never contend on `IMFDXGIDeviceManager` with the
+        // async Media Foundation H.264 encoder, while avoiding ~120ms cold device creation.
         let mut init_res = init_duplication(0, None);
         // Only auto-plug a virtual monitor when DXGI confirms zero attached outputs — never
         // on lock-screen `E_ACCESSDENIED` or RDP `DXGI_ERROR_UNSUPPORTED`.
@@ -1347,6 +1350,120 @@ impl WindowsDxgiCapturer {
     }
 }
 
+/// Dedicated cached D3D11 device exclusively for DXGI Desktop Duplication.
+/// Kept completely separate from Media Foundation's `ID3D11Device` / `IMFDXGIDeviceManager` so
+/// synchronous DXGI `CopyResource` + `Map(READ)` never contends with async HW H.264 encoding,
+/// while eliminating ~120ms `D3D11CreateDevice` cold-start cost on connect and reconnect.
+struct CachedDxgiD3d11 {
+    // Drop immediate context before parent device.
+    context: ID3D11DeviceContext,
+    device: ID3D11Device,
+}
+
+// SAFETY: The cached DXGI device enables `ID3D11Multithread::SetMultithreadProtected(true)` and
+// is synchronized through `DXGI_D3D11_CACHE`; TDR / device removal triggers automatic rebuild.
+unsafe impl Send for CachedDxgiD3d11 {}
+
+static DXGI_CACHE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DXGI_D3D11_INIT_LOCK: Mutex<()> = Mutex::new(());
+static DXGI_D3D11_CACHE: Mutex<Option<CachedDxgiD3d11>> = Mutex::new(None);
+
+#[inline]
+fn is_dxgi_d3d11_healthy(device: &ID3D11Device) -> bool {
+    unsafe { device.GetDeviceRemovedReason().is_ok() }
+}
+
+fn store_cached_dxgi_d3d11(device: &ID3D11Device, context: &ID3D11DeviceContext) {
+    if !DXGI_CACHE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let old = {
+        let mut cache = DXGI_D3D11_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if DXGI_CACHE_ACTIVE.load(Ordering::Acquire) {
+            cache.replace(CachedDxgiD3d11 {
+                context: context.clone(),
+                device: device.clone(),
+            })
+        } else {
+            None
+        }
+    };
+    drop(old);
+}
+
+fn invalidate_dxgi_d3d11_cache() {
+    let old = {
+        let mut cache = DXGI_D3D11_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.take()
+    };
+    drop(old);
+}
+
+fn acquire_cached_dxgi_d3d11() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    if !DXGI_CACHE_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+
+    let stale = {
+        let mut cache = DXGI_D3D11_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = &*cache {
+            if is_dxgi_d3d11_healthy(&cached.device) {
+                return Some((cached.device.clone(), cached.context.clone()));
+            }
+            debug!("cached DXGI capture D3D11 device was removed (TDR/resume); rebuilding");
+            cache.take()
+        } else {
+            None
+        }
+    };
+    drop(stale);
+
+    let _init_guard = DXGI_D3D11_INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    {
+        let cache = DXGI_D3D11_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = &*cache
+            && is_dxgi_d3d11_healthy(&cached.device)
+        {
+            return Some((cached.device.clone(), cached.context.clone()));
+        }
+    }
+
+    let (device, context) = create_d3d11_device().ok()?;
+    store_cached_dxgi_d3d11(&device, &context);
+    debug!("prewarmed dedicated DXGI capture D3D11 device");
+    Some((device, context))
+}
+
+/// Pre-warm the host's dedicated DXGI capture D3D11 device while idle.
+pub(crate) fn prewarm_dxgi_capture_cache() {
+    DXGI_CACHE_ACTIVE.store(true, Ordering::Release);
+    replenish_dxgi_capture_cache();
+}
+
+/// Ensure the dedicated DXGI capture D3D11 device is warm and healthy while the host is active.
+pub(crate) fn replenish_dxgi_capture_cache() {
+    if !DXGI_CACHE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = acquire_cached_dxgi_d3d11();
+}
+
+/// Release the cached DXGI capture D3D11 device when the host stops.
+pub(crate) fn clear_dxgi_capture_cache() {
+    DXGI_CACHE_ACTIVE.store(false, Ordering::Release);
+    invalidate_dxgi_d3d11_cache();
+}
+
 fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     unsafe {
         let mut device: Option<ID3D11Device> = None;
@@ -1367,6 +1484,9 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
 
         let device = device.context("D3D11 device is null")?;
         let context = context.context("D3D11 immediate context is null")?;
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
         Ok((device, context))
     }
 }
@@ -1489,10 +1609,14 @@ fn init_duplication(
     requested_index: u32,
     existing_device: Option<(ID3D11Device, ID3D11DeviceContext)>,
 ) -> Result<DuplicationState> {
-    if let Some((device, context)) = existing_device {
-        match open_duplication_on_device(device, context, requested_index) {
+    let candidate = existing_device.or_else(acquire_cached_dxgi_d3d11);
+    if let Some((device, context)) = candidate {
+        match open_duplication_on_device(device.clone(), context, requested_index) {
             Ok(state) => return Ok(state),
             Err(e) => {
+                if !is_dxgi_d3d11_healthy(&device) {
+                    invalidate_dxgi_d3d11_cache();
+                }
                 debug!(
                     requested_index,
                     error = %e,
@@ -1502,7 +1626,9 @@ fn init_duplication(
         }
     }
     let (device, context) = create_d3d11_device()?;
-    open_duplication_on_device(device, context, requested_index)
+    let state = open_duplication_on_device(device, context, requested_index)?;
+    store_cached_dxgi_d3d11(&state.device, &state.context);
+    Ok(state)
 }
 
 impl ScreenCapturer for WindowsDxgiCapturer {

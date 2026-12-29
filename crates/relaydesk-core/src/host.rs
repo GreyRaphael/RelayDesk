@@ -260,10 +260,7 @@ impl HostEngine {
                                 }
                                 sc.fetch_sub(1, Ordering::Relaxed);
                                 if !*sess_sd.borrow() {
-                                    let pref = cfg_enc.preference;
-                                    tokio::task::spawn_blocking(move || {
-                                        crate::codec::replenish_host_hw_cache(pref);
-                                    });
+                                    spawn_replenish_host_hw_caches(cfg_enc.preference);
                                 }
                             });
                         }
@@ -292,6 +289,8 @@ impl HostEngine {
         ACTIVE_HOST_ENGINES.fetch_add(1, Ordering::AcqRel);
         let prewarm_pref = cfg.encoder_cfg.preference;
         tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "windows")]
+            crate::platform::windows::prewarm_dxgi_capture_cache();
             crate::codec::prewarm_host_hw_cache(prewarm_pref);
         });
 
@@ -353,6 +352,8 @@ impl HostEngine {
             && ACTIVE_HOST_ENGINES.fetch_sub(1, Ordering::AcqRel) == 1
         {
             crate::codec::clear_host_hw_cache();
+            #[cfg(target_os = "windows")]
+            crate::platform::windows::clear_dxgi_capture_cache();
         }
     }
 
@@ -485,13 +486,18 @@ impl AgentLoopCtx {
             }
             sc.fetch_sub(1, Ordering::Relaxed);
             if !*shutdown.borrow() {
-                let pref = enc_cfg.preference;
-                tokio::task::spawn_blocking(move || {
-                    crate::codec::replenish_host_hw_cache(pref);
-                });
+                spawn_replenish_host_hw_caches(enc_cfg.preference);
             }
         });
     }
+}
+
+fn spawn_replenish_host_hw_caches(pref: crate::codec::CodecPreference) {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        crate::platform::windows::replenish_dxgi_capture_cache();
+        crate::codec::replenish_host_hw_cache(pref);
+    });
 }
 
 async fn run_agent_loop(mut ctx: AgentLoopCtx) {
