@@ -25,7 +25,8 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMF2DBuffer,
     IMF2DBuffer2, IMFActivate, IMFAsyncCallback, IMFAsyncResult, IMFDXGIBuffer,
     IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType,
     IMFSample, IMFShutdown, IMFTransform, MEError, METransformHaveOutput, METransformNeedInput,
@@ -54,9 +55,11 @@ use windows::Win32::System::Variant::{
 };
 use windows::core::{GUID, HRESULT, Interface, PWSTR};
 
-/// Maximum wall-clock time to wait on event-driven `BeginGetEvent` per encode call before
-/// aborting/returning so a stalled hardware MFT can never hang the encode thread.
+/// Maximum wall-clock time to wait on event-driven `BeginGetEvent` per steady-state encode call.
 const ASYNC_MFT_EVENT_TIMEOUT: Duration = Duration::from_millis(500);
+/// Extended timeout for the very first frame of a freshly activated hardware MFT (some GPUs such
+/// as Glenfly take ~500-520ms on frame #0 VPU initialization before dropping to ~5-20ms).
+const ASYNC_MFT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_ASYNC_MFT_EVENTS_PER_CALL: usize = 64;
 
 /// Controlled `Send` wrapper for MTA (`COINIT_MULTITHREADED`) COM interfaces that are either
@@ -1137,6 +1140,7 @@ struct ActiveMfEncoder {
     width: u32,
     height: u32,
     is_cbr: bool,
+    emitted_any_output: bool,
     pts: WallClockPtsTracker,
     /// Unfulfilled `METransformNeedInput` credits emitted by async HW MFTs (must be honored 1:1
     /// with `ProcessInput` to avoid deadlocking `BeginGetEvent`).
@@ -1325,6 +1329,9 @@ impl MfH264Encoder {
                     "QualityVsSpeed",
                     33,
                 );
+                // Floor QP at 22 so hardware encoders don't burn 300-450 KB encoding imperceptible
+                // sub-22 QP noise on desktop IDR frames while keeping text sharp.
+                let _ = set_codec_u32(api, &CODECAPI_AVEncVideoMinQP, "MinQP", 22);
             }
 
             // Media Foundation H.264 encoders require configuring OUTPUT type BEFORE INPUT type.
@@ -1457,6 +1464,7 @@ impl MfH264Encoder {
                 width,
                 height,
                 is_cbr,
+                emitted_any_output: false,
                 pts: WallClockPtsTracker::new(self.cfg.max_fps),
                 pending_need_input: 0,
                 queued_outputs: VecDeque::new(),
@@ -1513,7 +1521,12 @@ impl MfH264Encoder {
                 }
 
                 let wait_started = Instant::now();
-                let deadline = wait_started + ASYNC_MFT_EVENT_TIMEOUT;
+                let wait_timeout = if active.emitted_any_output {
+                    ASYNC_MFT_EVENT_TIMEOUT
+                } else {
+                    ASYNC_MFT_FIRST_FRAME_TIMEOUT
+                };
+                let deadline = wait_started + wait_timeout;
                 let mut handled_events = 0usize;
 
                 while handled_events < MAX_ASYNC_MFT_EVENTS_PER_CALL {
@@ -1557,6 +1570,7 @@ impl MfH264Encoder {
                         }
                     } else if ev_type == METransformHaveOutput.0 as u32 {
                         if let Some(pkt) = pull_encoded_output(&out_spec)? {
+                            active.emitted_any_output = true;
                             active.queued_outputs.push_back(pkt);
                             if fed {
                                 return Ok(active.queued_outputs.pop_front());

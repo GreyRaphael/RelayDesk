@@ -34,6 +34,12 @@ use tracing::{info, warn};
 /// extra RTTs idling on silent private-IP drops.
 const LAN_HEAD_START: Duration = Duration::from_millis(35);
 const LAN_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+/// Video decode queue capacity between `video_task` and the blocking H.264 decode thread.
+/// Sized to absorb a burst of ~15-25 tiny P-frames arriving immediately behind a large IDR
+/// frame over WSS without false drops or RequestKeyframe storms.
+const VIDEO_DECODE_QUEUE_CAP: usize = 32;
+/// Minimum interval between overflow-triggered `RequestKeyframe` messages sent by the viewer.
+const VIEWER_OVERFLOW_IDR_COOLDOWN: Duration = Duration::from_secs(2);
 /// Minimum spacing between coalesced `MouseMove` wire packets (~125 Hz cap).
 /// Mouse clicks always flush any pending coordinate immediately before the click.
 const MOUSE_MOVE_MIN_INTERVAL: Duration = Duration::from_millis(8);
@@ -1620,6 +1626,16 @@ impl Drop for PrewarmedDecoder {
     }
 }
 
+/// Rate-limit overflow-triggered `RequestKeyframe` messages so a burst of dropped frames never
+/// causes an infinite "large IDR -> queue burst -> drop -> another large IDR" feedback storm.
+fn should_request_overflow_idr(last_sent: &mut Option<Instant>, now: Instant) -> bool {
+    if last_sent.is_some_and(|t| now.saturating_duration_since(t) < VIEWER_OVERFLOW_IDR_COOLDOWN) {
+        return false;
+    }
+    *last_sent = Some(now);
+    true
+}
+
 async fn run_viewer_transport(
     transport: DualSessionTransport,
     codec_pref: CodecPreference,
@@ -1678,7 +1694,8 @@ async fn run_viewer_transport(
 
     // Dedicated blocking H.264 decode thread (reuses the pre-warmed decoder started alongside
     // network handshakes when available) and non-blocking video receive task started immediately.
-    let (raw_nal_tx, raw_nal_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(4);
+    let (raw_nal_tx, raw_nal_rx) =
+        std::sync::mpsc::sync_channel::<bytes::Bytes>(VIDEO_DECODE_QUEUE_CAP);
     let prewarmed = prewarmed_decoder.unwrap_or_else(|| PrewarmedDecoder::spawn(codec_pref));
     let (label_rx, decode_thread) = prewarmed.attach(DecodeLoopParams {
         raw_nal_rx,
@@ -1692,14 +1709,17 @@ async fn run_viewer_transport(
     let drops_v = Arc::clone(&frames_dropped);
     let cmd_for_idr = cmd_tx.clone();
     let video_task = tokio::spawn(async move {
+        let mut last_overflow_idr: Option<Instant> = None;
         while let Ok(Some(frame)) = video_rx.recv().await {
             if let WireFrame::Video(vf) = frame {
                 bytes_in_v.fetch_add(vf.data.len() as u64, Ordering::Relaxed);
                 if raw_nal_tx.try_send(vf.data).is_err() {
                     drops_v.fetch_add(1, Ordering::Relaxed);
-                    let _ = cmd_for_idr.try_send(ViewerCommand::SendControl(
-                        ControlMsg::RequestKeyframe,
-                    ));
+                    if should_request_overflow_idr(&mut last_overflow_idr, Instant::now()) {
+                        let _ = cmd_for_idr.try_send(ViewerCommand::SendControl(
+                            ControlMsg::RequestKeyframe,
+                        ));
+                    }
                 }
             }
         }
@@ -2111,6 +2131,25 @@ mod tests {
             let _ = lan_abr.on_sample(2, 0);
         }
         assert_eq!(lan_abr.current_bps(), AbrController::MAX_BPS);
+    }
+
+    #[test]
+    fn overflow_idr_helper_enforces_cooldown_to_prevent_keyframe_storms() {
+        let mut last = None;
+        let t0 = Instant::now();
+        assert!(should_request_overflow_idr(&mut last, t0));
+        assert!(!should_request_overflow_idr(
+            &mut last,
+            t0 + Duration::from_millis(200)
+        ));
+        assert!(!should_request_overflow_idr(
+            &mut last,
+            t0 + Duration::from_millis(1900)
+        ));
+        assert!(should_request_overflow_idr(
+            &mut last,
+            t0 + VIEWER_OVERFLOW_IDR_COOLDOWN
+        ));
     }
 
     #[test]

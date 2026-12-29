@@ -1036,6 +1036,7 @@ struct CaptureControl {
     force_idr: AtomicBool,
     preencoded_idr_ready: Arc<AtomicBool>,
     startup_keyframe_seen: AtomicBool,
+    last_idr_at: Mutex<Option<Instant>>,
     target_bitrate: AtomicU32,
     target_fps: AtomicU8,
     pending_display: AtomicI32,
@@ -1045,11 +1046,16 @@ struct CaptureControl {
 }
 
 impl CaptureControl {
+    /// Minimum interval between peer-requested IDR keyframes so a bursty viewer queue cannot
+    /// lock a hardware encoder (e.g. 420 KB IDRs) into an infinite 1 fps keyframe storm.
+    const PEER_IDR_COOLDOWN: Duration = Duration::from_millis(1500);
+
     fn new(enc_cfg: EncoderConfig, preencoded_idr_ready: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             force_idr: AtomicBool::new(true),
             preencoded_idr_ready,
             startup_keyframe_seen: AtomicBool::new(false),
+            last_idr_at: Mutex::new(None),
             target_bitrate: AtomicU32::new(enc_cfg.bitrate_bps),
             target_fps: AtomicU8::new((enc_cfg.max_fps.round() as u8).clamp(5, 120)),
             pending_display: AtomicI32::new(-1),
@@ -1063,15 +1069,33 @@ impl CaptureControl {
         self.force_idr.store(true, Ordering::Release);
     }
 
+    fn mark_idr_emitted(&self, now: Instant) {
+        if let Ok(mut guard) = self.last_idr_at.lock() {
+            *guard = Some(now);
+        }
+    }
+
     /// Deduplicate the viewer's initial pipelined `RequestKeyframe` sent immediately behind
-    /// `SessionHello` when the host already pre-encoded and emitted an initial IDR frame.
+    /// `SessionHello` when the host already pre-encoded an initial IDR, and enforce a cooldown
+    /// against repeated peer IDR requests without affecting local display/resolution switches.
     fn request_keyframe_from_peer(&self) {
+        let _ = self.request_keyframe_from_peer_at(Instant::now());
+    }
+
+    fn request_keyframe_from_peer_at(&self, now: Instant) -> bool {
         if !self.startup_keyframe_seen.swap(true, Ordering::AcqRel)
             && self.preencoded_idr_ready.load(Ordering::Acquire)
         {
-            return;
+            return false;
+        }
+        if let Ok(mut guard) = self.last_idr_at.lock() {
+            if guard.is_some_and(|t| now.saturating_duration_since(t) < Self::PEER_IDR_COOLDOWN) {
+                return false;
+            }
+            *guard = Some(now);
         }
         self.request_keyframe();
+        true
     }
 
     fn set_paused(&self, paused: bool) {
@@ -1391,15 +1415,17 @@ fn run_capture_encode_loop(
 
     if let Some(pkt) = preencoded.initial_idr {
         let pkt_len = pkt.data.len();
+        let now = Instant::now();
         ctrl.force_idr.store(false, Ordering::Release);
+        ctrl.mark_idr_emitted(now);
         emitted_any_packet = true;
         if reports_idle {
-            refinement.on_real_frame(Instant::now());
+            refinement.on_real_frame(now);
         }
         let wf = WireFrame::Video(pkt.into_video_frame(now_ms()));
         if video_tx.try_send(wf).is_err() {
             diag_tx_drops = diag_tx_drops.saturating_add(1);
-            backpressure.on_drop(Instant::now(), applied_bitrate);
+            backpressure.on_drop(now, applied_bitrate);
         } else {
             diag_packets = diag_packets.saturating_add(1);
             diag_bytes = diag_bytes.saturating_add(pkt_len as u64);
@@ -1629,9 +1655,13 @@ fn run_capture_encode_loop(
                 match encode_res {
                     Ok(Some(pkt)) => {
                         let pkt_len = pkt.data.len();
+                        let pkt_is_idr = pkt.keyframe;
                         emitted_any_packet = true;
                         consecutive_encode_errors = 0;
                         prime_frames_left = 0;
+                        if pkt_is_idr {
+                            ctrl.mark_idr_emitted(Instant::now());
+                        }
                         if let Some(FrameOrigin::Refine(kind)) = frame_origin {
                             refinement.on_step_result(kind, true, backend_kind);
                         }
@@ -2050,6 +2080,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_keyframe_requests_are_rate_limited_without_blocking_local_idr() {
+        let ctrl = CaptureControl::new(EncoderConfig::default(), Arc::new(AtomicBool::new(true)));
+        ctrl.force_idr.store(false, Ordering::Release);
+        let t0 = Instant::now();
+        ctrl.mark_idr_emitted(t0);
+
+        // First pipelined startup request is deduplicated because initial IDR was pre-encoded.
+        assert!(!ctrl.request_keyframe_from_peer_at(t0 + Duration::from_secs(2)));
+        assert!(!ctrl.force_idr.load(Ordering::Acquire));
+
+        // Subsequent peer request within PEER_IDR_COOLDOWN is suppressed.
+        assert!(!ctrl.request_keyframe_from_peer_at(t0 + Duration::from_millis(400)));
+        assert!(!ctrl.force_idr.load(Ordering::Acquire));
+
+        // After cooldown elapses, peer request succeeds; immediate repeat is suppressed again.
+        assert!(ctrl.request_keyframe_from_peer_at(t0 + CaptureControl::PEER_IDR_COOLDOWN));
+        assert!(ctrl.force_idr.swap(false, Ordering::AcqRel));
+        assert!(!ctrl.request_keyframe_from_peer_at(
+            t0 + CaptureControl::PEER_IDR_COOLDOWN + Duration::from_millis(500)
+        ));
+        assert!(!ctrl.force_idr.load(Ordering::Acquire));
+
+        // Local requests (e.g. display switch / unpause) bypass peer cooldown immediately.
+        ctrl.request_keyframe();
+        assert!(ctrl.force_idr.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn send_backpressure_throttle_cuts_bitrate_throttles_idr_and_recovers() {
         let mut bp = SendBackpressureThrottle::new();
         let t0 = Instant::now();
@@ -2267,11 +2325,16 @@ mod tests {
             .expect("first frame should arrive")
             .expect("video channel open");
         assert!(matches!(first, WireFrame::Video(vf) if vf.keyframe && vf.width == 320));
-        // Startup peer RequestKeyframe is deduplicated once; second peer request sets force_idr.
+        // Startup peer RequestKeyframe is deduplicated once; immediate repeat stays rate-limited
+        // by PEER_IDR_COOLDOWN after the pre-encoded IDR, then is honored once cooldown elapses.
         ctrl.force_idr.store(false, Ordering::Release);
         ctrl.request_keyframe_from_peer();
         assert!(!ctrl.force_idr.load(Ordering::Acquire));
-        ctrl.request_keyframe_from_peer();
+        assert!(!ctrl.request_keyframe_from_peer_at(Instant::now()));
+        assert!(!ctrl.force_idr.load(Ordering::Acquire));
+        assert!(ctrl.request_keyframe_from_peer_at(
+            Instant::now() + CaptureControl::PEER_IDR_COOLDOWN
+        ));
         assert!(ctrl.force_idr.load(Ordering::Acquire));
         ctrl.request_stop();
         tokio::task::spawn_blocking(move || handle.join().unwrap())
