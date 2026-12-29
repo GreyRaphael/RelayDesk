@@ -1,5 +1,34 @@
 # 更新日志 (Changelog)
 
+## v0.6.26
+
+发布 **RelayDesk v0.6.26**（2026-12-29）—— 针对实机 Android 控制 Windows 10（`Glenfly MFT H.264 Video Encoder` 等硬编显卡）经 WSS 中继在复杂画面下暴露的 **`1.0 fps / 3.4 Mbps` 关键帧风暴**以及 **首帧 ~504 ms 硬件编码器冷启动 + ~150 ms DXGI 建设备耗时**，分 3 项完成端到端根治与首帧再提速。
+
+### 关键帧风暴根治、首帧超时与 MinQP 约束
+
+- **扩大 Viewer 解码缓冲与双端关键帧冷却，消除 `1.0 fps` 关键帧风暴（`1bdfba1`）**：
+  - 将 Viewer 侧视频解码接收队列 `raw_nal_tx` 容量从 `4` 扩大至 **`32`**，并给队列溢出触发的 `RequestKeyframe` 增加 **`2s` 冷却防抖**，彻底避免单个大体积 IDR 后紧跟的十余个小 P 帧在单次 TCP burst 中集中到达时击穿缓冲、向 Host 疯狂索要 IDR。
+  - 在 Host 侧 `CaptureControl` 增加对远端 `ControlMsg::RequestKeyframe` 的 **`1.5s` 冷却节流**（本地切屏、分辨率切换与解除暂停不受限），形成双端护栏，根治所有画质档位（自动 / 流畅 / 均衡 / 高清）下的关键帧死循环。
+  - 将 Windows Media Foundation 异步硬编**首帧**事件等待超时从 `500 ms` 放宽至 **`1500 ms`**（稳态帧保持 `500 ms`），消除冷启动临界 ~501 ms 超时补帧；并设置 `CODECAPI_AVEncVideoMinQP = 22`，避免复杂桌面 IDR 在无谓的极低 QP 上浪费码率。
+
+### Windows DXGI 抓屏独立设备缓存与 MF 硬编后台热身
+
+- **为 DXGI 抓屏维护独立 D3D11 设备缓存（`65b62a4`）**：
+  - 为 `WindowsDxgiCapturer` 维护完全独立于 Media Foundation `IMFDXGIDeviceManager` 的专用 D3D11 设备缓存（启用 `SetMultithreadProtected(true)` 与 TDR/桌面切换自动重建），在保持与异步硬编零争抢（稳态 `18–20 fps`）的同时，消除每次建连/重连的 `~120–150 ms` DXGI 建设备耗时；Host 停止时自动清理释放。
+- **后台预激活热身待命 MF 硬编实例，消除首帧 ~500 ms VPU 冷启动（`1ce83e6`）**：
+  - 在 Host 空闲预热及会话断开后的后台补池阶段，按主屏真实物理分辨率（`enable_per_monitor_dpi_awareness()` + `GetSystemMetrics`）预先激活 1 个待命 `ActiveMfEncoder` 并喂入 1 帧纯黑 NV12 热身帧，把显卡驱动的一次性 VPU 冷启动（如 Glenfly ~504 ms）完全消化在后台；仅在 0 帧缓冲即时出包时缓存，杜绝黑帧泄漏。
+  - 新会话接入匹配分辨率时直接复用已热身实例（单调递增调整 PTS 基准并同步码率），将首帧硬件编码耗时从 `~504 ms` 压至 `~20 ms` 级；分辨率不匹配或 Host 退出时自动释放，零 GPU 句柄泄漏。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.26-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖） |
+| `relaydesk-app-v0.6.26-windows-x86_64.zip` | Windows 10/11 客户端（根治 1fps 关键帧风暴、独立 DXGI D3D11 缓存、后台预热身 MF 硬编实例消除首帧 ~500ms 冷启动、`MinQP=22` 与首帧 1500ms 超时） |
+| `relaydesk-app-v0.6.26-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / Wayland PipeWire / X11，含 32 帧解码缓冲与双端关键帧冷却护栏） |
+| `relaydesk-app-v0.6.26-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（32 帧解码队列 + 2s 溢出 IDR 冷却彻底根治复杂画面 1fps 卡死，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.25
 
 发布 **RelayDesk v0.6.25**（2026-12-29）—— 针对 Android 实机经 WSS 中继连接 Windows 10 暴露的**首帧 437 KB 巨包 / 616 ms 编码卡顿**与**稳态码率超标 / 6 fps 帧率退化**问题，落地 4 项底层性能优化与细粒度调试打点。
