@@ -1545,3 +1545,95 @@ async fn ws_agent_reregister_replaces_old_device_id_without_leak_or_self_kick() 
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn create_session_filters_lan_addrs_by_peer_public_ip() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let db = Db::open_in_memory().unwrap();
+    db.create_user("gewei", "GoodPass1").unwrap();
+    let state = Arc::new(ServerState::new(db, b"secret-key-for-public-ip-test".to_vec()));
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        serve_http(listener, app, std::future::pending())
+            .await
+            .unwrap();
+    });
+
+    let base_http = format!("http://{addr}");
+    let base_ws = format!("ws://{addr}");
+    let http = ureq::Agent::new_with_config(ureq::Agent::config_builder().build());
+
+    let login: LoginResponse = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/login");
+        tokio::task::spawn_blocking(move || {
+            http.post(&url)
+                .send_json(&LoginRequest {
+                    username: "gewei".into(),
+                    password: "GoodPass1".into(),
+                })
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+
+    // Host registers through loopback reverse proxy reporting public IP 198.51.100.10.
+    let mut agent_req = format!("{base_ws}/ws/agent")
+        .into_client_request()
+        .unwrap();
+    agent_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", login.token).parse().unwrap(),
+    );
+    agent_req
+        .headers_mut()
+        .insert("X-Real-IP", "198.51.100.10".parse().unwrap());
+    let (mut agent_ws, _) = tokio_tungstenite::connect_async(agent_req).await.unwrap();
+    let reg = serde_json::to_string(&AgentToServer::Register {
+        device_id: "office-win10".into(),
+        name: "Office Win10".into(),
+        os: "windows".into(),
+        lan_addrs: vec!["192.168.1.50".into()],
+        direct_port: Some(21121),
+    })
+    .unwrap();
+    agent_ws.send(Message::Text(reg.into())).await.unwrap();
+    let _ack = agent_ws.next().await.unwrap().unwrap();
+
+    let create_from_ip = |viewer_ip: &'static str| {
+        let http = http.clone();
+        let url = format!("{base_http}/api/sessions");
+        let auth = format!("Bearer {}", login.token);
+        tokio::task::spawn_blocking(move || {
+            http.post(&url)
+                .header("Authorization", &auth)
+                .header("X-Real-IP", viewer_ip)
+                .send_json(&CreateSessionRequest {
+                    target_device_id: "office-win10".into(),
+                })
+                .unwrap()
+                .body_mut()
+                .read_json::<CreateSessionResponse>()
+                .unwrap()
+        })
+    };
+
+    // 1. Different public IP (e.g. Android 4G/5G or home Wi-Fi): LAN hints omitted for 0 ms WSS dial.
+    let remote_sess = create_from_ip("203.0.113.88").await.unwrap();
+    assert!(remote_sess.target_lan_addrs.is_empty());
+    assert_eq!(remote_sess.target_direct_port, None);
+
+    // 2. Same public IP (same office/home NAT): LAN hints preserved for zero-relay direct upgrade.
+    let local_sess = create_from_ip("198.51.100.10").await.unwrap();
+    assert_eq!(local_sess.target_lan_addrs, vec!["192.168.1.50".to_string()]);
+    assert_eq!(local_sess.target_direct_port, Some(21121));
+
+    server_handle.abort();
+}

@@ -1,14 +1,17 @@
 use crate::auth::AuthUser;
+use crate::http::{MaybeConnectInfo, resolve_client_ip_addr};
 use crate::state::{OnlineAgent, ServerState, now_millis};
 use axum::{
     extract::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
+    http::HeaderMap,
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
 use relaydesk_proto::{AgentToServer, DeviceInfo, ServerToAgent};
+use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -18,14 +21,22 @@ const WS_AGENT_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 pub async fn ws_agent_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<ServerState>>,
+    MaybeConnectInfo(peer): MaybeConnectInfo,
+    headers: HeaderMap,
     user: AuthUser,
 ) -> impl IntoResponse {
+    let client_ip = resolve_client_ip_addr(&headers, peer, state.trust_proxy);
     ws.max_message_size(WS_AGENT_MAX_MESSAGE_SIZE)
         .max_frame_size(WS_AGENT_MAX_MESSAGE_SIZE)
-        .on_upgrade(move |socket| handle_agent_socket(socket, state, user.username))
+        .on_upgrade(move |socket| handle_agent_socket(socket, state, user.username, client_ip))
 }
 
-async fn handle_agent_socket(socket: WebSocket, state: Arc<ServerState>, username: String) {
+async fn handle_agent_socket(
+    socket: WebSocket,
+    state: Arc<ServerState>,
+    username: String,
+    client_ip: Option<IpAddr>,
+) {
     let conn_id = state.next_conn_id();
     let kick = Arc::new(Notify::new());
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -96,6 +107,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<ServerState>, usernam
                                 OnlineAgent {
                                     conn_id,
                                     info,
+                                    client_ip,
                                     tx: outbound_tx.clone(),
                                     kick: Arc::clone(&kick),
                                 },

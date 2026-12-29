@@ -3,6 +3,7 @@ use axum::extract::ws::WebSocket;
 use relaydesk_proto::{DeviceInfo, ServerToAgent, SessionChannel};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::net::IpAddr;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -26,6 +27,7 @@ pub enum PeerRole {
 pub struct OnlineAgent {
     pub conn_id: u64,
     pub info: DeviceInfo,
+    pub client_ip: Option<IpAddr>,
     pub tx: mpsc::Sender<ServerToAgent>,
     pub kick: Arc<Notify>,
 }

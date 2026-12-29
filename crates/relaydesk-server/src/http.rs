@@ -49,16 +49,16 @@ fn parse_header_ip(raw: &str) -> Option<IpAddr> {
         .map(|ip| ip.to_canonical())
 }
 
-/// Resolve the client IP used for login rate limiting.
+/// Resolve the canonical client [`IpAddr`] from direct peer info and trusted reverse-proxy headers.
 ///
 /// Only trusts `X-Real-IP` / `X-Forwarded-For` when `trust_proxy == true` OR the direct TCP peer
 /// is a loopback address (so local reverse proxies like Caddy work automatically while direct TLS
 /// deployments cannot be spoofed or globally locked out under a shared `"direct"` bucket).
-pub fn resolve_client_ip(
+pub fn resolve_client_ip_addr(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
     trust_proxy: bool,
-) -> String {
+) -> Option<IpAddr> {
     let peer_ip = peer.map(|addr| addr.ip().to_canonical());
     let allow_proxy_headers = trust_proxy || peer_ip.is_some_and(|ip| ip.is_loopback());
 
@@ -68,7 +68,7 @@ pub fn resolve_client_ip(
             .and_then(|v| v.to_str().ok())
             .and_then(parse_header_ip)
         {
-            return ip.to_string();
+            return Some(ip);
         }
         if let Some(ip) = headers
             .get("x-forwarded-for")
@@ -76,13 +76,60 @@ pub fn resolve_client_ip(
             .and_then(|s| s.split(',').next())
             .and_then(parse_header_ip)
         {
-            return ip.to_string();
+            return Some(ip);
         }
     }
 
     peer_ip
+}
+
+/// Resolve the client IP string used for login rate limiting.
+pub fn resolve_client_ip(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trust_proxy: bool,
+) -> String {
+    resolve_client_ip_addr(headers, peer, trust_proxy)
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "direct".to_string())
+}
+
+fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Decide whether the viewer and host may share a direct LAN path based on their observed
+/// server-facing IPs. When both sides have distinct public IPs (e.g. mobile 4G/5G or home Wi-Fi
+/// reaching an office host via VPS), omitting unreachable RFC1918 LAN hints lets the viewer dial
+/// WSS immediately with zero `LAN_HEAD_START` delay.
+pub(crate) fn should_advertise_lan_addrs(
+    viewer_ip: Option<IpAddr>,
+    host_ip: Option<IpAddr>,
+) -> bool {
+    match (viewer_ip, host_ip) {
+        (Some(v), Some(h)) => {
+            let v = v.to_canonical();
+            let h = h.to_canonical();
+            if v == h {
+                return true;
+            }
+            // Two devices on the same IPv6 LAN share a /64 prefix even with distinct SLAAC IDs.
+            if let (IpAddr::V6(va), IpAddr::V6(hb)) = (v, h)
+                && va.octets()[..8] == hb.octets()[..8]
+            {
+                return true;
+            }
+            // Self-hosted LAN VPS or local test setups where both peers arrive from private IPs.
+            is_local_or_private_ip(v) && is_local_or_private_ip(h)
+        }
+        // When peer IP is unavailable (e.g. bare test router), fall back to client subnet checks.
+        _ => true,
+    }
 }
 
 pub async fn login(
@@ -177,21 +224,26 @@ pub async fn list_devices(
 
 pub async fn create_session(
     State(state): State<Arc<ServerState>>,
+    MaybeConnectInfo(peer): MaybeConnectInfo,
+    headers: HeaderMap,
     user: AuthUser,
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, (StatusCode, String)> {
     state.sweep_expired_sessions().await;
+    let viewer_ip = resolve_client_ip_addr(&headers, peer, state.trust_proxy);
 
     let (target_lan_addrs, target_direct_port, agent_tx) = {
         let agents = state.agents.read().await;
         let Some(agent) = agents.get(&(user.username.clone(), req.target_device_id.clone())) else {
             return Err((StatusCode::NOT_FOUND, "target device is offline".into()));
         };
-        (
-            agent.info.lan_addrs.clone(),
-            agent.info.direct_port,
-            agent.tx.clone(),
-        )
+        let advertise_lan = should_advertise_lan_addrs(viewer_ip, agent.client_ip);
+        let (lan_addrs, direct_port) = if advertise_lan {
+            (agent.info.lan_addrs.clone(), agent.info.direct_port)
+        } else {
+            (Vec::new(), None)
+        };
+        (lan_addrs, direct_port, agent.tx.clone())
     };
 
     let session_id = Uuid::new_v4().simple().to_string();
@@ -282,5 +334,32 @@ mod tests {
         let remote_proxy: SocketAddr = "10.0.0.5:39120".parse().unwrap();
         assert_eq!(resolve_client_ip(&headers, Some(remote_proxy), false), "10.0.0.5");
         assert_eq!(resolve_client_ip(&headers, Some(remote_proxy), true), "203.0.113.42");
+    }
+
+    #[test]
+    fn advertise_lan_addrs_only_when_peers_share_public_network_or_private_lan() {
+        let pub_a: IpAddr = "198.51.100.10".parse().unwrap();
+        let pub_b: IpAddr = "203.0.113.20".parse().unwrap();
+        let cgnat_a: IpAddr = "100.64.1.10".parse().unwrap();
+        let cgnat_b: IpAddr = "100.64.2.20".parse().unwrap();
+        let lan_a: IpAddr = "192.168.1.10".parse().unwrap();
+        let lan_b: IpAddr = "192.168.1.50".parse().unwrap();
+        let v6_a: IpAddr = "2001:db8:abcd:1234::10".parse().unwrap();
+        let v6_same_lan: IpAddr = "2001:db8:abcd:1234::99".parse().unwrap();
+        let v6_other_net: IpAddr = "2001:db8:abcd:9999::10".parse().unwrap();
+
+        // Same public NAT IP or same IPv6 /64 -> advertise LAN direct hints.
+        assert!(should_advertise_lan_addrs(Some(pub_a), Some(pub_a)));
+        assert!(should_advertise_lan_addrs(Some(v6_a), Some(v6_same_lan)));
+        // Self-hosted LAN server (both private) or missing peer IP -> advertise LAN hints.
+        assert!(should_advertise_lan_addrs(Some(lan_a), Some(lan_b)));
+        assert!(should_advertise_lan_addrs(None, Some(pub_a)));
+
+        // Distinct public networks (or carrier CGNAT / mixed v4-v6) -> skip LAN head-start.
+        assert!(!should_advertise_lan_addrs(Some(pub_a), Some(pub_b)));
+        assert!(!should_advertise_lan_addrs(Some(v6_a), Some(v6_other_net)));
+        assert!(!should_advertise_lan_addrs(Some(pub_a), Some(v6_a)));
+        assert!(!should_advertise_lan_addrs(Some(cgnat_a), Some(cgnat_b)));
+        assert!(!should_advertise_lan_addrs(Some(lan_a), Some(pub_b)));
     }
 }

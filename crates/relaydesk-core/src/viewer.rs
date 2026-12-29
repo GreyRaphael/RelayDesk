@@ -754,10 +754,12 @@ where
     RelayFut: std::future::Future<Output = Result<T>>,
 {
     tokio::pin!(lan_fut);
-    match tokio::time::timeout(lan_head_start, &mut lan_fut).await {
-        Ok(Ok(lan_t)) => return Ok(lan_t),
-        Ok(Err(_)) => return start_relay().await,
-        Err(_) => {}
+    if !lan_head_start.is_zero() {
+        match tokio::time::timeout(lan_head_start, &mut lan_fut).await {
+            Ok(Ok(lan_t)) => return Ok(lan_t),
+            Ok(Err(_)) => return start_relay().await,
+            Err(_) => {}
+        }
     }
 
     let relay_fut = start_relay();
@@ -788,6 +790,13 @@ async fn connect_relay_or_lan(
         .target_direct_port
         .filter(|_| !session.target_lan_addrs.is_empty())
     {
+        // Only grant the 35 ms LAN head-start when a local interface shares an IPv4 subnet
+        // with the target; otherwise race WSS and LAN simultaneously at t = 0 ms.
+        let head_start = if crate::transport::lan::has_matching_local_subnet(&session.target_lan_addrs) {
+            LAN_HEAD_START
+        } else {
+            Duration::ZERO
+        };
         let transport = race_lan_and_relay(
             connect_direct_lan(
                 &session.target_lan_addrs,
@@ -803,7 +812,7 @@ async fn connect_relay_or_lan(
                     "viewer",
                 )
             },
-            LAN_HEAD_START,
+            head_start,
         )
         .await?;
         match transport.kind {
@@ -1974,6 +1983,21 @@ mod tests {
         .unwrap();
         assert_eq!(winner, "relay");
         assert!(started.elapsed() < Duration::from_millis(150));
+
+        // Zero head-start (mismatched local subnet) starts relay immediately in parallel with LAN.
+        let started_zero = Instant::now();
+        let winner_zero = race_lan_and_relay(
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok::<_, anyhow::Error>("lan")
+            },
+            || async { Ok::<_, anyhow::Error>("relay") },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner_zero, "relay");
+        assert!(started_zero.elapsed() < Duration::from_millis(50));
 
         // Silently hanging LAN probe starts relay right after head start instead of waiting full timeout.
         let started = Instant::now();

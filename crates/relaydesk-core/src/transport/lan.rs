@@ -41,6 +41,7 @@ const LAN_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
 struct LanInterface {
     name: String,
     ip: Ipv4Addr,
+    netmask: Ipv4Addr,
     broadcast: Ipv4Addr,
     is_virtual: bool,
 }
@@ -141,6 +142,7 @@ fn local_lan_interfaces() -> Vec<LanInterface> {
                 LanInterface {
                     name: iface.name,
                     ip: v4.ip,
+                    netmask: v4.netmask,
                     broadcast,
                     is_virtual,
                 },
@@ -166,6 +168,42 @@ pub fn local_lan_ipv4s() -> Vec<String> {
         .into_iter()
         .map(|iface| iface.ip.to_string())
         .collect()
+}
+
+fn addrs_match_local_subnets(
+    target_addrs: &[String],
+    local_subnets: &[(Ipv4Addr, Ipv4Addr)],
+) -> bool {
+    for raw in target_addrs {
+        let Ok(target_ip) = raw.trim().parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if target_ip.is_loopback() {
+            return true;
+        }
+        let target_bits = u32::from(target_ip);
+        for &(local_ip, netmask) in local_subnets {
+            let mask_bits = u32::from(netmask);
+            if mask_bits == 0 {
+                continue;
+            }
+            if (target_bits & mask_bits) == (u32::from(local_ip) & mask_bits) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when at least one `target_addrs` IPv4 address falls inside an active local
+/// interface's subnet (or is loopback). Used to avoid waiting `LAN_HEAD_START` when the viewer
+/// is clearly on a different subnet (e.g. mobile 4G/5G).
+pub fn has_matching_local_subnet(target_addrs: &[String]) -> bool {
+    let subnets: Vec<(Ipv4Addr, Ipv4Addr)> = local_lan_interfaces()
+        .into_iter()
+        .map(|iface| (iface.ip, iface.netmask))
+        .collect();
+    addrs_match_local_subnets(target_addrs, &subnets)
 }
 
 struct PartialDirect {
@@ -1028,5 +1066,28 @@ mod tests {
             assert_eq!(got_port, port);
             handle.shutdown_and_wait().await;
         }
+    }
+
+    #[test]
+    fn addrs_match_local_subnets_distinguishes_same_lan_from_cellular_or_other_subnets() {
+        let local_wifi = vec![(Ipv4Addr::new(192, 168, 1, 20), Ipv4Addr::new(255, 255, 255, 0))];
+        let local_cellular = vec![(Ipv4Addr::new(10, 123, 45, 6), Ipv4Addr::new(255, 255, 255, 252))];
+
+        assert!(addrs_match_local_subnets(
+            &["192.168.1.50".to_string()],
+            &local_wifi
+        ));
+        assert!(!addrs_match_local_subnets(
+            &["192.168.1.50".to_string()],
+            &local_cellular
+        ));
+        assert!(!addrs_match_local_subnets(
+            &["192.168.2.50".to_string()],
+            &local_wifi
+        ));
+        assert!(addrs_match_local_subnets(
+            &["127.0.0.1".to_string()],
+            &local_cellular
+        ));
     }
 }
