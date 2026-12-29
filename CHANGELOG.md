@@ -1,5 +1,41 @@
 # 更新日志 (Changelog)
 
+## v0.6.21
+
+发布 **RelayDesk v0.6.21**（2026-12-29）—— 深度重构 **Windows Media Foundation 硬件编码器首帧预热与低帧率画质/码控**、启用 **TLS 会话复用与 HTTP/1.1 Keep-Alive 连接池**进一步压缩中继首帧延迟，并全面**美化远端文件界面（右侧竖三点操作菜单）**与新增**连接详情一键复制**。
+
+### 中继首帧加速与清晰度深度优化
+
+- **消除 Media Foundation 双重初始化并并行预热编码器（`8696ee9`）**：
+  - `MfH264Encoder::new()` 探测创建的 D3D11 设备、DXGI Device Manager 与 `IMFActivate` 直接保留至首次 `ensure_encoder()` 激活，分辨率切换亦复用 D3D11 设备，省去重复枚举与二次初始化耗时。
+  - 被控端收到中继邀请后通过 `PrewarmedSession` 在后台线程并发初始化 DXGI 采集并 `prewarm(w, h)` 硬件 H.264 编码器，与中继双通道 WSS 握手完全并行，消除原约 300ms 串行编码冷启动延迟。
+- **MF 编码器码控/Profile/墙钟 PTS 与两阶段异步冲刷精修（`44c4888`）**：
+  - 启用 `PeakConstrainedVBR`（回退 `CBR`）、显式配置 `MaxBitRate`/`BufferSize`/`QualityVsSpeed`、关闭 B 帧、开启 CABAC 与长 GOP（60s），按 `High → Main → Base` 降级选择 Profile 并在 `SetInputType` 后回设关键属性。
+  - 引入真实墙钟 `WallClockPtsTracker`，修正低帧率（如 8fps）下固定 33ms 步长导致的硬件码控误判与 1080p 低码率发糊问题。
+  - 将 `StaticRefinementTracker` 升级为两阶段状态机：异步硬件管线先冲刷滞留帧（`AsyncDrain`），再基于复用 NV12/YUV 的 `encode_repeat()` 进行静止画面清晰度收敛补帧（`ClarityPass`，队列满自动让步、连续无输出提前收敛），显著提升静止桌面与文字锐度。
+- **缩短 LAN 探测等待并启用 TLS 会话复用与 HTTP 长连接池（`18e2781`）**：
+  - 将 Happy-Eyeballs 的 `LAN_HEAD_START` 从 `120ms` 降至 `35ms`（真局域网仍在 `400ms` 竞速窗口内优先直连，跨网移动中继少空等 85ms）。
+  - 按证书校验策略（及 SNI 覆盖目标主机）缓存 `rustls::ClientConfig` 开启 TLS 1.3/1.2 会话票据复用，并为 `RelayApiClient` 新增 HTTP/1.1 Keep-Alive 连接池与断链无感重试，压缩信令与双通道 WSS 建连 RTT。
+
+### 远端文件美化与连接详情调试优化
+
+- **远端文件面板视觉重构与竖三点 (`⋮`) 操作菜单（`27b555b`）**：
+  - 取消每行下方平铺的「下载 / 重命名 / 删除」按钮墙，改为清爽单行列表：按文件类型配色的圆角图标块、单行省略文件名、大小与修改日期副标题、右侧独立 **`⋮` 竖三点按钮**（驱动器条目显示 `›`）。
+  - 点击文件或任意条目 **`⋮`**（桌面端亦支持右键）弹出带遮罩的操作菜单（Android 底部弹出卡片，桌面端居中卡片且支持 `Esc` 关闭），顶部预览文件名与元信息并提供下载（附 Toast 反馈）、重命名与删除确认；Android 返回键按菜单 → 重命名 → 新建文件夹 → 抽屉顺序逐层关闭。
+  - 移动端改为浮层覆盖不再挤压远程桌面画布，整合圆角路径胶囊栏、按需展开的新建文件夹条与带进度条及「清除已完成」按钮的传输任务卡片。
+- **连接详情一键复制与文本可选（`4368eab`）**：
+  - 「连接详情」卡片补充展示画质模式，底部新增跨平台 **「复制连接详情」** 按钮（一键复制版本号、客户端/远端系统、设备名、传输通道、解码后端、画质、分辨率、帧率/延迟与实时码率，并伴随 Toast 与 `✓ 已复制` 状态反馈），同时数值支持桌面端直接框选复制。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.21-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖） |
+| `relaydesk-app-v0.6.21-windows-x86_64.zip` | Windows 10/11 客户端（含 MF 编码器并行预热/码控与墙钟 PTS 修复、两阶段静止清晰度收敛、TLS/HTTP 复用、新版远端文件与连接详情一键复制） |
+| `relaydesk-app-v0.6.21-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / PipeWire / X11，含全量中继建连加速、静止精修、新版远端文件与连接详情一键复制） |
+| `relaydesk-app-v0.6.21-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含 35ms LAN 竞速与 TLS/HTTP 复用、新版远端文件竖三点菜单与连接详情一键复制，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.20
 
 发布 **RelayDesk v0.6.20**（2026-12-28）—— 聚焦**中继首帧与多屏切换加速**、**移动网络清晰度与滚动锐化优化**、**Android 触控缩放与远端文件防误触体验打磨**，并强化**服务端密码复杂度策略**与运维排查文档。
