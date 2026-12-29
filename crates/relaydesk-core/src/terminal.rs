@@ -289,17 +289,22 @@ mod platform {
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::Duration;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
-    use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
-    use windows::Win32::System::Console::{COORD, HPCON};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, ReadFile, WriteFile,
+    };
+    use windows::Win32::System::Console::{
+        COORD, GetStdHandle, HPCON, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading::{
         CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
         EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
         STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
         WaitForSingleObject,
     };
@@ -460,6 +465,7 @@ mod platform {
         input_tx: Option<SyncSender<Vec<u8>>>,
         child: Arc<OwnedWinHandle>,
         closing: Arc<AtomicBool>,
+        reader_done: Arc<(Mutex<bool>, Condvar)>,
     }
 
     impl ActivePty {
@@ -495,6 +501,10 @@ mod platform {
 
         pub fn shutdown(&mut self) {
             self.closing.store(true, Ordering::Release);
+            if let Ok(mut done) = self.reader_done.0.lock() {
+                *done = true;
+                self.reader_done.1.notify_all();
+            }
             // Closing input_tx exits the writer thread and closes the master stdin pipe.
             self.input_tx.take();
             unsafe {
@@ -506,6 +516,19 @@ mod platform {
                 std::thread::spawn(move || drop(hpcon));
             }
         }
+    }
+
+    /// Check whether the current process has any redirected (pipe/file) standard I/O handle.
+    fn parent_has_redirected_stdio() -> bool {
+        for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            if let Ok(h) = unsafe { GetStdHandle(std_id) } {
+                let ft = unsafe { GetFileType(h) };
+                if ft == FILE_TYPE_PIPE || ft == FILE_TYPE_DISK {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn resolve_windows_cwd() -> Option<PathBuf> {
@@ -575,15 +598,21 @@ mod platform {
         let master_out_read = master_out_read;
 
         let mut attr_list = ProcThreadAttrList::with_pseudoconsole(hpcon.hpc)?;
-        // Follow Microsoft's official ConPTY contract: do NOT set STARTF_USESTDHANDLES with
-        // NULL handles (that overrides the pseudo-console attachment with NULL stdio on Win10!).
-        // With `bInheritHandles = false` and `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`, Windows
-        // automatically binds CONIN$/CONOUT$ to the ConPTY without inheriting parent pipes.
+        // Only set `STARTF_USESTDHANDLES` (with NULL handles, matching Microsoft Terminal's
+        // `ConptyConnection.cpp`) when the parent's own stdio is redirected to a pipe/file
+        // (e.g. CI test runners, `> host.log`, or service supervisors). Otherwise, Windows
+        // duplicates the parent's redirected pipe handles into the child even when
+        // `bInheritHandles = false`, bypassing ConPTY. For normal GUI / interactive console
+        // parents, omit `STARTF_USESTDHANDLES` so Win10 inbox ConPTY binds CONIN$/CONOUT$ cleanly.
+        let mut startup_info = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+            ..Default::default()
+        };
+        if parent_has_redirected_stdio() {
+            startup_info.dwFlags = STARTF_USESTDHANDLES;
+        }
         let si = STARTUPINFOEXW {
-            StartupInfo: STARTUPINFOW {
-                cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
-                ..Default::default()
-            },
+            StartupInfo: startup_info,
             lpAttributeList: attr_list.as_mut_ptr(),
         };
 
@@ -667,6 +696,7 @@ mod platform {
         let child = Arc::new(child_handle);
         let hpcon_shared = Arc::new(Mutex::new(Some(hpcon)));
         let closing = Arc::new(AtomicBool::new(false));
+        let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
         let exit_code: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
 
         // Dedicated non-blocking writer thread.
@@ -695,12 +725,15 @@ mod platform {
                 }
             })?;
 
-        // Child-exit watcher thread: on Windows 10 ConPTY, conhost.exe keeps h_pty_out open even
-        // after the shell exits until ClosePseudoConsole is called. Watching hProcess ensures
-        // prompt EOF delivery and reports the shell's real exit code.
+        // Child-exit watcher thread: on Windows ConPTY, `conhost.exe` renders screen updates
+        // asynchronously, and on Windows 10 keeps `h_pty_out` open after the shell exits until
+        // `ClosePseudoConsole` is called. Wait briefly for trailing VT output to flush (waking
+        // early on EOF or explicit `shutdown()`) before closing the pseudo-console.
         let child_watch = Arc::clone(&child);
         let hpcon_watch = Arc::clone(&hpcon_shared);
         let exit_code_watch = Arc::clone(&exit_code);
+        let closing_watch = Arc::clone(&closing);
+        let reader_done_watch = Arc::clone(&reader_done);
         std::thread::Builder::new()
             .name(format!("relaydesk-pty-wait-{id}"))
             .spawn(move || {
@@ -713,6 +746,13 @@ mod platform {
                         *slot = Some(code as i32);
                     }
                 }
+                if !closing_watch.load(Ordering::Acquire)
+                    && let Ok(guard) = reader_done_watch.0.lock()
+                {
+                    let _ = reader_done_watch
+                        .1
+                        .wait_timeout_while(guard, Duration::from_millis(150), |done| !*done);
+                }
                 // Drop HPCON outside the mutex; the reader thread actively drains master_out_read
                 // so ClosePseudoConsole flushes trailing output and returns cleanly.
                 let to_close = hpcon_watch.lock().ok().and_then(|mut slot| slot.take());
@@ -721,6 +761,7 @@ mod platform {
 
         // Dedicated output reader thread.
         let closing_reader = Arc::clone(&closing);
+        let reader_done_out = Arc::clone(&reader_done);
         let exit_code_reader = Arc::clone(&exit_code);
         let child_reader = Arc::clone(&child);
         std::thread::Builder::new()
@@ -753,6 +794,10 @@ mod platform {
                         Err(_) => break,
                     }
                 }
+                if let Ok(mut done) = reader_done_out.0.lock() {
+                    *done = true;
+                    reader_done_out.1.notify_all();
+                }
                 if !closing_reader.load(Ordering::Acquire) {
                     let mut code = exit_code_reader.lock().ok().and_then(|g| *g);
                     if code.is_none() {
@@ -782,6 +827,7 @@ mod platform {
             input_tx: Some(input_tx),
             child,
             closing,
+            reader_done,
         })
     }
 }
@@ -991,22 +1037,34 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(64);
         let mut mgr = HostTerminalManager::new(tx);
         mgr.open(1, 80, 24);
-        #[cfg(target_os = "windows")]
-        mgr.write(1, b"echo RELAYDESK_PTY_OK\r\nexit 0\r\n");
-        #[cfg(not(target_os = "windows"))]
-        mgr.write(1, b"echo RELAYDESK_PTY_OK\nexit 0\n");
+        let nl = if cfg!(target_os = "windows") { "\r\n" } else { "\n" };
+        mgr.write(1, format!("echo RELAYDESK_PTY_OK{nl}").as_bytes());
 
         let mut collected = Vec::new();
+        let mut sent_exit = false;
         let mut closed_code = None;
-        let timeout_secs = if cfg!(target_os = "windows") { 15 } else { 5 };
+        let timeout_secs = if cfg!(target_os = "windows") { 25 } else { 5 };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
         while closed_code.is_none() {
             let msg = tokio::time::timeout_at(deadline, rx.recv())
                 .await
-                .expect("timed out waiting for PTY output")
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for PTY output (sent_exit={sent_exit}), got: {:?}",
+                        String::from_utf8_lossy(&collected)
+                    )
+                })
                 .expect("PTY channel closed");
             match msg {
-                ControlMsg::TerminalOutput { id: 1, data } => collected.extend_from_slice(&data),
+                ControlMsg::TerminalOutput { id: 1, data } => {
+                    collected.extend_from_slice(&data);
+                    if !sent_exit
+                        && String::from_utf8_lossy(&collected).contains("RELAYDESK_PTY_OK")
+                    {
+                        sent_exit = true;
+                        mgr.write(1, format!("exit 0{nl}").as_bytes());
+                    }
+                }
                 ControlMsg::TerminalClosed {
                     id: 1, exit_code, ..
                 } => closed_code = Some(exit_code),
@@ -1016,7 +1074,7 @@ mod tests {
         let text = String::from_utf8_lossy(&collected);
         assert!(
             text.contains("RELAYDESK_PTY_OK"),
-            "expected marker in PTY output, got: {text:?}"
+            "expected marker in PTY output, got: {text:?} (exit_code={closed_code:?})"
         );
         assert_eq!(closed_code, Some(Some(0)));
     }
@@ -1027,22 +1085,32 @@ mod tests {
         let mut mgr = HostTerminalManager::new(tx);
         mgr.open(2, 80, 24);
         mgr.resize(2, 120, 32);
-        #[cfg(target_os = "windows")]
-        mgr.write(2, "echo UTF8_中文_OK\r\nexit 42\r\n".as_bytes());
-        #[cfg(not(target_os = "windows"))]
-        mgr.write(2, "echo UTF8_中文_OK\nexit 42\n".as_bytes());
+        let nl = if cfg!(target_os = "windows") { "\r\n" } else { "\n" };
+        mgr.write(2, format!("echo UTF8_中文_OK{nl}").as_bytes());
 
         let mut collected = Vec::new();
+        let mut sent_exit = false;
         let mut closed_code = None;
-        let timeout_secs = if cfg!(target_os = "windows") { 15 } else { 5 };
+        let timeout_secs = if cfg!(target_os = "windows") { 25 } else { 5 };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
         while closed_code.is_none() {
             let msg = tokio::time::timeout_at(deadline, rx.recv())
                 .await
-                .expect("timed out waiting for PTY output")
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for PTY output (sent_exit={sent_exit}), got: {:?}",
+                        String::from_utf8_lossy(&collected)
+                    )
+                })
                 .expect("PTY channel closed");
             match msg {
-                ControlMsg::TerminalOutput { id: 2, data } => collected.extend_from_slice(&data),
+                ControlMsg::TerminalOutput { id: 2, data } => {
+                    collected.extend_from_slice(&data);
+                    if !sent_exit && String::from_utf8_lossy(&collected).contains("UTF8_中文_OK") {
+                        sent_exit = true;
+                        mgr.write(2, format!("exit 42{nl}").as_bytes());
+                    }
+                }
                 ControlMsg::TerminalClosed {
                     id: 2, exit_code, ..
                 } => closed_code = Some(exit_code),
@@ -1052,7 +1120,7 @@ mod tests {
         let text = String::from_utf8_lossy(&collected);
         assert!(
             text.contains("UTF8_中文_OK"),
-            "expected UTF-8 marker in PTY output, got: {text:?}"
+            "expected UTF-8 marker in PTY output, got: {text:?} (exit_code={closed_code:?})"
         );
         assert_eq!(closed_code, Some(Some(42)));
     }

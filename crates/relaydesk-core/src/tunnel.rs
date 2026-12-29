@@ -770,7 +770,9 @@ mod tests {
             target_host: "127.0.0.1".into(),
             target_port: dead_port,
         });
-        let fail_msg = tokio::time::timeout(Duration::from_secs(2), h2v_rx.recv())
+        // On Windows, connecting to a closed loopback TCP port performs SYN retries (~2s)
+        // before returning WSAECONNREFUSED; allow headroom above TUNNEL_CONNECT_TIMEOUT (5s).
+        let fail_msg = tokio::time::timeout(Duration::from_secs(6), h2v_rx.recv())
             .await
             .unwrap()
             .unwrap();
