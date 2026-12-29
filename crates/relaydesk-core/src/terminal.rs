@@ -707,10 +707,10 @@ mod platform {
                 unsafe {
                     let _ = WaitForSingleObject(child_watch.raw(), INFINITE);
                     let mut code: u32 = 0;
-                    if GetExitCodeProcess(child_watch.raw(), &mut code).is_ok() {
-                        if let Ok(mut slot) = exit_code_watch.lock() {
-                            *slot = Some(code as i32);
-                        }
+                    if GetExitCodeProcess(child_watch.raw(), &mut code).is_ok()
+                        && let Ok(mut slot) = exit_code_watch.lock()
+                    {
+                        *slot = Some(code as i32);
                     }
                 }
                 // Drop HPCON outside the mutex; the reader thread actively drains master_out_read

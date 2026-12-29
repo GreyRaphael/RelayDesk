@@ -116,10 +116,10 @@ impl Drop for AutoVddLease {
                 false
             }
         };
-        if should_unplug {
-            if let Err(e) = plug_out_virtual_monitor() {
-                warn!(error = %e, "failed to unplug auto virtual monitor on last lease drop");
-            }
+        if should_unplug
+            && let Err(e) = plug_out_virtual_monitor()
+        {
+            warn!(error = %e, "failed to unplug auto virtual monitor on last lease drop");
         }
     }
 }
@@ -325,8 +325,10 @@ pub fn uninstall_vdd_driver() -> Result<()> {
                 continue;
             }
             let wide: Vec<u16> = buf
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
                 .collect();
             let hw = String::from_utf16_lossy(&wide);
             if !hw

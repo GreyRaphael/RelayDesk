@@ -77,7 +77,7 @@ mod async_cb {
     use super::{AsyncEventSlot, SendCom};
     use windows::Win32::Foundation::E_NOTIMPL;
     use windows::Win32::Media::MediaFoundation::{
-        IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncCallback_Vtbl, IMFAsyncResult,
+        IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult,
     };
     use windows::core::Ref;
 
@@ -1443,8 +1443,16 @@ impl MfH264Encoder {
 
         let input_sample = create_sample_from_bytes(&self.nv12_buf, sample_time, duration_hns)?;
 
+        let out_spec = MfOutputSpec {
+            transform: &active.transform,
+            provides_samples: active.provides_samples,
+            output_buf_size: active.output_buf_size,
+            width: active.width,
+            height: active.height,
+        };
+
         unsafe {
-            if active.event_waiter.is_some() {
+            if let Some(waiter) = active.event_waiter.as_mut() {
                 // Async hardware MFT: honor every `METransformNeedInput` 1:1 with `ProcessInput`,
                 // wait via event-driven `BeginGetEvent` + `Condvar::wait_timeout` (zero sleep
                 // oversleep + bounded timeout), and buffer outputs in FIFO `queued_outputs`.
@@ -1471,12 +1479,7 @@ impl MfH264Encoder {
                 let mut handled_events = 0usize;
 
                 while handled_events < MAX_ASYNC_MFT_EVENTS_PER_CALL {
-                    let next = active
-                        .event_waiter
-                        .as_mut()
-                        .expect("async MF event_waiter checked Some")
-                        .next_event(deadline)?;
-                    let Some(ev) = next else {
+                    let Some(ev) = waiter.next_event(deadline)? else {
                         if fed {
                             return Ok(active.queued_outputs.pop_front());
                         }
@@ -1508,7 +1511,7 @@ impl MfH264Encoder {
                             return Ok(active.queued_outputs.pop_front());
                         }
                     } else if ev_type == METransformHaveOutput.0 as u32 {
-                        if let Some(pkt) = pull_encoded_output(active)? {
+                        if let Some(pkt) = pull_encoded_output(&out_spec)? {
                             active.queued_outputs.push_back(pkt);
                             if fed {
                                 return Ok(active.queued_outputs.pop_front());
@@ -1537,7 +1540,7 @@ impl MfH264Encoder {
                             break;
                         }
                         Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                            if let Some(pkt) = pull_encoded_output(active)? {
+                            if let Some(pkt) = pull_encoded_output(&out_spec)? {
                                 active.queued_outputs.push_back(pkt);
                             }
                         }
@@ -1553,7 +1556,7 @@ impl MfH264Encoder {
                         "sync MF encoder remained MF_E_NOTACCEPTING after draining output".into(),
                     ));
                 }
-                if let Some(pkt) = pull_encoded_output(active)? {
+                if let Some(pkt) = pull_encoded_output(&out_spec)? {
                     active.queued_outputs.push_back(pkt);
                 }
                 Ok(active.queued_outputs.pop_front())
@@ -1672,13 +1675,21 @@ impl VideoEncoder for MfH264Encoder {
     }
 }
 
-unsafe fn pull_encoded_output(active: &ActiveMfEncoder) -> Result<Option<EncodedPacket>, CodecError> {
-    let pre_sample = if active.provides_samples {
+struct MfOutputSpec<'a> {
+    transform: &'a IMFTransform,
+    provides_samples: bool,
+    output_buf_size: u32,
+    width: u32,
+    height: u32,
+}
+
+unsafe fn pull_encoded_output(spec: &MfOutputSpec<'_>) -> Result<Option<EncodedPacket>, CodecError> {
+    let pre_sample = if spec.provides_samples {
         None
     } else {
         let s = unsafe { MFCreateSample() }
             .map_err(|e| CodecError::H264(format!("MFCreateSample out failed: {e}")))?;
-        let b = unsafe { MFCreateMemoryBuffer(active.output_buf_size) }
+        let b = unsafe { MFCreateMemoryBuffer(spec.output_buf_size) }
             .map_err(|e| CodecError::H264(format!("MFCreateMemoryBuffer out failed: {e}")))?;
         unsafe { s.AddBuffer(&b) }
             .map_err(|e| CodecError::H264(format!("AddBuffer out failed: {e}")))?;
@@ -1693,7 +1704,7 @@ unsafe fn pull_encoded_output(active: &ActiveMfEncoder) -> Result<Option<Encoded
     }];
     let mut status = 0u32;
 
-    let res = unsafe { active.transform.ProcessOutput(0, &mut out_buf, &mut status) };
+    let res = unsafe { spec.transform.ProcessOutput(0, &mut out_buf, &mut status) };
     let [out] = out_buf;
     let sample_opt = ManuallyDrop::into_inner(out.pSample);
     let _events_opt = ManuallyDrop::into_inner(out.pEvents);
@@ -1710,8 +1721,8 @@ unsafe fn pull_encoded_output(active: &ActiveMfEncoder) -> Result<Option<Encoded
                 return Ok(None);
             }
             Ok(Some(EncodedPacket {
-                width: active.width,
-                height: active.height,
+                width: spec.width,
+                height: spec.height,
                 keyframe,
                 data: Bytes::from(data),
             }))

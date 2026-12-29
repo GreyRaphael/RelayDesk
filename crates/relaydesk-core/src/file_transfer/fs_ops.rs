@@ -213,6 +213,8 @@ pub(super) fn clear_readonly_file(path: &Path) {
         #[cfg(not(unix))]
         {
             if perms.readonly() {
+                // On Windows, `set_readonly(false)` only clears `FILE_ATTRIBUTE_READONLY`.
+                #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(path, perms);
             }

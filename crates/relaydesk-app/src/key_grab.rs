@@ -478,13 +478,13 @@ mod imp {
                         alt_flag,
                         focused,
                         |msgs| {
-                            if let Ok(guard) = active_target().try_lock() {
-                                if let Some(handle) = guard.as_ref() {
-                                    for msg in msgs {
-                                        handle.send_control(msg.clone());
-                                    }
-                                    return true;
+                            if let Ok(guard) = active_target().try_lock()
+                                && let Some(handle) = guard.as_ref()
+                            {
+                                for msg in msgs {
+                                    handle.send_control(msg.clone());
                                 }
+                                return true;
                             }
                             false
                         },

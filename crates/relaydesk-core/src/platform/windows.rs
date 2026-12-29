@@ -416,7 +416,7 @@ fn apply_windows_display_resolution(
     }
     dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
     if dm.dmDisplayFrequency > 0 {
-        dm.dmFields = dm.dmFields | DM_DISPLAYFREQUENCY;
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
     }
 
     let clean = DEVMODEW {
