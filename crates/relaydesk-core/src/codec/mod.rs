@@ -400,6 +400,9 @@ pub fn bgra_to_nv12_packed(
 /// checks (`check_interleaved_chroma_channel` requires `uv_stride == width` and
 /// `uv.len() == width * (height / 2)`, and `chunks_exact(y_stride * 2)` requires
 /// `y.len() >= y_stride * height`).
+///
+/// When repacking is required and `scratch` is provided, reuses `scratch`'s capacity to avoid
+/// per-frame heap allocations on strided GPU surfaces (e.g. 2048-byte DXVA pitch).
 fn prepare_nv12_plane<'a>(
     plane: &'a [u8],
     stride: u32,
@@ -407,6 +410,7 @@ fn prepare_nv12_plane<'a>(
     rows: usize,
     require_tight_stride: bool,
     label: &str,
+    scratch: Option<&'a mut Vec<u8>>,
 ) -> Result<(std::borrow::Cow<'a, [u8]>, u32), CodecError> {
     let stride_usize = stride as usize;
     if stride_usize < row_width {
@@ -449,6 +453,16 @@ fn prepare_nv12_plane<'a>(
 
     // Repack visible rows tightly to `row_width * rows` (handles GPU pitch > width such as
     // 256-byte aligned 2048-byte DXVA surfaces, and trimmed final rows from non-zero crop offsets).
+    if let Some(buf) = scratch {
+        buf.clear();
+        buf.reserve(tight_len);
+        for r in 0..rows {
+            let start = r * stride_usize;
+            buf.extend_from_slice(&plane[start..start + row_width]);
+        }
+        return Ok((std::borrow::Cow::Borrowed(buf.as_slice()), row_width as u32));
+    }
+
     let mut packed = Vec::with_capacity(tight_len);
     for r in 0..rows {
         let start = r * stride_usize;
@@ -470,6 +484,21 @@ pub fn nv12_to_bgra(
     width: u32,
     height: u32,
 ) -> Result<BgraFrame, CodecError> {
+    let mut scratch = Vec::new();
+    nv12_to_bgra_with_scratch(y, y_stride, uv, uv_stride, width, height, &mut scratch)
+}
+
+/// Same as [`nv12_to_bgra`], reusing `uv_scratch` whenever `uv_stride > width` so callers
+/// decoding strided GPU textures (e.g. Windows DXVA) avoid a per-frame heap allocation.
+pub fn nv12_to_bgra_with_scratch(
+    y: &[u8],
+    y_stride: u32,
+    uv: &[u8],
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    uv_scratch: &mut Vec<u8>,
+) -> Result<BgraFrame, CodecError> {
     let w = width & !1;
     let h = height & !1;
     if w == 0 || h == 0 {
@@ -480,8 +509,10 @@ pub fn nv12_to_bgra(
     let y_rows = h as usize;
     let uv_rows = y_rows / 2;
 
-    let (y_plane, eff_y_stride) = prepare_nv12_plane(y, y_stride, row_w, y_rows, false, "Y")?;
-    let (uv_plane, eff_uv_stride) = prepare_nv12_plane(uv, uv_stride, row_w, uv_rows, true, "UV")?;
+    let (y_plane, eff_y_stride) =
+        prepare_nv12_plane(y, y_stride, row_w, y_rows, false, "Y", None)?;
+    let (uv_plane, eff_uv_stride) =
+        prepare_nv12_plane(uv, uv_stride, row_w, uv_rows, true, "UV", Some(uv_scratch))?;
 
     let bi_planar = YuvBiPlanarImage {
         y_plane: y_plane.as_ref(),
@@ -634,6 +665,37 @@ mod tests {
             nv12_to_bgra(&gpu_y, gpu_pitch as u32, &gpu_uv[..trimmed_uv_len - 1], gpu_pitch as u32, w, h)
                 .is_err()
         );
+
+        // Case 5: Scratch buffer reuse avoids reallocating on consecutive strided frames.
+        let mut uv_scratch = Vec::new();
+        let frame_a = nv12_to_bgra_with_scratch(
+            &gpu_y,
+            gpu_pitch as u32,
+            &gpu_uv,
+            gpu_pitch as u32,
+            w,
+            h,
+            &mut uv_scratch,
+        )
+        .unwrap();
+        let cap_after_first = uv_scratch.capacity();
+        let ptr_after_first = uv_scratch.as_ptr();
+        assert!(cap_after_first >= (w as usize) * ((h as usize) / 2));
+
+        let frame_b = nv12_to_bgra_with_scratch(
+            &gpu_y,
+            gpu_pitch as u32,
+            &gpu_uv,
+            gpu_pitch as u32,
+            w,
+            h,
+            &mut uv_scratch,
+        )
+        .unwrap();
+        assert_eq!(frame_a.data, reference.data);
+        assert_eq!(frame_b.data, reference.data);
+        assert_eq!(uv_scratch.capacity(), cap_after_first);
+        assert_eq!(uv_scratch.as_ptr(), ptr_after_first);
     }
 
     #[test]

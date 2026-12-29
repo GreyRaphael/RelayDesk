@@ -4018,6 +4018,7 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "windows 0.61.3",
+ "windows-core 0.61.2",
  "windows-service",
  "x11rb",
  "yuvutils-rs",

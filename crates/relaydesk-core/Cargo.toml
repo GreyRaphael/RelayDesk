@@ -52,6 +52,7 @@ portable-pty = { version = "0.9", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }
+windows-core = "0.61"
 windows = { version = "0.61", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",

@@ -2,12 +2,12 @@
 
 use crate::codec::{
     BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoDecoder, VideoEncoder,
-    WallClockPtsTracker, bgra_to_nv12_packed, nv12_to_bgra, update_if_changed,
+    WallClockPtsTracker, bgra_to_nv12_packed, nv12_to_bgra_with_scratch, update_if_changed,
 };
 use bytes::Bytes;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HMODULE, VARIANT_BOOL};
@@ -25,10 +25,10 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer,
-    IMF2DBuffer2, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer,
-    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform, MEError,
-    METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
+    IMF2DBuffer2, IMFActivate, IMFAsyncCallback, IMFAsyncResult, IMFDXGIBuffer,
+    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType,
+    IMFSample, IMFShutdown, IMFTransform, MEError, METransformHaveOutput, METransformNeedInput,
+    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
     MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
@@ -52,10 +52,136 @@ use windows::Win32::System::Variant::{
 };
 use windows::core::{GUID, HRESULT, Interface};
 
-/// Maximum wall-clock time to wait on non-blocking `GetEvent(MF_EVENT_FLAG_NO_WAIT)` per encode
-/// call before aborting/returning so a stalled hardware MFT can never hang the encode thread.
+/// Maximum wall-clock time to wait on event-driven `BeginGetEvent` per encode call before
+/// aborting/returning so a stalled hardware MFT can never hang the encode thread.
 const ASYNC_MFT_EVENT_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_ASYNC_MFT_EVENTS_PER_CALL: usize = 64;
+
+/// Controlled `Send` wrapper for MTA (`COINIT_MULTITHREADED`) COM interfaces that are either
+/// free-threaded/agile (`IMFDXGIDeviceManager`, `IMFAsyncResult`, unactivated `IMFActivate`)
+/// or protected via `ID3D11Multithread::SetMultithreadProtected(true)` (`ID3D11Device`,
+/// `ID3D11DeviceContext`). Always synchronized by a `Mutex` or transferred exclusively.
+struct SendCom<T>(T);
+
+// SAFETY: Every interface wrapped in `SendCom` is initialized in MTA (`ensure_com_and_mf`) and
+// either multithread-protected (D3D11) or free-threaded by Media Foundation contract.
+unsafe impl<T> Send for SendCom<T> {}
+
+type AsyncEventSlot = Arc<(Mutex<Option<SendCom<IMFAsyncResult>>>, Condvar)>;
+
+// `windows-implement 0.60` generates `unsafe fn Release`/`GetTrustLevel` without inner `unsafe`
+// blocks, which triggers Rust 2024's `unsafe_op_in_unsafe_fn` lint under `-D warnings`.
+#[allow(dead_code, unsafe_op_in_unsafe_fn, clippy::all)]
+mod async_cb {
+    use super::{AsyncEventSlot, SendCom};
+    use windows::Win32::Foundation::E_NOTIMPL;
+    use windows::Win32::Media::MediaFoundation::{
+        IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncCallback_Vtbl, IMFAsyncResult,
+    };
+    use windows::core::Ref;
+
+    #[windows_core::implement(IMFAsyncCallback)]
+    pub(super) struct MfEventCallback {
+        pub(super) slot: AsyncEventSlot,
+    }
+
+    impl IMFAsyncCallback_Impl for MfEventCallback_Impl {
+        fn GetParameters(
+            &self,
+            _pdwflags: *mut u32,
+            _pdwqueue: *mut u32,
+        ) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn Invoke(&self, result: Ref<'_, IMFAsyncResult>) -> windows::core::Result<()> {
+            if let Some(res) = result.cloned() {
+                let (lock, cvar) = &*self.slot;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(SendCom(res));
+                cvar.notify_one();
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Event-driven async MFT event waiter (`BeginGetEvent` + `Condvar::wait_timeout`).
+/// Eliminates per-frame `sleep(1~2ms)` oversleep and older-Windows 15.6ms timer jitter while
+/// preserving a hard wall-clock timeout and holding zero references back to the MFT inside the
+/// callback (preventing COM reference cycles).
+struct MfAsyncEventWaiter {
+    ev_gen: IMFMediaEventGenerator,
+    callback: IMFAsyncCallback,
+    slot: AsyncEventSlot,
+    armed: bool,
+}
+
+impl MfAsyncEventWaiter {
+    fn new(ev_gen: IMFMediaEventGenerator) -> Self {
+        let slot: AsyncEventSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let callback: IMFAsyncCallback = async_cb::MfEventCallback {
+            slot: Arc::clone(&slot),
+        }
+        .into();
+        Self {
+            ev_gen,
+            callback,
+            slot,
+            armed: false,
+        }
+    }
+
+    fn next_event(&mut self, deadline: Instant) -> Result<Option<IMFMediaEvent>, CodecError> {
+        if !self.armed {
+            unsafe {
+                self.ev_gen
+                    .BeginGetEvent(&self.callback, None)
+                    .map_err(|e| CodecError::H264(format!("MFT BeginGetEvent failed: {e}")))?;
+            }
+            self.armed = true;
+        }
+
+        let result = {
+            let (lock, cvar) = &*self.slot;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if let Some(res) = guard.take() {
+                    break Some(res);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break None;
+                }
+                let (next_guard, wait_res) = cvar
+                    .wait_timeout(guard, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                if let Some(res) = guard.take() {
+                    break Some(res);
+                }
+                if wait_res.timed_out() {
+                    break None;
+                }
+            }
+        };
+
+        let Some(res) = result else {
+            return Ok(None);
+        };
+        self.armed = false;
+        let ev = unsafe {
+            self.ev_gen
+                .EndGetEvent(&res.0)
+                .map_err(|e| CodecError::H264(format!("MFT EndGetEvent failed: {e}")))?
+        };
+        Ok(Some(ev))
+    }
+}
 
 #[inline]
 fn align_even(v: u32) -> u32 {
@@ -286,10 +412,11 @@ fn convert_cropped_nv12_planes(
     y: &[u8],
     uv: &[u8],
     pitch: u32,
-    plane_w: u32,
-    plane_h: u32,
+    plane_dims: (u32, u32),
     crop: Nv12CropRect,
+    uv_scratch: &mut Vec<u8>,
 ) -> Result<Option<BgraFrame>, CodecError> {
+    let (plane_w, plane_h) = plane_dims;
     if plane_w == 0 || plane_h == 0 {
         return Ok(None);
     }
@@ -340,7 +467,7 @@ fn convert_cropped_nv12_planes(
         )));
     }
 
-    nv12_to_bgra(&y[y_off..], pitch, &uv[uv_off..], pitch, w, h).map(Some)
+    nv12_to_bgra_with_scratch(&y[y_off..], pitch, &uv[uv_off..], pitch, w, h, uv_scratch).map(Some)
 }
 
 fn create_sample_from_bytes(
@@ -398,6 +525,7 @@ fn decode_nv12_sample_to_bgra(
     context: &ID3D11DeviceContext,
     staging_cache: &mut Option<(ID3D11Texture2D, u32, u32, u32)>,
     layout: Nv12SurfaceLayout,
+    uv_scratch: &mut Vec<u8>,
 ) -> Result<Option<BgraFrame>, CodecError> {
     let surface_width = layout.width;
     let surface_height = layout.height;
@@ -501,7 +629,14 @@ fn decode_nv12_sample_to_bgra(
                         .ok_or_else(|| CodecError::H264("DXVA NV12 total size overflow".into()))?;
                     let raw = std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
                     let (y, uv) = raw.split_at(y_bytes);
-                    return convert_cropped_nv12_planes(y, uv, pitch, *stg_w, *stg_h, crop);
+                    return convert_cropped_nv12_planes(
+                        y,
+                        uv,
+                        pitch,
+                        (*stg_w, *stg_h),
+                        crop,
+                        uv_scratch,
+                    );
                 }
             }
 
@@ -544,9 +679,9 @@ fn decode_nv12_sample_to_bgra(
                                     y,
                                     uv,
                                     pitch,
-                                    surface_width,
-                                    surface_height,
+                                    (surface_width, surface_height),
                                     crop,
+                                    uv_scratch,
                                 );
                             }
                         }
@@ -602,9 +737,9 @@ fn decode_nv12_sample_to_bgra(
                                     y,
                                     uv,
                                     pitch,
-                                    surface_width,
-                                    surface_height,
+                                    (surface_width, surface_height),
                                     crop,
+                                    uv_scratch,
                                 );
                             }
                         }
@@ -656,7 +791,14 @@ fn decode_nv12_sample_to_bgra(
         }
         let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
         let (y, uv) = raw.split_at(y_bytes);
-        convert_cropped_nv12_planes(y, &uv[..uv_bytes], stride, surface_width, surface_height, crop)
+        convert_cropped_nv12_planes(
+            y,
+            &uv[..uv_bytes],
+            stride,
+            (surface_width, surface_height),
+            crop,
+            uv_scratch,
+        )
     }
 }
 
@@ -760,7 +902,7 @@ struct ProbedMfEncoder {
 
 struct ActiveMfEncoder {
     // Drop MFT interfaces and shut down `activate` BEFORE releasing the D3D11 device/manager.
-    event_gen: Option<IMFMediaEventGenerator>,
+    event_waiter: Option<MfAsyncEventWaiter>,
     codec_api: Option<ICodecAPI>,
     transform: IMFTransform,
     activate: IMFActivate,
@@ -773,7 +915,7 @@ struct ActiveMfEncoder {
     height: u32,
     pts: WallClockPtsTracker,
     /// Unfulfilled `METransformNeedInput` credits emitted by async HW MFTs (must be honored 1:1
-    /// with `ProcessInput` to avoid deadlocking `GetEvent`).
+    /// with `ProcessInput` to avoid deadlocking `BeginGetEvent`).
     pending_need_input: usize,
     /// FIFO queue of drained encoded packets so multiple `METransformHaveOutput` events before
     /// `METransformNeedInput` never overwrite or drop earlier H.264 packets.
@@ -1027,10 +1169,11 @@ impl MfH264Encoder {
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .map_err(|e| CodecError::H264(format!("START_OF_STREAM failed: {e}")))?;
 
-            let event_gen = if is_async {
-                Some(transform.cast().map_err(|e| {
+            let event_waiter = if is_async {
+                let ev_gen: IMFMediaEventGenerator = transform.cast().map_err(|e| {
                     CodecError::H264(format!("async MFT missing IMFMediaEventGenerator: {e}"))
-                })?)
+                })?;
+                Some(MfAsyncEventWaiter::new(ev_gen))
             } else {
                 None
             };
@@ -1047,7 +1190,7 @@ impl MfH264Encoder {
             self.last_frame.clear();
             self.nv12_valid = false;
             self.active = Some(ActiveMfEncoder {
-                event_gen,
+                event_waiter,
                 codec_api,
                 transform,
                 activate: activate_guard.disarm(),
@@ -1082,11 +1225,10 @@ impl MfH264Encoder {
         let input_sample = create_sample_from_bytes(&self.nv12_buf, sample_time, duration_hns)?;
 
         unsafe {
-            if let Some(ev_gen) = active.event_gen.clone() {
+            if active.event_waiter.is_some() {
                 // Async hardware MFT: honor every `METransformNeedInput` 1:1 with `ProcessInput`,
-                // poll with `MF_EVENT_FLAG_NO_WAIT` against a bounded deadline so a stalled driver
-                // never hangs indefinitely, and buffer outputs in FIFO `queued_outputs` so earlier
-                // packets are never overwritten before being returned.
+                // wait via event-driven `BeginGetEvent` + `Condvar::wait_timeout` (zero sleep
+                // oversleep + bounded timeout), and buffer outputs in FIFO `queued_outputs`.
                 let mut fed = false;
                 if active.pending_need_input > 0 {
                     active.pending_need_input -= 1;
@@ -1108,67 +1250,56 @@ impl MfH264Encoder {
 
                 let deadline = Instant::now() + ASYNC_MFT_EVENT_TIMEOUT;
                 let mut handled_events = 0usize;
-                let mut empty_polls = 0u32;
 
                 while handled_events < MAX_ASYNC_MFT_EVENTS_PER_CALL {
-                    match ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                        Ok(ev) => {
-                            handled_events += 1;
-                            empty_polls = 0;
-                            let ev_type = ev.GetType().map_err(|e| {
-                                CodecError::H264(format!("IMFMediaEvent::GetType failed: {e}"))
-                            })?;
-                            if ev_type == METransformNeedInput.0 as u32 {
-                                if !fed {
-                                    active
-                                        .transform
-                                        .ProcessInput(0, &input_sample, 0)
-                                        .map_err(|e| {
-                                            CodecError::H264(format!(
-                                                "MFT ProcessInput failed: {e}"
-                                            ))
-                                        })?;
-                                    fed = true;
-                                    if let Some(pkt) = active.queued_outputs.pop_front() {
-                                        return Ok(Some(pkt));
-                                    }
-                                } else {
-                                    // MFT wants another input frame before emitting output; credit
-                                    // it and return any already-queued output without deadlocking.
-                                    active.pending_need_input += 1;
-                                    return Ok(active.queued_outputs.pop_front());
-                                }
-                            } else if ev_type == METransformHaveOutput.0 as u32 {
-                                if let Some(pkt) = pull_encoded_output(active)? {
-                                    active.queued_outputs.push_back(pkt);
-                                    if fed {
-                                        return Ok(active.queued_outputs.pop_front());
-                                    }
-                                }
-                            } else if ev_type == MEError.0 as u32 {
-                                let hr = ev.GetStatus().unwrap_or(HRESULT(0));
-                                return Err(CodecError::H264(format!(
-                                    "async MF encoder emitted MEError ({hr:?})"
-                                )));
+                    let next = active
+                        .event_waiter
+                        .as_mut()
+                        .expect("async MF event_waiter checked Some")
+                        .next_event(deadline)?;
+                    let Some(ev) = next else {
+                        if fed {
+                            return Ok(active.queued_outputs.pop_front());
+                        }
+                        return Err(CodecError::H264(
+                            "async MF encoder timed out waiting for METransformNeedInput".into(),
+                        ));
+                    };
+
+                    handled_events += 1;
+                    let ev_type = ev.GetType().map_err(|e| {
+                        CodecError::H264(format!("IMFMediaEvent::GetType failed: {e}"))
+                    })?;
+                    if ev_type == METransformNeedInput.0 as u32 {
+                        if !fed {
+                            active
+                                .transform
+                                .ProcessInput(0, &input_sample, 0)
+                                .map_err(|e| {
+                                    CodecError::H264(format!("MFT ProcessInput failed: {e}"))
+                                })?;
+                            fed = true;
+                            if let Some(pkt) = active.queued_outputs.pop_front() {
+                                return Ok(Some(pkt));
+                            }
+                        } else {
+                            // MFT wants another input frame before emitting output; credit it and
+                            // return any already-queued output without deadlocking.
+                            active.pending_need_input += 1;
+                            return Ok(active.queued_outputs.pop_front());
+                        }
+                    } else if ev_type == METransformHaveOutput.0 as u32 {
+                        if let Some(pkt) = pull_encoded_output(active)? {
+                            active.queued_outputs.push_back(pkt);
+                            if fed {
+                                return Ok(active.queued_outputs.pop_front());
                             }
                         }
-                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                            if Instant::now() >= deadline {
-                                if fed {
-                                    return Ok(active.queued_outputs.pop_front());
-                                }
-                                return Err(CodecError::H264(
-                                    "async MF encoder timed out waiting for METransformNeedInput"
-                                        .into(),
-                                ));
-                            }
-                            empty_polls += 1;
-                            let sleep_ms = if empty_polls <= 5 { 1 } else { 2 };
-                            std::thread::sleep(Duration::from_millis(sleep_ms));
-                        }
-                        Err(e) => {
-                            return Err(CodecError::H264(format!("MFT GetEvent failed: {e}")));
-                        }
+                    } else if ev_type == MEError.0 as u32 {
+                        let hr = ev.GetStatus().unwrap_or(HRESULT(0));
+                        return Err(CodecError::H264(format!(
+                            "async MF encoder emitted MEError ({hr:?})"
+                        )));
                     }
                 }
                 if !fed {
@@ -1318,7 +1449,7 @@ impl VideoEncoder for MfH264Encoder {
     fn is_async_pipeline(&self) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|a| a.event_gen.is_some())
+            .is_some_and(|a| a.event_waiter.is_some())
     }
 }
 
@@ -1389,6 +1520,8 @@ pub struct MfH264Decoder {
     display_height: u32,
     stride: u32,
     sample_index: i64,
+    /// Reusable tightly-packed UV scratch buffer for strided DXVA surfaces (avoids per-frame 1MB alloc).
+    uv_scratch: Vec<u8>,
 }
 
 impl Drop for MfH264Decoder {
@@ -1476,6 +1609,7 @@ impl MfH264Decoder {
                 display_height: 0,
                 stride: 0,
                 sample_index: 0,
+                uv_scratch: Vec::new(),
             };
             dec.select_nv12_output_type()?;
             dec.transform
@@ -1622,6 +1756,7 @@ impl MfH264Decoder {
                                 &self.context,
                                 &mut self.staging_cache,
                                 layout,
+                                &mut self.uv_scratch,
                             )? {
                                 latest_frame = Some(frame);
                             }
