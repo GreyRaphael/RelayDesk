@@ -1,5 +1,43 @@
 # 更新日志 (Changelog)
 
+## v0.6.23
+
+发布 **RelayDesk v0.6.23**（2026-12-29）—— 再次深度压缩中继**首帧出图延迟**（被控端握手窗口期预抓预编首帧 IDR、控制端并行预创建解码器、服务端公网 IP 比对 + 客户端本地子网零等待直连中继），上线 **Windows `relaydesk-app.com` 控制台包装器与 `--log-level` 日志级别参数**彻底解决终端抢行与 `Ctrl+C` 残留占用端口问题，并将**画质模式统一收口至「设置 → 画质与外观」**。
+
+### 中继首帧再加速（端到端零协议变更）
+
+- **被控端预热期提前抓帧并预编首帧 IDR（`2bc4d19`）**：
+  - `PrewarmedSession` 完成硬件编码器预热后，趁 WSS/LAN 握手空窗期直接预抓首帧并编出首个 H.264 IDR（异步硬件 MFT 自动补喂至吐包），`attach()` 时 0 ms 立即发出，并自动去重握手管道中紧随 `SessionHello` 的首条冗余 `RequestKeyframe`。
+  - 未发出首包前将主循环间隔由 `33 ms` 降至 `2 ms`，同时将 Windows 静止桌面一次性 GDI 快照阈值 `DXGI_STATIC_SEED_GRACE` 由 `45 ms` 降至 `16 ms`（单次 20 ms 超时立即出首帧），累计削减约 70~110 ms 串行等待。
+- **控制端并行预创建解码器并消除视频收流阻塞（`1b4cfc9`）**：
+  - 新增 `PrewarmedDecoder`，点击连接发起网络握手的同时即在专用解码线程并行执行 `create_decoder()`（将 Android 跨 Binder 创建 `AMediaCodec` 及桌面端硬解初始化完整隐藏在建连 RTT 内，建连失败自动回收），且建连后立即启动 `video_task` 收包，不再等待 `label_rx` 阻塞。
+- **服务端公网 IP 比对 + 客户端本地子网零等待竞速（`4cb5f86`）**：
+  - 服务端 `/ws/agent` 记录被控端真实来源 IP（支持直连 `ConnectInfo` 与环回/可信反代 `X-Real-IP`/`X-Forwarded-For`），`POST /api/sessions` 比对控制端与被控端公网 IP（同公网 IPv4、同 IPv6 `/64` 或双私有内网保留直连提示；跨不同公网/运营商 CGNAT 直接省略不可达 `target_lan_addrs`），跨网省去 35 ms `LAN_HEAD_START` 并避免向无关内网发包。
+  - 客户端同步新增 `has_matching_local_subnet()` 本地子网检测：无同网段网卡（如手机 4G/5G）时直接以 `0 ms` 并发竞速 WSS 与 LAN。
+
+### Windows CLI 体验重构与 `--log-level` 支持
+
+- **Windows `relaydesk-app.com` 控制台包装器、退出防残留与 `--log-level`（`f966ff4`）**：
+  - Windows 发行包新增极简控制台子系统包装器 `relaydesk-app.com`（Visual Studio `devenv.com` 模式）：双击 `relaydesk-app.exe` 依然零黑框；在 PowerShell / CMD 中运行 `.\relaydesk-app -h` 或 `.\relaydesk-app --host-only` 同步等待子进程，彻底修复提示符抢行、重定向/管道失效以及 PSReadLine 吞掉 `Ctrl+C` 导致后台残留占用 `21121` 端口的问题；并通过 Windows Job Object（`KILL_ON_JOB_CLOSE`）与两段式 `Ctrl+C` 防止任何异常退出留下孤儿进程。
+  - 修复 `AttachConsole` 覆盖已重定向文件/管道句柄的问题，直接运行 `.\relaydesk-app.exe` 时补前置换行缓解粘行；`--host-only` 监听 `Ctrl+C`/`Ctrl+Break`/`Ctrl+Close` 与服务停止事件，并限制 Tokio 运行时收尾超时。
+  - 为 `relaydesk-app` 与 `relaydesk-server` 统一新增 `--log-level <LEVEL>`（支持 `off`/`error`/`warn`/`info`/`debug`/`trace` 简写展开至 RelayDesk 自身 crate 或完整 `RUST_LOG` 表达式，非法拼写立即报错；服务端同步支持 `RELAYDESK_LOG_LEVEL`）以及 `-V`/`--version`。
+
+### 画质设置收口与持久化
+
+- **画质模式统一收口至「设置 → 画质与外观」（`8dc267b`、`ace9770`）**：
+  - 在「设置 → 画质与外观」顶部新增四档分段选择器（**自动 / 流畅 / 均衡 / 高清**）并直观展示每档码率与帧率参数，选择后自动持久化到 `config.json`、立即同步所有已打开会话并作为新连接及断线重连的默认画质。
+  - 移除桌面端「显示」弹窗（标题更新为「显示设置」）与移动端「更多」菜单中的重复画质切换入口，仅保留「连接详情」中的只读状态展示。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.23-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，新增跨公网源 IP 比对优化首帧与 `--log-level`/`-V`） |
+| `relaydesk-app-v0.6.23-windows-x86_64.zip` | Windows 10/11 客户端（含 `relaydesk-app.com` 控制台包装器与 `Ctrl+C` 防残留、预热期预编首帧 IDR、并行解码器预热、统一画质设置与 `--log-level`） |
+| `relaydesk-app-v0.6.23-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / Wayland PipeWire / X11，含预热首帧 IDR、并行解码器预热、子网零等待竞速、统一画质设置与 `--log-level`） |
+| `relaydesk-app-v0.6.23-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含并行预创建 MediaCodec 解码器、跨网 0ms 直连中继与统一画质设置，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.22
 
 发布 **RelayDesk v0.6.22**（2026-12-29）—— 落地**事件驱动 Media Foundation 异步编码与跨会话共享 D3D11/MFT 预热缓存**进一步压缩首帧与重连延迟，升级至 **协议 v2** 并完成**服务端、核心编解码/采集、文件传输与发布门禁**的全方位安全与稳定性加固。
