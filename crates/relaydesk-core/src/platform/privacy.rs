@@ -84,6 +84,7 @@ mod win_blackout {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
     use tracing::warn;
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
@@ -91,21 +92,25 @@ mod win_blackout {
         UpdateWindow,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
         GetMessageW, GetSystemMetrics, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST,
         KillTimer, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-        RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetTimer,
-        SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-        WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-        WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        PostThreadMessageW, RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
+        WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_TIMER,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
     const TIMER_KEEP_TOP_ID: usize = 1;
+    const DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
+    const DROP_QUIT_FALLBACK_AFTER: Duration = Duration::from_millis(500);
 
     thread_local! {
         /// Tracks the single committed blackout HWND on the blackout UI thread so destroying
@@ -115,25 +120,31 @@ mod win_blackout {
 
     pub struct WinBlackout {
         hwnd_raw: usize,
+        thread_id: u32,
         alive: Arc<AtomicBool>,
+        stop_requested: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl WinBlackout {
         pub fn start() -> Result<(Self, &'static str)> {
-            let (tx, rx) = mpsc::channel::<Result<(usize, &'static str)>>();
+            let (tx, rx) = mpsc::channel::<Result<(usize, u32, &'static str)>>();
             let alive = Arc::new(AtomicBool::new(false));
+            let stop_requested = Arc::new(AtomicBool::new(false));
             let alive_thread = Arc::clone(&alive);
+            let stop_thread = Arc::clone(&stop_requested);
             let thread = std::thread::Builder::new()
                 .name("relaydesk-privacy-blackout".into())
-                .spawn(move || run_blackout_window(tx, alive_thread))
+                .spawn(move || run_blackout_window(tx, alive_thread, stop_thread))
                 .context("spawn privacy blackout thread failed")?;
 
             match rx.recv() {
-                Ok(Ok((hwnd_raw, strategy))) => Ok((
+                Ok(Ok((hwnd_raw, thread_id, strategy))) => Ok((
                     Self {
                         hwnd_raw,
+                        thread_id,
                         alive,
+                        stop_requested,
                         thread: Some(thread),
                     },
                     strategy,
@@ -152,18 +163,64 @@ mod win_blackout {
 
     impl Drop for WinBlackout {
         fn drop(&mut self) {
+            self.stop_requested.store(true, Ordering::Release);
+            let mut sent_quit_fallback = false;
+
             if self.hwnd_raw != 0 && self.alive.load(Ordering::Acquire) {
                 unsafe {
-                    let _ = PostMessageW(
+                    if let Err(e) = PostMessageW(
                         Some(HWND(self.hwnd_raw as *mut _)),
                         WM_CLOSE,
                         WPARAM(0),
                         LPARAM(0),
-                    );
+                    ) {
+                        warn!(
+                            error = %e,
+                            "PostMessageW(WM_CLOSE) failed during WinBlackout drop; falling back to PostThreadMessageW(WM_QUIT)"
+                        );
+                        if self.thread_id != 0 {
+                            let _ = PostThreadMessageW(
+                                self.thread_id,
+                                WM_QUIT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                            sent_quit_fallback = true;
+                        }
+                    }
                 }
             }
+
             if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
+                if handle.thread().id() == std::thread::current().id() {
+                    return;
+                }
+                let start = Instant::now();
+                while !handle.is_finished() && start.elapsed() < DROP_JOIN_TIMEOUT {
+                    if !sent_quit_fallback
+                        && self.thread_id != 0
+                        && start.elapsed() >= DROP_QUIT_FALLBACK_AFTER
+                    {
+                        sent_quit_fallback = true;
+                        unsafe {
+                            let _ = PostThreadMessageW(
+                                self.thread_id,
+                                WM_QUIT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else {
+                    warn!(
+                        "WinBlackout UI thread did not exit within {:?}; detaching to prevent Drop deadlock",
+                        DROP_JOIN_TIMEOUT
+                    );
+                }
             }
         }
     }
@@ -364,8 +421,9 @@ mod win_blackout {
     }
 
     fn run_blackout_window(
-        tx: mpsc::Sender<Result<(usize, &'static str)>>,
+        tx: mpsc::Sender<Result<(usize, u32, &'static str)>>,
         alive: Arc<AtomicBool>,
+        stop_requested: Arc<AtomicBool>,
     ) {
         COMMITTED_BLACKOUT_HWND.set(0);
         unsafe {
@@ -406,15 +464,29 @@ mod win_blackout {
             let _ = UpdateWindow(hwnd);
             let _ = SetTimer(Some(hwnd), TIMER_KEEP_TOP_ID, 500, None);
 
+            let thread_id = GetCurrentThreadId();
             alive.store(true, Ordering::Release);
-            let _ = tx.send(Ok((hwnd.0 as usize, strategy)));
+            let _ = tx.send(Ok((hwnd.0 as usize, thread_id, strategy)));
 
+            let mut closing = false;
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if !closing && stop_requested.load(Ordering::Acquire) {
+                    closing = true;
+                    let _ = KillTimer(Some(hwnd), TIMER_KEEP_TOP_ID);
+                    let _ = DestroyWindow(hwnd);
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+
+            // Ensure the overlay window is destroyed even if `PostThreadMessageW(WM_QUIT)`
+            // exited `GetMessageW` directly without passing through `WM_CLOSE`.
+            if COMMITTED_BLACKOUT_HWND.get() != 0 {
+                let _ = KillTimer(Some(hwnd), TIMER_KEEP_TOP_ID);
+                let _ = DestroyWindow(hwnd);
+                COMMITTED_BLACKOUT_HWND.set(0);
+            }
             alive.store(false, Ordering::Release);
-            COMMITTED_BLACKOUT_HWND.set(0);
         }
     }
 }
@@ -422,15 +494,144 @@ mod win_blackout {
 #[cfg(target_os = "linux")]
 mod linux_blackout {
     use anyhow::{Context, Result, bail};
+    use serde::{Deserialize, Serialize};
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, Once};
     use x11rb::connection::{Connection, RequestConnection};
     use x11rb::protocol::randr;
     use x11rb::rust_connection::RustConnection;
 
-    type SavedRamp = (randr::Crtc, Vec<u16>, Vec<u16>, Vec<u16>);
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct SavedRamp {
+        crtc: randr::Crtc,
+        red: Vec<u16>,
+        green: Vec<u16>,
+        blue: Vec<u16>,
+    }
+
+    static ACTIVE_X11_RAMPS: Mutex<Vec<SavedRamp>> = Mutex::new(Vec::new());
+    static ATEXIT_REGISTERED: Once = Once::new();
+
+    unsafe extern "C" {
+        fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
+    }
+
+    extern "C" fn restore_active_x11_gamma_atexit() {
+        let ramps = match ACTIVE_X11_RAMPS.try_lock() {
+            Ok(mut guard) if !guard.is_empty() => std::mem::take(&mut *guard),
+            _ => return,
+        };
+        if let Ok((conn, _)) = RustConnection::connect(None) {
+            let _ = restore_ramps_on_conn(&conn, &ramps);
+        }
+        let _ = fs::remove_file(gamma_backup_path());
+    }
+
+    fn ensure_atexit_registered() {
+        ATEXIT_REGISTERED.call_once(|| unsafe {
+            let _ = atexit(restore_active_x11_gamma_atexit);
+        });
+    }
+
+    fn is_all_zero(r: &[u16], g: &[u16], b: &[u16]) -> bool {
+        r.iter().all(|&v| v == 0) && g.iter().all(|&v| v == 0) && b.iter().all(|&v| v == 0)
+    }
+
+    fn linear_gamma_ramp(size: usize) -> Vec<u16> {
+        if size <= 1 {
+            return vec![u16::MAX; size];
+        }
+        let denom = (size - 1) as u64;
+        (0..size)
+            .map(|i| (((i as u64) * (u16::MAX as u64) + denom / 2) / denom) as u16)
+            .collect()
+    }
+
+    fn gamma_backup_path() -> PathBuf {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            PathBuf::from(dir).join("relaydesk-x11-gamma-backup.json")
+        } else {
+            std::env::temp_dir().join("relaydesk-x11-gamma-backup.json")
+        }
+    }
+
+    fn load_backup_file(path: &Path) -> Vec<SavedRamp> {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<SavedRamp>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_backup_file(path: &Path, ramps: &[SavedRamp]) {
+        if let Ok(json) = serde_json::to_vec(ramps)
+            && let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+        {
+            let _ = file.write_all(&json);
+        }
+    }
+
+    /// Resolve a safe restore gamma ramp for `crtc`: if the current ramp is already all-zeros
+    /// (e.g. left blacked out by a previous hard crash), recover from the persisted backup file
+    /// when available or fall back to a neutral linear identity ramp so we never record `[0; N]`.
+    fn resolve_restore_ramp(
+        crtc: randr::Crtc,
+        size: usize,
+        red: Vec<u16>,
+        green: Vec<u16>,
+        blue: Vec<u16>,
+        backup: &[SavedRamp],
+    ) -> SavedRamp {
+        if !is_all_zero(&red, &green, &blue) {
+            return SavedRamp {
+                crtc,
+                red,
+                green,
+                blue,
+            };
+        }
+        if let Some(prev) = backup.iter().find(|r| {
+            r.crtc == crtc
+                && r.red.len() == size
+                && r.green.len() == size
+                && r.blue.len() == size
+                && !is_all_zero(&r.red, &r.green, &r.blue)
+        }) {
+            return prev.clone();
+        }
+        let linear = linear_gamma_ramp(size);
+        SavedRamp {
+            crtc,
+            red: linear.clone(),
+            green: linear.clone(),
+            blue: linear,
+        }
+    }
+
+    fn restore_ramps_on_conn(conn: &RustConnection, ramps: &[SavedRamp]) -> bool {
+        let mut all_ok = true;
+        for ramp in ramps {
+            if randr::set_crtc_gamma(conn, ramp.crtc, &ramp.red, &ramp.green, &ramp.blue).is_err() {
+                all_ok = false;
+            }
+        }
+        if conn.flush().is_err() {
+            all_ok = false;
+        }
+        all_ok
+    }
 
     pub struct X11GammaBlackout {
         conn: RustConnection,
         saved: Vec<SavedRamp>,
+        backup_path: PathBuf,
     }
 
     impl X11GammaBlackout {
@@ -445,7 +646,11 @@ mod linux_blackout {
                 bail!("XRandR < 1.3");
             }
 
-            let mut saved = Vec::new();
+            let backup_path = gamma_backup_path();
+            let prior_backup = load_backup_file(&backup_path);
+
+            // Pass 1 (read-only): snapshot all active CRTC ramps before mutating any display.
+            let mut planned: Vec<(SavedRamp, usize)> = Vec::new();
             for screen in &conn.setup().roots {
                 let res = randr::get_screen_resources_current(&conn, screen.root)?.reply()?;
                 for crtc in res.crtcs {
@@ -458,25 +663,132 @@ mod linux_blackout {
                         continue;
                     }
                     let cur = randr::get_crtc_gamma(&conn, crtc)?.reply()?;
-                    let zeros = vec![0u16; size];
-                    randr::set_crtc_gamma(&conn, crtc, &zeros, &zeros, &zeros)?.check()?;
-                    saved.push((crtc, cur.red, cur.green, cur.blue));
+                    let ramp = resolve_restore_ramp(
+                        crtc,
+                        size,
+                        cur.red,
+                        cur.green,
+                        cur.blue,
+                        &prior_backup,
+                    );
+                    planned.push((ramp, size));
                 }
             }
-            if saved.is_empty() {
+            if planned.is_empty() {
                 bail!("no active XRandR CRTC with programmable gamma");
             }
-            let _ = conn.flush();
-            Ok(Self { conn, saved })
+
+            // Persist the pre-blackout ramps so a subsequent launch after a hard crash
+            // (SIGKILL/SIGSEGV) recovers original colors instead of capturing all-zeros.
+            let planned_ramps: Vec<SavedRamp> = planned.iter().map(|(r, _)| r.clone()).collect();
+            write_backup_file(&backup_path, &planned_ramps);
+            ensure_atexit_registered();
+
+            // Pass 2 (guarded mutation): wrap `conn` in `Self` before zeroing any CRTC so any
+            // partial failure automatically rolls back every already-zeroed CRTC via `Drop`.
+            let mut guard = Self {
+                conn,
+                saved: Vec::with_capacity(planned.len()),
+                backup_path,
+            };
+            for (ramp, size) in planned {
+                let zeros = vec![0u16; size];
+                randr::set_crtc_gamma(&guard.conn, ramp.crtc, &zeros, &zeros, &zeros)?.check()?;
+                guard.saved.push(ramp.clone());
+                if let Ok(mut active) = ACTIVE_X11_RAMPS.lock() {
+                    active.push(ramp);
+                }
+            }
+            let _ = guard.conn.flush();
+            Ok(guard)
         }
     }
 
     impl Drop for X11GammaBlackout {
         fn drop(&mut self) {
-            for (crtc, r, g, b) in &self.saved {
-                let _ = randr::set_crtc_gamma(&self.conn, *crtc, r, g, b);
+            if !self.saved.is_empty() {
+                let ok = restore_ramps_on_conn(&self.conn, &self.saved);
+                if !ok
+                    && let Ok((fresh_conn, _)) = RustConnection::connect(None)
+                {
+                    let _ = restore_ramps_on_conn(&fresh_conn, &self.saved);
+                }
             }
-            let _ = self.conn.flush();
+            if let Ok(mut active) = ACTIVE_X11_RAMPS.lock() {
+                active.clear();
+            }
+            let _ = fs::remove_file(&self.backup_path);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        #[test]
+        fn linear_gamma_ramp_spans_full_u16_range_monotonically() {
+            let ramp = linear_gamma_ramp(256);
+            assert_eq!(ramp.len(), 256);
+            assert_eq!(ramp[0], 0);
+            assert_eq!(ramp[255], u16::MAX);
+            assert!(ramp.windows(2).all(|w| w[0] < w[1]));
+        }
+
+        #[test]
+        fn resolve_restore_ramp_recovers_from_zeroed_crash_state() {
+            let healthy = SavedRamp {
+                crtc: 42,
+                red: vec![0, 32768, 65535],
+                green: vec![0, 30000, 65535],
+                blue: vec![0, 28000, 65535],
+            };
+
+            // Normal non-zero ramp is preserved verbatim.
+            let kept = resolve_restore_ramp(
+                42,
+                3,
+                healthy.red.clone(),
+                healthy.green.clone(),
+                healthy.blue.clone(),
+                &[],
+            );
+            assert_eq!(kept, healthy);
+
+            // All-zero CRTC recovers original ramp from persisted crash backup.
+            let recovered = resolve_restore_ramp(
+                42,
+                3,
+                vec![0; 3],
+                vec![0; 3],
+                vec![0; 3],
+                std::slice::from_ref(&healthy),
+            );
+            assert_eq!(recovered, healthy);
+
+            // All-zero CRTC with no backup falls back to neutral linear identity ramp.
+            let linear = resolve_restore_ramp(99, 4, vec![0; 4], vec![0; 4], vec![0; 4], &[]);
+            assert_eq!(linear.red, linear_gamma_ramp(4));
+            assert!(!is_all_zero(&linear.red, &linear.green, &linear.blue));
+        }
+
+        #[test]
+        fn backup_file_roundtrips_with_owner_only_permissions() {
+            let path = std::env::temp_dir().join(format!(
+                "relaydesk-x11-gamma-test-{}.json",
+                std::process::id()
+            ));
+            let ramps = vec![SavedRamp {
+                crtc: 7,
+                red: vec![0, 65535],
+                green: vec![0, 65535],
+                blue: vec![0, 65535],
+            }];
+            write_backup_file(&path, &ramps);
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            assert_eq!(load_backup_file(&path), ramps);
+            let _ = fs::remove_file(&path);
         }
     }
 }

@@ -60,7 +60,7 @@ impl YUVSource for PlanarYuvRef<'_> {
 pub struct OpenH264Encoder {
     cfg: EncoderConfig,
     applied_bitrate_bps: u32,
-    last_reinit_at: Instant,
+    last_reinit_at: Option<Instant>,
     encoder: Option<Encoder>,
     enc_width: u32,
     enc_height: u32,
@@ -77,7 +77,7 @@ impl OpenH264Encoder {
     pub fn new(cfg: EncoderConfig) -> Self {
         Self {
             applied_bitrate_bps: cfg.bitrate_bps,
-            last_reinit_at: Instant::now() - OPENH264_REINIT_COOLDOWN,
+            last_reinit_at: Instant::now().checked_sub(OPENH264_REINIT_COOLDOWN),
             cfg,
             encoder: None,
             enc_width: 0,
@@ -164,7 +164,7 @@ impl OpenH264Encoder {
         self.enc_width = width;
         self.enc_height = height;
         self.applied_bitrate_bps = self.cfg.bitrate_bps;
-        self.last_reinit_at = Instant::now();
+        self.last_reinit_at = Some(Instant::now());
         self.encoder = Some(encoder);
         Ok(())
     }
@@ -199,7 +199,9 @@ impl VideoEncoder for OpenH264Encoder {
         let threshold = (self.applied_bitrate_bps / 7).max(200_000);
         if self.encoder.is_some()
             && bitrate_delta >= threshold
-            && self.last_reinit_at.elapsed() >= OPENH264_REINIT_COOLDOWN
+            && self
+                .last_reinit_at
+                .is_none_or(|t| t.elapsed() >= OPENH264_REINIT_COOLDOWN)
         {
             self.encoder = None;
         }

@@ -535,7 +535,10 @@ mod pw_capture {
         mailbox: Arc<Mailbox>,
         quit_rx: pw::channel::Receiver<()>,
     ) -> Result<()> {
-        pw::init();
+        static PW_INIT: std::sync::Once = std::sync::Once::new();
+        PW_INIT.call_once(|| {
+            pw::init();
+        });
         let mainloop = pw::main_loop::MainLoopRc::new(None)?;
         let context = pw::context::ContextRc::new(&mainloop, None)?;
         let core = context.connect_fd_rc(pw_fd, None)?;
@@ -582,15 +585,22 @@ mod pw_capture {
                 };
                 let chunk_offset = data.chunk().offset() as usize;
                 let chunk_size = data.chunk().size() as usize;
-                let chunk_stride = data.chunk().stride() as usize;
+                let chunk_stride_raw = data.chunk().stride();
+                if chunk_stride_raw <= 0 {
+                    return;
+                }
+                let chunk_stride = chunk_stride_raw as usize;
                 let Some(full_raw) = data.data() else {
                     warn!("PipeWire frame has no CPU-mapped memory slice (DMA-BUF only?)");
                     return;
                 };
-                if chunk_size == 0 || chunk_offset.saturating_add(chunk_size) > full_raw.len() {
+                let Some(chunk_end) = chunk_offset.checked_add(chunk_size) else {
+                    return;
+                };
+                if chunk_size == 0 || chunk_end > full_raw.len() {
                     return;
                 }
-                let raw = &full_raw[chunk_offset..chunk_offset + chunk_size];
+                let raw = &full_raw[chunk_offset..chunk_end];
                 let Ok(info) = fmt_proc.lock() else {
                     return;
                 };
@@ -599,18 +609,24 @@ mod pw_capture {
                 if w == 0 || h == 0 {
                     return;
                 }
-                let row_bytes = (w as usize) * 4;
-                let stride = if chunk_stride >= row_bytes {
-                    chunk_stride
-                } else {
-                    row_bytes
+                let Some(row_bytes) = (w as usize).checked_mul(4) else {
+                    return;
                 };
-                if raw.len() < stride * (h as usize) {
+                if chunk_stride < row_bytes {
+                    return;
+                }
+                let stride = chunk_stride;
+                let Some(required_raw) = stride.checked_mul(h as usize) else {
+                    return;
+                };
+                if raw.len() < required_raw {
                     return;
                 }
 
                 let is_rgba = matches!(info.format(), VideoFormat::RGBA | VideoFormat::RGBx);
-                let total_bytes = row_bytes * (h as usize);
+                let Some(total_bytes) = row_bytes.checked_mul(h as usize) else {
+                    return;
+                };
                 // Reuse recycled heap buffer inside PipeWire's real-time callback.
                 let mut bgra = mailbox
                     .recycled
@@ -629,7 +645,9 @@ mod pw_capture {
                         let src = &raw[y * stride..y * stride + row_bytes];
                         let dst = &mut bgra[y * row_bytes..(y + 1) * row_bytes];
                         if is_rgba {
-                            for (dst_px, src_px) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                            let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+                            let (src_chunks, _) = src.as_chunks::<4>();
+                            for (dst_px, src_px) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
                                 dst_px[0] = src_px[2];
                                 dst_px[1] = src_px[1];
                                 dst_px[2] = src_px[0];
@@ -648,10 +666,10 @@ mod pw_capture {
                         stride: row_bytes,
                         data: bgra,
                     });
-                    if let Some(old) = evicted {
-                        if let Ok(mut rec) = mailbox.recycled.lock() {
-                            *rec = Some(old.data);
-                        }
+                    if let Some(old) = evicted
+                        && let Ok(mut rec) = mailbox.recycled.lock()
+                    {
+                        *rec = Some(old.data);
                     }
                     mailbox.notify.notify_one();
                 }

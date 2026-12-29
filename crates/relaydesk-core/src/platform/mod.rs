@@ -244,7 +244,7 @@ pub type RestoreTokenCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Native platform backend factory selecting:
 /// - Windows 10+: DXGI Desktop Duplication + Win32 `SendInput`
-/// - Linux: Wayland `xdg-desktop-portal` (`RemoteDesktop` + `ScreenCast`) + PipeWire
+/// - Linux: Wayland `xdg-desktop-portal` (`RemoteDesktop` + `ScreenCast`) + PipeWire, or X11/XTest
 pub struct PlatformHostBackendFactory {
     #[cfg(target_os = "linux")]
     rt: tokio::runtime::Handle,
@@ -343,7 +343,9 @@ impl HostBackendFactory for PlatformHostBackendFactory {
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
-            anyhow::bail!("host capture/input is only implemented for Windows and Linux Wayland")
+            anyhow::bail!(
+                "host capture/input is only supported on Windows and Linux (X11/Wayland); macOS is currently unsupported"
+            )
         }
     }
 }

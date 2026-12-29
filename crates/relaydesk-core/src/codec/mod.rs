@@ -396,7 +396,72 @@ pub fn bgra_to_nv12_packed(
     .map_err(|e| CodecError::YuvConversion(format!("{e:?}")))
 }
 
+/// Pack or slice a single NV12 plane so it satisfies `yuvutils-rs 0.8.3`'s strict buffer size
+/// checks (`check_interleaved_chroma_channel` requires `uv_stride == width` and
+/// `uv.len() == width * (height / 2)`, and `chunks_exact(y_stride * 2)` requires
+/// `y.len() >= y_stride * height`).
+fn prepare_nv12_plane<'a>(
+    plane: &'a [u8],
+    stride: u32,
+    row_width: usize,
+    rows: usize,
+    require_tight_stride: bool,
+    label: &str,
+) -> Result<(std::borrow::Cow<'a, [u8]>, u32), CodecError> {
+    let stride_usize = stride as usize;
+    if stride_usize < row_width {
+        return Err(CodecError::YuvConversion(format!(
+            "NV12 {label} stride ({stride_usize}) smaller than row width ({row_width})"
+        )));
+    }
+    let min_span = (rows - 1)
+        .checked_mul(stride_usize)
+        .and_then(|v| v.checked_add(row_width))
+        .ok_or_else(|| CodecError::YuvConversion(format!("NV12 {label} plane size overflow")))?;
+    if plane.len() < min_span {
+        return Err(CodecError::BufferTooSmall {
+            expected: min_span,
+            actual: plane.len(),
+        });
+    }
+
+    let tight_len = row_width
+        .checked_mul(rows)
+        .ok_or_else(|| CodecError::YuvConversion(format!("NV12 {label} packed size overflow")))?;
+
+    // Fast zero-copy path when stride already matches tight width (even if trailing padded rows
+    // exist, e.g. 1080p surface padded to 1088 macroblock height).
+    if stride_usize == row_width {
+        return Ok((std::borrow::Cow::Borrowed(&plane[..tight_len]), stride));
+    }
+
+    // For luma, `yuvutils-rs` supports strided slices directly as long as all `rows` full-stride
+    // rows are present in `plane`.
+    if !require_tight_stride
+        && let Some(full_strided_len) = stride_usize.checked_mul(rows)
+        && plane.len() >= full_strided_len
+    {
+        return Ok((
+            std::borrow::Cow::Borrowed(&plane[..full_strided_len]),
+            stride,
+        ));
+    }
+
+    // Repack visible rows tightly to `row_width * rows` (handles GPU pitch > width such as
+    // 256-byte aligned 2048-byte DXVA surfaces, and trimmed final rows from non-zero crop offsets).
+    let mut packed = Vec::with_capacity(tight_len);
+    for r in 0..rows {
+        let start = r * stride_usize;
+        packed.extend_from_slice(&plane[start..start + row_width]);
+    }
+    Ok((std::borrow::Cow::Owned(packed), row_width as u32))
+}
+
 /// Convert NV12 (`y` + interleaved `uv`) to tightly packed BGRA using SIMD `yuvutils-rs`.
+///
+/// Safely handles padded NV12 surfaces (e.g. 1080p decoded into 1088-tall macroblock surfaces
+/// and/or 256-byte GPU-aligned strides such as 2048 bytes) despite `yuvutils-rs 0.8.3` requiring
+/// exact tightly packed UV planes (`uv_stride == width` and `uv.len() == width * (height / 2)`).
 pub fn nv12_to_bgra(
     y: &[u8],
     y_stride: u32,
@@ -411,17 +476,29 @@ pub fn nv12_to_bgra(
         return Err(CodecError::InvalidDimensions { width, height });
     }
 
+    let row_w = w as usize;
+    let y_rows = h as usize;
+    let uv_rows = y_rows / 2;
+
+    let (y_plane, eff_y_stride) = prepare_nv12_plane(y, y_stride, row_w, y_rows, false, "Y")?;
+    let (uv_plane, eff_uv_stride) = prepare_nv12_plane(uv, uv_stride, row_w, uv_rows, true, "UV")?;
+
     let bi_planar = YuvBiPlanarImage {
-        y_plane: y,
-        y_stride,
-        uv_plane: uv,
-        uv_stride,
+        y_plane: y_plane.as_ref(),
+        y_stride: eff_y_stride,
+        uv_plane: uv_plane.as_ref(),
+        uv_stride: eff_uv_stride,
         width: w,
         height: h,
     };
 
-    let bgra_stride = (w as usize) * 4;
-    let mut bgra = vec![0u8; bgra_stride * (h as usize)];
+    let bgra_stride = row_w
+        .checked_mul(4)
+        .ok_or_else(|| CodecError::YuvConversion("BGRA stride overflow".into()))?;
+    let bgra_len = bgra_stride
+        .checked_mul(y_rows)
+        .ok_or_else(|| CodecError::YuvConversion("BGRA buffer size overflow".into()))?;
+    let mut bgra = vec![0u8; bgra_len];
     yuv_nv12_to_bgra(
         &bi_planar,
         &mut bgra,
@@ -461,6 +538,102 @@ mod tests {
         assert_eq!((dst.width, dst.height), (w, h));
         // Green channel must stay dominant after BT.601 limited roundtrip.
         assert!(dst.data[1] > 170 && dst.data[0] < 70 && dst.data[2] < 70);
+    }
+
+    #[test]
+    fn nv12_to_bgra_handles_1080p_macroblock_height_and_2048_gpu_pitch() {
+        let (w, h) = (1920u32, 1080u32);
+        let padded_h = 1088usize;
+        let gpu_pitch = 2048usize;
+        let bgra_stride = (w as usize) * 4;
+
+        // Paint distinct colors in top-left (green), center (blue), and bottom-right (red)
+        // so both row stride packing and final visible scanline (y=1079) are verified.
+        let mut src = vec![0u8; bgra_stride * (h as usize)];
+        for y in 0..(h as usize) {
+            let row = &mut src[y * bgra_stride..(y + 1) * bgra_stride];
+            let (pixels, _) = row.as_chunks_mut::<4>();
+            for (x, px) in pixels.iter_mut().enumerate() {
+                if y < 360 {
+                    *px = [30, 200, 40, 255]; // green
+                } else if y < 720 && (640..1280).contains(&x) {
+                    *px = [210, 40, 30, 255]; // blue
+                } else {
+                    *px = [30, 40, 210, 255]; // red
+                }
+            }
+        }
+
+        let mut tight_nv12 = Vec::new();
+        bgra_to_nv12_packed(&src, bgra_stride, w, h, &mut tight_nv12).unwrap();
+        let tight_y_len = (w as usize) * (h as usize);
+        let tight_y = &tight_nv12[..tight_y_len];
+        let tight_uv = &tight_nv12[tight_y_len..];
+        let reference = nv12_to_bgra(tight_y, w, tight_uv, w, w, h).unwrap();
+
+        // Case 1: 1920x1080 padded to 1088 macroblock height with tight 1920 stride
+        // (uv.len() == 1920 * 544 != 1920 * 540, which previously failed yuvutils-rs 0.8.3).
+        let mut mb_y = vec![0xAAu8; (w as usize) * padded_h];
+        mb_y[..tight_y.len()].copy_from_slice(tight_y);
+        let mut mb_uv = vec![0x55u8; (w as usize) * (padded_h / 2)];
+        mb_uv[..tight_uv.len()].copy_from_slice(tight_uv);
+        let out_mb = nv12_to_bgra(&mb_y, w, &mb_uv, w, w, h).unwrap();
+        assert_eq!((out_mb.width, out_mb.height), (w, h));
+        assert_eq!(out_mb.data, reference.data);
+
+        // Case 2: 1920x1080 padded to 1088 height AND 2048-byte DXVA GPU pitch.
+        let mut gpu_y = vec![0xEEu8; gpu_pitch * padded_h];
+        for r in 0..(h as usize) {
+            let src_row = &tight_y[r * (w as usize)..(r + 1) * (w as usize)];
+            gpu_y[r * gpu_pitch..r * gpu_pitch + (w as usize)].copy_from_slice(src_row);
+        }
+        let mut gpu_uv = vec![0x11u8; gpu_pitch * (padded_h / 2)];
+        for r in 0..((h as usize) / 2) {
+            let src_row = &tight_uv[r * (w as usize)..(r + 1) * (w as usize)];
+            gpu_uv[r * gpu_pitch..r * gpu_pitch + (w as usize)].copy_from_slice(src_row);
+        }
+        let out_gpu = nv12_to_bgra(&gpu_y, gpu_pitch as u32, &gpu_uv, gpu_pitch as u32, w, h)
+            .expect("1080p NV12 with 1088 height and 2048 GPU pitch must succeed");
+        assert_eq!((out_gpu.width, out_gpu.height), (w, h));
+        assert_eq!(out_gpu.data, reference.data);
+
+        // Spot-check top-left green, center blue, and bottom-right (1919, 1079) red pixels.
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let off = y * out_gpu.stride + x * 4;
+            out_gpu.data[off..off + 4].try_into().unwrap()
+        };
+        let tl = px_at(0, 0);
+        assert!(tl[1] > 170 && tl[0] < 70 && tl[2] < 70, "tl={tl:?}");
+        let mid = px_at(960, 540);
+        assert!(mid[0] > 170 && mid[1] < 70 && mid[2] < 70, "mid={mid:?}");
+        let br = px_at(1919, 1079);
+        assert!(br[2] > 170 && br[0] < 70 && br[1] < 70, "br={br:?}");
+
+        // Case 3: Trimmed final-row buffer (e.g. non-zero display aperture OffsetX reaching end of surface).
+        let trimmed_y_len = gpu_pitch * ((h as usize) - 1) + (w as usize);
+        let trimmed_uv_len = gpu_pitch * (((h as usize) / 2) - 1) + (w as usize);
+        let out_trimmed = nv12_to_bgra(
+            &gpu_y[..trimmed_y_len],
+            gpu_pitch as u32,
+            &gpu_uv[..trimmed_uv_len],
+            gpu_pitch as u32,
+            w,
+            h,
+        )
+        .expect("trimmed final-row strided NV12 must succeed");
+        assert_eq!(out_trimmed.data, reference.data);
+
+        // Case 4: Invalid stride or short planes return Err cleanly (never panic).
+        assert!(nv12_to_bgra(&gpu_y, w - 2, &gpu_uv, gpu_pitch as u32, w, h).is_err());
+        assert!(nv12_to_bgra(&gpu_y, gpu_pitch as u32, &gpu_uv, w - 2, w, h).is_err());
+        assert!(
+            nv12_to_bgra(&gpu_y[..trimmed_y_len - 1], gpu_pitch as u32, &gpu_uv, gpu_pitch as u32, w, h)
+                .is_err()
+        );
+        assert!(
+            nv12_to_bgra(&gpu_y, gpu_pitch as u32, &gpu_uv[..trimmed_uv_len - 1], gpu_pitch as u32, w, h)
+                .is_err()
+        );
     }
 
     #[test]

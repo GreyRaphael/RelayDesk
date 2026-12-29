@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, GetLastError, HANDLE, HMODULE, LPARAM, RECT, WPARAM,
+    CloseHandle, ERROR_SUCCESS, FreeLibrary, GetLastError, HANDLE, HMODULE, LPARAM, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -54,7 +54,9 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
@@ -900,8 +902,19 @@ fn is_input_desktop_inaccessible() -> bool {
 pub fn invoke_send_sas_local() -> Result<()> {
     type SendSasFn = unsafe extern "system" fn(as_user: BOOL);
 
+    struct LoadedLibraryGuard(HMODULE);
+    impl Drop for LoadedLibraryGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+
     unsafe {
-        let module = LoadLibraryW(w!("sas.dll")).context("LoadLibraryW(sas.dll) failed")?;
+        let module = LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            .context("LoadLibraryExW(sas.dll, LOAD_LIBRARY_SEARCH_SYSTEM32) failed")?;
+        let _lib_guard = LoadedLibraryGuard(module);
         let proc = GetProcAddress(module, s!("SendSAS"))
             .context("GetProcAddress(SendSAS) not found in sas.dll")?;
         let send_sas: SendSasFn = std::mem::transmute(proc);
@@ -1019,8 +1032,9 @@ pub struct WindowsDxgiCapturer {
     active_index: u32,
     shared_monitor: ActiveMonitorShared,
     captured_first_frame: bool,
+    seeded_static_dxgi_frame: bool,
     dxgi_wait_started_at: Instant,
-    last_dxgi_reprobe_at: Instant,
+    last_dxgi_reprobe_at: Option<Instant>,
     awake_applied_on_thread: bool,
     vdd_lease: Option<windows_vdd::AutoVddLease>,
     tried_auto_vdd: bool,
@@ -1114,8 +1128,9 @@ impl WindowsDxgiCapturer {
                     active_index,
                     shared_monitor,
                     captured_first_frame: false,
+                    seeded_static_dxgi_frame: false,
                     dxgi_wait_started_at: now,
-                    last_dxgi_reprobe_at: now,
+                    last_dxgi_reprobe_at: Some(now),
                     awake_applied_on_thread: false,
                     vdd_lease,
                     tried_auto_vdd,
@@ -1151,8 +1166,9 @@ impl WindowsDxgiCapturer {
                     active_index: 0,
                     shared_monitor,
                     captured_first_frame: false,
+                    seeded_static_dxgi_frame: false,
                     dxgi_wait_started_at: now,
-                    last_dxgi_reprobe_at: now,
+                    last_dxgi_reprobe_at: Some(now),
                     awake_applied_on_thread: false,
                     vdd_lease,
                     tried_auto_vdd,
@@ -1198,10 +1214,14 @@ impl WindowsDxgiCapturer {
         if self.state.is_some() {
             return true;
         }
-        if self.gdi_fallback_active && self.last_dxgi_reprobe_at.elapsed() < DXGI_REPROBE_INTERVAL {
+        if self.gdi_fallback_active
+            && self
+                .last_dxgi_reprobe_at
+                .is_some_and(|t| t.elapsed() < DXGI_REPROBE_INTERVAL)
+        {
             return false;
         }
-        self.last_dxgi_reprobe_at = Instant::now();
+        self.last_dxgi_reprobe_at = Some(Instant::now());
         let _ = sync_thread_to_input_desktop();
         match init_duplication(self.active_index, existing_device) {
             Ok(rebuilt) => {
@@ -1254,7 +1274,8 @@ impl WindowsDxgiCapturer {
                     Ok(Some(lease)) => {
                         info!("auto-plugged virtual monitor after headless low-res GDI fallback");
                         self.vdd_lease = Some(lease);
-                        self.last_dxgi_reprobe_at = Instant::now() - DXGI_REPROBE_INTERVAL;
+                        self.last_dxgi_reprobe_at =
+                            Instant::now().checked_sub(DXGI_REPROBE_INTERVAL);
                     }
                     Ok(None) => {}
                     Err(e) => warn!(error = %e, "failed to auto-plug virtual monitor on GDI fallback"),
@@ -1313,7 +1334,10 @@ impl WindowsDxgiCapturer {
         }
         let surface = self.gdi.as_mut().context("GDI capture surface missing")?;
         let frame = surface.capture_rect(self.active_rect, &mut self.recycled_bgra)?;
-        self.captured_first_frame = true;
+        // Mark the one-shot seed as emitted WITHOUT setting `captured_first_frame = true`, so a
+        // >800x600 headless display where DXGI never produces real frames still transitions into
+        // continuous GDI fallback once `DXGI_FIRST_FRAME_GRACE` expires instead of freezing.
+        self.seeded_static_dxgi_frame = true;
         Ok(Some(frame))
     }
 }
@@ -1499,9 +1523,10 @@ impl ScreenCapturer for WindowsDxgiCapturer {
                 (old.device, old.context)
             });
             self.captured_first_frame = false;
+            self.seeded_static_dxgi_frame = false;
             self.last_gdi_frame.clear();
             self.dxgi_wait_started_at = Instant::now();
-            self.last_dxgi_reprobe_at = Instant::now() - DXGI_REPROBE_INTERVAL;
+            self.last_dxgi_reprobe_at = Instant::now().checked_sub(DXGI_REPROBE_INTERVAL);
             if !self.try_ensure_dxgi_with_device(prev_dev) {
                 self.refresh_gdi_displays();
             }
@@ -1536,9 +1561,10 @@ impl ScreenCapturer for WindowsDxgiCapturer {
         self.state = None;
         self.gdi = None;
         self.captured_first_frame = false;
+        self.seeded_static_dxgi_frame = false;
         self.last_gdi_frame.clear();
         self.dxgi_wait_started_at = Instant::now();
-        self.last_dxgi_reprobe_at = Instant::now() - DXGI_REPROBE_INTERVAL;
+        self.last_dxgi_reprobe_at = Instant::now().checked_sub(DXGI_REPROBE_INTERVAL);
         if !self.try_ensure_dxgi() {
             self.refresh_gdi_displays();
         }
@@ -1575,9 +1601,10 @@ impl ScreenCapturer for WindowsDxgiCapturer {
         if sync_thread_to_input_desktop() {
             self.state = None;
             self.captured_first_frame = false;
+            self.seeded_static_dxgi_frame = false;
             self.last_gdi_frame.clear();
             self.dxgi_wait_started_at = Instant::now();
-            self.last_dxgi_reprobe_at = Instant::now() - DXGI_REPROBE_INTERVAL;
+            self.last_dxgi_reprobe_at = Instant::now().checked_sub(DXGI_REPROBE_INTERVAL);
         }
 
         let has_dxgi = self.try_ensure_dxgi();
@@ -1697,40 +1724,66 @@ impl ScreenCapturer for WindowsDxgiCapturer {
                                             )
                                             .context("D3D11 Map staging failed")?;
 
-                                        let width = state_w as usize;
-                                        let height = state_h as usize;
-                                        let row_bytes = width * 4;
-                                        let total_bytes = row_bytes * height;
-                                        let pitch = mapped.RowPitch as usize;
-                                        let mut bgra = recycled_bgra.take().unwrap_or_default();
-                                        if bgra.len() != total_bytes {
-                                            bgra.resize(total_bytes, 0);
-                                        }
-
-                                        let src_base = mapped.pData as *const u8;
-                                        if pitch == row_bytes {
-                                            let src_all =
-                                                std::slice::from_raw_parts(src_base, total_bytes);
-                                            bgra.copy_from_slice(src_all);
-                                        } else {
-                                            for y in 0..height {
-                                                let src_row = std::slice::from_raw_parts(
-                                                    src_base.add(y * pitch),
-                                                    row_bytes,
+                                        let copy_mapped = (|| -> Result<BgraFrame> {
+                                            let width = state_w as usize;
+                                            let height = state_h as usize;
+                                            if width == 0 || height == 0 {
+                                                anyhow::bail!(
+                                                    "DXGI staging frame has zero dimension ({state_w}x{state_h})"
                                                 );
-                                                bgra[y * row_bytes..(y + 1) * row_bytes]
-                                                    .copy_from_slice(src_row);
                                             }
-                                        }
+                                            let row_bytes = width
+                                                .checked_mul(4)
+                                                .context("DXGI frame row_bytes overflow")?;
+                                            let total_bytes = row_bytes
+                                                .checked_mul(height)
+                                                .context("DXGI frame total_bytes overflow")?;
+                                            if mapped.pData.is_null() {
+                                                anyhow::bail!("D3D11 Map returned null pData");
+                                            }
+                                            let pitch = mapped.RowPitch as usize;
+                                            if pitch < row_bytes {
+                                                anyhow::bail!(
+                                                    "D3D11 Map returned invalid RowPitch ({pitch} < row_bytes {row_bytes})"
+                                                );
+                                            }
+                                            let _ = (height - 1)
+                                                .checked_mul(pitch)
+                                                .and_then(|v| v.checked_add(row_bytes))
+                                                .context("DXGI mapped span overflow")?;
 
+                                            let mut bgra = recycled_bgra.take().unwrap_or_default();
+                                            if bgra.len() != total_bytes {
+                                                bgra.resize(total_bytes, 0);
+                                            }
+
+                                            let src_base = mapped.pData as *const u8;
+                                            if pitch == row_bytes {
+                                                let src_all = std::slice::from_raw_parts(
+                                                    src_base,
+                                                    total_bytes,
+                                                );
+                                                bgra.copy_from_slice(src_all);
+                                            } else {
+                                                for y in 0..height {
+                                                    let src_row = std::slice::from_raw_parts(
+                                                        src_base.add(y * pitch),
+                                                        row_bytes,
+                                                    );
+                                                    bgra[y * row_bytes..(y + 1) * row_bytes]
+                                                        .copy_from_slice(src_row);
+                                                }
+                                            }
+
+                                            Ok(BgraFrame {
+                                                width: state_w,
+                                                height: state_h,
+                                                stride: row_bytes,
+                                                data: bgra,
+                                            })
+                                        })();
                                         state.context.Unmap(&state.staging, 0);
-
-                                        Ok(BgraFrame {
-                                            width: state_w,
-                                            height: state_h,
-                                            stride: row_bytes,
-                                            data: bgra,
-                                        })
+                                        copy_mapped
                                     })();
                                     let _ = state.duplication.ReleaseFrame();
                                     match copy_result {
@@ -1769,6 +1822,7 @@ impl ScreenCapturer for WindowsDxgiCapturer {
                     self.last_gdi_frame.clear();
                 }
                 self.captured_first_frame = true;
+                self.seeded_static_dxgi_frame = false;
                 return Ok(Some(frame));
             }
 
@@ -1791,6 +1845,7 @@ impl ScreenCapturer for WindowsDxgiCapturer {
         if self.state.is_some()
             && !self.gdi_fallback_active
             && !self.captured_first_frame
+            && !self.seeded_static_dxgi_frame
             && !maybe_headless_basic
             && self.dxgi_wait_started_at.elapsed() >= DXGI_STATIC_SEED_GRACE
             && let Ok(Some(seed)) = self.capture_gdi_oneshot()

@@ -15,7 +15,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -470,17 +470,27 @@ fn find_winlogon_pid(target_session: u32) -> Option<u32> {
     }
 }
 
+const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
+
 /// Named-pipe IPC server allowing the desktop GUI (even non-elevated) and the SYSTEM worker
 /// to query status, request config reload, or invoke Session-0 `SendSAS(FALSE)`.
 async fn run_named_pipe_server(shared: Arc<SharedServiceState>) {
+    let mut first_instance = true;
     loop {
         if shared.stop_flag.load(Ordering::Acquire) {
             break;
         }
-        let server = match create_accessible_pipe_server() {
-            Ok(s) => s,
+        let server = match create_accessible_pipe_server(first_instance) {
+            Ok(s) => {
+                first_instance = false;
+                s
+            }
             Err(e) => {
-                warn!(error = %e, "failed to create service named pipe; retrying");
+                warn!(
+                    error = %e,
+                    first_instance,
+                    "failed to create service named pipe; retrying"
+                );
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
@@ -492,35 +502,44 @@ async fn run_named_pipe_server(shared: Arc<SharedServiceState>) {
 
         let shared_conn = Arc::clone(&shared);
         tokio::spawn(async move {
-            let mut reader = BufReader::new(server);
+            let mut reader = BufReader::new(server.take(MAX_IPC_LINE_BYTES + 1));
             let mut line = String::new();
-            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                return;
-            }
-            let resp = match decode_line::<ServiceRequest>(&line) {
-                Ok(ServiceRequest::Status) => ServiceResponse::Status {
-                    running: !shared_conn.stop_flag.load(Ordering::Relaxed),
-                    active_session_id: shared_conn.active_session_id.load(Ordering::Relaxed),
-                    worker_pid: shared_conn.worker_pid.lock().ok().and_then(|g| *g),
-                    config_path: shared_conn.config_path.display().to_string(),
-                },
-                Ok(ServiceRequest::ReloadConfig) => {
-                    shared_conn.reload_flag.store(true, Ordering::Release);
-                    shared_conn.wake.notify_one();
-                    ServiceResponse::Ok
+            let bytes_read = match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            let resp = if (bytes_read as u64) > MAX_IPC_LINE_BYTES || !line.ends_with('\n') {
+                ServiceResponse::Error {
+                    message: format!(
+                        "IPC request exceeded {MAX_IPC_LINE_BYTES}-byte limit or lacked newline"
+                    ),
                 }
-                Ok(ServiceRequest::SendSas) => match invoke_send_sas_local() {
-                    Ok(()) => ServiceResponse::Ok,
-                    Err(e) => ServiceResponse::Error {
-                        message: e.to_string(),
+            } else {
+                match decode_line::<ServiceRequest>(&line) {
+                    Ok(ServiceRequest::Status) => ServiceResponse::Status {
+                        running: !shared_conn.stop_flag.load(Ordering::Relaxed),
+                        active_session_id: shared_conn.active_session_id.load(Ordering::Relaxed),
+                        worker_pid: shared_conn.worker_pid.lock().ok().and_then(|g| *g),
+                        config_path: shared_conn.config_path.display().to_string(),
                     },
-                },
-                Err(e) => ServiceResponse::Error {
-                    message: format!("invalid IPC request: {e}"),
-                },
+                    Ok(ServiceRequest::ReloadConfig) => {
+                        shared_conn.reload_flag.store(true, Ordering::Release);
+                        shared_conn.wake.notify_one();
+                        ServiceResponse::Ok
+                    }
+                    Ok(ServiceRequest::SendSas) => match invoke_send_sas_local() {
+                        Ok(()) => ServiceResponse::Ok,
+                        Err(e) => ServiceResponse::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => ServiceResponse::Error {
+                        message: format!("invalid IPC request: {e}"),
+                    },
+                }
             };
             if let Ok(encoded) = encode_line(&resp) {
-                let mut pipe = reader.into_inner();
+                let mut pipe = reader.into_inner().into_inner();
                 let _ = pipe.write_all(encoded.as_bytes()).await;
                 let _ = pipe.flush().await;
             }
@@ -528,12 +547,15 @@ async fn run_named_pipe_server(shared: Arc<SharedServiceState>) {
     }
 }
 
-fn create_accessible_pipe_server() -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
-    // Allow Authenticated Users read/write + SYSTEM & Administrators full control.
+fn create_accessible_pipe_server(
+    first_instance: bool,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    // Allow Interactive Users (local desktop GUI) read/write + SYSTEM & Administrators full control,
+    // blocking remote/network/batch accounts.
     unsafe {
         let mut sd = PSECURITY_DESCRIPTOR::default();
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:(A;;GRGW;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)"),
+            w!("D:(A;;GRGW;;;IU)(A;;GA;;;SY)(A;;GA;;;BA)"),
             SDDL_REVISION_1,
             &mut sd,
             None,
@@ -545,7 +567,10 @@ fn create_accessible_pipe_server() -> Result<tokio::net::windows::named_pipe::Na
             lpSecurityDescriptor: sd.0,
             bInheritHandle: BOOL(0),
         };
-        let pipe = ServerOptions::new().create_with_security_attributes_raw(
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(first_instance)
+            .reject_remote_clients(true);
+        let pipe = opts.create_with_security_attributes_raw(
             WINDOWS_SERVICE_PIPE,
             (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
         );
@@ -558,7 +583,7 @@ fn create_accessible_pipe_server() -> Result<tokio::net::windows::named_pipe::Na
 /// Uses blocking OS file I/O rather than spawning a Tokio runtime so it is safe to call
 /// from UI threads, dedicated OS threads, or inside existing Tokio worker tasks.
 fn send_ipc_request_sync(req: &ServiceRequest) -> Result<ServiceResponse> {
-    use std::io::{BufRead, Write};
+    use std::io::{BufRead, Read, Write};
 
     const ERROR_PIPE_BUSY: i32 = 231;
     let mut last_err = None;
@@ -589,9 +614,12 @@ fn send_ipc_request_sync(req: &ServiceRequest) -> Result<ServiceResponse> {
     pipe.write_all(encoded.as_bytes())?;
     pipe.flush()?;
 
-    let mut reader = std::io::BufReader::new(pipe);
+    let mut reader = std::io::BufReader::new(pipe.take(MAX_IPC_LINE_BYTES + 1));
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let n = reader.read_line(&mut line)?;
+    if (n as u64) > MAX_IPC_LINE_BYTES {
+        bail!("service IPC response exceeded {MAX_IPC_LINE_BYTES}-byte limit");
+    }
     Ok(decode_line(&line)?)
 }
 
