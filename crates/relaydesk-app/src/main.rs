@@ -209,7 +209,7 @@ fn build_log_filter(
 }
 
 enum ActiveHost {
-    InProcess(InProcessHostRuntime),
+    InProcess(Box<InProcessHostRuntime>),
     #[cfg(target_os = "windows")]
     WindowsService { direct_port: u16 },
 }
@@ -259,16 +259,16 @@ impl DesktopPlatformBridge {
                 direct_port: initial_cfg.direct_port,
             }
         } else {
-            ActiveHost::InProcess(InProcessHostRuntime::new(
+            ActiveHost::InProcess(Box::new(InProcessHostRuntime::new(
                 rt.handle().clone(),
                 Arc::clone(&backend),
-            ))
+            )))
         };
         #[cfg(not(target_os = "windows"))]
-        let host = ActiveHost::InProcess(InProcessHostRuntime::new(
+        let host = ActiveHost::InProcess(Box::new(InProcessHostRuntime::new(
             rt.handle().clone(),
             Arc::clone(&backend),
-        ));
+        )));
 
         Self {
             rt,
@@ -301,10 +301,10 @@ impl DesktopPlatformBridge {
                 *slot = ActiveHost::WindowsService { direct_port };
             }
             (false, slot @ ActiveHost::WindowsService { .. }) => {
-                *slot = ActiveHost::InProcess(InProcessHostRuntime::new(
+                *slot = ActiveHost::InProcess(Box::new(InProcessHostRuntime::new(
                     self.rt.handle().clone(),
                     Arc::clone(&self.backend),
-                ));
+                )));
             }
             (false, ActiveHost::InProcess(_)) => {}
         }
