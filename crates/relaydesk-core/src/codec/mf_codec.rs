@@ -1017,7 +1017,12 @@ impl MfH264Decoder {
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
             if let Ok(api) = transform.cast::<ICodecAPI>() {
-                set_codec_bool(&api, &CODECAPI_AVLowLatencyMode, true);
+                let _ = set_codec_bool(
+                    &api,
+                    &CODECAPI_AVLowLatencyMode,
+                    "DecoderLowLatencyMode",
+                    true,
+                );
             }
 
             let manager_unknown: windows::core::IUnknown = manager
