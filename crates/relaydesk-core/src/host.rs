@@ -872,69 +872,145 @@ struct InitialDisplaySnapshot {
     display_count: usize,
 }
 
-/// Schedules up to 2 low-cost post-motion refinement frames once an idle-skipping capturer
-/// (e.g. Windows DXGI) settles after a rapid scroll/motion burst, letting H.264 rate control
-/// sharpen high-QP residual text blur without wasting idle bandwidth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefinementKind {
+    /// Immediately flush frames buffered inside an async HW encoder pipeline (e.g. Win10 MFT).
+    AsyncDrain,
+    /// Feed cached static frames so H.264 rate control lowers QP to razor-sharp text.
+    ClarityPass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameOrigin {
+    Real,
+    ForcedIdr,
+    Prime,
+    Refine(RefinementKind),
+}
+
+/// Two-phase idle frame refresher modeled after RustDesk's `StaticRefresh` + async-drain loop:
+/// 1. When the active encoder runs an asynchronous pipeline (`is_async_pipeline() == true`),
+///    drains up to `ASYNC_DRAIN_PASSES` frames immediately after screen updates stop so the
+///    final stopped frame is never trapped inside the HW MFT queue.
+/// 2. After `INITIAL_DELAY` (100 ms) of idle, feeds cached repeat frames at `>= 33 ms` intervals
+///    up to a backend-appropriate convergence budget (`40` for HW H.264, `12` for SW OpenH264)
+///    so H.264 rate control sharpens high-QP text blur without wasting idle bandwidth.
 struct StaticRefinementTracker {
-    burst_frames: u32,
-    last_activity_at: Option<Instant>,
-    passes_sent: u8,
+    active: bool,
+    last_step_at: Option<Instant>,
+    drain_attempts: u8,
+    emitted_passes: u16,
+    no_output_streak: u8,
 }
 
 impl StaticRefinementTracker {
-    const MIN_BURST_FRAMES: u32 = 4;
-    const MAX_PASSES: u8 = 2;
-    const BURST_GAP: Duration = Duration::from_millis(250);
-    const FIRST_DELAY: Duration = Duration::from_millis(160);
-    const NEXT_DELAY: Duration = Duration::from_millis(180);
+    const ASYNC_DRAIN_PASSES: u8 = 3;
+    const HW_CLARITY_BUDGET: u16 = 40;
+    const SW_CLARITY_BUDGET: u16 = 12;
+    const MAX_NO_OUTPUT_STREAK: u8 = 6;
+    const DRAIN_INTERVAL: Duration = Duration::from_millis(16);
+    const INITIAL_DELAY: Duration = Duration::from_millis(100);
+    const MIN_REPEAT_INTERVAL: Duration = Duration::from_millis(33);
 
     fn new() -> Self {
         Self {
-            burst_frames: 0,
-            last_activity_at: None,
-            passes_sent: 0,
+            active: false,
+            last_step_at: None,
+            drain_attempts: 0,
+            emitted_passes: 0,
+            no_output_streak: 0,
+        }
+    }
+
+    fn budget_for(backend: crate::codec::CodecBackend) -> u16 {
+        match backend {
+            crate::codec::CodecBackend::MediaFoundation | crate::codec::CodecBackend::Vaapi => {
+                Self::HW_CLARITY_BUDGET
+            }
+            crate::codec::CodecBackend::OpenH264 | crate::codec::CodecBackend::MediaCodec => {
+                Self::SW_CLARITY_BUDGET
+            }
         }
     }
 
     fn on_real_frame(&mut self, now: Instant) {
-        if self
-            .last_activity_at
-            .is_some_and(|prev| now.saturating_duration_since(prev) > Self::BURST_GAP)
-        {
-            self.burst_frames = 0;
-        }
-        self.burst_frames = self.burst_frames.saturating_add(1);
-        self.last_activity_at = Some(now);
-        self.passes_sent = 0;
+        self.active = true;
+        self.last_step_at = Some(now);
+        self.drain_attempts = 0;
+        self.emitted_passes = 0;
+        self.no_output_streak = 0;
     }
 
     fn reset(&mut self) {
-        self.burst_frames = 0;
-        self.last_activity_at = None;
-        self.passes_sent = 0;
+        self.active = false;
+        self.last_step_at = None;
+        self.drain_attempts = 0;
+        self.emitted_passes = 0;
+        self.no_output_streak = 0;
     }
 
-    fn should_refine(&mut self, now: Instant) -> bool {
-        if self.burst_frames < Self::MIN_BURST_FRAMES || self.passes_sent >= Self::MAX_PASSES {
-            return false;
+    fn next_step(
+        &mut self,
+        now: Instant,
+        frame_interval: Duration,
+        backend: crate::codec::CodecBackend,
+        is_async: bool,
+    ) -> Option<RefinementKind> {
+        if !self.active || self.no_output_streak >= Self::MAX_NO_OUTPUT_STREAK {
+            return None;
         }
-        let Some(last) = self.last_activity_at else {
-            return false;
-        };
-        let delay = if self.passes_sent == 0 {
-            Self::FIRST_DELAY
+        let last = self.last_step_at?;
+        let elapsed = now.saturating_duration_since(last);
+
+        // Phase 1: flush frames buffered inside an async HW encoder (e.g. Win10 MF `is_async=true`).
+        if is_async && self.drain_attempts < Self::ASYNC_DRAIN_PASSES {
+            if elapsed < Self::DRAIN_INTERVAL {
+                return None;
+            }
+            self.drain_attempts += 1;
+            self.last_step_at = Some(now);
+            return Some(RefinementKind::AsyncDrain);
+        }
+
+        // Phase 2: steady clarity convergence passes (capped at ~30 fps and backend budget).
+        let budget = Self::budget_for(backend);
+        if self.emitted_passes >= budget {
+            self.active = false;
+            return None;
+        }
+        let min_gap =
+            if self.emitted_passes == 0 && self.drain_attempts == 0 && self.no_output_streak == 0 {
+                Self::INITIAL_DELAY.max(frame_interval)
+            } else {
+                Self::MIN_REPEAT_INTERVAL.max(frame_interval)
+            };
+        if elapsed < min_gap {
+            return None;
+        }
+        self.last_step_at = Some(now);
+        Some(RefinementKind::ClarityPass)
+    }
+
+    fn on_step_result(
+        &mut self,
+        kind: RefinementKind,
+        emitted_packet: bool,
+        backend: crate::codec::CodecBackend,
+    ) {
+        if emitted_packet {
+            self.no_output_streak = 0;
+            if kind == RefinementKind::ClarityPass {
+                self.emitted_passes = self.emitted_passes.saturating_add(1);
+                if self.emitted_passes >= Self::budget_for(backend) {
+                    self.active = false;
+                }
+            }
         } else {
-            Self::NEXT_DELAY
-        };
-        if now.saturating_duration_since(last) < delay {
-            return false;
+            self.no_output_streak = self.no_output_streak.saturating_add(1);
+            if self.no_output_streak >= Self::MAX_NO_OUTPUT_STREAK {
+                self.active = false;
+            }
         }
-        self.passes_sent += 1;
-        self.last_activity_at = Some(now);
-        if self.passes_sent >= Self::MAX_PASSES {
-            self.burst_frames = 0;
-        }
-        true
     }
 }
 
@@ -1041,10 +1117,11 @@ fn run_capture_encode_loop(
                 }
             }
 
-            let frame_to_encode = if prime_frames_left > 0 && cached_frame.is_some() {
+            let (frame_to_encode, frame_origin) = if prime_frames_left > 0 && cached_frame.is_some()
+            {
                 // While priming an async HW encoder (e.g. Media Foundation MFT) for its initial
                 // IDR, feed the cached frame directly instead of blocking inside DXGI capture.
-                cached_frame.as_ref()
+                (cached_frame.as_ref(), Some(FrameOrigin::Prime))
             } else {
                 match capturer.capture_frame() {
                     Ok(Some(bgra)) => {
@@ -1054,27 +1131,35 @@ fn run_capture_encode_loop(
                         if reports_idle {
                             refinement.on_real_frame(Instant::now());
                         }
-                        cached_frame.as_ref()
+                        (cached_frame.as_ref(), Some(FrameOrigin::Real))
                     }
                     Ok(None) => {
                         // When the desktop is idle (e.g. DXGI wait timeout), satisfy explicit
-                        // keyframe requests, async HW MFT priming, or post-scroll refinement
-                        // passes from the cached last frame.
-                        if ctrl.force_idr.load(Ordering::Acquire)
-                            || prime_frames_left > 0
-                            || (reports_idle
-                                && cached_frame.is_some()
-                                && refinement.should_refine(Instant::now()))
+                        // keyframe requests, async HW MFT priming, or two-phase async drain +
+                        // static clarity refinement (only while the send queue has spare headroom).
+                        if ctrl.force_idr.load(Ordering::Acquire) {
+                            (cached_frame.as_ref(), Some(FrameOrigin::ForcedIdr))
+                        } else if prime_frames_left > 0 {
+                            (cached_frame.as_ref(), Some(FrameOrigin::Prime))
+                        } else if reports_idle
+                            && cached_frame.is_some()
+                            && video_tx.capacity() > 0
+                            && let Some(kind) = refinement.next_step(
+                                Instant::now(),
+                                frame_interval,
+                                backend_kind,
+                                encoder.is_async_pipeline(),
+                            )
                         {
-                            cached_frame.as_ref()
+                            (cached_frame.as_ref(), Some(FrameOrigin::Refine(kind)))
                         } else {
-                            None
+                            (None, None)
                         }
                     }
                     Err(e) => {
                         warn!(error = %e, "screen capture error");
                         std::thread::sleep(Duration::from_millis(100));
-                        None
+                        (None, None)
                     }
                 }
             };
@@ -1124,7 +1209,16 @@ fn run_capture_encode_loop(
 
             if let Some(bgra) = frame_to_encode {
                 let idr = ctrl.force_idr.swap(false, Ordering::AcqRel);
-                let mut encode_res = encoder.encode(bgra, idr);
+                let use_repeat = !idr
+                    && matches!(
+                        frame_origin,
+                        Some(FrameOrigin::Prime | FrameOrigin::Refine(_))
+                    );
+                let mut encode_res = if use_repeat {
+                    encoder.encode_repeat(bgra)
+                } else {
+                    encoder.encode(bgra, idr)
+                };
 
                 // Runtime fallback: if a hardware encoder fails in `Auto` mode (e.g. driver
                 // rejects input media type or CPU buffers), transparently switch to OpenH264.
@@ -1155,6 +1249,9 @@ fn run_capture_encode_loop(
                         emitted_any_packet = true;
                         consecutive_encode_errors = 0;
                         prime_frames_left = 0;
+                        if let Some(FrameOrigin::Refine(kind)) = frame_origin {
+                            refinement.on_step_result(kind, true, backend_kind);
+                        }
                         let ts = now_ms();
                         let wf = WireFrame::Video(pkt.into_video_frame(ts));
                         if video_tx.try_send(wf).is_err() {
@@ -1164,6 +1261,9 @@ fn run_capture_encode_loop(
                     }
                     Ok(None) => {
                         consecutive_encode_errors = 0;
+                        if let Some(FrameOrigin::Refine(kind)) = frame_origin {
+                            refinement.on_step_result(kind, false, backend_kind);
+                        }
                         if idr {
                             // Async HW encoders may buffer the first keyframe until 1–3 more frames
                             // are fed; prime using the cached frame even on a static desktop.
@@ -1173,6 +1273,9 @@ fn run_capture_encode_loop(
                         }
                     }
                     Err(e) => {
+                        if let Some(FrameOrigin::Refine(kind)) = frame_origin {
+                            refinement.on_step_result(kind, false, backend_kind);
+                        }
                         warn!(error = %e, "video encode error");
                     }
                 }
@@ -1180,6 +1283,11 @@ fn run_capture_encode_loop(
 
             let target_interval = if prime_frames_left > 0 {
                 Duration::from_millis(4)
+            } else if matches!(
+                frame_origin,
+                Some(FrameOrigin::Refine(RefinementKind::AsyncDrain))
+            ) {
+                Duration::from_millis(16)
             } else {
                 frame_interval
             };
@@ -1474,37 +1582,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn static_refinement_triggers_twice_after_motion_burst_and_ignores_sporadic_frames() {
+    fn static_refinement_drains_async_pipeline_and_converges_up_to_backend_budget() {
+        use crate::codec::CodecBackend;
+
         let mut tracker = StaticRefinementTracker::new();
+        let fps30 = Duration::from_millis(33);
         let t0 = Instant::now();
 
-        // Sporadic clicks (>250ms apart) must never trigger extra refinement frames.
-        for i in 0..6u64 {
-            tracker.on_real_frame(t0 + Duration::from_millis(i * 400));
+        // 1. Even a single real frame on an async HW encoder triggers Phase 1 async drain (3 passes)
+        //    at 16ms spacing so buffered MFT frames are flushed out before Phase 2 clarity passes.
+        tracker.on_real_frame(t0);
+        assert_eq!(
+            tracker.next_step(t0 + Duration::from_millis(10), fps30, CodecBackend::MediaFoundation, true),
+            None
+        );
+        let mut cursor = t0;
+        for _ in 0..StaticRefinementTracker::ASYNC_DRAIN_PASSES {
+            cursor += Duration::from_millis(16);
+            assert_eq!(
+                tracker.next_step(cursor, fps30, CodecBackend::MediaFoundation, true),
+                Some(RefinementKind::AsyncDrain)
+            );
+            tracker.on_step_result(RefinementKind::AsyncDrain, true, CodecBackend::MediaFoundation);
         }
-        assert!(!tracker.should_refine(t0 + Duration::from_millis(2_500)));
 
-        // Rapid scroll burst (4 frames spaced 33ms apart) settles and triggers 2 refinement passes.
-        let burst_start = t0 + Duration::from_secs(5);
-        for i in 0..4u64 {
-            tracker.on_real_frame(burst_start + Duration::from_millis(i * 33));
+        // Phase 2 runs exactly HW_CLARITY_BUDGET (40) emitted clarity passes at >=33ms spacing.
+        for i in 0..StaticRefinementTracker::HW_CLARITY_BUDGET {
+            assert_eq!(
+                tracker.next_step(cursor + Duration::from_millis(10), fps30, CodecBackend::MediaFoundation, true),
+                None
+            );
+            cursor += Duration::from_millis(33);
+            assert_eq!(
+                tracker.next_step(cursor, fps30, CodecBackend::MediaFoundation, true),
+                Some(RefinementKind::ClarityPass),
+                "expected clarity pass #{i}"
+            );
+            tracker.on_step_result(RefinementKind::ClarityPass, true, CodecBackend::MediaFoundation);
         }
-        let burst_end = burst_start + Duration::from_millis(99);
-        assert!(!tracker.should_refine(burst_end + Duration::from_millis(100)));
-        assert!(tracker.should_refine(burst_end + Duration::from_millis(160)));
-        // Second pass waits NEXT_DELAY (180ms) after first pass.
-        assert!(!tracker.should_refine(burst_end + Duration::from_millis(300)));
-        assert!(tracker.should_refine(burst_end + Duration::from_millis(340)));
-        // Completely silent afterward.
-        assert!(!tracker.should_refine(burst_end + Duration::from_secs(2)));
+        // Silent once budget is reached.
+        assert_eq!(
+            tracker.next_step(cursor + Duration::from_secs(5), fps30, CodecBackend::MediaFoundation, true),
+            None
+        );
 
-        // New burst followed by reset (e.g. display switch / pause) suppresses pending passes.
-        let b2 = burst_end + Duration::from_secs(3);
-        for i in 0..4u64 {
-            tracker.on_real_frame(b2 + Duration::from_millis(i * 30));
+        // 2. Synchronous SW OpenH264 waits INITIAL_DELAY (100ms), uses smaller SW budget (12),
+        //    and stops early if the encoder keeps skipping frames (`emitted_packet = false`).
+        let t2 = cursor + Duration::from_secs(2);
+        tracker.on_real_frame(t2);
+        assert_eq!(
+            tracker.next_step(t2 + Duration::from_millis(50), fps30, CodecBackend::OpenH264, false),
+            None
+        );
+        let mut t_sw = t2 + Duration::from_millis(100);
+        for _ in 0..StaticRefinementTracker::MAX_NO_OUTPUT_STREAK {
+            assert_eq!(
+                tracker.next_step(t_sw, fps30, CodecBackend::OpenH264, false),
+                Some(RefinementKind::ClarityPass)
+            );
+            tracker.on_step_result(RefinementKind::ClarityPass, false, CodecBackend::OpenH264);
+            t_sw += Duration::from_millis(33);
         }
+        assert_eq!(
+            tracker.next_step(t_sw + Duration::from_secs(1), fps30, CodecBackend::OpenH264, false),
+            None,
+            "consecutive skipped outputs must terminate refinement early"
+        );
+
+        // 3. Reset (display switch / pause) suppresses all pending passes.
+        tracker.on_real_frame(t_sw + Duration::from_secs(2));
         tracker.reset();
-        assert!(!tracker.should_refine(b2 + Duration::from_secs(1)));
+        assert_eq!(
+            tracker.next_step(t_sw + Duration::from_secs(3), fps30, CodecBackend::MediaFoundation, true),
+            None
+        );
     }
 
     struct DummyPrewarmCapturer {

@@ -70,6 +70,7 @@ pub struct OpenH264Encoder {
     y_plane: Vec<u8>,
     u_plane: Vec<u8>,
     v_plane: Vec<u8>,
+    yuv_valid: bool,
 }
 
 impl OpenH264Encoder {
@@ -86,7 +87,53 @@ impl OpenH264Encoder {
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
+            yuv_valid: false,
         }
+    }
+
+    fn encode_current_yuv(
+        &mut self,
+        w: u32,
+        h: u32,
+        force_idr: bool,
+    ) -> Result<Option<EncodedPacket>, CodecError> {
+        let yuv = PlanarYuvRef {
+            width: w as usize,
+            height: h as usize,
+            y: &self.y_plane,
+            u: &self.u_plane,
+            v: &self.v_plane,
+        };
+
+        let encoder = self
+            .encoder
+            .as_mut()
+            .ok_or_else(|| CodecError::H264("encoder missing".into()))?;
+        if force_idr {
+            encoder.force_intra_frame();
+        }
+
+        let bitstream = encoder
+            .encode(&yuv)
+            .map_err(|e| CodecError::H264(format!("encode failed: {e}")))?;
+
+        let frame_type = bitstream.frame_type();
+        if matches!(frame_type, FrameType::Skip | FrameType::Invalid) {
+            return Ok(None);
+        }
+
+        let keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
+        let data = Bytes::from(bitstream.to_vec());
+        if data.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(EncodedPacket {
+            width: w,
+            height: h,
+            keyframe,
+            data,
+        }))
     }
 
     fn ensure_encoder(&mut self, width: u32, height: u32) -> Result<(), CodecError> {
@@ -113,6 +160,7 @@ impl OpenH264Encoder {
         self.u_plane.resize(uv_len, 128);
         self.v_plane.resize(uv_len, 128);
         self.last_frame.clear();
+        self.yuv_valid = false;
         self.enc_width = width;
         self.enc_height = height;
         self.applied_bitrate_bps = self.cfg.bitrate_bps;
@@ -198,44 +246,18 @@ impl VideoEncoder for OpenH264Encoder {
             YuvConversionMode::Fast,
         )
         .map_err(|e| CodecError::YuvConversion(format!("{e:?}")))?;
+        self.yuv_valid = true;
 
-        let yuv = PlanarYuvRef {
-            width: w as usize,
-            height: h as usize,
-            y: &self.y_plane,
-            u: &self.u_plane,
-            v: &self.v_plane,
-        };
+        self.encode_current_yuv(w, h, force_idr || resolution_changed)
+    }
 
-        let encoder = self
-            .encoder
-            .as_mut()
-            .ok_or_else(|| CodecError::H264("encoder missing".into()))?;
-        if force_idr || resolution_changed {
-            encoder.force_intra_frame();
+    fn encode_repeat(&mut self, frame: &BgraFrame) -> Result<Option<EncodedPacket>, CodecError> {
+        let w = align_even(frame.width);
+        let h = align_even(frame.height);
+        if self.encoder.is_some() && self.yuv_valid && self.enc_width == w && self.enc_height == h {
+            return self.encode_current_yuv(w, h, false);
         }
-
-        let bitstream = encoder
-            .encode(&yuv)
-            .map_err(|e| CodecError::H264(format!("encode failed: {e}")))?;
-
-        let frame_type = bitstream.frame_type();
-        if matches!(frame_type, FrameType::Skip | FrameType::Invalid) {
-            return Ok(None);
-        }
-
-        let keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
-        let data = Bytes::from(bitstream.to_vec());
-        if data.is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(EncodedPacket {
-            width: w,
-            height: h,
-            keyframe,
-            data,
-        }))
+        self.encode(frame, false)
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) {
@@ -362,13 +384,6 @@ mod tests {
         assert!(pkt1.keyframe);
         assert_eq!((pkt1.width, pkt1.height), (1920, 1080));
 
-        // Identical frame must be skipped when force_idr == false
-        assert!(enc.encode(&f1, false).unwrap().is_none());
-
-        // Forced IDR must emit a keyframe even for identical pixels
-        let pkt_idr = enc.encode(&f1, true).unwrap().expect("force_idr must encode");
-        assert!(pkt_idr.keyframe);
-
         let decoded1 = dec.decode(&pkt1.data).unwrap().expect("must decode IDR");
         assert_eq!((decoded1.width, decoded1.height), (1920, 1080));
         let elapsed = t0.elapsed();
@@ -377,6 +392,22 @@ mod tests {
             elapsed,
             pkt1.data.len()
         );
+
+        // Identical frame must be skipped when force_idr == false
+        assert!(enc.encode(&f1, false).unwrap().is_none());
+
+        // Forced IDR must emit a keyframe even for identical pixels
+        let pkt_idr = enc.encode(&f1, true).unwrap().expect("force_idr must encode");
+        assert!(pkt_idr.keyframe);
+        let decoded_idr = dec.decode(&pkt_idr.data).unwrap().expect("must decode forced IDR");
+        assert_eq!((decoded_idr.width, decoded_idr.height), (1920, 1080));
+
+        // Repeat encode reuses cached YUV planes and produces a valid decodable frame (or Skip)
+        if let Some(rp) = enc.encode_repeat(&f1).unwrap() {
+            assert_eq!((rp.width, rp.height), (1920, 1080));
+            let decoded_rp = dec.decode(&rp.data).unwrap().expect("must decode repeat frame");
+            assert_eq!((decoded_rp.width, decoded_rp.height), (1920, 1080));
+        }
 
         // Moving frame should produce a smaller P-frame and decode cleanly
         let f2 = make_test_frame(1920, 1080, 16);

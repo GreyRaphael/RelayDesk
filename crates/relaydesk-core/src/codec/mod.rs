@@ -170,6 +170,12 @@ pub trait VideoEncoder {
         force_idr: bool,
     ) -> Result<Option<EncodedPacket>, CodecError>;
 
+    /// Re-encode the most recently encoded frame (e.g. for async pipeline draining or static
+    /// clarity refinement) reusing cached YUV/NV12 conversion buffers when available.
+    fn encode_repeat(&mut self, frame: &BgraFrame) -> Result<Option<EncodedPacket>, CodecError> {
+        self.encode(frame, false)
+    }
+
     fn set_bitrate(&mut self, bitrate_bps: u32);
 
     /// Pre-initialize internal encoder state for `(width, height)` before the first frame
@@ -181,6 +187,62 @@ pub trait VideoEncoder {
     /// Update whether the encoder skips byte-identical frames (disabled when the OS capturer
     /// already filters idle frames via DXGI `LastPresentTime`).
     fn set_skip_identical_frames(&mut self, _skip: bool) {}
+
+    /// Returns `true` when the active encoder runs an asynchronous pipeline that may buffer
+    /// 1+ frames internally (e.g. Windows async Media Foundation H.264 MFT), requiring
+    /// repeat-frame draining once screen capture settles.
+    fn is_async_pipeline(&self) -> bool {
+        false
+    }
+}
+
+/// Computes strictly monotonic Media Foundation 100-nanosecond (HNS) timestamps driven by
+/// real wall-clock intervals instead of fixed synthetic `1/fps` steps.
+///
+/// Feeding fixed `1/30s` timestamps into a variable-fps idle-skipping desktop stream makes
+/// hardware rate control starve low-fps updates (e.g. 8 fps only gets `8/30` of target bitrate).
+/// Clamping intervals to `[4 ms, 250 ms]` lets sparse updates spend a full bitrate budget per
+/// frame without overflowing the encoder's VBV after multi-second idle pauses.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct WallClockPtsTracker {
+    nominal_duration_hns: i64,
+    next_pts_hns: i64,
+    last_frame_at: Option<std::time::Instant>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl WallClockPtsTracker {
+    pub(crate) const MIN_DELTA_HNS: i64 = 40_000; // 4 ms
+    pub(crate) const MAX_DELTA_HNS: i64 = 2_500_000; // 250 ms (4 fps floor)
+
+    pub(crate) fn new(max_fps: f32) -> Self {
+        let fps = (max_fps.round() as i64).clamp(1, 240);
+        let nominal_duration_hns = (10_000_000 / fps).clamp(Self::MIN_DELTA_HNS, Self::MAX_DELTA_HNS);
+        Self {
+            nominal_duration_hns,
+            next_pts_hns: 0,
+            last_frame_at: None,
+        }
+    }
+
+    pub(crate) fn next_sample_timing(&mut self, now: std::time::Instant) -> (i64, i64) {
+        let duration_hns = match self.last_frame_at {
+            None => self.nominal_duration_hns,
+            Some(prev) => {
+                let elapsed_hns = now
+                    .saturating_duration_since(prev)
+                    .as_nanos()
+                    .saturating_div(100)
+                    .min(Self::MAX_DELTA_HNS as u128) as i64;
+                elapsed_hns.clamp(Self::MIN_DELTA_HNS, Self::MAX_DELTA_HNS)
+            }
+        };
+        let pts_hns = self.next_pts_hns;
+        self.next_pts_hns = self.next_pts_hns.saturating_add(duration_hns);
+        self.last_frame_at = Some(now);
+        (pts_hns, duration_hns)
+    }
 }
 
 /// Abstraction over H.264 video decoders (OpenH264 software, MediaFoundation DXVA, VA-API HW).
@@ -425,5 +487,34 @@ mod tests {
                 | CodecBackend::MediaFoundation
                 | CodecBackend::MediaCodec
         ));
+    }
+
+    #[test]
+    fn wall_clock_pts_tracker_scales_low_fps_and_clamps_idle_and_bursts() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut pts = WallClockPtsTracker::new(30.0);
+
+        // Frame 0 uses nominal 30fps duration (~33.3ms).
+        let (p0, d0) = pts.next_sample_timing(t0);
+        assert_eq!(p0, 0);
+        assert_eq!(d0, 333_333);
+
+        // 8 fps cadence (~125ms gap) advances PTS by ~125ms so rate control allocates ~3.75x
+        // more per-frame budget instead of starving at 8/30 of target bitrate.
+        let (p1, d1) = pts.next_sample_timing(t0 + Duration::from_millis(125));
+        assert_eq!(p1, 333_333);
+        assert_eq!(d1, 1_250_000);
+
+        // Sub-4ms priming burst stays strictly monotonic with 4ms floor.
+        let (p2, d2) = pts.next_sample_timing(t0 + Duration::from_millis(126));
+        assert_eq!(p2, p1 + d1);
+        assert_eq!(d2, WallClockPtsTracker::MIN_DELTA_HNS);
+
+        // Long idle pause (10s) is clamped to 250ms ceiling to prevent VBV overshoot.
+        let (p3, d3) = pts.next_sample_timing(t0 + Duration::from_secs(10));
+        assert_eq!(p3, p2 + d2);
+        assert_eq!(d3, WallClockPtsTracker::MAX_DELTA_HNS);
     }
 }

@@ -43,6 +43,7 @@ pub struct VaapiH264Encoder {
     last_frame: Vec<u8>,
     tight_bgra: Vec<u8>,
     nv12_buf: Vec<u8>,
+    nv12_valid: bool,
 }
 
 impl VaapiH264Encoder {
@@ -58,6 +59,7 @@ impl VaapiH264Encoder {
             last_frame: Vec::new(),
             tight_bgra: Vec::new(),
             nv12_buf: Vec::new(),
+            nv12_valid: false,
         })
     }
 
@@ -69,7 +71,9 @@ impl VaapiH264Encoder {
         let fps = (self.cfg.max_fps.round() as u32).clamp(1, 240);
         let bitrate = NonZeroU32::new(self.cfg.bitrate_bps.max(100_000))
             .ok_or_else(|| CodecError::H264("invalid bitrate".into()))?;
-        let gop = NonZeroU32::new((fps * 2).max(30))
+        // Reliable TCP/WSS transport handles loss without 2-second IDR spikes; use a long
+        // GOP and rely on explicit `force_idr` for connect, display switch, and recovery.
+        let gop = NonZeroU32::new((fps * 30).clamp(300, 3600))
             .ok_or_else(|| CodecError::H264("invalid gop".into()))?;
 
         let va_cfg = VaEncodeConfig {
@@ -88,6 +92,7 @@ impl VaapiH264Encoder {
             .map_err(|e| CodecError::H264(format!("VA-API H.264 encoder init failed: {e:#}")))?;
 
         self.last_frame.clear();
+        self.nv12_valid = false;
         self.enc_width = width;
         self.enc_height = height;
         self.encoder = Some(encoder);
@@ -143,6 +148,7 @@ impl VideoEncoder for VaapiH264Encoder {
         }
 
         bgra_to_nv12_packed(bgra_slice, row_bytes, w, h, &mut self.nv12_buf)?;
+        self.nv12_valid = true;
 
         let encoder = self
             .encoder
@@ -162,6 +168,30 @@ impl VideoEncoder for VaapiH264Encoder {
             keyframe: encoded.keyframe,
             data: Bytes::from(encoded.data),
         }))
+    }
+
+    fn encode_repeat(&mut self, frame: &BgraFrame) -> Result<Option<EncodedPacket>, CodecError> {
+        let w = align_even(frame.width);
+        let h = align_even(frame.height);
+        if self.nv12_valid
+            && self.enc_width == w
+            && self.enc_height == h
+            && let Some(encoder) = self.encoder.as_mut()
+        {
+            let encoded = encoder
+                .encode_nv12(&self.nv12_buf, false)
+                .map_err(|e| CodecError::H264(format!("VA-API repeat encode failed: {e:#}")))?;
+            if encoded.data.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(EncodedPacket {
+                width: w,
+                height: h,
+                keyframe: encoded.keyframe,
+                data: Bytes::from(encoded.data),
+            }));
+        }
+        self.encode(frame, false)
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) {

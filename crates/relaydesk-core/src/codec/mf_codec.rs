@@ -2,11 +2,12 @@
 
 use crate::codec::{
     BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoDecoder, VideoEncoder,
-    bgra_to_nv12_packed, nv12_to_bgra, update_if_changed,
+    WallClockPtsTracker, bgra_to_nv12_packed, nv12_to_bgra, update_if_changed,
 };
 use bytes::Bytes;
 use std::mem::ManuallyDrop;
 use std::sync::Once;
+use std::time::Instant;
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HMODULE, VARIANT_BOOL};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
@@ -18,7 +19,10 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Media::MediaFoundation::{
-    CMSH264DecoderMFT, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncMPVGOPSize,
+    CMSH264DecoderMFT, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer,
     IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType,
     IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput,
@@ -34,7 +38,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    eAVEncH264VProfile_Base,
+    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
+    eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -396,18 +401,66 @@ fn copy_sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, CodecError> {
     }
 }
 
-fn set_codec_bool(codec_api: &ICodecAPI, key: &GUID, val: bool) {
+fn set_codec_bool(codec_api: &ICodecAPI, key: &GUID, label: &str, val: bool) -> bool {
     let v = variant_bool(val);
-    unsafe {
-        let _ = codec_api.SetValue(key, &v);
+    match unsafe { codec_api.SetValue(key, &v) } {
+        Ok(()) => true,
+        Err(e) => {
+            debug!(prop = label, val, error = %e, "MF ICodecAPI bool property rejected");
+            false
+        }
     }
 }
 
-fn set_codec_u32(codec_api: &ICodecAPI, key: &GUID, val: u32) {
+fn set_codec_u32(codec_api: &ICodecAPI, key: &GUID, label: &str, val: u32) -> bool {
     let v = variant_u32(val);
-    unsafe {
-        let _ = codec_api.SetValue(key, &v);
+    match unsafe { codec_api.SetValue(key, &v) } {
+        Ok(()) => true,
+        Err(e) => {
+            debug!(prop = label, val, error = %e, "MF ICodecAPI u32 property rejected");
+            false
+        }
     }
+}
+
+fn apply_mf_bitrate(codec_api: &ICodecAPI, prev_bps: u32, bitrate_bps: u32) {
+    let max_bps = bitrate_bps.saturating_mul(3) / 2;
+    let vbv_bytes = (bitrate_bps / 16).clamp(64 * 1024, 1024 * 1024);
+    if bitrate_bps >= prev_bps {
+        // Raise ceiling before mean so strict QSV/NVENC MFTs never reject mean > old max.
+        let _ = set_codec_u32(
+            codec_api,
+            &CODECAPI_AVEncCommonMaxBitRate,
+            "MaxBitRate",
+            max_bps,
+        );
+        let _ = set_codec_u32(
+            codec_api,
+            &CODECAPI_AVEncCommonMeanBitRate,
+            "MeanBitRate",
+            bitrate_bps,
+        );
+    } else {
+        // Lower mean before ceiling so strict MFTs never reject max < old mean.
+        let _ = set_codec_u32(
+            codec_api,
+            &CODECAPI_AVEncCommonMeanBitRate,
+            "MeanBitRate",
+            bitrate_bps,
+        );
+        let _ = set_codec_u32(
+            codec_api,
+            &CODECAPI_AVEncCommonMaxBitRate,
+            "MaxBitRate",
+            max_bps,
+        );
+    }
+    let _ = set_codec_u32(
+        codec_api,
+        &CODECAPI_AVEncCommonBufferSize,
+        "BufferSize",
+        vbv_bytes,
+    );
 }
 
 struct ProbedMfEncoder {
@@ -428,7 +481,7 @@ struct ActiveMfEncoder {
     output_buf_size: u32,
     width: u32,
     height: u32,
-    frame_index: i64,
+    pts: WallClockPtsTracker,
     /// Unfulfilled `METransformNeedInput` credits emitted by async HW MFTs (must be honored 1:1
     /// with `ProcessInput` to avoid deadlocking `GetEvent(0)`).
     pending_need_input: usize,
@@ -444,6 +497,7 @@ pub struct MfH264Encoder {
     last_frame: Vec<u8>,
     tight_bgra: Vec<u8>,
     nv12_buf: Vec<u8>,
+    nv12_valid: bool,
 }
 
 impl MfH264Encoder {
@@ -466,14 +520,16 @@ impl MfH264Encoder {
             last_frame: Vec::new(),
             tight_bgra: Vec::new(),
             nv12_buf: Vec::new(),
+            nv12_valid: false,
         })
     }
 
     fn ensure_encoder(&mut self, width: u32, height: u32) -> Result<(), CodecError> {
-        if let Some(a) = &self.active {
-            if a.width == width && a.height == height {
-                return Ok(());
-            }
+        if let Some(a) = &self.active
+            && a.width == width
+            && a.height == height
+        {
+            return Ok(());
         }
 
         // Reuse the probed D3D11 device/MFT on initial setup, and reuse the D3D11 device/DXGI
@@ -529,38 +585,97 @@ impl MfH264Encoder {
             );
 
             let fps = (self.cfg.max_fps.round() as u32).clamp(1, 120);
+            // Remote desktop runs on reliable TCP/WSS, so avoid 2-second periodic IDR spikes
+            // (which cause breathing blur and relay queue bursts); rely on explicit `force_idr`.
+            let long_gop = (fps * 60).clamp(600, 3600);
             let codec_api: Option<ICodecAPI> = transform.cast().ok();
+            let mut rc_label = "default";
             if let Some(api) = &codec_api {
-                set_codec_bool(api, &CODECAPI_AVLowLatencyMode, true);
-                set_codec_u32(api, &CODECAPI_AVEncCommonMeanBitRate, self.cfg.bitrate_bps);
-                set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, (fps * 2).max(30));
+                let _ = set_codec_bool(api, &CODECAPI_AVLowLatencyMode, "LowLatencyMode", true);
+                if set_codec_u32(
+                    api,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    "RateControlMode(PeakConstrainedVBR)",
+                    eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+                ) {
+                    rc_label = "PeakConstrainedVBR";
+                } else if set_codec_u32(
+                    api,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    "RateControlMode(CBR)",
+                    eAVEncCommonRateControlMode_CBR.0 as u32,
+                ) {
+                    rc_label = "CBR";
+                }
+                apply_mf_bitrate(api, 0, self.cfg.bitrate_bps);
+                let _ = set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, "GOPSize", long_gop);
+                // Keep B-frames disabled so Main/High Profile adds zero reordering delay.
+                let _ = set_codec_u32(
+                    api,
+                    &CODECAPI_AVEncMPVDefaultBPictureCount,
+                    "DefaultBPictureCount",
+                    0,
+                );
+                let _ = set_codec_bool(api, &CODECAPI_AVEncH264CABACEnable, "H264CABAC", true);
+                let _ = set_codec_u32(
+                    api,
+                    &CODECAPI_AVEncCommonQualityVsSpeed,
+                    "QualityVsSpeed",
+                    70,
+                );
             }
 
             // Media Foundation H.264 encoders require configuring OUTPUT type BEFORE INPUT type.
-            let out_type = MFCreateMediaType()
-                .map_err(|e| CodecError::H264(format!("MFCreateMediaType output failed: {e}")))?;
-            out_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|e| CodecError::H264(e.to_string()))?;
-            out_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-                .map_err(|e| CodecError::H264(e.to_string()))?;
-            out_type
-                .SetUINT32(&MF_MT_AVG_BITRATE, self.cfg.bitrate_bps)
-                .map_err(|e| CodecError::H264(e.to_string()))?;
-            out_type
-                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-                .map_err(|e| CodecError::H264(e.to_string()))?;
-            out_type
-                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
-                .map_err(|e| CodecError::H264(e.to_string()))?;
-            out_type
-                .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
-                .map_err(|e| CodecError::H264(e.to_string()))?;
-            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32);
-            transform
-                .SetOutputType(0, &out_type, 0)
-                .map_err(|e| CodecError::H264(format!("SetOutputType H.264 failed: {e}")))?;
+            // Prefer High -> Main (CABAC + 8x8 transform = 15-25% sharper text per bit) and
+            // fall back cleanly to Base only if a driver rejects higher profiles.
+            let profile_candidates = [
+                ("High", eAVEncH264VProfile_High.0 as u32),
+                ("Main", eAVEncH264VProfile_Main.0 as u32),
+                ("Base", eAVEncH264VProfile_Base.0 as u32),
+            ];
+            let mut selected_profile = "Base";
+            let mut last_out_err = None;
+            for (profile_name, profile_val) in profile_candidates {
+                let out_type = MFCreateMediaType()
+                    .map_err(|e| CodecError::H264(format!("MFCreateMediaType output failed: {e}")))?;
+                out_type
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                    .map_err(|e| CodecError::H264(e.to_string()))?;
+                out_type
+                    .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                    .map_err(|e| CodecError::H264(e.to_string()))?;
+                out_type
+                    .SetUINT32(&MF_MT_AVG_BITRATE, self.cfg.bitrate_bps)
+                    .map_err(|e| CodecError::H264(e.to_string()))?;
+                out_type
+                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                    .map_err(|e| CodecError::H264(e.to_string()))?;
+                out_type
+                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
+                    .map_err(|e| CodecError::H264(e.to_string()))?;
+                out_type
+                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+                    .map_err(|e| CodecError::H264(e.to_string()))?;
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile_val);
+                match transform.SetOutputType(0, &out_type, 0) {
+                    Ok(()) => {
+                        selected_profile = profile_name;
+                        last_out_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        debug!(
+                            profile = profile_name,
+                            error = %e,
+                            "MF H.264 SetOutputType rejected profile; trying fallback"
+                        );
+                        last_out_err = Some(e);
+                    }
+                }
+            }
+            if let Some(e) = last_out_err {
+                return Err(CodecError::H264(format!("SetOutputType H.264 failed: {e}")));
+            }
 
             let in_type = MFCreateMediaType()
                 .map_err(|e| CodecError::H264(format!("MFCreateMediaType input failed: {e}")))?;
@@ -582,6 +697,13 @@ impl MfH264Encoder {
             transform
                 .SetInputType(0, &in_type, 0)
                 .map_err(|e| CodecError::H264(format!("SetInputType NV12 failed: {e}")))?;
+
+            // Re-assert bitrate/GOP after media type negotiation because some Intel QSV / AMD
+            // AMF MFTs reset ICodecAPI rate-control targets when SetOutputType/SetInputType runs.
+            if let Some(api) = &codec_api {
+                apply_mf_bitrate(api, 0, self.cfg.bitrate_bps);
+                let _ = set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, "GOPSize", long_gop);
+            }
 
             let out_info = transform
                 .GetOutputStreamInfo(0)
@@ -606,8 +728,17 @@ impl MfH264Encoder {
                 None
             };
 
-            info!(width, height, is_async, "Media Foundation H.264 HW encoder ready");
+            info!(
+                width,
+                height,
+                is_async,
+                profile = selected_profile,
+                rc = rc_label,
+                gop = long_gop,
+                "Media Foundation H.264 HW encoder ready"
+            );
             self.last_frame.clear();
+            self.nv12_valid = false;
             self.active = Some(ActiveMfEncoder {
                 device,
                 context,
@@ -619,79 +750,24 @@ impl MfH264Encoder {
                 output_buf_size: out_info.cbSize.max(512 * 1024),
                 width,
                 height,
-                frame_index: 0,
+                pts: WallClockPtsTracker::new(self.cfg.max_fps),
                 pending_need_input: 0,
             });
             Ok(())
         }
     }
-}
 
-impl VideoEncoder for MfH264Encoder {
-    fn encode(
-        &mut self,
-        frame: &BgraFrame,
-        force_idr: bool,
-    ) -> Result<Option<EncodedPacket>, CodecError> {
-        let w = align_even(frame.width);
-        let h = align_even(frame.height);
-        if w == 0 || h == 0 {
-            return Err(CodecError::InvalidDimensions {
-                width: frame.width,
-                height: frame.height,
-            });
-        }
-        let min_bytes = frame.stride.saturating_mul(h as usize);
-        if frame.data.len() < min_bytes || frame.stride < (w as usize) * 4 {
-            return Err(CodecError::BufferTooSmall {
-                expected: min_bytes,
-                actual: frame.data.len(),
-            });
-        }
-
-        let resolution_changed = self
-            .active
-            .as_ref()
-            .is_none_or(|a| a.width != w || a.height != h);
-        self.ensure_encoder(w, h)?;
-
-        let row_bytes = (w as usize) * 4;
-        let bgra_slice: &[u8] =
-            if frame.stride == row_bytes && frame.data.len() == row_bytes * (h as usize) {
-                &frame.data
-            } else {
-                self.tight_bgra.clear();
-                self.tight_bgra.reserve(row_bytes * (h as usize));
-                for y in 0..(h as usize) {
-                    let start = y * frame.stride;
-                    self.tight_bgra
-                        .extend_from_slice(&frame.data[start..start + row_bytes]);
-                }
-                &self.tight_bgra
-            };
-
-        if self.cfg.skip_identical_frames {
-            let changed = update_if_changed(&mut self.last_frame, bgra_slice);
-            if !changed && !force_idr && !resolution_changed {
-                return Ok(None);
-            }
-        }
-
-        bgra_to_nv12_packed(bgra_slice, row_bytes, w, h, &mut self.nv12_buf)?;
-
+    fn encode_current_nv12(&mut self, force_idr: bool) -> Result<Option<EncodedPacket>, CodecError> {
         let active = self
             .active
             .as_mut()
             .ok_or_else(|| CodecError::H264("MF encoder missing".into()))?;
-        let fps = (self.cfg.max_fps.round() as i64).max(1);
-        let duration_hns = 10_000_000 / fps;
-        let sample_time = active.frame_index * duration_hns;
-        active.frame_index += 1;
+        let (sample_time, duration_hns) = active.pts.next_sample_timing(Instant::now());
 
-        if force_idr || resolution_changed {
-            if let Some(api) = &active.codec_api {
-                set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
-            }
+        if force_idr
+            && let Some(api) = &active.codec_api
+        {
+            let _ = set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, "ForceKeyFrame", 1);
         }
 
         let input_sample = create_sample_from_bytes(&self.nv12_buf, sample_time, duration_hns)?;
@@ -757,13 +833,85 @@ impl VideoEncoder for MfH264Encoder {
             }
         }
     }
+}
+
+impl VideoEncoder for MfH264Encoder {
+    fn encode(
+        &mut self,
+        frame: &BgraFrame,
+        force_idr: bool,
+    ) -> Result<Option<EncodedPacket>, CodecError> {
+        let w = align_even(frame.width);
+        let h = align_even(frame.height);
+        if w == 0 || h == 0 {
+            return Err(CodecError::InvalidDimensions {
+                width: frame.width,
+                height: frame.height,
+            });
+        }
+        let min_bytes = frame.stride.saturating_mul(h as usize);
+        if frame.data.len() < min_bytes || frame.stride < (w as usize) * 4 {
+            return Err(CodecError::BufferTooSmall {
+                expected: min_bytes,
+                actual: frame.data.len(),
+            });
+        }
+
+        let resolution_changed = self
+            .active
+            .as_ref()
+            .is_none_or(|a| a.width != w || a.height != h);
+        self.ensure_encoder(w, h)?;
+
+        let row_bytes = (w as usize) * 4;
+        let bgra_slice: &[u8] =
+            if frame.stride == row_bytes && frame.data.len() == row_bytes * (h as usize) {
+                &frame.data
+            } else {
+                self.tight_bgra.clear();
+                self.tight_bgra.reserve(row_bytes * (h as usize));
+                for y in 0..(h as usize) {
+                    let start = y * frame.stride;
+                    self.tight_bgra
+                        .extend_from_slice(&frame.data[start..start + row_bytes]);
+                }
+                &self.tight_bgra
+            };
+
+        if self.cfg.skip_identical_frames {
+            let changed = update_if_changed(&mut self.last_frame, bgra_slice);
+            if !changed && !force_idr && !resolution_changed {
+                return Ok(None);
+            }
+        }
+
+        bgra_to_nv12_packed(bgra_slice, row_bytes, w, h, &mut self.nv12_buf)?;
+        self.nv12_valid = true;
+
+        self.encode_current_nv12(force_idr || resolution_changed)
+    }
+
+    fn encode_repeat(&mut self, frame: &BgraFrame) -> Result<Option<EncodedPacket>, CodecError> {
+        let w = align_even(frame.width);
+        let h = align_even(frame.height);
+        if self.nv12_valid
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.width == w && a.height == h)
+        {
+            return self.encode_current_nv12(false);
+        }
+        self.encode(frame, false)
+    }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) {
+        let prev_bps = self.cfg.bitrate_bps;
         self.cfg.bitrate_bps = bitrate_bps;
-        if let Some(active) = &self.active {
-            if let Some(api) = &active.codec_api {
-                set_codec_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
-            }
+        if let Some(active) = &self.active
+            && let Some(api) = &active.codec_api
+        {
+            apply_mf_bitrate(api, prev_bps, bitrate_bps);
         }
     }
 
@@ -778,6 +926,12 @@ impl VideoEncoder for MfH264Encoder {
 
     fn set_skip_identical_frames(&mut self, skip: bool) {
         self.cfg.skip_identical_frames = skip;
+    }
+
+    fn is_async_pipeline(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.event_gen.is_some())
     }
 }
 
