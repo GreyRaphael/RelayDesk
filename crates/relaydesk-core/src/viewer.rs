@@ -39,7 +39,8 @@ const LAN_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 const MOUSE_MOVE_MIN_INTERVAL: Duration = Duration::from_millis(8);
 
 /// Viewer video quality preset (sent to host via `ControlMsg::SetQuality`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum QualityPreset {
     /// Dynamically adjusts target bitrate based on RTT and decoder frame drops.
     #[default]
@@ -551,10 +552,23 @@ impl ViewerSession {
         mpsc::Receiver<ViewerEvent>,
         impl std::future::Future<Output = ()> + Send + 'static,
     ) {
+        Self::prepare_managed_with_quality(target, codec_pref, QualityPreset::AutoAbr)
+    }
+
+    /// Like [`Self::prepare_managed`], initialized with an explicit default [`QualityPreset`].
+    pub fn prepare_managed_with_quality(
+        target: ConnectTarget,
+        codec_pref: CodecPreference,
+        initial_quality: QualityPreset,
+    ) -> (
+        ViewerHandle,
+        mpsc::Receiver<ViewerEvent>,
+        impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
         let (handle, event_rx, mut cmd_rx, channels) = ViewerDriverChannels::pair();
 
         let driver = async move {
-            let mut quality_preset = QualityPreset::AutoAbr;
+            let mut quality_preset = initial_quality;
             let mut attempt: u32 = 0;
 
             loop {

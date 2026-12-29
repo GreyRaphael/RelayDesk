@@ -290,9 +290,17 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                             }))
                             // Section 3: Video & Appearance (All platforms)
                             .child(dynamic(move || {
+                                use relaydesk_core::viewer::QualityPreset;
                                 let pal = Palette::for_dark(st_video.dark_mode.get());
                                 let tr = st_video.tr();
                                 let cfg = st_video.get_config();
+                                let cur_quality = cfg.quality_preset;
+                                let presets = [
+                                    QualityPreset::AutoAbr,
+                                    QualityPreset::Smooth,
+                                    QualityPreset::Balanced,
+                                    QualityPreset::High,
+                                ];
                                 let st_codec = st_video.clone();
                                 let st_dark = st_video.clone();
                                 let st_lang = st_video.clone();
@@ -301,6 +309,53 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                     tr.group_video_system(),
                                     view()
                                         .gap_2()
+                                        .child(
+                                            view()
+                                                .gap_2()
+                                                .py(px(4.0))
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            text(tr.quality_preset_label())
+                                                                .text_size(px(13.0))
+                                                                .text_color(pal.fg),
+                                                        )
+                                                        .child(
+                                                            text(tr.quality_detail(cur_quality))
+                                                                .text_size(px(11.5))
+                                                                .text_color(pal.muted),
+                                                        ),
+                                                )
+                                                .child(
+                                                    view().flex_row().gap_1().children(
+                                                        presets.into_iter().map(|p| {
+                                                            let active = p == cur_quality;
+                                                            let st_q = st_video.clone();
+                                                            action_btn(
+                                                                tr.quality_short(p),
+                                                                if active {
+                                                                    pal.primary
+                                                                } else {
+                                                                    pal.surface_alt
+                                                                },
+                                                                if active {
+                                                                    pal.primary_fg
+                                                                } else {
+                                                                    pal.fg
+                                                                },
+                                                                (!active).then_some(pal.border),
+                                                                move || st_q.set_quality_preset(p),
+                                                            )
+                                                            .flex_1()
+                                                        }),
+                                                    ),
+                                                ),
+                                        )
                                         .child(
                                             view()
                                                 .flex_row()

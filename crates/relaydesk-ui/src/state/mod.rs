@@ -442,6 +442,15 @@ impl AppState {
         self.save_config();
     }
 
+    pub fn set_quality_preset(&self, preset: relaydesk_core::viewer::QualityPreset) {
+        self.update_config(|c| c.quality_preset = preset);
+        self.save_config();
+        for tab in self.sessions.get_untracked() {
+            tab.quality_preset.set(preset);
+            tab.handle.set_quality_preset(preset);
+        }
+    }
+
     fn is_device_name_dirty_untracked(&self) -> bool {
         let cfg = self.get_config_untracked();
         self.device_name_input.get_untracked().trim() != cfg.device_name.trim()
@@ -908,7 +917,15 @@ impl AppState {
             auth_token: token,
             target_device_id: device_id,
         };
-        self.spawn_session(key, name, os, target, cfg.codec_preference, None);
+        self.spawn_session(
+            key,
+            name,
+            os,
+            target,
+            cfg.codec_preference,
+            cfg.quality_preset,
+            None,
+        );
     }
 
     pub fn connect_lan(&self, ip: String, port: u16, pin: String, display_name: Option<String>) {
@@ -976,6 +993,7 @@ impl AppState {
             resolved_os,
             target,
             cfg.codec_preference,
+            cfg.quality_preset,
             Some(key),
         );
     }
@@ -1001,6 +1019,7 @@ impl AppState {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_session(
         &self,
         target_key: String,
@@ -1008,11 +1027,12 @@ impl AppState {
         os: String,
         target: ConnectTarget,
         codec_pref: CodecPreference,
+        quality_preset: relaydesk_core::viewer::QualityPreset,
         lan_pin_key: Option<String>,
     ) {
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let (handle, mut event_rx, driver_fut) =
-            ViewerSession::prepare_managed(target, codec_pref);
+            ViewerSession::prepare_managed_with_quality(target, codec_pref, quality_preset);
         let video_hub = Arc::new(VideoFrameHub::new());
         video_hub.set_mobile_cursor_dot(crate::theme::is_mobile());
 
@@ -1021,7 +1041,15 @@ impl AppState {
         // root after unmounting so closed sessions leak zero signals or spawned event tasks.
         let (session_owner, tab) = self.app_owner.run(|| {
             nsh_core::element::reactive::create_root(|| {
-                SessionTab::new(id, target_key, title, os, handle, video_hub)
+                SessionTab::new(
+                    id,
+                    target_key,
+                    title,
+                    os,
+                    handle,
+                    video_hub,
+                    quality_preset,
+                )
             })
         });
 

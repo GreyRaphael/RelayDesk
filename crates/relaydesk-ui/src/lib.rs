@@ -1365,13 +1365,23 @@ pub(crate) mod tests {
             .expect("reads main window state after close");
         assert_eq!(normal_state.map(|s| s.mode), Some(WindowMode::Normal));
 
-        // Opening Settings drawer hides/disables background controls and closes cleanly.
+        // Opening Settings drawer exposes default quality preset selector in Video & Appearance.
         app.press("设置").expect("opens settings drawer");
         app.wait_for("应用设置").expect("settings drawer visible");
+        app.wait_for("默认画质模式")
+            .expect("default quality preset row visible in Video & Appearance");
+        app.wait_for("动态 1~8 Mbps · 30 fps")
+            .expect("default AutoAbr detail shown");
+        app.press("流畅").expect("selects Smooth quality preset");
+        app.wait_for("固定 1.5 Mbps · 24 fps")
+            .expect("Smooth detail shown immediately");
+        app.press("高清").expect("selects High quality preset");
+        app.wait_for("固定 8 Mbps · 60 fps")
+            .expect("High detail shown immediately");
         app.press("关闭").expect("closes settings drawer");
         app.wait_for("局域网直连").expect("returned to dashboard");
 
-        // Verify overlay gating helper + inactive-tab close keeps active tab intact.
+        // Verify persisted quality preset applies to existing tabs and newly opened sessions.
         let mut cfg2 = EngineConfig::new(nsh_testing::windowed_root::<OverlayEligibilityHarness>());
         cfg2.environment.os = Os::Linux;
         let mut app2 = Headless::start(cfg2).expect("overlay eligibility harness starts");
@@ -1379,12 +1389,20 @@ pub(crate) mod tests {
 
         #[component]
         fn OverlayEligibilityHarness() -> impl IntoElement {
+            use relaydesk_core::viewer::QualityPreset;
             let st = AppState::init();
+            // Inherited persisted High preset from the Settings test above.
+            assert_eq!(st.get_config_untracked().quality_preset, QualityPreset::High);
             st.connect_lan("127.0.0.1".to_string(), 10, "1".to_string(), None);
             st.connect_lan("127.0.0.1".to_string(), 20, "2".to_string(), None);
             let tabs = st.sessions.get_untracked();
             let a = tabs[0].clone();
             let b = tabs[1].clone();
+            assert_eq!(a.quality_preset.get_untracked(), QualityPreset::High);
+            assert_eq!(b.quality_preset.get_untracked(), QualityPreset::High);
+            st.set_quality_preset(QualityPreset::Smooth);
+            assert_eq!(a.quality_preset.get_untracked(), QualityPreset::Smooth);
+            assert_eq!(b.quality_preset.get_untracked(), QualityPreset::Smooth);
             assert_eq!(st.active_tab.get_untracked(), Some(b.id));
 
             b.key_grab_enabled.set(true);

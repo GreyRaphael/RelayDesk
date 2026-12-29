@@ -178,6 +178,7 @@ impl SessionTab {
         remote_os: String,
         handle: ViewerHandle,
         video_hub: Arc<VideoFrameHub>,
+        initial_quality: QualityPreset,
     ) -> Self {
         Self {
             owner: Owner::current(),
@@ -204,7 +205,7 @@ impl SessionTab {
             initial_res: signal(None),
             auto_res_tried: signal(false),
             scale_mode: signal(ScaleMode::Fit),
-            quality_preset: signal(QualityPreset::AutoAbr),
+            quality_preset: signal(initial_quality),
             active_popover: signal(None),
             show_shortcuts: signal(false),
             toolbar_collapsed: signal(false),

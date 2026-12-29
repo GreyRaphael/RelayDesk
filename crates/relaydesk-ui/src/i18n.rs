@@ -91,6 +91,15 @@ impl Tr {
         }
     }
 
+    pub fn quality_detail(self, preset: QualityPreset) -> &'static str {
+        match preset {
+            QualityPreset::AutoAbr => self.pick("动态 1~8 Mbps · 30 fps", "ABR 1–8 Mbps · 30 fps"),
+            QualityPreset::Smooth => self.pick("固定 1.5 Mbps · 24 fps", "Fixed 1.5 Mbps · 24 fps"),
+            QualityPreset::Balanced => self.pick("固定 4 Mbps · 30 fps", "Fixed 4 Mbps · 30 fps"),
+            QualityPreset::High => self.pick("固定 8 Mbps · 60 fps", "Fixed 8 Mbps · 60 fps"),
+        }
+    }
+
     pub fn transport_label(self, kind: Option<TransportKind>) -> &'static str {
         match kind {
             Some(TransportKind::LanDirect) => self.pick("局域网直连", "LAN Direct"),
@@ -221,6 +230,7 @@ tr_strings! {
     group_server => ("中继服务器与账号", "Relay Server & Account"),
     not_signed_in => ("当前未登录中继服务器", "Not signed in to a relay server"),
     group_video_system => ("画质与外观", "Video & Appearance"),
+    quality_preset_label => ("默认画质模式", "Default Quality Mode"),
     codec_label => ("H.264 编解码策略", "H.264 Video Codec"),
     close_to_tray => ("关闭窗口时最小化到系统托盘", "Minimize to tray on close"),
     appearance_dark => ("深色外观", "Dark Appearance"),

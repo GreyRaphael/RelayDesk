@@ -1,4 +1,5 @@
 use crate::codec::CodecPreference;
+use crate::viewer::QualityPreset;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -128,6 +129,9 @@ pub struct AppConfig {
     /// Hardware/software H.264 codec preference (defaults to `Auto`).
     #[serde(default)]
     pub codec_preference: CodecPreference,
+    /// Default viewer video quality preset (defaults to `AutoAbr`).
+    #[serde(default)]
+    pub quality_preset: QualityPreset,
     /// Keep RelayDesk running in the system tray when closing the main window.
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
@@ -167,6 +171,7 @@ impl Default for AppConfig {
             bitrate_bps: 3_000_000,
             max_fps: 30,
             codec_preference: CodecPreference::Auto,
+            quality_preset: QualityPreset::AutoAbr,
             minimize_to_tray: true,
             saved_devices: Vec::new(),
             dark_mode: false,
@@ -881,9 +886,29 @@ mod tests {
         obj.insert("device_name".into(), serde_json::json!("win-box"));
         obj.insert("privacy_blackout".into(), serde_json::json!(true));
         obj.insert("virtual_display".into(), serde_json::json!(false));
+        obj.remove("quality_preset");
         let cfg: AppConfig =
             serde_json::from_value(val).expect("legacy config with virtual_display should parse");
         assert_eq!(cfg.device_name, "win-box");
         assert!(cfg.privacy_blackout);
+        assert_eq!(cfg.quality_preset, QualityPreset::AutoAbr);
+    }
+
+    #[test]
+    fn quality_preset_roundtrips_in_config_json() {
+        for preset in [
+            QualityPreset::AutoAbr,
+            QualityPreset::Smooth,
+            QualityPreset::Balanced,
+            QualityPreset::High,
+        ] {
+            let cfg = AppConfig {
+                quality_preset: preset,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&cfg).unwrap();
+            let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.quality_preset, preset);
+        }
     }
 }
