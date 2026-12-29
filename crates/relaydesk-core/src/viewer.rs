@@ -580,6 +580,9 @@ impl ViewerSession {
                     break;
                 }
 
+                // Pre-create the OS H.264 decoder (Android MediaCodec / Windows MF / Linux VA-API)
+                // in parallel with network handshakes so decoder init is hidden behind connect RTT.
+                let prewarmed_decoder = PrewarmedDecoder::spawn(codec_pref);
                 let connect_res = connect_target(&target).await;
                 let (disconnect_reason, fatal_rejection) = match connect_res {
                     Ok(transport) => {
@@ -587,6 +590,7 @@ impl ViewerSession {
                         let exit = run_viewer_transport(
                             transport,
                             codec_pref,
+                            Some(prewarmed_decoder),
                             &channels,
                             &mut cmd_rx,
                             &mut quality_preset,
@@ -595,6 +599,7 @@ impl ViewerSession {
                         (exit.reason, exit.fatal)
                     }
                     Err(e) => {
+                        drop(prewarmed_decoder);
                         if let Some(rejected) = e.downcast_ref::<DirectConnectError>() {
                             (rejected.to_string(), true)
                         } else {
@@ -667,13 +672,26 @@ impl ViewerSession {
         target: ConnectTarget,
         codec_pref: CodecPreference,
     ) -> Result<(ViewerHandle, mpsc::Receiver<ViewerEvent>)> {
+        let prewarmed_decoder = PrewarmedDecoder::spawn(codec_pref);
         let transport = connect_target(&target).await?;
-        Ok(Self::start_with_transport_and_codec(transport, codec_pref))
+        Ok(Self::start_with_transport_and_decoder(
+            transport,
+            codec_pref,
+            Some(prewarmed_decoder),
+        ))
     }
 
     pub fn start_with_transport_and_codec(
         transport: DualSessionTransport,
         codec_pref: CodecPreference,
+    ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
+        Self::start_with_transport_and_decoder(transport, codec_pref, None)
+    }
+
+    fn start_with_transport_and_decoder(
+        transport: DualSessionTransport,
+        codec_pref: CodecPreference,
+        prewarmed_decoder: Option<PrewarmedDecoder>,
     ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
         let (handle, event_rx, mut cmd_rx, channels) = ViewerDriverChannels::pair();
 
@@ -682,6 +700,7 @@ impl ViewerSession {
             let exit = run_viewer_transport(
                 transport,
                 codec_pref,
+                prewarmed_decoder,
                 &channels,
                 &mut cmd_rx,
                 &mut preset,
@@ -1492,9 +1511,85 @@ async fn handle_viewer_clipboard_change(
     true
 }
 
+struct DecodeLoopParams {
+    raw_nal_rx: std::sync::mpsc::Receiver<bytes::Bytes>,
+    event_tx: mpsc::Sender<ViewerEvent>,
+    cmd_tx: mpsc::Sender<ViewerCommand>,
+    frames_decoded: Arc<AtomicU64>,
+}
+
+/// Dedicated OS decode thread pre-spawned alongside network connection handshakes so platform
+/// decoder creation (`MediaCodec`, `MediaFoundation`, `VA-API`) completes off the critical path
+/// while keeping the decoder strictly affine to one OS thread.
+struct PrewarmedDecoder {
+    label_rx: Option<tokio::sync::oneshot::Receiver<&'static str>>,
+    start_tx: Option<std::sync::mpsc::SyncSender<DecodeLoopParams>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PrewarmedDecoder {
+    fn spawn(codec_pref: CodecPreference) -> Self {
+        let (label_tx, label_rx) = tokio::sync::oneshot::channel::<&'static str>();
+        let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<DecodeLoopParams>(1);
+        let thread = std::thread::spawn(move || match create_decoder(codec_pref) {
+            Ok((dec, backend)) => {
+                info!(decoder = backend.label(), "viewer H.264 decoder initialized");
+                let _ = label_tx.send(backend.label());
+                let Ok(params) = start_rx.recv() else {
+                    return;
+                };
+                VideoDecodeWorker::new(dec, backend, codec_pref).run_loop(
+                    params.raw_nal_rx,
+                    &params.event_tx,
+                    &params.cmd_tx,
+                    &params.frames_decoded,
+                );
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to initialize requested decoder");
+                let _ = label_tx.send("Unavailable");
+            }
+        });
+        Self {
+            label_rx: Some(label_rx),
+            start_tx: Some(start_tx),
+            thread: Some(thread),
+        }
+    }
+
+    fn attach(
+        mut self,
+        params: DecodeLoopParams,
+    ) -> (
+        tokio::sync::oneshot::Receiver<&'static str>,
+        std::thread::JoinHandle<()>,
+    ) {
+        if let Some(tx) = self.start_tx.take() {
+            let _ = tx.send(params);
+        }
+        let label_rx = self
+            .label_rx
+            .take()
+            .expect("PrewarmedDecoder attached only once");
+        let thread = self
+            .thread
+            .take()
+            .expect("PrewarmedDecoder attached only once");
+        (label_rx, thread)
+    }
+}
+
+impl Drop for PrewarmedDecoder {
+    fn drop(&mut self) {
+        // Dropping `start_tx` wakes an unattached decode thread so it releases its decoder and exits.
+        drop(self.start_tx.take());
+    }
+}
+
 async fn run_viewer_transport(
     transport: DualSessionTransport,
     codec_pref: CodecPreference,
+    prewarmed_decoder: Option<PrewarmedDecoder>,
     channels: &ViewerDriverChannels,
     cmd_rx: &mut mpsc::Receiver<ViewerCommand>,
     quality_preset: &mut QualityPreset,
@@ -1547,33 +1642,18 @@ async fn run_viewer_transport(
     let frames_decoded = Arc::new(AtomicU64::new(0));
     let frames_dropped = Arc::new(AtomicU64::new(0));
 
-    // Dedicated blocking H.264 decode thread so UI & Tokio tasks never block.
+    // Dedicated blocking H.264 decode thread (reuses the pre-warmed decoder started alongside
+    // network handshakes when available) and non-blocking video receive task started immediately.
     let (raw_nal_tx, raw_nal_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(4);
-    let (label_tx, label_rx) = tokio::sync::oneshot::channel::<&'static str>();
-    let event_tx_dec = event_tx.clone();
-    let cmd_tx_dec = cmd_tx.clone();
-    let frames_dec = Arc::clone(&frames_decoded);
-
-    let decode_thread = std::thread::spawn(move || match create_decoder(codec_pref) {
-        Ok((dec, backend)) => {
-            info!(decoder = backend.label(), "viewer H.264 decoder initialized");
-            let _ = label_tx.send(backend.label());
-            VideoDecodeWorker::new(dec, backend, codec_pref).run_loop(
-                raw_nal_rx,
-                &event_tx_dec,
-                &cmd_tx_dec,
-                &frames_dec,
-            );
-        }
-        Err(e) => {
-            warn!(error = %e, "failed to initialize requested decoder");
-            let _ = label_tx.send("Unavailable");
-        }
+    let prewarmed = prewarmed_decoder.unwrap_or_else(|| PrewarmedDecoder::spawn(codec_pref));
+    let (label_rx, decode_thread) = prewarmed.attach(DecodeLoopParams {
+        raw_nal_rx,
+        event_tx: event_tx.clone(),
+        cmd_tx: cmd_tx.clone(),
+        frames_decoded: Arc::clone(&frames_decoded),
     });
 
-    let decoder_label = label_rx.await.unwrap_or("Unavailable");
-
-    // Video receive task
+    // Start receiving video frames immediately without waiting for decoder label resolution.
     let bytes_in_v = Arc::clone(&bytes_in);
     let drops_v = Arc::clone(&frames_dropped);
     let cmd_for_idr = cmd_tx.clone();
@@ -1590,6 +1670,8 @@ async fn run_viewer_transport(
             }
         }
     });
+
+    let decoder_label = label_rx.await.unwrap_or("Unavailable");
 
     // Control + Ping + Stats + ABR + Coalesced Mouse + Background Clipboard + File Transfer loop
     let mut ping_tick = tokio::time::interval(Duration::from_secs(2));
@@ -2179,5 +2261,52 @@ mod tests {
         assert_eq!(stalled_worker.backend, CodecBackend::OpenH264);
         assert!(matches!(ev_rx2.try_recv(), Ok(ViewerEvent::DecoderChanged("SW: OpenH264"))));
         assert!(matches!(ev_rx2.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (320, 180)));
+    }
+
+    #[tokio::test]
+    async fn prewarmed_decoder_drops_cleanly_and_attaches_to_decode_frames() {
+        use crate::codec::{EncoderConfig, OpenH264Encoder, VideoEncoder};
+
+        // 1. Abandoned prewarmed decoder (e.g. connect failed) exits its OS thread cleanly on Drop.
+        let mut abandoned = PrewarmedDecoder::spawn(CodecPreference::SoftwareOnly);
+        let label = abandoned.label_rx.take().unwrap().await.unwrap();
+        assert_eq!(label, "SW: OpenH264");
+        let thread = abandoned.thread.take().unwrap();
+        drop(abandoned);
+        tokio::task::spawn_blocking(move || thread.join().unwrap())
+            .await
+            .unwrap();
+
+        // 2. Attached prewarmed decoder resolves label immediately and decodes frames.
+        let mut enc = OpenH264Encoder::new(EncoderConfig {
+            preference: CodecPreference::SoftwareOnly,
+            ..Default::default()
+        });
+        let sample = BgraFrame::from_tight(160, 90, vec![0x44; 160 * 90 * 4]).unwrap();
+        let pkt = enc.encode(&sample, true).unwrap().unwrap();
+
+        let prewarm = PrewarmedDecoder::spawn(CodecPreference::SoftwareOnly);
+        let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel(4);
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let frames = Arc::new(AtomicU64::new(0));
+        let (label_rx, handle) = prewarm.attach(DecodeLoopParams {
+            raw_nal_rx: raw_rx,
+            event_tx: ev_tx,
+            cmd_tx,
+            frames_decoded: Arc::clone(&frames),
+        });
+        assert_eq!(label_rx.await.unwrap(), "SW: OpenH264");
+        raw_tx.send(pkt.data).unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+            .await
+            .expect("decoded frame should arrive")
+            .expect("event channel open");
+        assert!(matches!(ev, ViewerEvent::Frame(f) if (f.width, f.height) == (160, 90)));
+        assert_eq!(frames.load(Ordering::Relaxed), 1);
+        drop(raw_tx);
+        tokio::task::spawn_blocking(move || handle.join().unwrap())
+            .await
+            .unwrap();
     }
 }
