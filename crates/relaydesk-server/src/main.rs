@@ -7,11 +7,19 @@ use std::sync::Arc;
 use tracing::info;
 
 #[derive(Debug, Parser)]
-#[command(name = "relaydesk-server", about = "RelayDesk VPS relay and auth server")]
+#[command(
+    name = "relaydesk-server",
+    version,
+    about = "RelayDesk VPS relay and auth server"
+)]
 struct Cli {
     /// Path to SQLite database file.
     #[arg(long, env = "RELAYDESK_DB", default_value = "relaydesk.db", global = true)]
     db: PathBuf,
+
+    /// Log level (`off`, `error`, `warn`, `info`, `debug`, `trace`) or `RUST_LOG` filter expression (overrides `RUST_LOG`).
+    #[arg(long, env = "RELAYDESK_LOG_LEVEL", value_name = "LEVEL", global = true)]
+    log_level: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -80,16 +88,41 @@ enum UserAction {
     List,
 }
 
+fn build_log_filter(log_level: Option<&str>) -> Result<tracing_subscriber::EnvFilter> {
+    if let Some(raw) = log_level {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("--log-level cannot be empty");
+        }
+        let directive = if !trimmed.contains('=') && !trimmed.contains(',') {
+            let lower = trimmed.to_ascii_lowercase();
+            match lower.as_str() {
+                "off" | "error" | "warn" | "info" | "debug" | "trace" => {
+                    format!("relaydesk_server={lower}")
+                }
+                _ => bail!(
+                    "invalid --log-level '{raw}': expected off, error, warn, info, debug, trace, or a RUST_LOG filter expression (e.g. 'relaydesk_server=debug,warn')"
+                ),
+            }
+        } else {
+            trimmed.to_owned()
+        };
+        return tracing_subscriber::EnvFilter::try_new(&directive)
+            .map_err(|e| anyhow::anyhow!("invalid --log-level '{raw}': {e}"));
+    }
+
+    Ok(tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("relaydesk_server=info")))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "relaydesk_server=info".into()),
-        )
+        .with_env_filter(build_log_filter(cli.log_level.as_deref())?)
         .init();
 
-    let cli = Cli::parse();
     let mut db = Db::open(&cli.db)?;
 
     match cli.command {
@@ -216,5 +249,37 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => info!("received SIGINT, shutting down"),
         _ = terminate => info!("received SIGTERM, shutting down"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_global_log_level_before_and_after_subcommand() {
+        let a = Cli::try_parse_from(["relaydesk-server", "--log-level", "debug", "serve"])
+            .expect("global --log-level before subcommand should parse");
+        assert_eq!(a.log_level.as_deref(), Some("debug"));
+
+        let b = Cli::try_parse_from(["relaydesk-server", "serve", "--log-level", "trace"])
+            .expect("global --log-level after subcommand should parse");
+        assert_eq!(b.log_level.as_deref(), Some("trace"));
+    }
+
+    #[test]
+    fn server_log_filter_expands_bare_level_and_rejects_typo() {
+        let debug = build_log_filter(Some("DEBUG"))
+            .expect("bare debug should expand")
+            .to_string();
+        assert!(debug.contains("relaydesk_server=debug"), "got: {debug}");
+
+        let custom = build_log_filter(Some("relaydesk_server=trace,tower_http=debug"))
+            .expect("custom expression should parse")
+            .to_string();
+        assert!(custom.contains("relaydesk_server=trace"), "got: {custom}");
+
+        assert!(build_log_filter(Some("")).is_err());
+        assert!(build_log_filter(Some("debg")).is_err());
     }
 }

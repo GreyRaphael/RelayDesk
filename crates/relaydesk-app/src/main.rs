@@ -28,7 +28,8 @@ use tracing::info;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "relaydesk",
+    name = "relaydesk-app",
+    version,
     about = "RelayDesk remote desktop client (NSH GUI, --host-only, & Windows Service)"
 )]
 struct Cli {
@@ -84,6 +85,10 @@ struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
 
+    /// Log level (`off`, `error`, `warn`, `info`, `debug`, `trace`) or `RUST_LOG` filter expression (overrides `RUST_LOG`).
+    #[arg(long, value_name = "LEVEL")]
+    log_level: Option<String>,
+
     /// Internal flag passed by Windows installers to remove toast notification registration.
     #[arg(long = "nsh-unregister", hide = true)]
     _nsh_unregister: bool,
@@ -103,10 +108,13 @@ fn effective_startup_config_path(fallback: &Path) -> PathBuf {
 
 /// In Windows release builds (`windows_subsystem = "windows"`), launching from Explorer
 /// never opens a console window. When invoked from an existing terminal with CLI flags
-/// (e.g. `--help`, `--install-service`, `--host-only`), attach to the parent console so
-/// CLI output remains visible without ever creating a new black console window.
+/// (e.g. `--help`, `--install-service`, `--host-only`), attach to the parent console while
+/// preserving any redirected file/pipe stdio handles.
 #[cfg(all(not(debug_assertions), target_os = "windows"))]
 fn attach_parent_console_if_cli() {
+    use std::ffi::c_void;
+    use std::io::Write;
+
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.is_empty()
         || args
@@ -115,14 +123,89 @@ fn attach_parent_console_if_cli() {
     {
         return;
     }
+
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10i32 as u32
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11i32 as u32
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // -12i32 as u32
+    const FILE_TYPE_DISK: u32 = 1;
+    const FILE_TYPE_PIPE: u32 = 3;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
+        fn GetFileType(h_file: *mut c_void) -> u32;
     }
-    unsafe {
-        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+
+    let is_redirected = |h: *mut c_void| -> bool {
+        !h.is_null()
+            && h != INVALID_HANDLE_VALUE
+            && matches!(unsafe { GetFileType(h) }, FILE_TYPE_DISK | FILE_TYPE_PIPE)
+    };
+
+    // `AttachConsole` resets standard handles to `CONIN$`/`CONOUT$`, which would clobber file or
+    // pipe redirection inherited from the shell or `relaydesk-app.com`. Save & restore them.
+    let saved = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
+        let h = unsafe { GetStdHandle(id) };
+        (id, h, is_redirected(h))
+    });
+    let out_redirected = saved[1].2;
+
+    let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 };
+
+    for (id, h, redirected) in saved {
+        if redirected {
+            unsafe {
+                let _ = SetStdHandle(id, h);
+            }
+        }
     }
+
+    // When invoked directly as `relaydesk-app.exe` (bypassing `relaydesk-app.com`), Windows' GUI
+    // subsystem lets PowerShell/CMD reprint its prompt before we attach; emit a leading newline so
+    // CLI output starts on a fresh line instead of gluing onto the prompt text.
+    if attached && !out_redirected && std::env::var_os("RELAYDESK_CLI_SHIM").is_none() {
+        let _ = std::io::stdout().write_all(b"\n");
+    }
+}
+
+fn build_log_filter(
+    log_level: Option<&str>,
+    default_targets: &[&str],
+) -> Result<tracing_subscriber::EnvFilter> {
+    let format_targets = |level: &str| -> String {
+        default_targets
+            .iter()
+            .map(|target| format!("{target}={level}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
+    if let Some(raw) = log_level {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--log-level cannot be empty");
+        }
+        let directive = if !trimmed.contains('=') && !trimmed.contains(',') {
+            let lower = trimmed.to_ascii_lowercase();
+            match lower.as_str() {
+                "off" | "error" | "warn" | "info" | "debug" | "trace" => format_targets(&lower),
+                _ => anyhow::bail!(
+                    "invalid --log-level '{raw}': expected off, error, warn, info, debug, trace, or a RUST_LOG filter expression (e.g. 'relaydesk_core=debug,info')"
+                ),
+            }
+        } else {
+            trimmed.to_owned()
+        };
+        return tracing_subscriber::EnvFilter::try_new(&directive)
+            .map_err(|e| anyhow::anyhow!("invalid --log-level '{raw}': {e}"));
+    }
+
+    Ok(tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(format_targets("info"))))
 }
 
 enum ActiveHost {
@@ -438,16 +521,17 @@ fn main() -> Result<()> {
     #[cfg(all(not(debug_assertions), target_os = "windows"))]
     attach_parent_console_if_cli();
 
+    let cli = Cli::parse();
+
+    let log_filter = build_log_filter(
+        cli.log_level.as_deref(),
+        &["relaydesk_app", "relaydesk_core", "relaydesk_ui"],
+    )?;
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "relaydesk=info,relaydesk_core=info,relaydesk_ui=info".into()),
-        )
+        .with_env_filter(log_filter)
         .init();
 
     relaydesk_core::init_tls_provider();
-
-    let cli = Cli::parse();
 
     if cli.install_service
         || cli.uninstall_service
@@ -616,35 +700,66 @@ fn run_host_only(
 
     let host_cfg = config.to_host_config();
 
-    rt.block_on(async move {
+    let res: Result<()> = rt.block_on(async move {
         let engine = HostEngine::start(host_cfg, backend).await?;
         info!(
             direct_port = engine.direct_port(),
             config = %config_path.display(),
             "RelayDesk host-only worker running (press Ctrl+C to stop)"
         );
-        #[cfg(target_os = "windows")]
-        if let Some(ev_name) = stop_event {
-            let stop_wait = tokio::task::spawn_blocking(move || {
-                relaydesk_core::platform::windows_service::wait_for_stop_event(&ev_name);
-            });
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = stop_wait => {
-                    info!("received graceful stop event from RelayDeskService");
-                }
-            }
-        } else {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = stop_event;
-            let _ = tokio::signal::ctrl_c().await;
-        }
+        wait_host_shutdown(stop_event).await;
         engine.stop_and_wait().await;
+        info!("RelayDesk host-only worker stopped");
         Ok(())
-    })
+    });
+    if let Ok(runtime) = Arc::try_unwrap(rt) {
+        runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
+    res
+}
+
+async fn wait_host_shutdown(stop_event: Option<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut ctrl_break = tokio::signal::windows::ctrl_break().ok();
+        let mut ctrl_close = tokio::signal::windows::ctrl_close().ok();
+        let break_fut = async {
+            if let Some(s) = ctrl_break.as_mut() {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let close_fut = async {
+            if let Some(s) = ctrl_close.as_mut() {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let stop_fut = async {
+            if let Some(ev_name) = stop_event {
+                let _ = tokio::task::spawn_blocking(move || {
+                    relaydesk_core::platform::windows_service::wait_for_stop_event(&ev_name);
+                })
+                .await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => info!("received Ctrl+C, shutting down host-only worker"),
+            _ = break_fut => info!("received Ctrl+Break, shutting down host-only worker"),
+            _ = close_fut => info!("received console close, shutting down host-only worker"),
+            _ = stop_fut => info!("received graceful stop event from RelayDeskService"),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = stop_event;
+        let _ = tokio::signal::ctrl_c().await;
+        info!("received Ctrl+C, shutting down host-only worker");
+    }
 }
 
 struct TestPatternBackendFactory;
@@ -733,5 +848,50 @@ impl InputInjector for LoggingInjector {
     fn text_input(&mut self, text: &str) -> Result<()> {
         info!(%text, "test-pattern text_input");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const APP_TARGETS: &[&str] = &["relaydesk_app", "relaydesk_core", "relaydesk_ui"];
+
+    #[test]
+    fn cli_parses_log_level_with_host_only() {
+        let cli = Cli::try_parse_from(["relaydesk-app", "--host-only", "--log-level", "debug"])
+            .expect("CLI should parse --log-level");
+        assert!(cli.host_only);
+        assert_eq!(cli.log_level.as_deref(), Some("debug"));
+    }
+
+    #[test]
+    fn build_log_filter_expands_bare_levels_and_accepts_env_filter_expressions() {
+        let debug = build_log_filter(Some("DEBUG"), APP_TARGETS)
+            .expect("bare level should expand cleanly")
+            .to_string();
+        assert!(debug.contains("relaydesk_app=debug"), "got: {debug}");
+        assert!(debug.contains("relaydesk_core=debug"), "got: {debug}");
+        assert!(debug.contains("relaydesk_ui=debug"), "got: {debug}");
+
+        let off = build_log_filter(Some("off"), APP_TARGETS)
+            .expect("off level should expand cleanly")
+            .to_string();
+        assert!(off.contains("relaydesk_core=off"), "got: {off}");
+
+        let custom = build_log_filter(Some("relaydesk_core::codec=trace,info"), APP_TARGETS)
+            .expect("custom EnvFilter expression should parse")
+            .to_string();
+        assert!(
+            custom.contains("relaydesk_core::codec=trace"),
+            "got: {custom}"
+        );
+    }
+
+    #[test]
+    fn build_log_filter_rejects_empty_and_unknown_bare_levels() {
+        assert!(build_log_filter(Some(""), APP_TARGETS).is_err());
+        assert!(build_log_filter(Some("   "), APP_TARGETS).is_err());
+        assert!(build_log_filter(Some("debg"), APP_TARGETS).is_err());
     }
 }

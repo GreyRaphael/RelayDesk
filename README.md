@@ -194,12 +194,13 @@ cargo build --release -p relaydesk-app
 #### 启用远程锁屏解锁与 UAC 穿透（Windows Service 与虚拟显示器）
 最简方式是直接在 GUI 中打开 **「设置 → Windows 增强功能」**，一键点击「安装服务（管理员）」或「安装驱动（管理员）」通过 UAC 完成安装/卸载（所有登录与开关配置均自动持久化，无需额外保存）。
 
-也可在**管理员身份**的 PowerShell / CMD 中通过 CLI 操作：
+也可在**管理员身份**的 PowerShell / CMD 中通过 CLI 操作（发行包内置 `relaydesk-app.com` 控制台包装器，命令行直接运行 `.\relaydesk-app` 不带 `.exe` 即可同步等待输出、正常响应 `Ctrl+C` 与重定向，双击 `relaydesk-app.exe` 启动 GUI 仍无黑框）：
 ```powershell
-.\relaydesk-app.exe --install-service     # 安装并启动 LocalSystem 后台服务（开机自启）
-.\relaydesk-app.exe --uninstall-service   # 卸载后台服务
-.\relaydesk-app.exe --install-vdd         # 安装虚拟显示器驱动（usbmmidd_v2）
-.\relaydesk-app.exe --uninstall-vdd       # 卸载虚拟显示器驱动
+.\relaydesk-app --host-only --log-level debug  # 前台无头被控端并开启调试日志
+.\relaydesk-app --install-service              # 安装并启动 LocalSystem 后台服务（开机自启）
+.\relaydesk-app --uninstall-service            # 卸载后台服务
+.\relaydesk-app --install-vdd                  # 安装虚拟显示器驱动（usbmmidd_v2）
+.\relaydesk-app --uninstall-vdd                # 卸载虚拟显示器驱动
 ```
 
 ### Linux（GTK 4.14+ 桌面，默认启用 Wayland PipeWire）

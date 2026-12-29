@@ -155,7 +155,7 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
-          cargo build --release --locked -p relaydesk-app
+          cargo build --release --locked -p relaydesk-app --bin relaydesk-app
           cargo build --release --locked -p relaydesk-server --target x86_64-unknown-linux-musl
           file target/x86_64-unknown-linux-musl/release/relaydesk-server
 
@@ -199,6 +199,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist, stage-app | Out-Null
           Copy-Item target\release\relaydesk-app.exe, README.md -Destination stage-app\
+          Copy-Item target\release\relaydesk-app-cli.exe -Destination stage-app\relaydesk-app.com
           Copy-Item crates\relaydesk-app\assets\icon.ico -Destination stage-app\icon.ico
           Copy-Item usbmmidd_v2 -Destination stage-app\usbmmidd_v2 -Recurse
           Compress-Archive -Path stage-app\* -DestinationPath "dist\relaydesk-app-${env:TAG}-windows-x86_64.zip"

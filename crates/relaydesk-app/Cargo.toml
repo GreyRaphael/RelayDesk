@@ -3,6 +3,15 @@ name = "relaydesk-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "relaydesk-app"
+
+[[bin]]
+name = "relaydesk-app"
+path = "src/main.rs"
+
+[[bin]]
+name = "relaydesk-app-cli"
+path = "src/cli_shim.rs"
 
 [features]
 default = ["linux-gui", "wayland-pipewire"]
