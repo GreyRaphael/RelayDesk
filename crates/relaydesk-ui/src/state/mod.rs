@@ -1314,6 +1314,7 @@ fn handle_viewer_event(
             tab.files.remote_parent.set(parent);
             tab.files.remote_entries.set(entries);
             tab.files.files_error.set(error);
+            tab.files.action_menu_entry.set(None);
         }
         ViewerEvent::TransferProgress {
             id: tid,

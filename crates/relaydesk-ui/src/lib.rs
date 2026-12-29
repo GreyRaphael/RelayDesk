@@ -548,10 +548,20 @@ fn handle_android_back(st: &AppState) -> bool {
         tab.active_popover.set(None);
         return true;
     }
+    if tab.files.action_menu_entry.get_untracked().is_some() {
+        tab.files.action_menu_entry.set(None);
+        return true;
+    }
     if tab.files.renaming_path.get_untracked().is_some() {
         dismiss_keyboard();
         tab.files.renaming_path.set(None);
         tab.files.rename_text.set(String::new());
+        return true;
+    }
+    if tab.files.show_mkdir.get_untracked() {
+        dismiss_keyboard();
+        tab.files.show_mkdir.set(false);
+        tab.files.mkdir_text.set(String::new());
         return true;
     }
     if tab.files.show_files.get_untracked() {

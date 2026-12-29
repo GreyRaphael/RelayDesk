@@ -29,6 +29,12 @@ pub enum Icon {
     EyeOff,
     Edit,
     Refresh,
+    Download,
+    Upload,
+    FolderPlus,
+    ArrowUp,
+    ChevronRight,
+    HardDrive,
 }
 
 macro_rules! icon_svg {
@@ -43,7 +49,7 @@ macro_rules! icon_svg {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 26] = [
+    pub const ALL: [Icon; 32] = [
         Icon::Monitor,
         Icon::Terminal,
         Icon::Settings,
@@ -70,6 +76,12 @@ impl Icon {
         Icon::EyeOff,
         Icon::Edit,
         Icon::Refresh,
+        Icon::Download,
+        Icon::Upload,
+        Icon::FolderPlus,
+        Icon::ArrowUp,
+        Icon::ChevronRight,
+        Icon::HardDrive,
     ];
 
     /// Static SVG markup using `currentColor` with no root `color` attribute so
@@ -102,6 +114,12 @@ impl Icon {
             Icon::EyeOff => icon_svg!(r#"<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>"#),
             Icon::Edit => icon_svg!(r#"<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>"#),
             Icon::Refresh => icon_svg!(r#"<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>"#),
+            Icon::Download => icon_svg!(r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>"#),
+            Icon::Upload => icon_svg!(r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>"#),
+            Icon::FolderPlus => icon_svg!(r#"<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/>"#),
+            Icon::ArrowUp => icon_svg!(r#"<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>"#),
+            Icon::ChevronRight => icon_svg!(r#"<polyline points="9 18 15 12 9 6"/>"#),
+            Icon::HardDrive => icon_svg!(r#"<line x1="22" y1="12" x2="2" y2="12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/>"#),
         }
     }
 }

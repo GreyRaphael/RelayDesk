@@ -65,9 +65,12 @@ pub fn deactivate_mobile_input(tab: &SessionTab) {
     dismiss_keyboard();
 }
 
-/// Clear mobile Files drawer and any open inline rename bar cleanly.
+/// Clear mobile Files drawer and any open action sheet, mkdir bar, or inline rename bar cleanly.
 pub fn close_files_drawer(tab: &SessionTab) {
     tab.files.show_files.set(false);
+    tab.files.action_menu_entry.set(None);
+    tab.files.show_mkdir.set(false);
+    tab.files.mkdir_text.set(String::new());
     tab.files.renaming_path.set(None);
     tab.files.rename_text.set(String::new());
 }
