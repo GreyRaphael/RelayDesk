@@ -201,8 +201,9 @@ pub trait VideoEncoder {
 ///
 /// Feeding fixed `1/30s` timestamps into a variable-fps idle-skipping desktop stream makes
 /// hardware rate control starve low-fps updates (e.g. 8 fps only gets `8/30` of target bitrate).
-/// Clamping intervals to `[4 ms, 250 ms]` lets sparse updates spend a full bitrate budget per
-/// frame without overflowing the encoder's VBV after multi-second idle pauses.
+/// Clamping intervals to `[4 ms, 66.7 ms]` lets mildly variable-fps updates spend a healthy
+/// per-frame budget without letting 4-6 fps or post-idle frames multiply per-frame bit allocation
+/// by 5-7x and blow past CBR/VBV ceilings on relay links.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct WallClockPtsTracker {
@@ -214,7 +215,7 @@ pub(crate) struct WallClockPtsTracker {
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl WallClockPtsTracker {
     pub(crate) const MIN_DELTA_HNS: i64 = 40_000; // 4 ms
-    pub(crate) const MAX_DELTA_HNS: i64 = 2_500_000; // 250 ms (4 fps floor)
+    pub(crate) const MAX_DELTA_HNS: i64 = 666_667; // ~66.7 ms (15 fps floor; 2x 30fps frame)
 
     pub(crate) fn new(max_fps: f32) -> Self {
         let fps = (max_fps.round() as i64).clamp(1, 240);
@@ -766,18 +767,17 @@ mod tests {
         assert_eq!(p0, 0);
         assert_eq!(d0, 333_333);
 
-        // 8 fps cadence (~125ms gap) advances PTS by ~125ms so rate control allocates ~3.75x
-        // more per-frame budget instead of starving at 8/30 of target bitrate.
-        let (p1, d1) = pts.next_sample_timing(t0 + Duration::from_millis(125));
+        // 20 fps cadence (~50ms gap) advances PTS by ~50ms so moderate fps dips keep full quality.
+        let (p1, d1) = pts.next_sample_timing(t0 + Duration::from_millis(50));
         assert_eq!(p1, 333_333);
-        assert_eq!(d1, 1_250_000);
+        assert_eq!(d1, 500_000);
 
         // Sub-4ms priming burst stays strictly monotonic with 4ms floor.
-        let (p2, d2) = pts.next_sample_timing(t0 + Duration::from_millis(126));
+        let (p2, d2) = pts.next_sample_timing(t0 + Duration::from_millis(51));
         assert_eq!(p2, p1 + d1);
         assert_eq!(d2, WallClockPtsTracker::MIN_DELTA_HNS);
 
-        // Long idle pause (10s) is clamped to 250ms ceiling to prevent VBV overshoot.
+        // Sparse/idle pause (10s) is clamped to ~66.7ms ceiling to prevent single-frame VBV spikes.
         let (p3, d3) = pts.next_sample_timing(t0 + Duration::from_secs(10));
         assert_eq!(p3, p2 + d2);
         assert_eq!(d3, WallClockPtsTracker::MAX_DELTA_HNS);

@@ -36,7 +36,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF2DBuffer_LockFlags_Read, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint, MFStartup,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
+    MFT_MESSAGE_COMMAND_FLUSH,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
@@ -51,7 +52,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
 };
-use windows::core::{GUID, HRESULT, Interface};
+use windows::core::{GUID, HRESULT, Interface, PWSTR};
 
 /// Maximum wall-clock time to wait on event-driven `BeginGetEvent` per encode call before
 /// aborting/returning so a stalled hardware MFT can never hang the encode thread.
@@ -294,8 +295,8 @@ fn take_or_enumerate_hw_h264_encoder_activate() -> Result<IMFActivate, CodecErro
     enumerate_hw_h264_encoder_activate()
 }
 
-/// Evict the cached shared D3D11 device (e.g. after GPU reset / TDR).
-pub(crate) fn invalidate_shared_d3d11_device() {
+/// Evict the cached MF encoder D3D11 device (e.g. after GPU reset / TDR).
+fn invalidate_shared_d3d11_device() {
     let old = {
         let mut cache = SHARED_HW_CACHE
             .lock()
@@ -305,15 +306,7 @@ pub(crate) fn invalidate_shared_d3d11_device() {
     drop(old);
 }
 
-/// Borrow a clone of the shared multithread-protected D3D11 device for Windows DXGI capture.
-#[cfg(feature = "host")]
-pub(crate) fn acquire_shared_d3d11_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-    acquire_shared_d3d11_and_manager()
-        .ok()
-        .map(|(device, context, _)| (device, context))
-}
-
-/// Pre-warm the host's shared D3D11 device and one standby unactivated `IMFActivate` while idle.
+/// Pre-warm the host's MF encoder D3D11 device and one standby unactivated `IMFActivate` while idle.
 #[cfg(feature = "host")]
 pub(crate) fn prewarm_host_hw_cache() {
     HOST_CACHE_ACTIVE.store(true, Ordering::Release);
@@ -1051,9 +1044,41 @@ fn set_codec_u32(codec_api: &ICodecAPI, key: &GUID, label: &str, val: u32) -> bo
     }
 }
 
-fn apply_mf_bitrate(codec_api: &ICodecAPI, prev_bps: u32, bitrate_bps: u32) {
-    let max_bps = bitrate_bps.saturating_mul(3) / 2;
-    let vbv_bytes = (bitrate_bps / 16).clamp(64 * 1024, 1024 * 1024);
+fn read_mft_friendly_name(activate: &IMFActivate) -> Option<String> {
+    unsafe {
+        let mut raw = PWSTR::null();
+        let mut len = 0u32;
+        activate
+            .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut raw, &mut len)
+            .ok()?;
+        let name = if !raw.0.is_null() && len > 0 {
+            let slice = std::slice::from_raw_parts(raw.0, len as usize);
+            Some(String::from_utf16_lossy(slice))
+        } else {
+            None
+        };
+        if !raw.0.is_null() {
+            CoTaskMemFree(Some(raw.0.cast()));
+        }
+        name
+    }
+}
+
+fn apply_mf_bitrate(codec_api: &ICodecAPI, prev_bps: u32, bitrate_bps: u32, is_cbr: bool) {
+    // Under CBR, keep peak ceiling strictly equal to target bitrate and use a tight VBV buffer
+    // (~0.25s, capped at 128 KB) so initial IDRs and low-fps frames never explode to 300-450 KB
+    // or overshoot Smooth (1.5 Mbps) targets into WSS relay bufferbloat.
+    let (max_bps, vbv_bytes) = if is_cbr {
+        (
+            bitrate_bps,
+            (bitrate_bps / 32).clamp(32 * 1024, 128 * 1024),
+        )
+    } else {
+        (
+            bitrate_bps.saturating_mul(5) / 4,
+            (bitrate_bps / 24).clamp(48 * 1024, 192 * 1024),
+        )
+    };
     if bitrate_bps >= prev_bps {
         // Raise ceiling before mean so strict QSV/NVENC MFTs never reject mean > old max.
         let _ = set_codec_u32(
@@ -1111,6 +1136,7 @@ struct ActiveMfEncoder {
     output_buf_size: u32,
     width: u32,
     height: u32,
+    is_cbr: bool,
     pts: WallClockPtsTracker,
     /// Unfulfilled `METransformNeedInput` credits emitted by async HW MFTs (must be honored 1:1
     /// with `ProcessInput` to avoid deadlocking `BeginGetEvent`).
@@ -1220,6 +1246,8 @@ impl MfH264Encoder {
         };
 
         unsafe {
+            let mft_name = read_mft_friendly_name(&activate)
+                .unwrap_or_else(|| "unknown-hw-h264".to_string());
             let transform: IMFTransform = match activate.ActivateObject() {
                 Ok(t) => t,
                 Err(e) => {
@@ -1258,24 +1286,28 @@ impl MfH264Encoder {
             let long_gop = (fps * 60).clamp(600, 3600);
             let codec_api: Option<ICodecAPI> = transform.cast().ok();
             let mut rc_label = "default";
+            let mut is_cbr = false;
             if let Some(api) = &codec_api {
                 let _ = set_codec_bool(api, &CODECAPI_AVLowLatencyMode, "LowLatencyMode", true);
+                // Prefer CBR (matching RustDesk) so hardware rate control honors runtime bitrate
+                // changes tightly and avoids 300-450 KB VBR IDR spikes on WSS relay links.
                 if set_codec_u32(
-                    api,
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    "RateControlMode(PeakConstrainedVBR)",
-                    eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
-                ) {
-                    rc_label = "PeakConstrainedVBR";
-                } else if set_codec_u32(
                     api,
                     &CODECAPI_AVEncCommonRateControlMode,
                     "RateControlMode(CBR)",
                     eAVEncCommonRateControlMode_CBR.0 as u32,
                 ) {
                     rc_label = "CBR";
+                    is_cbr = true;
+                } else if set_codec_u32(
+                    api,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    "RateControlMode(PeakConstrainedVBR)",
+                    eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+                ) {
+                    rc_label = "PeakConstrainedVBR";
                 }
-                apply_mf_bitrate(api, 0, self.cfg.bitrate_bps);
+                apply_mf_bitrate(api, 0, self.cfg.bitrate_bps, is_cbr);
                 let _ = set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, "GOPSize", long_gop);
                 // Keep B-frames disabled so Main/High Profile adds zero reordering delay.
                 let _ = set_codec_u32(
@@ -1285,11 +1317,13 @@ impl MfH264Encoder {
                     0,
                 );
                 let _ = set_codec_bool(api, &CODECAPI_AVEncH264CABACEnable, "H264CABAC", true);
+                // Favor low-latency speed/quality balance (33 vs 70) so QSV/AMF/NVENC avoid slow
+                // lookahead presets and heavy first-frame pipeline init.
                 let _ = set_codec_u32(
                     api,
                     &CODECAPI_AVEncCommonQualityVsSpeed,
                     "QualityVsSpeed",
-                    70,
+                    33,
                 );
             }
 
@@ -1369,7 +1403,7 @@ impl MfH264Encoder {
             // Re-assert bitrate/GOP after media type negotiation because some Intel QSV / AMD
             // AMF MFTs reset ICodecAPI rate-control targets when SetOutputType/SetInputType runs.
             if let Some(api) = &codec_api {
-                apply_mf_bitrate(api, 0, self.cfg.bitrate_bps);
+                apply_mf_bitrate(api, 0, self.cfg.bitrate_bps, is_cbr);
                 let _ = set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, "GOPSize", long_gop);
             }
 
@@ -1398,11 +1432,13 @@ impl MfH264Encoder {
             };
 
             info!(
+                mft = %mft_name,
                 width,
                 height,
                 is_async,
                 profile = selected_profile,
                 rc = rc_label,
+                bitrate_bps = self.cfg.bitrate_bps,
                 gop = long_gop,
                 "Media Foundation H.264 HW encoder ready"
             );
@@ -1420,6 +1456,7 @@ impl MfH264Encoder {
                 output_buf_size: out_info.cbSize.max(512 * 1024),
                 width,
                 height,
+                is_cbr,
                 pts: WallClockPtsTracker::new(self.cfg.max_fps),
                 pending_need_input: 0,
                 queued_outputs: VecDeque::new(),
@@ -1475,11 +1512,19 @@ impl MfH264Encoder {
                     }
                 }
 
-                let deadline = Instant::now() + ASYNC_MFT_EVENT_TIMEOUT;
+                let wait_started = Instant::now();
+                let deadline = wait_started + ASYNC_MFT_EVENT_TIMEOUT;
                 let mut handled_events = 0usize;
 
                 while handled_events < MAX_ASYNC_MFT_EVENTS_PER_CALL {
                     let Some(ev) = waiter.next_event(deadline)? else {
+                        debug!(
+                            elapsed_ms = wait_started.elapsed().as_millis() as u64,
+                            fed,
+                            handled_events,
+                            queued_outputs = active.queued_outputs.len(),
+                            "async MF encoder event wait timed out"
+                        );
                         if fed {
                             return Ok(active.queued_outputs.pop_front());
                         }
@@ -1651,7 +1696,7 @@ impl VideoEncoder for MfH264Encoder {
         if let Some(active) = &self.active
             && let Some(api) = &active.codec_api
         {
-            apply_mf_bitrate(api, prev_bps, bitrate_bps);
+            apply_mf_bitrate(api, prev_bps, bitrate_bps, active.is_cbr);
         }
     }
 
