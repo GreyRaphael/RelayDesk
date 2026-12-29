@@ -1,5 +1,36 @@
 # 更新日志 (Changelog)
 
+## v0.6.25
+
+发布 **RelayDesk v0.6.25**（2026-12-29）—— 针对 Android 实机经 WSS 中继连接 Windows 10 暴露的**首帧 437 KB 巨包 / 616 ms 编码卡顿**与**稳态码率超标 / 6 fps 帧率退化**问题，落地 4 项底层性能优化与细粒度调试打点。
+
+### Windows 抓屏/硬编控峰与帧率恢复
+
+- **解除 DXGI 抓屏与 MF 异步硬编的 D3D11 设备共享争抢（`315045e`）**：
+  - 保留 Media Foundation 编码器独立的 D3D11 设备与待命 `IMFActivate` 探针缓存（维持 1 ms 级探测与重连提速），同时让 `WindowsDxgiCapturer` 使用独立 D3D11 设备（同屏切换仍复用自身设备），彻底消除抓屏线程 `CopyResource + Map(READ)` 与 MF 异步编码线程 `IMFDXGIDeviceManager::LockDevice` 的全局锁及 GPU 管线同步争抢。
+- **MF H.264 编码器切换为严格 CBR 控峰、低延迟档位与紧 PTS 限幅（`315045e`）**：
+  - 参考 RustDesk 优先启用 **`CBR`** 码控（退化回落 `PeakConstrainedVBR`）并收紧 VBV 缓冲至 `bitrate / 32`（`32–128 KB`），解决「流畅（1.5 Mbps）」模式下实际输出超标至 `2.7 Mbps` 及 `437 KB` 巨型 IDR 顶爆中继队列引发 bufferbloat 的问题。
+  - 将 `CODECAPI_AVEncCommonQualityVsSpeed` 从 `70` 调整至低延迟均衡档 `33`，并将 `WallClockPtsTracker::MAX_DELTA_HNS` 从 `250 ms` 收紧至 `66.7 ms`，防止低帧率/静止恢复帧将单帧码率预算放大 7.5 倍。
+  - 读取并输出硬件 MFT 名称（`MFT_FRIENDLY_NAME_Attribute`），并在异步事件等待超时时输出 `debug` 日志便于定位显卡驱动行为。
+
+### 首帧轻量化、被控端背压自适应降码与细粒度调试日志
+
+- **首帧轻量化、发送背压自适应降码与 WSS `AutoAbr` 上限收紧（`0dbc6f0`）**：
+  - 预热期与首帧 IDR 编码统一以 `≤ 1.5 Mbps` 起步（首帧 IDR 体积压进 ~60–120 KB，大幅减少新建 WSS 连接 TCP 慢启动轮次），首帧发出后立刻同步至目标码率。
+  - 新增被控端 `SendBackpressureThrottle`：当 `video_tx` 遭遇网络背压丢帧时立即本地按 `0.7×` 衰减生效码率（带静默冷却期缓慢回升），并对背压触发的恢复 IDR 做 `500 ms` 防抖节流，彻底打破“队列满 → 狂打巨型 IDR → 再次堵死”的正反馈循环。
+  - `QualityPreset::AutoAbr` 区分传输通道：WSS 中继以 `2.0 Mbps` 起步、自动上限 `4.0 Mbps`（避免仅凭控制通道 `20 ms` RTT 盲目推高至 `8 Mbps`）；LAN 直连与手动 `High`（8M）/ `Balanced`（4M）/ `Smooth`（1.5M）档位保持不变。
+  - 在 `--log-level debug` 下新增首帧 `capture_ms` / `encode_ms` / `repeat_passes` / `startup_bps` 打点及运行期每 2 秒一条的视频管线遥测（`fps` / `kbps` / `avg_cap_ms` / `avg_enc_ms` / `avg_kb` / `max_kb` / `tx_drops` / `effective_bps`）。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.25-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖） |
+| `relaydesk-app-v0.6.25-windows-x86_64.zip` | Windows 10/11 客户端（解耦 DXGI/MF D3D11 设备、严格 CBR 控峰与 `QualityVsSpeed=33`、首帧 ≤1.5M 轻量化、被控端背压降码与 2s 管线调试打点） |
+| `relaydesk-app-v0.6.25-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / Wayland PipeWire / X11，含首帧轻量化、被控端背压自适应降码与 WSS `AutoAbr` 优化） |
+| `relaydesk-app-v0.6.25-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含 WSS `AutoAbr` 2M→4M 合理上限优化，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.24
 
 发布 **RelayDesk v0.6.24**（2026-12-29）—— 修复 **Windows 重定向父进程下远程 ConPTY 终端 stdio 泄漏与退出尾包截断问题**，清零 Windows 全量 Clippy 告警并打通三端（Windows / Linux / Android）全绿 CI，同时同步更新 `README.md` 与最新架构、参数和工作流保持一致。
