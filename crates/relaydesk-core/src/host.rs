@@ -567,16 +567,175 @@ async fn run_agent_loop(mut ctx: AgentLoopCtx) {
     }
 }
 
-type SessionIoTask =
-    tokio::task::JoinHandle<Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>)>>;
+type PrewarmedCapturePayload = (Box<dyn ScreenCapturer>, InitialDisplaySnapshot);
+
+struct PrewarmedIoMeta {
+    injector: Box<dyn InputInjector>,
+    init_dims: (u32, u32),
+    init_display_list: ControlMsg,
+}
+
+struct CaptureStartParams {
+    ctrl: Arc<CaptureControl>,
+    video_tx: mpsc::Sender<WireFrame>,
+    cap_ctrl_tx: mpsc::Sender<ControlMsg>,
+}
+
+/// Pre-warms BOTH the OS capture/input backend (`create_session_io`) and the H.264 encoder
+/// (`create_encoder` + `prewarm(w, h)`) in parallel with session network handshakes, keeping
+/// COM/GPU encoder handles pinned to the dedicated capture/encode OS thread.
+struct PrewarmedSession {
+    io_meta_task: tokio::task::JoinHandle<Result<PrewarmedIoMeta>>,
+    start_tx: Option<std::sync::mpsc::SyncSender<CaptureStartParams>>,
+    worker_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PrewarmedSession {
+    fn spawn(backend: Arc<dyn HostBackendFactory>, enc_cfg: EncoderConfig) -> Self {
+        let (cap_tx, cap_rx) = std::sync::mpsc::sync_channel::<PrewarmedCapturePayload>(1);
+        let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<CaptureStartParams>(1);
+
+        let worker_thread = std::thread::spawn(move || {
+            let mut effective_enc_cfg = enc_cfg;
+            let (mut encoder, mut backend_kind) = match create_encoder(effective_enc_cfg) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    warn!(error = %e, "failed to initialize requested H.264 encoder; falling back to OpenH264");
+                    (
+                        Box::new(crate::codec::OpenH264Encoder::new(effective_enc_cfg))
+                            as Box<dyn crate::codec::VideoEncoder>,
+                        crate::codec::CodecBackend::OpenH264,
+                    )
+                }
+            };
+            info!(encoder = backend_kind.label(), "host H.264 encoder started");
+
+            let Ok((capturer, init)) = cap_rx.recv() else {
+                return;
+            };
+
+            // When the OS capturer already filters idle frames (Windows DXGI `LastPresentTime`),
+            // skip the encoder's redundant 8–33 MB full-frame memcmp + memcpy on every frame.
+            let reports_idle = capturer.reports_idle_frames();
+            if reports_idle {
+                effective_enc_cfg.skip_identical_frames = false;
+                encoder.set_skip_identical_frames(false);
+            }
+
+            if let Err(e) = encoder.prewarm(init.dims.0, init.dims.1) {
+                if effective_enc_cfg.preference == crate::codec::CodecPreference::Auto
+                    && backend_kind != crate::codec::CodecBackend::OpenH264
+                {
+                    warn!(
+                        encoder = backend_kind.label(),
+                        error = %e,
+                        "hardware H.264 encoder prewarm failed; falling back to OpenH264"
+                    );
+                    encoder = Box::new(crate::codec::OpenH264Encoder::new(effective_enc_cfg));
+                    backend_kind = crate::codec::CodecBackend::OpenH264;
+                    let _ = encoder.prewarm(init.dims.0, init.dims.1);
+                } else {
+                    warn!(
+                        encoder = backend_kind.label(),
+                        error = %e,
+                        "H.264 encoder prewarm failed; will retry on first frame"
+                    );
+                }
+            }
+
+            let Ok(start) = start_rx.recv() else {
+                return;
+            };
+
+            run_capture_encode_loop(
+                capturer,
+                encoder,
+                backend_kind,
+                effective_enc_cfg,
+                reports_idle,
+                init,
+                start.ctrl,
+                start.video_tx,
+                start.cap_ctrl_tx,
+            );
+        });
+
+        let io_meta_task = tokio::task::spawn_blocking(move || {
+            let (capturer, injector) = backend.create_session_io()?;
+            let init_dims = capturer.dimensions();
+            let init_headless = capturer.is_headless();
+            let init_display_list = build_display_list(capturer.as_ref());
+            let init_display_count = match &init_display_list {
+                ControlMsg::DisplayList { displays, .. } => displays.len(),
+                _ => 0,
+            };
+            let snapshot = InitialDisplaySnapshot {
+                dims: init_dims,
+                is_headless: init_headless,
+                display_count: init_display_count,
+            };
+            cap_tx
+                .send((capturer, snapshot))
+                .map_err(|_| anyhow::anyhow!("capture/encode worker exited before prewarm handoff"))?;
+            Ok(PrewarmedIoMeta {
+                injector,
+                init_dims,
+                init_display_list,
+            })
+        });
+
+        Self {
+            io_meta_task,
+            start_tx: Some(start_tx),
+            worker_thread: Some(worker_thread),
+        }
+    }
+
+    async fn await_io_meta(&mut self) -> Result<PrewarmedIoMeta> {
+        (&mut self.io_meta_task)
+            .await
+            .map_err(|e| anyhow::anyhow!("host backend init task failed: {e}"))?
+    }
+
+    fn attach(
+        mut self,
+        ctrl: Arc<CaptureControl>,
+        video_tx: mpsc::Sender<WireFrame>,
+        cap_ctrl_tx: mpsc::Sender<ControlMsg>,
+    ) -> Result<std::thread::JoinHandle<()>> {
+        let start_tx = self
+            .start_tx
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("prewarmed session already attached"))?;
+        let worker = self
+            .worker_thread
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("prewarmed worker thread missing"))?;
+        start_tx
+            .send(CaptureStartParams {
+                ctrl,
+                video_tx,
+                cap_ctrl_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("prewarmed capture/encode worker exited early"))?;
+        Ok(worker)
+    }
+}
+
+impl Drop for PrewarmedSession {
+    fn drop(&mut self) {
+        // Dropping `start_tx` wakes the prewarmed worker thread so it drops capturer & encoder
+        // cleanly without blocking a Tokio worker thread.
+        drop(self.start_tx.take());
+    }
+}
 
 /// Race LAN direct upgrade vs WSS relay so LAN traffic stays off the VPS while
 /// off-LAN viewers connect over WSS without any extra round-trip.
-/// Pre-warms the capture/input backend in parallel with network handshakes so
-/// first-frame DXGI/GDI setup is hidden behind session pairing RTT.
+/// Pre-warms both the capture/input backend and the H.264 encoder in parallel with
+/// network handshakes so DXGI and Media Foundation setup are hidden behind pairing RTT.
 async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
-    let backend_init = Arc::clone(&invite.backend);
-    let prewarm_io = tokio::task::spawn_blocking(move || backend_init.create_session_io());
+    let prewarm = PrewarmedSession::spawn(Arc::clone(&invite.backend), invite.enc_cfg);
 
     let lan_rx = invite
         .direct_listener
@@ -618,7 +777,7 @@ async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
     run_host_session_with_shutdown(
         chosen,
         invite.backend,
-        Some(prewarm_io),
+        Some(prewarm),
         invite.enc_cfg,
         &invite.hostname,
         invite.privacy_notice,
@@ -779,46 +938,30 @@ impl StaticRefinementTracker {
     }
 }
 
-fn spawn_capture_encode_worker(
+#[allow(clippy::too_many_arguments)]
+fn run_capture_encode_loop(
     mut capturer: Box<dyn ScreenCapturer>,
-    enc_cfg: EncoderConfig,
+    mut encoder: Box<dyn crate::codec::VideoEncoder>,
+    mut backend_kind: crate::codec::CodecBackend,
+    effective_enc_cfg: EncoderConfig,
+    reports_idle: bool,
     init: InitialDisplaySnapshot,
     ctrl: Arc<CaptureControl>,
     video_tx: mpsc::Sender<WireFrame>,
     cap_ctrl_tx: mpsc::Sender<ControlMsg>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        // When the OS capturer already filters idle frames (Windows DXGI `LastPresentTime`),
-        // skip the encoder's redundant 8–33 MB full-frame memcmp + memcpy on every frame.
-        let reports_idle = capturer.reports_idle_frames();
-        let mut effective_enc_cfg = enc_cfg;
-        if reports_idle {
-            effective_enc_cfg.skip_identical_frames = false;
-        }
-        let (mut encoder, mut backend_kind) = match create_encoder(effective_enc_cfg) {
-            Ok(pair) => pair,
-            Err(e) => {
-                warn!(error = %e, "failed to initialize requested H.264 encoder; falling back to OpenH264");
-                (
-                    Box::new(crate::codec::OpenH264Encoder::new(effective_enc_cfg))
-                        as Box<dyn crate::codec::VideoEncoder>,
-                    crate::codec::CodecBackend::OpenH264,
-                )
-            }
-        };
-        info!(encoder = backend_kind.label(), "host H.264 encoder started");
-        let mut applied_bitrate = effective_enc_cfg.bitrate_bps;
-        let mut cached_frame: Option<crate::codec::BgraFrame> = None;
-        let mut emitted_any_packet = false;
-        let mut consecutive_encode_errors: u32 = 0;
-        let mut prime_frames_left: u8 = 0;
-        let mut refinement = StaticRefinementTracker::new();
-        let mut last_headless = init.is_headless;
-        let mut last_dims = init.dims;
-        let mut last_display_count = init.display_count;
-        let mut last_display_count_check = Instant::now();
+) {
+    let mut applied_bitrate = effective_enc_cfg.bitrate_bps;
+    let mut cached_frame: Option<crate::codec::BgraFrame> = None;
+    let mut emitted_any_packet = false;
+    let mut consecutive_encode_errors: u32 = 0;
+    let mut prime_frames_left: u8 = 0;
+    let mut refinement = StaticRefinementTracker::new();
+    let mut last_headless = init.is_headless;
+    let mut last_dims = init.dims;
+    let mut last_display_count = init.display_count;
+    let mut last_display_count_check = Instant::now();
 
-        while !ctrl.stop.load(Ordering::Relaxed) {
+    while !ctrl.stop.load(Ordering::Relaxed) {
             if ctrl.stream_paused.load(Ordering::Acquire) {
                 refinement.reset();
                 std::thread::sleep(Duration::from_millis(50));
@@ -1044,8 +1187,7 @@ fn spawn_capture_encode_worker(
             if elapsed < target_interval {
                 std::thread::sleep(target_interval - elapsed);
             }
-        }
-    })
+    }
 }
 
 async fn handle_host_control_msg(
@@ -1198,29 +1340,18 @@ async fn handle_host_clipboard_change(
 async fn run_host_session_with_shutdown(
     mut transport: DualSessionTransport,
     backend: Arc<dyn HostBackendFactory>,
-    prewarmed_io: Option<SessionIoTask>,
+    prewarmed: Option<PrewarmedSession>,
     enc_cfg: EncoderConfig,
     hostname: &str,
     privacy_notice: Option<String>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    // Run platform backend initialization on a blocking thread so neither Linux Wayland
-    // portal approval dialogs (`block_on` inside ashpd) nor Windows DXGI/GDI setup ever
-    // block or panic inside a Tokio async worker thread.
-    let io_task = prewarmed_io.unwrap_or_else(|| {
-        let backend_init = Arc::clone(&backend);
-        tokio::task::spawn_blocking(move || backend_init.create_session_io())
-    });
-    let (capturer, injector) = io_task
-        .await
-        .map_err(|e| anyhow::anyhow!("host backend init task failed: {e}"))??;
-    let (init_w, init_h) = capturer.dimensions();
-    let init_headless = capturer.is_headless();
-    let init_display_list = build_display_list(capturer.as_ref());
-    let init_display_count = match &init_display_list {
-        ControlMsg::DisplayList { displays, .. } => displays.len(),
-        _ => 0,
-    };
+    // Run platform backend + encoder initialization off Tokio async workers (and in parallel
+    // with network handshakes when prewarmed by `accept_invited_session`).
+    let mut prewarm = prewarmed.unwrap_or_else(|| PrewarmedSession::spawn(backend, enc_cfg));
+    let io_meta = prewarm.await_io_meta().await?;
+    let (init_w, init_h) = io_meta.init_dims;
+    let injector = io_meta.injector;
 
     transport
         .ctrl
@@ -1236,7 +1367,7 @@ async fn run_host_session_with_shutdown(
     transport
         .ctrl
         .tx
-        .send(&WireFrame::Control(init_display_list))
+        .send(&WireFrame::Control(io_meta.init_display_list))
         .await?;
     if let Some(message) = privacy_notice {
         let _ = transport
@@ -1249,18 +1380,7 @@ async fn run_host_session_with_shutdown(
     let capture = CaptureControl::new(enc_cfg);
     let (video_tx, mut video_rx) = mpsc::channel::<WireFrame>(4);
     let (cap_ctrl_tx, mut cap_ctrl_rx) = mpsc::channel::<ControlMsg>(64);
-    let capture_thread = spawn_capture_encode_worker(
-        capturer,
-        enc_cfg,
-        InitialDisplaySnapshot {
-            dims: (init_w, init_h),
-            is_headless: init_headless,
-            display_count: init_display_count,
-        },
-        Arc::clone(&capture),
-        video_tx,
-        cap_ctrl_tx,
-    );
+    let capture_thread = prewarm.attach(Arc::clone(&capture), video_tx, cap_ctrl_tx)?;
 
     let mut video_sender = transport.video.tx;
     let video_send_task = tokio::spawn(async move {
@@ -1385,5 +1505,111 @@ mod tests {
         }
         tracker.reset();
         assert!(!tracker.should_refine(b2 + Duration::from_secs(1)));
+    }
+
+    struct DummyPrewarmCapturer {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for DummyPrewarmCapturer {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl ScreenCapturer for DummyPrewarmCapturer {
+        fn dimensions(&self) -> (u32, u32) {
+            (320, 180)
+        }
+
+        fn capture_frame(&mut self) -> Result<Option<crate::codec::BgraFrame>> {
+            Ok(Some(
+                crate::codec::BgraFrame::from_tight(320, 180, vec![0x66; 320 * 180 * 4]).unwrap(),
+            ))
+        }
+    }
+
+    struct DummyPrewarmInjector;
+
+    impl InputInjector for DummyPrewarmInjector {
+        fn mouse_move(&mut self, _: f32, _: f32) -> Result<()> {
+            Ok(())
+        }
+        fn mouse_button(&mut self, _: relaydesk_proto::MouseButton, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn mouse_wheel(&mut self, _: f32, _: f32) -> Result<()> {
+            Ok(())
+        }
+        fn key_event(&mut self, _: relaydesk_proto::UnifiedKeyCode, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn text_input(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct DummyPrewarmFactory {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl HostBackendFactory for DummyPrewarmFactory {
+        fn create_session_io(&self) -> Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>)> {
+            Ok((
+                Box::new(DummyPrewarmCapturer {
+                    dropped: Arc::clone(&self.dropped),
+                }),
+                Box::new(DummyPrewarmInjector),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn prewarmed_session_attaches_and_drops_cleanly_without_leaking_worker() {
+        let enc_cfg = EncoderConfig {
+            preference: crate::codec::CodecPreference::SoftwareOnly,
+            ..Default::default()
+        };
+
+        // 1. Early drop (viewer never connects): prewarmed worker thread must exit and drop capturer.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut abandoned = PrewarmedSession::spawn(
+            Arc::new(DummyPrewarmFactory {
+                dropped: Arc::clone(&dropped),
+            }),
+            enc_cfg,
+        );
+        let _ = abandoned.await_io_meta().await.unwrap();
+        let worker = abandoned.worker_thread.take().unwrap();
+        drop(abandoned);
+        tokio::task::spawn_blocking(move || worker.join().unwrap())
+            .await
+            .unwrap();
+        assert!(dropped.load(Ordering::SeqCst), "abandoned capturer must be dropped");
+
+        // 2. Normal attach: emits an encoded video keyframe promptly and stops cleanly.
+        let dropped2 = Arc::new(AtomicBool::new(false));
+        let mut active = PrewarmedSession::spawn(
+            Arc::new(DummyPrewarmFactory {
+                dropped: Arc::clone(&dropped2),
+            }),
+            enc_cfg,
+        );
+        let meta = active.await_io_meta().await.unwrap();
+        assert_eq!(meta.init_dims, (320, 180));
+        let ctrl = CaptureControl::new(enc_cfg);
+        let (video_tx, mut video_rx) = mpsc::channel(4);
+        let (cap_ctrl_tx, _cap_ctrl_rx) = mpsc::channel(8);
+        let handle = active.attach(Arc::clone(&ctrl), video_tx, cap_ctrl_tx).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), video_rx.recv())
+            .await
+            .expect("first frame should arrive")
+            .expect("video channel open");
+        assert!(matches!(first, WireFrame::Video(vf) if vf.keyframe && vf.width == 320));
+        ctrl.request_stop();
+        tokio::task::spawn_blocking(move || handle.join().unwrap())
+            .await
+            .unwrap();
+        assert!(dropped2.load(Ordering::SeqCst));
     }
 }

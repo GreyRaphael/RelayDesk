@@ -173,6 +173,19 @@ impl VideoEncoder for VaapiH264Encoder {
             enc.set_bitrate(nz);
         }
     }
+
+    fn prewarm(&mut self, width: u32, height: u32) -> Result<(), CodecError> {
+        let w = align_even(width);
+        let h = align_even(height);
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        self.ensure_encoder(w, h)
+    }
+
+    fn set_skip_identical_frames(&mut self, skip: bool) {
+        self.cfg.skip_identical_frames = skip;
+    }
 }
 
 /// Hardware H.264 decoder backed by Linux VA-API (`kodecs-vaapi`, runtime `dlopen` of `libva.so.2`).

@@ -410,10 +410,17 @@ fn set_codec_u32(codec_api: &ICodecAPI, key: &GUID, val: u32) {
     }
 }
 
+struct ProbedMfEncoder {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    manager: IMFDXGIDeviceManager,
+    activate: IMFActivate,
+}
+
 struct ActiveMfEncoder {
-    _device: ID3D11Device,
-    _context: ID3D11DeviceContext,
-    _manager: IMFDXGIDeviceManager,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    manager: IMFDXGIDeviceManager,
     transform: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
     codec_api: Option<ICodecAPI>,
@@ -430,6 +437,9 @@ struct ActiveMfEncoder {
 /// Hardware H.264 encoder backed by Windows Media Foundation (NVENC / Intel QSV / AMD AMF).
 pub struct MfH264Encoder {
     cfg: EncoderConfig,
+    /// Retained D3D11 device + MFT activate from `new()` so first activation avoids repeating
+    /// `D3D11CreateDevice` and `MFTEnumEx`.
+    probed: Option<ProbedMfEncoder>,
     active: Option<ActiveMfEncoder>,
     last_frame: Vec<u8>,
     tight_bgra: Vec<u8>,
@@ -439,13 +449,19 @@ pub struct MfH264Encoder {
 impl MfH264Encoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self, CodecError> {
         ensure_com_and_mf()?;
-        // Probe both hardware D3D11 and a hardware H.264 encoder MFT up front so `Auto`
-        // falls back immediately if this Windows host has no hardware encoder.
-        let _ = create_dxgi_manager()?;
-        let _ = enumerate_hw_h264_encoder_activate()?;
+        // Probe D3D11 + hardware H.264 encoder MFT once and keep both handles for first
+        // activation instead of discarding and repeating ~140ms of init on frame 1.
+        let (device, context, manager) = create_dxgi_manager()?;
+        let activate = enumerate_hw_h264_encoder_activate()?;
         info!("detected Windows Media Foundation hardware H.264 encoder");
         Ok(Self {
             cfg,
+            probed: Some(ProbedMfEncoder {
+                device,
+                context,
+                manager,
+                activate,
+            }),
             active: None,
             last_frame: Vec::new(),
             tight_bgra: Vec::new(),
@@ -459,11 +475,38 @@ impl MfH264Encoder {
                 return Ok(());
             }
         }
-        self.active = None;
 
-        unsafe {
+        // Reuse the probed D3D11 device/MFT on initial setup, and reuse the D3D11 device/DXGI
+        // manager across resolution or monitor changes after releasing the old MFT transform.
+        let (device, context, manager, activate) = if let Some(probed) = self.probed.take() {
+            (
+                probed.device,
+                probed.context,
+                probed.manager,
+                probed.activate,
+            )
+        } else if let Some(old) = self.active.take() {
+            let ActiveMfEncoder {
+                device,
+                context,
+                manager,
+                transform,
+                event_gen,
+                codec_api,
+                ..
+            } = old;
+            drop(event_gen);
+            drop(codec_api);
+            drop(transform);
+            let activate = enumerate_hw_h264_encoder_activate()?;
+            (device, context, manager, activate)
+        } else {
             let (device, context, manager) = create_dxgi_manager()?;
             let activate = enumerate_hw_h264_encoder_activate()?;
+            (device, context, manager, activate)
+        };
+
+        unsafe {
             let transform: IMFTransform = activate
                 .ActivateObject()
                 .map_err(|e| CodecError::H264(format!("ActivateObject H.264 MFT failed: {e}")))?;
@@ -566,9 +609,9 @@ impl MfH264Encoder {
             info!(width, height, is_async, "Media Foundation H.264 HW encoder ready");
             self.last_frame.clear();
             self.active = Some(ActiveMfEncoder {
-                _device: device,
-                _context: context,
-                _manager: manager,
+                device,
+                context,
+                manager,
                 transform,
                 event_gen,
                 codec_api,
@@ -722,6 +765,19 @@ impl VideoEncoder for MfH264Encoder {
                 set_codec_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
             }
         }
+    }
+
+    fn prewarm(&mut self, width: u32, height: u32) -> Result<(), CodecError> {
+        let w = align_even(width);
+        let h = align_even(height);
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        self.ensure_encoder(w, h)
+    }
+
+    fn set_skip_identical_frames(&mut self, skip: bool) {
+        self.cfg.skip_identical_frames = skip;
     }
 }
 

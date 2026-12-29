@@ -171,6 +171,16 @@ pub trait VideoEncoder {
     ) -> Result<Option<EncodedPacket>, CodecError>;
 
     fn set_bitrate(&mut self, bitrate_bps: u32);
+
+    /// Pre-initialize internal encoder state for `(width, height)` before the first frame
+    /// arrives so hardware/software setup is hidden behind session network handshakes.
+    fn prewarm(&mut self, _width: u32, _height: u32) -> Result<(), CodecError> {
+        Ok(())
+    }
+
+    /// Update whether the encoder skips byte-identical frames (disabled when the OS capturer
+    /// already filters idle frames via DXGI `LastPresentTime`).
+    fn set_skip_identical_frames(&mut self, _skip: bool) {}
 }
 
 /// Abstraction over H.264 video decoders (OpenH264 software, MediaFoundation DXVA, VA-API HW).

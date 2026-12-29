@@ -241,6 +241,19 @@ impl VideoEncoder for OpenH264Encoder {
     fn set_bitrate(&mut self, bitrate_bps: u32) {
         self.cfg.bitrate_bps = bitrate_bps;
     }
+
+    fn prewarm(&mut self, width: u32, height: u32) -> Result<(), CodecError> {
+        let w = align_even(width);
+        let h = align_even(height);
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        self.ensure_encoder(w, h)
+    }
+
+    fn set_skip_identical_frames(&mut self, skip: bool) {
+        self.cfg.skip_identical_frames = skip;
+    }
 }
 
 /// Software H.264 decoder backed by Cisco OpenH264 + SIMD `yuvutils-rs`.
