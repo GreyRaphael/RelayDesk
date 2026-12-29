@@ -27,9 +27,10 @@ use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
 
 /// Head-start window given to direct LAN TCP probing before racing WSS relay in parallel.
-/// Real LAN peers complete in ~1–15 ms and never touch the relay; off-LAN peers avoid wasting
-/// the full LAN probe timeout waiting on silent private-IP drops.
-const LAN_HEAD_START: Duration = Duration::from_millis(120);
+/// Real LAN peers complete in ~1–25 ms and never touch the relay (and `lan_fut` keeps racing
+/// with `biased;` priority up to `LAN_PROBE_TIMEOUT`); off-LAN mobile peers avoid burning
+/// extra RTTs idling on silent private-IP drops.
+const LAN_HEAD_START: Duration = Duration::from_millis(35);
 const LAN_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 /// Minimum spacing between coalesced `MouseMove` wire packets (~125 Hz cap).
 /// Mouse clicks always flush any pending coordinate immediately before the click.

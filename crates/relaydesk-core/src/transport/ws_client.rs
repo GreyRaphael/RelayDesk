@@ -9,9 +9,10 @@ use rustls::{
     crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
+use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -22,7 +23,7 @@ use tokio_tungstenite::{
 };
 use url::Url;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ServerEndpoint {
     /// Domain or `host:port`, e.g. `remote.gewei.fun`, `1.2.3.4:443`, or `127.0.0.1:9000`.
     pub host: String,
@@ -237,9 +238,105 @@ impl AsyncWrite for TransportStream {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TlsVerifyKey {
+    Pinned([u8; 32]),
+    /// When SNI override is active, scope the session-ticket cache by target `endpoint.host`
+    /// so two different servers masquerading under the same SNI never collide in rustls's
+    /// `ServerName`-keyed ticket store.
+    Insecure { sni_origin: Option<String> },
+    WebPkiRoots,
+}
+
+/// Return a cached `Arc<rustls::ClientConfig>` scoped strictly to the endpoint's certificate
+/// verification policy so TLS 1.3 session tickets / TLS 1.2 session IDs are resumed across
+/// REST API calls and dual-channel WebSocket handshakes without ever mixing verification modes.
+fn get_or_create_tls_config(endpoint: &ServerEndpoint) -> Result<Arc<ClientConfig>> {
+    const MAX_CACHED_TLS_CONFIGS: usize = 32;
+    static CACHE: OnceLock<Mutex<HashMap<TlsVerifyKey, Arc<ClientConfig>>>> = OnceLock::new();
+
+    let pin = endpoint
+        .tls_cert_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_sha256_pin)
+        .transpose()?;
+
+    let sni_override = endpoint
+        .tls_sni_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let key = if let Some(expected_sha256) = pin {
+        TlsVerifyKey::Pinned(expected_sha256)
+    } else if endpoint.tls_insecure_skip_verify || sni_override.is_some() {
+        TlsVerifyKey::Insecure {
+            sni_origin: sni_override.map(|_| endpoint.host.trim().to_ascii_lowercase()),
+        }
+    } else {
+        TlsVerifyKey::WebPkiRoots
+    };
+
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(existing) = guard.get(&key)
+    {
+        return Ok(Arc::clone(existing));
+    }
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let algs = provider.signature_verification_algorithms;
+    let mut tls_cfg = match &key {
+        TlsVerifyKey::Pinned(expected_sha256) => ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("invalid TLS protocol versions")?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedOrInsecureVerifier::pinned(
+                *expected_sha256,
+                algs,
+            )))
+            .with_no_client_auth(),
+        TlsVerifyKey::Insecure { .. } => {
+            tracing::warn!(
+                host = %endpoint.host,
+                sni = ?sni_override,
+                "TLS certificate verification disabled (no tls_cert_sha256 pin configured)"
+            );
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .context("invalid TLS protocol versions")?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedOrInsecureVerifier::insecure(algs)))
+                .with_no_client_auth()
+        }
+        TlsVerifyKey::WebPkiRoots => {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .context("invalid TLS protocol versions")?
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        }
+    };
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let arc_cfg = Arc::new(tls_cfg);
+
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= MAX_CACHED_TLS_CONFIGS {
+            guard.clear();
+        }
+        return Ok(Arc::clone(guard.entry(key).or_insert_with(|| Arc::clone(&arc_cfg))));
+    }
+    Ok(arc_cfg)
+}
+
 /// Establish a TCP (or HTTP CONNECT proxied) + optional TLS stream for `endpoint`.
 /// Shared by both REST API requests and WebSocket connections so SNI override,
-/// SHA-256 certificate pinning, and skip-verify behave identically across every request.
+/// SHA-256 certificate pinning, skip-verify, and TLS session resumption apply uniformly.
 pub(crate) async fn connect_transport(
     endpoint: &ServerEndpoint,
 ) -> Result<(TransportStream, String)> {
@@ -273,62 +370,16 @@ pub(crate) async fn connect_transport(
     let _ = tcp.set_nodelay(true);
 
     let stream = if endpoint.use_tls {
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let algs = provider.signature_verification_algorithms;
-        let pin = endpoint
-            .tls_cert_sha256
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(parse_sha256_pin)
-            .transpose()?;
-
+        let tls_cfg = get_or_create_tls_config(endpoint)?;
         let sni_override = endpoint
             .tls_sni_override
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-
-        let mut tls_cfg = if let Some(expected_sha256) = pin {
-            ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .context("invalid TLS protocol versions")?
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(PinnedOrInsecureVerifier::pinned(
-                    expected_sha256,
-                    algs,
-                )))
-                .with_no_client_auth()
-        } else if endpoint.tls_insecure_skip_verify || sni_override.is_some() {
-            tracing::warn!(
-                host = %connect_host,
-                sni = ?sni_override,
-                "TLS certificate verification disabled (no tls_cert_sha256 pin configured)"
-            );
-            ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .context("invalid TLS protocol versions")?
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(PinnedOrInsecureVerifier::insecure(
-                    algs,
-                )))
-                .with_no_client_auth()
-        } else {
-            let mut roots = RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .context("invalid TLS protocol versions")?
-                .with_root_certificates(roots)
-                .with_no_client_auth()
-        };
-        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-
         let sni_target = sni_override.unwrap_or(connect_host);
         let server_name = ServerName::try_from(sni_target.to_owned())
             .map_err(|_| anyhow!("invalid TLS SNI server name: '{sni_target}'"))?;
-        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let connector = TlsConnector::from(tls_cfg);
         let tls = connector
             .connect(server_name, tcp)
             .await
@@ -505,5 +556,59 @@ mod tests {
         assert_eq!(a, b);
         assert!(parse_sha256_pin("abcd").is_err());
         assert!(parse_sha256_pin(&"z".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn tls_config_cache_shares_identical_policy_and_isolates_verification_modes() {
+        let ep_public_1 = ServerEndpoint {
+            host: "a.example.com".into(),
+            use_tls: true,
+            ..Default::default()
+        };
+        let ep_public_2 = ServerEndpoint {
+            host: "b.example.com".into(),
+            use_tls: true,
+            ..Default::default()
+        };
+        let ep_insecure = ServerEndpoint {
+            host: "a.example.com".into(),
+            use_tls: true,
+            tls_sni_override: Some("www.microsoft.com".into()),
+            ..Default::default()
+        };
+        let ep_insecure_other_host = ServerEndpoint {
+            host: "b.example.com".into(),
+            use_tls: true,
+            tls_sni_override: Some("www.microsoft.com".into()),
+            ..Default::default()
+        };
+        let ep_pinned_a = ServerEndpoint {
+            host: "a.example.com".into(),
+            use_tls: true,
+            tls_cert_sha256: Some(cert_der_sha256_hex(b"cert-a")),
+            ..Default::default()
+        };
+        let ep_pinned_b = ServerEndpoint {
+            host: "a.example.com".into(),
+            use_tls: true,
+            tls_cert_sha256: Some(cert_der_sha256_hex(b"cert-b")),
+            ..Default::default()
+        };
+
+        let c_pub_1 = get_or_create_tls_config(&ep_public_1).unwrap();
+        let c_pub_2 = get_or_create_tls_config(&ep_public_2).unwrap();
+        let c_insec_1 = get_or_create_tls_config(&ep_insecure).unwrap();
+        let c_insec_2 = get_or_create_tls_config(&ep_insecure).unwrap();
+        let c_insec_other = get_or_create_tls_config(&ep_insecure_other_host).unwrap();
+        let c_pin_a = get_or_create_tls_config(&ep_pinned_a).unwrap();
+        let c_pin_b = get_or_create_tls_config(&ep_pinned_b).unwrap();
+
+        assert!(Arc::ptr_eq(&c_pub_1, &c_pub_2));
+        assert!(Arc::ptr_eq(&c_insec_1, &c_insec_2));
+        assert!(!Arc::ptr_eq(&c_insec_1, &c_insec_other));
+        assert!(!Arc::ptr_eq(&c_pub_1, &c_insec_1));
+        assert!(!Arc::ptr_eq(&c_pub_1, &c_pin_a));
+        assert!(!Arc::ptr_eq(&c_insec_1, &c_pin_a));
+        assert!(!Arc::ptr_eq(&c_pin_a, &c_pin_b));
     }
 }
