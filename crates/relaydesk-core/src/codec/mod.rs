@@ -227,6 +227,13 @@ impl WallClockPtsTracker {
         }
     }
 
+    pub(crate) fn retarget_fps(&mut self, max_fps: f32) {
+        let fps = (max_fps.round() as i64).clamp(1, 240);
+        self.nominal_duration_hns =
+            (10_000_000 / fps).clamp(Self::MIN_DELTA_HNS, Self::MAX_DELTA_HNS);
+        self.last_frame_at = None;
+    }
+
     pub(crate) fn next_sample_timing(&mut self, now: std::time::Instant) -> (i64, i64) {
         let duration_hns = match self.last_frame_at {
             None => self.nominal_duration_hns,
@@ -349,8 +356,8 @@ pub(crate) fn update_if_changed(prev: &mut Vec<u8>, curr: &[u8]) -> bool {
     true
 }
 
-/// Pre-warm platform hardware GPU/MFT probe caches while the host is idle so incoming
-/// sessions skip redundant device/MFT enumeration without holding active GPU encoder sessions.
+/// Pre-warm platform hardware GPU/MFT caches (including a standby primed encoder instance on
+/// Windows) while the host is idle so incoming sessions skip both probing and VPU cold start.
 #[cfg(feature = "host")]
 pub(crate) fn prewarm_host_hw_cache(pref: CodecPreference) {
     #[cfg(target_os = "windows")]
@@ -781,5 +788,12 @@ mod tests {
         let (p3, d3) = pts.next_sample_timing(t0 + Duration::from_secs(10));
         assert_eq!(p3, p2 + d2);
         assert_eq!(d3, WallClockPtsTracker::MAX_DELTA_HNS);
+
+        // Retargeting a pre-primed encoder resets idle wall-clock gap to nominal duration while
+        // keeping PTS strictly monotonic across the dummy-prime -> live-session boundary.
+        pts.retarget_fps(30.0);
+        let (p4, d4) = pts.next_sample_timing(t0 + Duration::from_secs(120));
+        assert_eq!(p4, p3 + d3);
+        assert_eq!(d4, 333_333);
     }
 }

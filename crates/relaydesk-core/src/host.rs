@@ -290,7 +290,10 @@ impl HostEngine {
         let prewarm_pref = cfg.encoder_cfg.preference;
         tokio::task::spawn_blocking(move || {
             #[cfg(target_os = "windows")]
-            crate::platform::windows::prewarm_dxgi_capture_cache();
+            {
+                crate::platform::windows::enable_per_monitor_dpi_awareness();
+                crate::platform::windows::prewarm_dxgi_capture_cache();
+            }
             crate::codec::prewarm_host_hw_cache(prewarm_pref);
         });
 
