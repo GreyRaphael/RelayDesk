@@ -3971,7 +3971,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relaydesk-app"
-version = "0.6.21"
+version = "0.6.22"
 dependencies = [
  "anyhow",
  "clap",
@@ -3988,7 +3988,7 @@ dependencies = [
 
 [[package]]
 name = "relaydesk-core"
-version = "0.6.21"
+version = "0.6.22"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4026,7 +4026,7 @@ dependencies = [
 
 [[package]]
 name = "relaydesk-proto"
-version = "0.6.21"
+version = "0.6.22"
 dependencies = [
  "bytes",
  "postcard",
@@ -4037,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "relaydesk-server"
-version = "0.6.21"
+version = "0.6.22"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4067,7 +4067,7 @@ dependencies = [
 
 [[package]]
 name = "relaydesk-ui"
-version = "0.6.21"
+version = "0.6.22"
 dependencies = [
  "anyhow",
  "nsh-base",

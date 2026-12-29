@@ -1,5 +1,45 @@
 # 更新日志 (Changelog)
 
+## v0.6.22
+
+发布 **RelayDesk v0.6.22**（2026-12-29）—— 落地**事件驱动 Media Foundation 异步编码与跨会话共享 D3D11/MFT 预热缓存**进一步压缩首帧与重连延迟，升级至 **协议 v2** 并完成**服务端、核心编解码/采集、文件传输与发布门禁**的全方位安全与稳定性加固。
+
+> **⚠️ 升级注意（协议 v2）**：本版本将通信协议由 v1 升级为 **v2**（新增下载冲突策略并在握手阶段严格校验协议版本），**Windows / Linux / Android 需同步升级至 `v0.6.22`** 才可互连。
+
+### 首帧/重连加速与编解码性能优化
+
+- **事件驱动 MF 异步等待与 NV12 解码 UV 缓冲复用（`d04088b`）**：
+  - 将 Windows Media Foundation 异步硬编的事件获取由 `GetEvent(NO_WAIT)` + `sleep(1~2ms)` 轮询重构为基于 `IMFAsyncCallback` 的 **`BeginGetEvent` + `Condvar::wait_timeout`** 事件驱动等待，彻底消除每帧休眠过冲与旧版 Windows `15.6ms` 定时器抖动，同时保留有界超时且零循环引用。
+  - `MfH264Decoder` 新增可复用 `uv_scratch` 暂存缓冲（`nv12_to_bgra_with_scratch`），消除 DXVA 带步长 NV12 表面解码时每帧约 1MB 的重复堆分配与归零开销。
+- **跨会话共享 D3D11 设备与待命 MFT 探针缓存（`3af78d1`）**：
+  - 被控端启动即后台预热多线程安全（`SetMultithreadProtected(true)`）共享 D3D11 设备、DXGI Device Manager 与 1 个未激活的待命 `IMFActivate` 探针，会话结束后台自动补货；空闲待命不占 GPU 显存与硬编会话额度。
+  - DXGI 桌面采集与 Media Foundation 硬件编码共享健康 D3D11 设备，消除首连与重连时重复创建设备/枚举 MFT 的竞争耗时；内置 `GetDeviceRemovedReason()` TDR 自愈失效、多 GPU / 锁屏桌面切换自动回退新设备，以及 Host 停止/退出时幂等清空缓存以便笔记本独显及时休眠。
+
+### 协议 v2 与安全加固
+
+- **协议 v2、文件传输边界防护与剪贴板上限（`781579d`）**：
+  - 升级 `PROTOCOL_VERSION = 2` 并在握手阶段严格校验协议版本，明确拒绝不兼容旧版连接。
+  - `FileDownloadRequest` 支持冲突处理策略；强化控制端文件传输路径边界校验并限制剪贴板 PNG 图片尺寸与体积上限。
+- **服务端限流、无锁 Argon2 与会话生命周期加固（`b5f98ab`）**：
+  - 加固登录与接口限流机制，将 Argon2 密码哈希移出持锁路径避免阻塞并发请求，并收紧中继会话生命周期与资源清理。
+
+### 核心稳定性、Wayland 默认启用与工程门禁
+
+- **核心采集与编解码稳定性加固（`f2c8ef5`）**：
+  - 加固 NV12 步长/裁剪转换、Media Foundation 异常路径 `ShutdownObject` 生命周期释放、Windows 提权 IPC / DXGI 捕获、Linux Wayland PipeWire 采集与隐私黑屏逻辑。
+- **UI 修复、Wayland 默认特性与 CI/Release 门禁收紧（`4976e42`、`b7739ae`）**：
+  - 修复控制台复制状态提示在组件卸载时触发的 `flash_copied` panic；默认启用 Linux `wayland-pipewire` 特性；精简构建矩阵（移除 macOS 构建目标）并新增 `--locked` 锁文件同步、标签与 `Cargo.toml`/`nsh.json` 版本强一致校验。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.22-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖，含限流/无锁 Argon2/会话生命周期加固） |
+| `relaydesk-app-v0.6.22-windows-x86_64.zip` | Windows 10/11 客户端（含事件驱动 MF 异步编码、跨会话共享 D3D11/MFT 预热加速、NV12 解码缓冲复用、协议 v2 与核心稳定性加固） |
+| `relaydesk-app-v0.6.22-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / 默认启用 Wayland PipeWire / X11，含协议 v2、文件传输安全约束与稳定性加固） |
+| `relaydesk-app-v0.6.22-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（含协议 v2、下载冲突策略、传输目录边界防护与 UI 修复，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.21
 
 发布 **RelayDesk v0.6.21**（2026-12-29）—— 深度重构 **Windows Media Foundation 硬件编码器首帧预热与低帧率画质/码控**、启用 **TLS 会话复用与 HTTP/1.1 Keep-Alive 连接池**进一步压缩中继首帧延迟，并全面**美化远端文件界面（右侧竖三点操作菜单）**与新增**连接详情一键复制**。
