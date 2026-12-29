@@ -1,5 +1,34 @@
 # 更新日志 (Changelog)
 
+## v0.6.24
+
+发布 **RelayDesk v0.6.24**（2026-12-29）—— 修复 **Windows 重定向父进程下远程 ConPTY 终端 stdio 泄漏与退出尾包截断问题**，清零 Windows 全量 Clippy 告警并打通三端（Windows / Linux / Android）全绿 CI，同时同步更新 `README.md` 与最新架构、参数和工作流保持一致。
+
+### Windows ConPTY 终端与稳定性修复
+
+- **修复重定向父进程下 ConPTY stdio 泄漏与退出尾包刷新竞态（`8f32d5e`）**：
+  - 在 Windows 原生 ConPTY 启动路径中检测父进程 stdio 是否被重定向至管道或文件（如 `> host.log`、服务托管或 CI 测试运行器）：仅在重定向场景下设置 `STARTF_USESTDHANDLES` 防止子 shell 绕过 ConPTY 泄漏至父进程管道，同时在普通 GUI 与交互式控制台场景保持 Win10 收发行为不变。
+  - 在 `relaydesk-pty-wait` 退出监听线程增加最多 `150 ms` 的 `Condvar` 尾包刷新等待（收到输出管道 EOF 或主动 `shutdown()` 时立即唤醒），避免子进程快速退出时 `ClosePseudoConsole` 提前截断 ConPTY 异步渲染线程的最后几行输出。
+  - 同步加固 Windows PTY 单元/E2E 测试（先确认回显标记再发送 `exit`）并将 TCP 隧道关闭端口连接失败测试超时由 `2s` 调整至 `6s` 以适配 Windows 回环端口 ~2s 的 TCP SYN 重传周期。
+- **清零 Windows 平台 Clippy 告警与堆栈优化（`99a7df2`、`6dfc25a`）**：
+  - 将 `ActiveHost::InProcess(Box<InProcessHostRuntime>)` 装箱消除 Windows 下的 `large_enum_variant` 告警。
+  - 清理 `mf_codec`、`fs_ops`、`platform/windows`、`windows_vdd`、`terminal`、`key_grab` 中的 Windows 平台 Clippy 告警（未使用导入、可合并 `if`、`as_chunks`、`unnecessary_unwrap` 等）。
+
+### 文档更新
+
+- **同步更新 `README.md`（`0f6b94f`）**：
+  - 补全最新首帧加速链路说明（服务端公网源 IP 比对 + 客户端本地子网零等待竞速、跨会话 D3D11/MFT 预热缓存、预抓预编首帧 IDR、并行解码器预热、统一画质模式设置）、远端文件竖三点菜单与连接详情一键复制功能，以及服务端 `--trust-proxy` / `--log-level` / `-V` 和客户端常用 CLI 参数与 CI 校验命令。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.24-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（内置 `/admin` WebUI、支持 `--tls-self-signed` 任意 SNI 裸跑 443、零 glibc 依赖、公网源 IP 比对与 `--log-level`/`--trust-proxy`/`-V`） |
+| `relaydesk-app-v0.6.24-windows-x86_64.zip` | Windows 10/11 客户端（修复重定向父进程下 ConPTY stdio 泄漏与退出尾包截断、含 `relaydesk-app.com` 控制台包装器与最新首帧加速优化） |
+| `relaydesk-app-v0.6.24-linux-x86_64.tar.gz` | Linux 客户端（GTK 4.14+ / Wayland PipeWire / X11，含最新首帧加速、统一画质设置与 `--log-level`） |
+| `relaydesk-app-v0.6.24-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）纯控制端安装包（持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.23
 
 发布 **RelayDesk v0.6.23**（2026-12-29）—— 再次深度压缩中继**首帧出图延迟**（被控端握手窗口期预抓预编首帧 IDR、控制端并行预创建解码器、服务端公网 IP 比对 + 客户端本地子网零等待直连中继），上线 **Windows `relaydesk-app.com` 控制台包装器与 `--log-level` 日志级别参数**彻底解决终端抢行与 `Ctrl+C` 残留占用端口问题，并将**画质模式统一收口至「设置 → 画质与外观」**。
