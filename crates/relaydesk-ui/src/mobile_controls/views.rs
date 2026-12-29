@@ -980,7 +980,6 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
     let title = tab.title.get();
     let rtt = tab.rtt_ms.get();
     let fps = tab.fps.get();
-    let preset = tab.quality_preset.get();
     let (rw, rh) = tab.remote_size.get();
     let displays = tab.displays.get();
     let active_disp = tab.active_display.get();
@@ -991,7 +990,6 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
     let disc_id = tab.id;
     let t_info = tab.clone();
     let t_res = tab.clone();
-    let t_qual = tab.clone();
     let t_cad = tab.clone();
     let t_zoom = tab.clone();
     let t_close = tab.clone();
@@ -1083,17 +1081,6 @@ pub fn mobile_more_sheet(st: AppState, tab: SessionTab, pal: Palette) -> impl In
                     Some(pal.border),
                     move || {
                         t_res.toggle_popover(SessionPopover::Resolution);
-                    },
-                ))
-                .child(action_btn(
-                    tr.quality_short(preset),
-                    pal.surface_alt,
-                    pal.fg,
-                    Some(pal.border),
-                    move || {
-                        let next = preset.next();
-                        t_qual.quality_preset.set(next);
-                        t_qual.handle.set_quality_preset(next);
                     },
                 ))
                 .child(action_btn(

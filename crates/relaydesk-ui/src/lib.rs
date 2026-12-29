@@ -869,9 +869,13 @@ pub(crate) mod tests {
             .expect("types LAN target address");
         app.press("立即连接").expect("opens desktop remote session");
         app.wait_for("显示").expect("shows unified Display toolbar item");
-        app.press("显示").expect("opens Display & Quality popover");
-        app.wait_for("画质模式").expect("shows Quality selector in Display popover");
+        app.press("显示").expect("opens Display popover");
+        app.wait_for("显示设置").expect("shows Display Settings header");
         app.wait_for("画面缩放").expect("shows Scale selector in Display popover");
+        assert!(
+            !app.screen().texts().contains(&"画质模式"),
+            "Display popover must no longer duplicate Quality selector"
+        );
         assert!(
             !app.screen().texts().contains(&"刷新画面"),
             "Display popover must no longer render removed Refresh Frame action"
@@ -1267,7 +1271,7 @@ pub(crate) mod tests {
         cfg.environment.os = Os::Linux;
         let mut app = Headless::start(cfg).expect("headless desktop engine starts");
 
-        // Open Session A (127.0.0.1:1) and open its Display popover ("画质模式").
+        // Open Session A (127.0.0.1:1) and open its Display popover ("画面缩放").
         app.wait_for("局域网直连").expect("dashboard rendered");
         app.press("局域网直连").expect("opens direct connect form");
         app.type_text("输入对方 IP:端口（如 192.168.1.50:21121）", "127.0.0.1:1")
@@ -1279,13 +1283,17 @@ pub(crate) mod tests {
             "hidden dashboard text must not leak into active session screen"
         );
         app.press("显示").expect("opens Display popover in session A");
-        app.wait_for("画质模式").expect("Display popover visible in A");
+        app.wait_for("画面缩放").expect("Display popover visible in A");
+        assert!(
+            !app.screen().texts().contains(&"画质模式"),
+            "quality mode selector should live only in Settings -> Video & Appearance"
+        );
 
         // Switch to Dashboard: session A popover/toolbar hidden, dashboard visible.
         app.press("设备列表").expect("switches to dashboard");
         app.wait_for("局域网直连").expect("dashboard visible again");
         assert!(
-            !app.screen().texts().contains(&"画质模式"),
+            !app.screen().texts().contains(&"画面缩放"),
             "inactive session A popover must be hidden on dashboard"
         );
         assert!(
@@ -1302,13 +1310,13 @@ pub(crate) mod tests {
         app.press("立即连接").expect("opens session B");
         app.wait_for("127.0.0.1:2").expect("session B visible");
         assert!(
-            !app.screen().texts().contains(&"画质模式"),
+            !app.screen().texts().contains(&"画面缩放"),
             "inactive session A popover must not leak into session B"
         );
 
         // Switch back to Session A: Display popover is still open (view remained mounted!).
         app.press("127.0.0.1:1").expect("switches back to session A");
-        app.wait_for("画质模式")
+        app.wait_for("画面缩放")
             .expect("session A stayed mounted with Display popover preserved");
         app.press("显示").expect("closes Display popover before toggling terminal");
 
@@ -1365,11 +1373,11 @@ pub(crate) mod tests {
             .expect("reads main window state after close");
         assert_eq!(normal_state.map(|s| s.mode), Some(WindowMode::Normal));
 
-        // Opening Settings drawer exposes default quality preset selector in Video & Appearance.
+        // Opening Settings drawer exposes quality mode selector in Video & Appearance.
         app.press("设置").expect("opens settings drawer");
         app.wait_for("应用设置").expect("settings drawer visible");
-        app.wait_for("默认画质模式")
-            .expect("default quality preset row visible in Video & Appearance");
+        app.wait_for("画质模式")
+            .expect("quality preset row visible in Video & Appearance");
         app.wait_for("动态 1~8 Mbps · 30 fps")
             .expect("default AutoAbr detail shown");
         app.press("流畅").expect("selects Smooth quality preset");

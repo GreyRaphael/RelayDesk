@@ -563,14 +563,12 @@ pub(super) fn resolution_popover(
     pal: Palette,
     mobile: bool,
 ) -> impl IntoElement {
-    use relaydesk_core::viewer::QualityPreset;
     let modes = tab.modes.get();
     let displays = tab.displays.get();
     let active_disp = tab.active_display.get();
     let (cur_w, cur_h) = tab.remote_size.get();
     let is_headless = tab.is_headless.get();
     let init_res = tab.initial_res.get();
-    let cur_preset = tab.quality_preset.get();
     let cur_scale = tab.scale_mode.get();
     let (cw, ch) = tab.canvas_bounds.get();
     let (local_w, local_h) = viewer_physical_display_size((cw, ch));
@@ -581,13 +579,6 @@ pub(super) fn resolution_popover(
     let t_restore = tab.clone();
     let t_fit = tab.clone();
     let t_orig = tab.clone();
-
-    let presets = [
-        QualityPreset::AutoAbr,
-        QualityPreset::Smooth,
-        QualityPreset::Balanced,
-        QualityPreset::High,
-    ];
 
     let card = scroll()
         .when(!mobile, |v| v.w(px(310.0)).max_h(px(480.0)))
@@ -639,36 +630,10 @@ pub(super) fn resolution_popover(
                     )
                 }))
         }))
-        // Desktop-only grouped Quality + Scale controls (replaces cryptic bare toolbar pills)
+        // Desktop-only Scale controls
         .children((!mobile).then(|| {
             view()
                 .gap_2()
-                .child(
-                    view()
-                        .gap_1()
-                        .child(
-                            text(tr.display_quality_section())
-                                .text_size(px(11.5))
-                                .text_color(pal.muted),
-                        )
-                        .child(view().flex_row().gap_1().children(presets.into_iter().map(
-                            |p| {
-                                let active = p == cur_preset;
-                                let t_q = tab.clone();
-                                action_btn(
-                                    tr.quality_short(p),
-                                    if active { pal.primary } else { pal.surface_alt },
-                                    if active { pal.primary_fg } else { pal.fg },
-                                    if active { None } else { Some(pal.border) },
-                                    move || {
-                                        t_q.quality_preset.set(p);
-                                        t_q.handle.set_quality_preset(p);
-                                    },
-                                )
-                                .flex_1()
-                            },
-                        ))),
-                )
                 .child(
                     view()
                         .gap_1()
