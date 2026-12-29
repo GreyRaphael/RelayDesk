@@ -9,7 +9,7 @@ pub use fs_ops::{
 use fs_ops::{
     collect_dir_recursive, commit_part_file, is_directory_or_dir_link, is_under_virtual_drives,
     make_part_path, protected_drives_error_response, remove_path_clearing_readonly,
-    unique_dest_path,
+    resolve_confined_dest_dir, unique_dest_path, verify_existing_ancestor_within,
 };
 
 use relaydesk_proto::{ControlMsg, FileConflictPolicy, FileTransferPurpose};
@@ -17,6 +17,16 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CLIPBOARD_BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generate a collision-free clipboard staging batch identifier combining wall-clock time
+/// with a monotonic per-process counter.
+pub fn next_clipboard_batch_id() -> u64 {
+    let seq = CLIPBOARD_BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    (crate::now_ms() << 16) ^ seq
+}
 
 /// Paced 64 KiB chunk size so file transfers never starve interactive mouse/keyboard input.
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
@@ -80,13 +90,14 @@ struct ClipboardBatch {
     expected: u32,
     received: u32,
     aborted: bool,
+    stage_dir: PathBuf,
     staged_paths: Vec<PathBuf>,
 }
 
-fn clipboard_batch_dir(batch_id: u64) -> PathBuf {
+fn make_clipboard_batch_dir(batch_id: u64) -> PathBuf {
     std::env::temp_dir()
         .join("relaydesk-clip")
-        .join(format!("batch-{batch_id}"))
+        .join(format!("batch-{batch_id}-{}", uuid::Uuid::new_v4()))
 }
 
 fn failed_start_msgs(
@@ -132,8 +143,10 @@ pub struct FileTransferEngine {
     download_pending_names: HashMap<u64, String>,
     /// Default local directory used for incoming `DirectSave` files when `dest_dir` is empty.
     default_download_dir: Option<PathBuf>,
-    /// Default conflict policy for incoming `FileDownloadRequest` initiated by the peer.
-    download_conflict: FileConflictPolicy,
+    /// When `true` (viewer side), incoming `DirectSave` transfers are strictly anchored within
+    /// the registered download destination or `default_download_dir` (falling back to
+    /// `default_downloads_dir()`), blocking remote writes to arbitrary external paths.
+    confine_incoming_direct_save: bool,
     next_dir_sub_id: u64,
     clipboard_batches: HashMap<u64, ClipboardBatch>,
 }
@@ -153,14 +166,27 @@ impl FileTransferEngine {
             download_dest_overrides: HashMap::new(),
             download_pending_names: HashMap::new(),
             default_download_dir: None,
-            download_conflict: FileConflictPolicy::Rename,
+            confine_incoming_direct_save: false,
             next_dir_sub_id: 100_000_000,
             clipboard_batches: HashMap::new(),
         }
     }
 
-    pub fn set_download_conflict(&mut self, conflict: FileConflictPolicy) {
-        self.download_conflict = conflict;
+    /// Create a viewer-side engine that anchors all incoming `DirectSave` transfers strictly
+    /// within `default_download_dir` (or `default_downloads_dir()`), while keeping
+    /// `ClipboardStage` transfers in their dedicated per-batch temp directory.
+    pub fn new_viewer() -> Self {
+        let mut engine = Self::new();
+        engine.confine_incoming_direct_save = true;
+        engine
+    }
+
+    /// Create a viewer-side engine anchored to an explicit `default_download_dir`.
+    pub fn new_viewer_with_download_dir(default_download_dir: PathBuf) -> Self {
+        let mut engine = Self::new();
+        engine.default_download_dir = Some(default_download_dir);
+        engine.confine_incoming_direct_save = true;
+        engine
     }
 
     /// Record where a viewer-initiated download (`transfer_id`) should be saved locally.
@@ -558,6 +584,7 @@ impl FileTransferEngine {
             ControlMsg::FileDownloadRequest {
                 remote_path,
                 transfer_id,
+                conflict,
             } => {
                 if is_protected_remote_path(&remote_path) {
                     let err = "download refused: cannot download drive root or virtual path"
@@ -577,7 +604,6 @@ impl FileTransferEngine {
                     );
                 }
                 let path = Path::new(&remote_path);
-                let conflict = self.download_conflict;
                 if path.is_dir() {
                     let mut first = Some(transfer_id);
                     let mut next_sub = self.next_dir_sub_id;
@@ -748,19 +774,89 @@ impl FileTransferEngine {
         purpose: FileTransferPurpose,
         conflict: FileConflictPolicy,
     ) -> (Vec<ControlMsg>, Vec<TransferEvent>) {
+        let mut confined_anchor: Option<PathBuf> = None;
         let (target_dir, rel_path, display_name) = match purpose {
-            FileTransferPurpose::ClipboardStage { batch_id, .. } => {
+            FileTransferPurpose::ClipboardStage {
+                batch_id,
+                batch_total,
+            } => {
                 let safe_name = sanitize_filename(&raw_name);
-                (
-                    clipboard_batch_dir(batch_id),
-                    PathBuf::from(&safe_name),
-                    safe_name,
-                )
+                if self
+                    .clipboard_batches
+                    .get(&batch_id)
+                    .is_some_and(|b| b.aborted)
+                {
+                    self.abort_clipboard_stage(purpose);
+                    let err = "clipboard batch aborted".to_string();
+                    return (
+                        vec![ControlMsg::FileTransferFinish {
+                            id,
+                            ok: false,
+                            error: Some(err.clone()),
+                        }],
+                        vec![TransferEvent::Failed {
+                            id,
+                            name: safe_name,
+                            error: err,
+                            is_upload: false,
+                        }],
+                    );
+                }
+                let stage_dir = self
+                    .clipboard_batches
+                    .entry(batch_id)
+                    .or_insert_with(|| ClipboardBatch {
+                        expected: batch_total.max(1),
+                        received: 0,
+                        aborted: false,
+                        stage_dir: make_clipboard_batch_dir(batch_id),
+                        staged_paths: Vec::new(),
+                    })
+                    .stage_dir
+                    .clone();
+                (stage_dir, PathBuf::from(&safe_name), safe_name)
             }
             FileTransferPurpose::DirectSave => {
                 let rel = sanitize_relative_path(&raw_name);
                 let display = rel.to_string_lossy().replace('\\', "/");
-                let base = if let Some(override_dir) = self.download_dest_overrides.remove(&id) {
+                let base = if self.confine_incoming_direct_save {
+                    let anchor = if let Some(override_dir) = self.download_dest_overrides.remove(&id)
+                    {
+                        self.download_pending_names.remove(&id);
+                        override_dir
+                    } else if let Some(default_dl) = &self.default_download_dir {
+                        default_dl.clone()
+                    } else {
+                        default_downloads_dir()
+                    };
+                    match resolve_confined_dest_dir(&anchor, &dest_dir) {
+                        Ok(dir) => {
+                            confined_anchor = Some(anchor);
+                            dir
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                transfer_id = id,
+                                dest_dir = %dest_dir,
+                                anchor = %anchor.display(),
+                                "rejecting viewer DirectSave targeting external path"
+                            );
+                            return (
+                                vec![ControlMsg::FileTransferFinish {
+                                    id,
+                                    ok: false,
+                                    error: Some(err.clone()),
+                                }],
+                                vec![TransferEvent::Failed {
+                                    id,
+                                    name: display,
+                                    error: err,
+                                    is_upload: false,
+                                }],
+                            );
+                        }
+                    }
+                } else if let Some(override_dir) = self.download_dest_overrides.remove(&id) {
                     self.download_pending_names.remove(&id);
                     override_dir
                 } else if !dest_dir.trim().is_empty() && dest_dir != WINDOWS_DRIVES_VIRTUAL_PATH {
@@ -784,28 +880,23 @@ impl FileTransferEngine {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "file.bin".to_string());
 
-        if let FileTransferPurpose::ClipboardStage { batch_id, .. } = purpose
-            && self
-                .clipboard_batches
-                .get(&batch_id)
-                .is_some_and(|b| b.aborted)
-            {
-                self.abort_clipboard_stage(purpose);
-                let err = "clipboard batch aborted".to_string();
-                return (
-                    vec![ControlMsg::FileTransferFinish {
-                        id,
-                        ok: false,
-                        error: Some(err.clone()),
-                    }],
-                    vec![TransferEvent::Failed {
-                        id,
-                        name: display_name,
-                        error: err,
-                        is_upload: false,
-                    }],
-                );
-            }
+        if let Some(anchor) = &confined_anchor
+            && let Err(err) = verify_existing_ancestor_within(anchor, &parent_dir)
+        {
+            return (
+                vec![ControlMsg::FileTransferFinish {
+                    id,
+                    ok: false,
+                    error: Some(err.clone()),
+                }],
+                vec![TransferEvent::Failed {
+                    id,
+                    name: display_name,
+                    error: err,
+                    is_upload: false,
+                }],
+            );
+        }
 
         if let Err(e) = fs::create_dir_all(&parent_dir) {
             self.abort_clipboard_stage(purpose);
@@ -1201,14 +1292,16 @@ impl FileTransferEngine {
                 expected: batch_total.max(1),
                 received: 0,
                 aborted: false,
+                stage_dir: path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| make_clipboard_batch_dir(batch_id)),
                 staged_paths: Vec::new(),
             });
         entry.received = entry.received.saturating_add(1);
         if entry.aborted {
             let _ = fs::remove_file(&path);
-            if let Some(parent) = path.parent() {
-                let _ = fs::remove_dir(parent);
-            }
+            let _ = fs::remove_dir(&entry.stage_dir);
             if entry.received >= entry.expected {
                 self.clipboard_batches.remove(&batch_id);
             }
@@ -1240,6 +1333,7 @@ impl FileTransferEngine {
                 expected,
                 received: 0,
                 aborted: true,
+                stage_dir: make_clipboard_batch_dir(batch_id),
                 staged_paths: Vec::new(),
             });
         entry.aborted = true;
@@ -1250,7 +1344,7 @@ impl FileTransferEngine {
                 let _ = fs::remove_dir(parent);
             }
         }
-        let _ = fs::remove_dir(clipboard_batch_dir(batch_id));
+        let _ = fs::remove_dir(&entry.stage_dir);
         if entry.received >= entry.expected {
             self.clipboard_batches.remove(&batch_id);
         }
@@ -1262,18 +1356,20 @@ impl Drop for FileTransferEngine {
         for (_, inc) in self.incoming.drain() {
             drop(inc.file);
             let _ = fs::remove_file(&inc.part_path);
-            if let FileTransferPurpose::ClipboardStage { batch_id, .. } = inc.purpose {
-                let _ = fs::remove_dir(clipboard_batch_dir(batch_id));
+            if let FileTransferPurpose::ClipboardStage { .. } = inc.purpose
+                && let Some(parent) = inc.part_path.parent()
+            {
+                let _ = fs::remove_dir(parent);
             }
         }
-        for (batch_id, batch) in self.clipboard_batches.drain() {
+        for (_, batch) in self.clipboard_batches.drain() {
             for staged in batch.staged_paths {
                 let _ = fs::remove_file(&staged);
                 if let Some(parent) = staged.parent() {
                     let _ = fs::remove_dir(parent);
                 }
             }
-            let _ = fs::remove_dir(clipboard_batch_dir(batch_id));
+            let _ = fs::remove_dir(&batch.stage_dir);
         }
     }
 }

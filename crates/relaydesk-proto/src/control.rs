@@ -153,6 +153,7 @@ pub enum ControlMsg {
     FileDownloadRequest {
         remote_path: String,
         transfer_id: u64,
+        conflict: FileConflictPolicy,
     },
     FileMkdirRequest {
         path: String,

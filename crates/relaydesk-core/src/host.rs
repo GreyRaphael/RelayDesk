@@ -2,7 +2,7 @@ use crate::capture::{CursorUpdate, ScreenCapturer};
 use crate::now_ms;
 use crate::clipboard::{ClipboardChange, ClipboardWorker};
 use crate::codec::{EncoderConfig, create_encoder};
-use crate::file_transfer::{FileTransferEngine, TransferEvent};
+use crate::file_transfer::{FileTransferEngine, TransferEvent, next_clipboard_batch_id};
 use crate::input::InputInjector;
 use crate::platform::privacy::PrivacyBlackoutGuard;
 use crate::terminal::HostTerminalManager;
@@ -763,9 +763,67 @@ async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
         first_ctrl = tokio::time::timeout(Duration::from_secs(15), relay_transport.ctrl.rx.recv()) => {
             invite.direct_listener.remove_invite_token(&invite.session_token).await;
             match first_ctrl {
-                Ok(Ok(Some(_first_msg))) => {
+                Ok(Ok(Some(WireFrame::Control(ControlMsg::SessionHello {
+                    protocol_version,
+                    ..
+                })))) => {
+                    if protocol_version != PROTOCOL_VERSION {
+                        let msg = format!(
+                            "protocol version mismatch (viewer v{protocol_version}, host v{PROTOCOL_VERSION}); please upgrade RelayDesk on both sides"
+                        );
+                        warn!(
+                            session_id = %invite.session_id,
+                            viewer_version = protocol_version,
+                            host_version = PROTOCOL_VERSION,
+                            "rejecting relay session due to protocol version mismatch"
+                        );
+                        let _ = relay_transport
+                            .ctrl
+                            .tx
+                            .send(&WireFrame::Control(ControlMsg::SessionHello {
+                                protocol_version: PROTOCOL_VERSION,
+                                width: 0,
+                                height: 0,
+                                hostname: invite.hostname.clone(),
+                                os: std::env::consts::OS.to_string(),
+                            }))
+                            .await;
+                        let _ = relay_transport
+                            .ctrl
+                            .tx
+                            .send(&WireFrame::Control(ControlMsg::HostNotice {
+                                message: msg.clone(),
+                            }))
+                            .await;
+                        relay_transport.ctrl.tx.close().await;
+                        anyhow::bail!("{msg}");
+                    }
                     info!(session_id = %invite.session_id, "session running over WSS relay");
                     relay_transport
+                }
+                Ok(Ok(Some(_other))) => {
+                    let msg = format!(
+                        "protocol version mismatch: viewer did not send SessionHello v{PROTOCOL_VERSION}; please upgrade RelayDesk on both sides"
+                    );
+                    warn!(
+                        session_id = %invite.session_id,
+                        host_version = PROTOCOL_VERSION,
+                        "rejecting relay session without valid SessionHello"
+                    );
+                    let _ = relay_transport
+                        .ctrl
+                        .tx
+                        .send(&WireFrame::Control(ControlMsg::HostNotice {
+                            message: msg.clone(),
+                        }))
+                        .await;
+                    relay_transport.ctrl.tx.close().await;
+                    anyhow::bail!("{msg}");
+                }
+                Ok(Err(e)) => {
+                    anyhow::bail!(
+                        "viewer handshake decode failed (possible protocol version mismatch): {e}"
+                    );
                 }
                 _ => {
                     anyhow::bail!("viewer never completed session handshake");
@@ -1298,12 +1356,38 @@ fn run_capture_encode_loop(
     }
 }
 
+enum HostControlStep {
+    Continue,
+    SendFailed,
+    ProtocolMismatch(String),
+}
+
 async fn handle_host_control_msg(
     msg: ControlMsg,
     state: &mut HostSessionState,
     ctrl_tx: &mut FrameSender,
-) -> bool {
+) -> HostControlStep {
     match msg {
+        ControlMsg::SessionHello {
+            protocol_version, ..
+        } => {
+            if protocol_version != PROTOCOL_VERSION {
+                let reason = format!(
+                    "protocol version mismatch (viewer v{protocol_version}, host v{PROTOCOL_VERSION}); please upgrade RelayDesk on both sides"
+                );
+                warn!(
+                    viewer_version = protocol_version,
+                    host_version = PROTOCOL_VERSION,
+                    "closing host session due to protocol version mismatch"
+                );
+                let _ = ctrl_tx
+                    .send(&WireFrame::Control(ControlMsg::HostNotice {
+                        message: reason.clone(),
+                    }))
+                    .await;
+                return HostControlStep::ProtocolMismatch(reason);
+            }
+        }
         ControlMsg::RequestKeyframe => state.capture.request_keyframe(),
         ControlMsg::SetStreamPaused { paused } => state.capture.set_paused(paused),
         ControlMsg::SelectDisplay { index } => state.capture.select_display(index),
@@ -1326,7 +1410,7 @@ async fn handle_host_control_msg(
                 .await
                 .is_err()
             {
-                return false;
+                return HostControlStep::SendFailed;
             }
         }
         msg @ (ControlMsg::FileListRequest { .. }
@@ -1347,7 +1431,7 @@ async fn handle_host_control_msg(
             }
             for r in replies {
                 if ctrl_tx.send(&WireFrame::Control(r)).await.is_err() {
-                    return false;
+                    return HostControlStep::SendFailed;
                 }
             }
         }
@@ -1390,7 +1474,7 @@ async fn handle_host_control_msg(
             }
         }
     }
-    true
+    HostControlStep::Continue
 }
 
 async fn handle_host_clipboard_change(
@@ -1415,7 +1499,7 @@ async fn handle_host_clipboard_change(
                     "host clipboard file selection truncated at 20 files"
                 );
             }
-            let batch_id = now_ms();
+            let batch_id = next_clipboard_batch_id();
             let batch_total = paths.len() as u32;
             let purpose = FileTransferPurpose::ClipboardStage {
                 batch_id,
@@ -1516,6 +1600,7 @@ async fn run_host_session_with_shutdown(
     let mut clip_open = true;
     let mut cap_ctrl_open = true;
     let mut aux_ctrl_open = true;
+    let mut protocol_err: Option<String> = None;
 
     loop {
         if *shutdown.borrow() {
@@ -1536,8 +1621,13 @@ async fn run_host_session_with_shutdown(
             incoming = ctrl_rx.recv() => {
                 match incoming {
                     Ok(Some(WireFrame::Control(msg))) => {
-                        if !handle_host_control_msg(msg, &mut state, &mut ctrl_tx).await {
-                            break;
+                        match handle_host_control_msg(msg, &mut state, &mut ctrl_tx).await {
+                            HostControlStep::Continue => {}
+                            HostControlStep::SendFailed => break,
+                            HostControlStep::ProtocolMismatch(reason) => {
+                                protocol_err = Some(reason);
+                                break;
+                            }
                         }
                     }
                     Ok(Some(_)) => {}
@@ -1574,6 +1664,9 @@ async fn run_host_session_with_shutdown(
     })
     .await;
 
+    if let Some(reason) = protocol_err {
+        anyhow::bail!("{reason}");
+    }
     Ok(())
 }
 

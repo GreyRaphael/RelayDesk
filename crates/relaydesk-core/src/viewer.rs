@@ -1,9 +1,11 @@
-use crate::clipboard::{ClipboardChange, ClipboardWorker, is_clipboard_text_within_limit};
+use crate::clipboard::{
+    ClipboardChange, ClipboardWorker, MAX_CLIPBOARD_TEXT_BYTES, is_clipboard_text_within_limit,
+};
 use crate::now_ms;
 use crate::codec::{
     BgraFrame, CodecBackend, CodecPreference, OpenH264Decoder, VideoDecoder, create_decoder,
 };
-use crate::file_transfer::{FileTransferEngine, TransferEvent};
+use crate::file_transfer::{FileTransferEngine, TransferEvent, next_clipboard_batch_id};
 use crate::transport::{
     DualSessionTransport, FrameSender, TransportKind,
     api_client::RelayApiClient,
@@ -14,7 +16,7 @@ use crate::tunnel::{TunnelRuleInfo, ViewerTunnelManager};
 use anyhow::Result;
 use relaydesk_proto::{
     ControlMsg, DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry, FileTransferPurpose,
-    WireFrame,
+    PROTOCOL_VERSION, WireFrame,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -568,7 +570,7 @@ impl ViewerSession {
                 let (disconnect_reason, fatal_rejection) = match connect_res {
                     Ok(transport) => {
                         attempt = 0;
-                        let r = run_viewer_transport(
+                        let exit = run_viewer_transport(
                             transport,
                             codec_pref,
                             &channels,
@@ -576,7 +578,7 @@ impl ViewerSession {
                             &mut quality_preset,
                         )
                         .await;
-                        (r, false)
+                        (exit.reason, exit.fatal)
                     }
                     Err(e) => {
                         if let Some(rejected) = e.downcast_ref::<DirectConnectError>() {
@@ -663,7 +665,7 @@ impl ViewerSession {
 
         tokio::spawn(async move {
             let mut preset = QualityPreset::AutoAbr;
-            let reason = run_viewer_transport(
+            let exit = run_viewer_transport(
                 transport,
                 codec_pref,
                 &channels,
@@ -674,7 +676,7 @@ impl ViewerSession {
             channels.closed.store(true, Ordering::Release);
             let _ = channels
                 .event_tx
-                .send(ViewerEvent::Disconnected(reason))
+                .send(ViewerEvent::Disconnected(exit.reason))
                 .await;
         });
 
@@ -1140,12 +1142,12 @@ async fn handle_viewer_command(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&remote_path)
                 .to_string();
-            st.file_engine.set_download_conflict(conflict);
             st.file_engine
                 .register_download_dest_with_name(id, local_dest_dir, display_name);
             let req = ControlMsg::FileDownloadRequest {
                 remote_path,
                 transfer_id: id,
+                conflict,
             };
             ctrl_tx.send(&WireFrame::Control(req)).await.is_ok()
         }
@@ -1194,19 +1196,56 @@ async fn handle_viewer_command(
     }
 }
 
+struct TransportExit {
+    reason: String,
+    fatal: bool,
+}
+
+impl TransportExit {
+    fn recoverable(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            fatal: false,
+        }
+    }
+
+    fn fatal(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            fatal: true,
+        }
+    }
+}
+
+enum HostControlStep {
+    Continue,
+    Disconnect(TransportExit),
+}
+
 async fn handle_host_control_msg(
     msg: ControlMsg,
     st: &mut ViewerControlState<'_>,
     ctrl_tx: &mut FrameSender,
-) -> bool {
+) -> HostControlStep {
     match msg {
         ControlMsg::SessionHello {
+            protocol_version,
             width,
             height,
             hostname,
             os,
-            ..
         } => {
+            if protocol_version != PROTOCOL_VERSION {
+                let reason = format!(
+                    "protocol version mismatch (host v{protocol_version}, viewer v{PROTOCOL_VERSION}); please upgrade RelayDesk on both sides"
+                );
+                warn!(
+                    host_version = protocol_version,
+                    viewer_version = PROTOCOL_VERSION,
+                    "disconnecting viewer due to protocol version mismatch"
+                );
+                return HostControlStep::Disconnect(TransportExit::fatal(reason));
+            }
             let _ = st
                 .event_tx
                 .send(ViewerEvent::Connected {
@@ -1281,7 +1320,13 @@ async fn handle_host_control_msg(
             });
         }
         ControlMsg::ClipboardText { text } => {
-            if !st.clipboard.apply_text(text.clone()) {
+            if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+                warn!(
+                    bytes = text.len(),
+                    max = MAX_CLIPBOARD_TEXT_BYTES,
+                    "dropping inbound clipboard text exceeding size limit"
+                );
+            } else if !st.clipboard.apply_text(text.clone()) {
                 let _ = st.event_tx.try_send(ViewerEvent::Clipboard(text));
             }
         }
@@ -1299,7 +1344,7 @@ async fn handle_host_control_msg(
             error,
         } => {
             if consume_silent_mkdir(&mut st.silent_mkdir_parents, &path) && error.is_none() {
-                return true;
+                return HostControlStep::Continue;
             }
             let _ = st
                 .event_tx
@@ -1320,7 +1365,9 @@ async fn handle_host_control_msg(
             dispatch_transfer_events(st.event_tx, &st.clipboard, evs).await;
             for r in replies {
                 if ctrl_tx.send(&WireFrame::Control(r)).await.is_err() {
-                    return false;
+                    return HostControlStep::Disconnect(TransportExit::recoverable(
+                        "control send failed",
+                    ));
                 }
             }
         }
@@ -1362,7 +1409,7 @@ async fn handle_host_control_msg(
         }
         _ => {}
     }
-    true
+    HostControlStep::Continue
 }
 
 async fn handle_viewer_clipboard_change(
@@ -1392,7 +1439,7 @@ async fn handle_viewer_clipboard_change(
             }
         }
         ClipboardChange::Files { paths, truncated } => {
-            let batch_id = now_ms();
+            let batch_id = next_clipboard_batch_id();
             let batch_total = paths.len() as u32;
             let purpose = FileTransferPurpose::ClipboardStage {
                 batch_id,
@@ -1437,7 +1484,7 @@ async fn run_viewer_transport(
     channels: &ViewerDriverChannels,
     cmd_rx: &mut mpsc::Receiver<ViewerCommand>,
     quality_preset: &mut QualityPreset,
-) -> String {
+) -> TransportExit {
     let event_tx = &channels.event_tx;
     let cmd_tx = &channels.cmd_tx;
     let latest_mouse = &channels.latest_mouse;
@@ -1450,12 +1497,26 @@ async fn run_viewer_transport(
     let mut ctrl_tx = transport.ctrl.tx;
     let mut ctrl_rx = transport.ctrl.rx;
 
-    // Kick off the session immediately (also wakes the host's relay branch).
+    // Announce our protocol version immediately (also wakes the host's relay branch).
+    if let Err(e) = ctrl_tx
+        .send(&WireFrame::Control(ControlMsg::SessionHello {
+            protocol_version: PROTOCOL_VERSION,
+            width: 0,
+            height: 0,
+            hostname: String::new(),
+            os: std::env::consts::OS.to_string(),
+        }))
+        .await
+    {
+        return TransportExit::recoverable(format!("handshake failed: {e}"));
+    }
+
+    // Request an initial IDR keyframe right away.
     if let Err(e) = ctrl_tx
         .send(&WireFrame::Control(ControlMsg::RequestKeyframe))
         .await
     {
-        return format!("handshake failed: {e}");
+        return TransportExit::recoverable(format!("handshake failed: {e}"));
     }
 
     // Apply initial/persisted quality preset right away.
@@ -1538,21 +1599,21 @@ async fn run_viewer_transport(
         abr: AbrController::new(init_bps),
         rtt_ms: Arc::clone(&rtt_ms),
         clipboard,
-        file_engine: FileTransferEngine::new(),
+        file_engine: FileTransferEngine::new_viewer(),
         next_transfer_id: 1,
         silent_mkdir_parents: HashMap::new(),
         tunnel_mgr,
     };
 
-    let reason = loop {
+    let exit = loop {
         if closed.load(Ordering::Acquire) {
-            break "disconnected by user".to_string();
+            break TransportExit::recoverable("disconnected by user");
         }
         tokio::select! {
             biased;
             Some(cmd) = cmd_rx.recv() => {
                 if !handle_viewer_command(cmd, &mut st, &mut ctrl_tx).await {
-                    break "control send failed".to_string();
+                    break TransportExit::recoverable("control send failed");
                 }
             }
             _ = release_wake.notified() => {}
@@ -1569,25 +1630,27 @@ async fn run_viewer_transport(
                         .await
                         .is_err()
                     {
-                        break "control send failed".to_string();
+                        break TransportExit::recoverable("control send failed");
                     }
                 }
             }
             incoming = ctrl_rx.recv() => {
                 match incoming {
                     Ok(Some(WireFrame::Control(msg))) => {
-                        if !handle_host_control_msg(msg, &mut st, &mut ctrl_tx).await {
-                            break "control send failed".to_string();
+                        if let HostControlStep::Disconnect(exit) =
+                            handle_host_control_msg(msg, &mut st, &mut ctrl_tx).await
+                        {
+                            break exit;
                         }
                     }
                     Ok(Some(_)) => {}
-                    Ok(None) => break "remote closed connection".to_string(),
-                    Err(e) => break format!("connection error: {e}"),
+                    Ok(None) => break TransportExit::recoverable("remote closed connection"),
+                    Err(e) => break TransportExit::recoverable(format!("connection error: {e}")),
                 }
             }
             _ = ping_tick.tick() => {
                 if ctrl_tx.send(&WireFrame::Control(ControlMsg::Ping(now_ms()))).await.is_err() {
-                    break "control channel closed".to_string();
+                    break TransportExit::recoverable("control channel closed");
                 }
             }
             _ = stats_tick.tick() => {
@@ -1629,7 +1692,7 @@ async fn run_viewer_transport(
                     continue;
                 };
                 if ctrl_tx.send(&WireFrame::Control(tmsg)).await.is_err() {
-                    break "control send failed".to_string();
+                    break TransportExit::recoverable("control send failed");
                 }
             }
             maybe_change = clip_rx.recv(), if clip_open => {
@@ -1638,7 +1701,7 @@ async fn run_viewer_transport(
                     continue;
                 };
                 if !handle_viewer_clipboard_change(change, &mut st, &mut ctrl_tx).await {
-                    break "control send failed".to_string();
+                    break TransportExit::recoverable("control send failed");
                 }
             }
         }
@@ -1658,7 +1721,7 @@ async fn run_viewer_transport(
                 }
             }
             if failed {
-                break "control send failed".to_string();
+                break TransportExit::recoverable("control send failed");
             }
         }
     };
@@ -1672,7 +1735,7 @@ async fn run_viewer_transport(
         let _ = decode_thread.join();
     })
     .await;
-    reason
+    exit
 }
 
 async fn dispatch_transfer_events(

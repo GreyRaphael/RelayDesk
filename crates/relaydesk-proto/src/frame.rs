@@ -2,7 +2,7 @@ use crate::control::ControlMsg;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 pub const FRAME_HEADER_LEN: usize = 5;
 pub const VIDEO_SUBHEADER_LEN: usize = 17; // width(4) + height(4) + flags(1) + ts_ms(8)
 pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;
@@ -191,6 +191,7 @@ mod tests {
 
     #[test]
     fn roundtrip_control_messages() {
+        assert_eq!(PROTOCOL_VERSION, 2);
         let samples = vec![
             ControlMsg::SessionHello {
                 protocol_version: PROTOCOL_VERSION,
@@ -207,15 +208,28 @@ mod tests {
                 button: MouseButton::Left,
                 down: true,
             },
+            ControlMsg::MouseWheel {
+                dx: -1.5,
+                dy: 3.0,
+            },
             ControlMsg::KeyEvent {
                 code: UnifiedKeyCode::Enter,
                 down: true,
+            },
+            ControlMsg::TextInput {
+                text: "你好世界!".to_string(),
             },
             ControlMsg::ClipboardText {
                 text: "hello 远程桌面".to_string(),
             },
             ControlMsg::SendCtrlAltDel,
             ControlMsg::RequestKeyframe,
+            ControlMsg::SetQuality {
+                bitrate_bps: 4_000_000,
+                max_fps: 60,
+            },
+            ControlMsg::Ping(1_700_000_001),
+            ControlMsg::Pong(1_700_000_001),
             ControlMsg::CursorShape {
                 width: 16,
                 height: 16,
@@ -294,10 +308,27 @@ mod tests {
             ControlMsg::FileDownloadRequest {
                 remote_path: "/home/gewei/report.pdf".into(),
                 transfer_id: 7,
+                conflict: FileConflictPolicy::Overwrite,
+            },
+            ControlMsg::FileDownloadRequest {
+                remote_path: "/home/gewei/skip.pdf".into(),
+                transfer_id: 8,
+                conflict: FileConflictPolicy::Skip,
+            },
+            ControlMsg::FileDownloadRequest {
+                remote_path: "/home/gewei/rename.pdf".into(),
+                transfer_id: 9,
+                conflict: FileConflictPolicy::Rename,
+            },
+            ControlMsg::FileMkdirRequest {
+                path: "/home/gewei/new_dir".into(),
             },
             ControlMsg::FileRenameRequest {
                 old_path: "/home/gewei/a.txt".into(),
                 new_path: "/home/gewei/b.txt".into(),
+            },
+            ControlMsg::FileDeleteRequest {
+                path: "/home/gewei/b.txt".into(),
             },
             ControlMsg::FileTransferStart {
                 id: 7,

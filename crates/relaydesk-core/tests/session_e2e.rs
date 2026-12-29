@@ -1289,3 +1289,304 @@ async fn e2e_live_config_hot_reload_preserves_active_session_and_rotates_pin() {
     v2.disconnect();
     host.stop_and_wait().await;
 }
+
+#[tokio::test]
+async fn e2e_session_hello_protocol_mismatch_disconnects_cleanly() {
+    use relaydesk_core::transport::{DualSessionTransport, FrameChannel};
+    use relaydesk_proto::{PROTOCOL_VERSION, WireFrame};
+    use tokio::net::TcpStream;
+
+    // 1. Viewer disconnects cleanly with a clear error (and never emits Connected) when host
+    //    announces a mismatched SessionHello.protocol_version.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (c_vid, s_vid) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let (c_ctrl, s_ctrl) = tokio::join!(TcpStream::connect(addr), listener.accept());
+
+    let viewer_transport = DualSessionTransport {
+        kind: TransportKind::RelayWss,
+        video: FrameChannel::from_tcp(c_vid.unwrap()),
+        ctrl: FrameChannel::from_tcp(c_ctrl.unwrap()),
+    };
+    let mut mock_host_ctrl = FrameChannel::from_tcp(s_ctrl.unwrap().0);
+    let _mock_host_vid = s_vid.unwrap().0;
+
+    let (handle, mut events) =
+        ViewerSession::start_with_transport_and_codec(viewer_transport, CodecPreference::SoftwareOnly);
+
+    // Viewer must announce its own SessionHello with PROTOCOL_VERSION first.
+    let first = tokio::time::timeout(Duration::from_secs(3), mock_host_ctrl.rx.recv())
+        .await
+        .expect("timed out waiting for viewer SessionHello")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        first,
+        WireFrame::Control(ControlMsg::SessionHello {
+            protocol_version,
+            ..
+        }) if protocol_version == PROTOCOL_VERSION
+    ));
+
+    // Mock host replies with outdated protocol_version (v1 vs v2).
+    mock_host_ctrl
+        .tx
+        .send(&WireFrame::Control(ControlMsg::SessionHello {
+            protocol_version: PROTOCOL_VERSION.saturating_sub(1),
+            width: 1920,
+            height: 1080,
+            hostname: "old-host".into(),
+            os: "linux".into(),
+        }))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut disconnect_reason = None;
+    while disconnect_reason.is_none() {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for viewer disconnect on protocol mismatch")
+            .expect("event channel closed");
+        match ev {
+            ViewerEvent::Connected { .. } => {
+                panic!("viewer must not emit Connected on protocol version mismatch");
+            }
+            ViewerEvent::Disconnected(reason) => {
+                disconnect_reason = Some(reason);
+            }
+            _ => {}
+        }
+    }
+    let reason = disconnect_reason.unwrap();
+    assert!(
+        reason.contains("protocol version mismatch"),
+        "expected clear protocol mismatch reason, got: {reason:?}"
+    );
+    handle.disconnect();
+
+    // 2. Host rejects a mismatched SessionHello over WSS relay cleanly (without starting session).
+    let db = Db::open_in_memory().unwrap();
+    db.create_user("gewei", "Pass1234").unwrap();
+    let secret = db.load_or_create_jwt_secret().unwrap();
+    let state = Arc::new(ServerState::new(db, secret));
+    let app = build_router(state);
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(relay_listener, app).await.unwrap();
+    });
+
+    let endpoint = ServerEndpoint {
+        host: relay_addr.to_string(),
+        use_tls: false,
+        ..Default::default()
+    };
+    let api = RelayApiClient::new(endpoint.clone()).unwrap();
+    let login = api.login("gewei", "Pass1234").await.unwrap();
+
+    let host = HostEngine::start(
+        HostConfig {
+            device_id: "ver-host".into(),
+            device_name: "Versioned Host".into(),
+            server: Some(endpoint.clone()),
+            auth_token: Some(login.token.clone()),
+            direct_port: 0,
+            direct_token: None,
+            encoder_cfg: EncoderConfig {
+                bitrate_bps: 1_000_000,
+                max_fps: 15.0,
+                skip_identical_frames: true,
+                preference: CodecPreference::SoftwareOnly,
+            },
+            enable_lan_discovery: false,
+            advertise_lan: false,
+            privacy_blackout: false,
+        },
+        Arc::new(MockFactory {
+            recorded: Arc::new(Mutex::new(Vec::new())),
+        }),
+    )
+    .await
+    .unwrap();
+
+    for _ in 0..20 {
+        let devs = api.list_devices(&login.token).await.unwrap();
+        if devs.iter().any(|d| d.device_id == "ver-host") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let session = api.create_session(&login.token, "ver-host").await.unwrap();
+    let mut viewer_relay = relaydesk_core::transport::ws_client::connect_relay_session(
+        &endpoint,
+        &session.session_id,
+        &session.session_token,
+        "viewer",
+    )
+    .await
+    .unwrap();
+
+    // Send mismatched SessionHello v1 from viewer over relay.
+    viewer_relay
+        .ctrl
+        .tx
+        .send(&WireFrame::Control(ControlMsg::SessionHello {
+            protocol_version: PROTOCOL_VERSION.saturating_sub(1),
+            width: 0,
+            height: 0,
+            hostname: String::new(),
+            os: "linux".into(),
+        }))
+        .await
+        .unwrap();
+
+    // Host should reply with its SessionHello + HostNotice and close the relay control channel.
+    let mut saw_notice = false;
+    let mut saw_close = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_close {
+        match tokio::time::timeout_at(deadline2, viewer_relay.ctrl.rx.recv()).await {
+            Ok(Ok(Some(WireFrame::Control(ControlMsg::HostNotice { message })))) => {
+                assert!(message.contains("protocol version mismatch"));
+                saw_notice = true;
+            }
+            Ok(Ok(Some(WireFrame::Control(ControlMsg::SessionHello {
+                protocol_version,
+                ..
+            })))) => {
+                assert_eq!(protocol_version, PROTOCOL_VERSION);
+            }
+            Ok(Ok(None)) | Ok(Err(_)) => {
+                saw_close = true;
+            }
+            Ok(Ok(Some(other))) => {
+                panic!("host must not stream session frames after mismatch, got {other:?}");
+            }
+            Err(_) => panic!("timed out waiting for host to close mismatched relay session"),
+        }
+    }
+    assert!(saw_notice, "host should send HostNotice explaining mismatch");
+
+    host.stop_and_wait().await;
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn e2e_download_path_honors_conflict_policy_overwrite_skip_rename() {
+    let host = HostEngine::start(
+        HostConfig {
+            device_id: "dl-conflict-host".into(),
+            device_name: "Conflict Host".into(),
+            server: None,
+            auth_token: None,
+            direct_port: 0,
+            direct_token: Some("cf-pin".into()),
+            encoder_cfg: EncoderConfig {
+                bitrate_bps: 1_000_000,
+                max_fps: 15.0,
+                skip_identical_frames: true,
+                preference: CodecPreference::SoftwareOnly,
+            },
+            enable_lan_discovery: false,
+            advertise_lan: false,
+            privacy_blackout: false,
+        },
+        Arc::new(MockFactory {
+            recorded: Arc::new(Mutex::new(Vec::new())),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let (handle, mut events) = ViewerSession::connect_once(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port: host.direct_port(),
+            direct_token: "cf-pin".into(),
+        },
+        CodecPreference::SoftwareOnly,
+    )
+    .await
+    .unwrap();
+
+    let root = std::env::temp_dir().join(format!("relaydesk-e2e-dlpol-{}", uuid::Uuid::new_v4()));
+    let remote_dir = root.join("remote");
+    let local_dir = root.join("local");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    std::fs::create_dir_all(&local_dir).unwrap();
+
+    let remote_file = remote_dir.join("doc.txt");
+    let local_file = local_dir.join("doc.txt");
+    std::fs::write(&remote_file, b"HOST-NEW").unwrap();
+    std::fs::write(&local_file, b"VIEWER-OLD").unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for Connected")
+            .unwrap();
+        if matches!(ev, ViewerEvent::Connected { .. }) {
+            break;
+        }
+    }
+
+    async fn wait_dl_finish(events: &mut tokio::sync::mpsc::Receiver<ViewerEvent>) {
+        let dl_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ev = tokio::time::timeout_at(dl_deadline, events.recv())
+                .await
+                .expect("timed out waiting for TransferFinished")
+                .unwrap();
+            if let ViewerEvent::TransferFinished {
+                ok,
+                is_upload: false,
+                ..
+            } = ev
+            {
+                assert!(ok, "download should finish cleanly");
+                break;
+            }
+        }
+    }
+
+    // 1. Skip preserves existing file.
+    handle.download_path(
+        remote_file.to_string_lossy().to_string(),
+        local_dir.clone(),
+        FileConflictPolicy::Skip,
+    );
+    wait_dl_finish(&mut events).await;
+    assert_eq!(std::fs::read(&local_file).unwrap(), b"VIEWER-OLD");
+    assert!(!local_dir.join("doc (1).txt").exists());
+
+    // 2. Rename keeps existing file and writes `doc (1).txt`.
+    handle.download_path(
+        remote_file.to_string_lossy().to_string(),
+        local_dir.clone(),
+        FileConflictPolicy::Rename,
+    );
+    wait_dl_finish(&mut events).await;
+    assert_eq!(std::fs::read(&local_file).unwrap(), b"VIEWER-OLD");
+    assert_eq!(
+        std::fs::read(local_dir.join("doc (1).txt")).unwrap(),
+        b"HOST-NEW"
+    );
+
+    // 3. Overwrite replaces existing file in place.
+    handle.download_path(
+        remote_file.to_string_lossy().to_string(),
+        local_dir.clone(),
+        FileConflictPolicy::Overwrite,
+    );
+    wait_dl_finish(&mut events).await;
+    assert_eq!(std::fs::read(&local_file).unwrap(), b"HOST-NEW");
+
+    handle.disconnect();
+    host.stop_and_wait().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

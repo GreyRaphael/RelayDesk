@@ -21,6 +21,10 @@ use tokio::sync::mpsc;
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum compressed PNG image size synchronized over clipboard (8 MiB).
 pub const MAX_CLIPBOARD_IMAGE_PNG_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum decoded clipboard PNG width or height in pixels (guards against decompression bombs).
+pub const MAX_CLIPBOARD_IMAGE_DIM: u32 = 16_384;
+/// Maximum allocation budget when decoding an inbound clipboard PNG (128 MiB).
+pub const MAX_CLIPBOARD_IMAGE_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum total size of files auto-synchronized when copied via Ctrl+C / Ctrl+V (25 MiB).
 pub const MAX_CLIPBOARD_FILES_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
 /// Maximum file count auto-synchronized via clipboard.
@@ -117,6 +121,14 @@ impl ClipboardSync {
 
     /// Apply text received from the remote peer, recording its hash to prevent echo loops.
     pub fn set_from_remote(&mut self, text: &str) {
+        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            tracing::warn!(
+                bytes = text.len(),
+                max = MAX_CLIPBOARD_TEXT_BYTES,
+                "dropping remote clipboard text exceeding size limit"
+            );
+            return;
+        }
         let h = hash_tagged(1, text.as_bytes());
         if h == self.last_hash {
             return;
@@ -129,6 +141,14 @@ impl ClipboardSync {
 
     /// Apply a PNG-encoded image received from the remote peer onto the local OS clipboard.
     pub fn set_image_png_from_remote(&mut self, png: &[u8]) -> bool {
+        if png.len() > MAX_CLIPBOARD_IMAGE_PNG_BYTES {
+            tracing::warn!(
+                bytes = png.len(),
+                max = MAX_CLIPBOARD_IMAGE_PNG_BYTES,
+                "dropping remote clipboard PNG image exceeding size limit"
+            );
+            return false;
+        }
         let Ok((w, h, rgba)) = decode_png_to_rgba(png) else {
             return false;
         };
@@ -248,7 +268,45 @@ pub fn encode_rgba_to_png(width: usize, height: usize, rgba: &[u8]) -> Result<Ve
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn decode_png_to_rgba(png: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
-    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+    if png.len() > MAX_CLIPBOARD_IMAGE_PNG_BYTES {
+        anyhow::bail!(
+            "clipboard PNG exceeds maximum size ({} > {} bytes)",
+            png.len(),
+            MAX_CLIPBOARD_IMAGE_PNG_BYTES
+        );
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_CLIPBOARD_IMAGE_DECODE_ALLOC_BYTES);
+
+    // Inspect dimensions before allocating pixel buffers so 1-bit/indexed PNG bombs cannot
+    // expand past the RGBA allocation cap during `.to_rgba8()`.
+    let mut dim_reader =
+        image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    dim_reader.limits(limits.clone());
+    let (dim_w, dim_h) = dim_reader
+        .into_dimensions()
+        .context("failed to read clipboard PNG dimensions")?;
+    if dim_w > MAX_CLIPBOARD_IMAGE_DIM || dim_h > MAX_CLIPBOARD_IMAGE_DIM {
+        anyhow::bail!(
+            "clipboard PNG dimensions {dim_w}x{dim_h} exceed limit {MAX_CLIPBOARD_IMAGE_DIM}x{MAX_CLIPBOARD_IMAGE_DIM}"
+        );
+    }
+    let rgba_bytes = (dim_w as u64)
+        .saturating_mul(dim_h as u64)
+        .saturating_mul(4);
+    if rgba_bytes > MAX_CLIPBOARD_IMAGE_DECODE_ALLOC_BYTES {
+        anyhow::bail!(
+            "clipboard PNG decoded RGBA size {rgba_bytes} bytes exceeds limit {MAX_CLIPBOARD_IMAGE_DECODE_ALLOC_BYTES}"
+        );
+    }
+
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    reader.limits(limits);
+    let img = reader
+        .decode()
         .context("failed to decode clipboard PNG image")?
         .to_rgba8();
     let (w, h) = img.dimensions();
@@ -374,6 +432,14 @@ impl ClipboardWorker {
     /// Returns `true` when the desktop worker owns OS clipboard writes (including during
     /// startup initialization) so callers never double-write via NSH `set_clipboard_text`.
     pub fn apply_text(&self, text: String) -> bool {
+        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            tracing::warn!(
+                bytes = text.len(),
+                max = MAX_CLIPBOARD_TEXT_BYTES,
+                "dropping inbound clipboard text exceeding size limit"
+            );
+            return false;
+        }
         if self.state.load(Ordering::Acquire) == WORKER_UNAVAILABLE {
             return false;
         }
@@ -390,6 +456,14 @@ impl ClipboardWorker {
     /// Enqueue a remote PNG image onto the background `arboard` worker (buffering during
     /// desktop startup initialization instead of dropping early images).
     pub fn apply_image_png(&self, png: Vec<u8>) -> bool {
+        if png.len() > MAX_CLIPBOARD_IMAGE_PNG_BYTES {
+            tracing::warn!(
+                bytes = png.len(),
+                max = MAX_CLIPBOARD_IMAGE_PNG_BYTES,
+                "dropping inbound clipboard PNG image exceeding size limit"
+            );
+            return false;
+        }
         if self.state.load(Ordering::Acquire) == WORKER_UNAVAILABLE {
             return false;
         }
@@ -516,5 +590,101 @@ mod tests {
         };
         assert!(!worker_dead.apply_text("hello".into()));
         assert!(!worker_dead.apply_image_png(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn clipboard_worker_drops_oversized_inbound_text_and_png() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RemoteClipboardApply>(4);
+        let worker = ClipboardWorker {
+            apply_tx: Some(tx),
+            state: Arc::new(AtomicU8::new(WORKER_AVAILABLE)),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+
+        let oversized_text = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
+        assert!(!worker.apply_text(oversized_text));
+        assert!(rx.try_recv().is_err(), "oversized text must not be queued");
+
+        let oversized_png = vec![0u8; MAX_CLIPBOARD_IMAGE_PNG_BYTES + 1];
+        assert!(!worker.apply_image_png(oversized_png));
+        assert!(rx.try_recv().is_err(), "oversized PNG must not be queued");
+
+        // Payloads right at the limit are still accepted.
+        let max_text = "a".repeat(MAX_CLIPBOARD_TEXT_BYTES);
+        assert!(worker.apply_text(max_text));
+        assert!(matches!(rx.try_recv(), Ok(RemoteClipboardApply::Text(_))));
+    }
+
+    /// Build a minimal valid PNG header with custom width/height/color_type so decoder limits
+    /// can be tested instantaneously without allocating gigabytes in the test itself.
+    fn minimal_png_with_ihdr(width: u32, height: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(chunk_type);
+            out.extend_from_slice(data);
+            let mut crc_buf = Vec::with_capacity(4 + data.len());
+            crc_buf.extend_from_slice(chunk_type);
+            crc_buf.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+        }
+
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(bit_depth);
+        ihdr.push(color_type);
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        push_chunk(&mut out, b"IHDR", &ihdr);
+        push_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn decode_png_to_rgba_rejects_oversized_dimensions_and_alloc_bombs() {
+        // 1. Exceeds max_image_width (16384).
+        let too_wide = minimal_png_with_ihdr(MAX_CLIPBOARD_IMAGE_DIM + 1, 1, 8, 6);
+        assert!(
+            decode_png_to_rgba(&too_wide).is_err(),
+            "PNG wider than MAX_CLIPBOARD_IMAGE_DIM must be rejected"
+        );
+
+        // 2. Exceeds max_image_height (16384).
+        let too_tall = minimal_png_with_ihdr(1, MAX_CLIPBOARD_IMAGE_DIM + 1, 8, 6);
+        assert!(
+            decode_png_to_rgba(&too_tall).is_err(),
+            "PNG taller than MAX_CLIPBOARD_IMAGE_DIM must be rejected"
+        );
+
+        // 3. Within dimension cap (10000x10000), but decoded RGBA = 400 MiB > 128 MiB max_alloc.
+        let alloc_bomb_rgba = minimal_png_with_ihdr(10_000, 10_000, 8, 6);
+        assert!(
+            decode_png_to_rgba(&alloc_bomb_rgba).is_err(),
+            "10000x10000 RGBA PNG must be rejected by max_alloc limit"
+        );
+
+        // 4. 1-bit grayscale 16384x16384 (small native buffer, 1 GiB after to_rgba8()) must also be rejected.
+        let alloc_bomb_1bit = minimal_png_with_ihdr(16_384, 16_384, 1, 0);
+        assert!(
+            decode_png_to_rgba(&alloc_bomb_1bit).is_err(),
+            "1-bit 16384x16384 PNG bomb must be rejected before RGBA expansion"
+        );
+
+        // 5. Raw compressed PNG larger than MAX_CLIPBOARD_IMAGE_PNG_BYTES is rejected.
+        let oversized_raw = vec![0u8; MAX_CLIPBOARD_IMAGE_PNG_BYTES + 1];
+        assert!(decode_png_to_rgba(&oversized_raw).is_err());
     }
 }

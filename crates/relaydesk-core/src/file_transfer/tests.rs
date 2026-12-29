@@ -121,8 +121,12 @@ fn chunked_transfer_and_clipboard_batch_roundtrip() {
         other => panic!("unexpected: {other:?}"),
     }
 
+    let stage_dir = staged[0].parent().map(Path::to_path_buf);
     for p in staged {
         let _ = fs::remove_file(p);
+    }
+    if let Some(dir) = stage_dir {
+        let _ = fs::remove_dir(dir);
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -273,6 +277,7 @@ fn rejects_windows_drive_roots_and_virtual_paths() {
         let (dl_msgs, dl_evs) = engine.handle_message(ControlMsg::FileDownloadRequest {
             remote_path: bad.into(),
             transfer_id: 99,
+            conflict: FileConflictPolicy::Rename,
         });
         assert!(matches!(
             dl_msgs.first(),
@@ -649,10 +654,6 @@ fn failed_clipboard_batch_cleans_up_staged_files_and_map() {
         batch_id,
         batch_total: 2,
     };
-    let batch_dir = std::env::temp_dir()
-        .join("relaydesk-clip")
-        .join(format!("batch-{batch_id}"));
-    let _ = fs::remove_dir_all(&batch_dir);
 
     // File 1 succeeds, file 2 cancels -> staged file 1 and batch entry must be cleaned up.
     let _ = recv.handle_message(ControlMsg::FileTransferStart {
@@ -663,12 +664,20 @@ fn failed_clipboard_batch_cleans_up_staged_files_and_map() {
         purpose,
         conflict: FileConflictPolicy::Rename,
     });
-    let _ = recv.handle_message(ControlMsg::FileTransferChunk {
+    let (_, evs1) = recv.handle_message(ControlMsg::FileTransferChunk {
         id: 10,
         offset: 0,
         data: b"hello".to_vec(),
     });
-    assert!(batch_dir.join("first.txt").exists());
+    let staged_first = evs1
+        .into_iter()
+        .find_map(|ev| match ev {
+            TransferEvent::Completed { saved_path, .. } => saved_path,
+            _ => None,
+        })
+        .expect("file 1 should stage");
+    let batch_dir = staged_first.parent().unwrap().to_path_buf();
+    assert!(staged_first.exists());
     assert_eq!(recv.clipboard_batches.len(), 1);
 
     let _ = recv.handle_message(ControlMsg::FileTransferStart {
@@ -680,7 +689,8 @@ fn failed_clipboard_batch_cleans_up_staged_files_and_map() {
         conflict: FileConflictPolicy::Rename,
     });
     let _ = recv.handle_message(ControlMsg::FileTransferCancel { id: 11 });
-    assert!(!batch_dir.join("first.txt").exists());
+    assert!(!staged_first.exists());
+    assert!(!batch_dir.exists());
     assert!(recv.clipboard_batches.is_empty());
 
     // Reverse order: file 1 fails first, file 2 arrives later -> no leaked entry or file.
@@ -716,7 +726,6 @@ fn failed_clipboard_batch_cleans_up_staged_files_and_map() {
     ));
     assert!(late_evs.iter().all(|e| !matches!(e, TransferEvent::ClipboardFilesReady(_))));
     assert!(recv.clipboard_batches.is_empty());
-    let _ = fs::remove_dir_all(&batch_dir);
 }
 
 #[test]
@@ -795,10 +804,6 @@ fn clipboard_batch_pre_start_failure_and_drop_clean_up_staged_files() {
         batch_id,
         batch_total: 2,
     };
-    let batch_dir = std::env::temp_dir()
-        .join("relaydesk-clip")
-        .join(format!("batch-{batch_id}"));
-    let _ = fs::remove_dir_all(&batch_dir);
 
     // File 1 arrives and stages on receiver.
     let _ = recv.handle_message(ControlMsg::FileTransferStart {
@@ -809,12 +814,20 @@ fn clipboard_batch_pre_start_failure_and_drop_clean_up_staged_files() {
         purpose,
         conflict: FileConflictPolicy::Rename,
     });
-    let _ = recv.handle_message(ControlMsg::FileTransferChunk {
+    let (_, evs1) = recv.handle_message(ControlMsg::FileTransferChunk {
         id: 1,
         offset: 0,
         data: b"abc".to_vec(),
     });
-    assert!(batch_dir.join("one.txt").exists());
+    let staged_one = evs1
+        .into_iter()
+        .find_map(|ev| match ev {
+            TransferEvent::Completed { saved_path, .. } => saved_path,
+            _ => None,
+        })
+        .expect("file 1 should stage");
+    let batch_dir = staged_one.parent().unwrap().to_path_buf();
+    assert!(staged_one.exists());
 
     // File 2 does not exist on sender -> emits Start(1) + Finish(ok:false) so receiver aborts.
     let mut next_id = 2u64;
@@ -839,7 +852,8 @@ fn clipboard_batch_pre_start_failure_and_drop_clean_up_staged_files() {
     for m in fail_msgs {
         let _ = recv.handle_message(m);
     }
-    assert!(!batch_dir.join("one.txt").exists());
+    assert!(!staged_one.exists());
+    assert!(!batch_dir.exists());
     assert!(recv.clipboard_batches.is_empty());
 
     // Incomplete batch left on receiver must also be removed on Drop.
@@ -848,10 +862,6 @@ fn clipboard_batch_pre_start_failure_and_drop_clean_up_staged_files() {
         batch_id: batch_id2,
         batch_total: 2,
     };
-    let batch_dir2 = std::env::temp_dir()
-        .join("relaydesk-clip")
-        .join(format!("batch-{batch_id2}"));
-    let _ = fs::remove_dir_all(&batch_dir2);
     let _ = recv.handle_message(ControlMsg::FileTransferStart {
         id: 10,
         name: "keep_temp.txt".into(),
@@ -860,14 +870,22 @@ fn clipboard_batch_pre_start_failure_and_drop_clean_up_staged_files() {
         purpose: purpose2,
         conflict: FileConflictPolicy::Rename,
     });
-    let _ = recv.handle_message(ControlMsg::FileTransferChunk {
+    let (_, evs2) = recv.handle_message(ControlMsg::FileTransferChunk {
         id: 10,
         offset: 0,
         data: b"hi".to_vec(),
     });
-    assert!(batch_dir2.join("keep_temp.txt").exists());
+    let staged_keep = evs2
+        .into_iter()
+        .find_map(|ev| match ev {
+            TransferEvent::Completed { saved_path, .. } => saved_path,
+            _ => None,
+        })
+        .expect("keep_temp.txt should stage");
+    let batch_dir2 = staged_keep.parent().unwrap().to_path_buf();
+    assert!(staged_keep.exists());
     drop(recv);
-    assert!(!batch_dir2.join("keep_temp.txt").exists());
+    assert!(!staged_keep.exists());
     assert!(!batch_dir2.exists());
 }
 
@@ -916,4 +934,289 @@ fn peer_cancel_clears_pending_outgoing_and_finish_emits_pending_download_events(
         ok_evs.as_slice(),
         [TransferEvent::Completed { id: 89, name, .. }] if name == "empty_dir"
     ));
+}
+
+#[test]
+fn file_download_request_honors_overwrite_skip_and_rename_policies() {
+    let root = std::env::temp_dir().join(format!("relaydesk-ft-dlpol-{}", uuid::Uuid::new_v4()));
+    let remote_dir = root.join("remote");
+    let local_dir = root.join("local");
+    fs::create_dir_all(&remote_dir).unwrap();
+    fs::create_dir_all(&local_dir).unwrap();
+
+    let remote_file = remote_dir.join("report.txt");
+    fs::write(&remote_file, b"REMOTE-V2").unwrap();
+    let local_file = local_dir.join("report.txt");
+    fs::write(&local_file, b"LOCAL-V1").unwrap();
+
+    let mut host = FileTransferEngine::new();
+    let mut viewer = FileTransferEngine::new_viewer_with_download_dir(local_dir.clone());
+
+    let pump = |host: &mut FileTransferEngine,
+                viewer: &mut FileTransferEngine,
+                initial: Vec<ControlMsg>| {
+        let mut to_viewer: VecDeque<ControlMsg> = initial.into();
+        let mut to_host: VecDeque<ControlMsg> = VecDeque::new();
+        for _ in 0..32 {
+            while let Some(m) = to_viewer.pop_front() {
+                let (replies, _) = viewer.handle_message(m);
+                to_host.extend(replies);
+            }
+            while let Some(m) = to_host.pop_front() {
+                let (replies, _) = host.handle_message(m);
+                to_viewer.extend(replies);
+            }
+            if to_viewer.is_empty() && to_host.is_empty() {
+                break;
+            }
+        }
+    };
+
+    // 1. Skip preserves local file unchanged.
+    viewer.register_download_dest_with_name(1, local_dir.clone(), "report.txt".into());
+    let (msgs, _) = host.handle_message(ControlMsg::FileDownloadRequest {
+        remote_path: remote_file.to_string_lossy().to_string(),
+        transfer_id: 1,
+        conflict: FileConflictPolicy::Skip,
+    });
+    assert!(msgs.iter().any(|m| matches!(
+        m,
+        ControlMsg::FileTransferStart {
+            id: 1,
+            conflict: FileConflictPolicy::Skip,
+            ..
+        }
+    )));
+    pump(&mut host, &mut viewer, msgs);
+    assert_eq!(fs::read(&local_file).unwrap(), b"LOCAL-V1");
+    assert!(!local_dir.join("report (1).txt").exists());
+
+    // 2. Rename keeps original file and writes `report (1).txt`.
+    viewer.register_download_dest_with_name(2, local_dir.clone(), "report.txt".into());
+    let (msgs, _) = host.handle_message(ControlMsg::FileDownloadRequest {
+        remote_path: remote_file.to_string_lossy().to_string(),
+        transfer_id: 2,
+        conflict: FileConflictPolicy::Rename,
+    });
+    assert!(msgs.iter().any(|m| matches!(
+        m,
+        ControlMsg::FileTransferStart {
+            id: 2,
+            conflict: FileConflictPolicy::Rename,
+            ..
+        }
+    )));
+    pump(&mut host, &mut viewer, msgs);
+    assert_eq!(fs::read(&local_file).unwrap(), b"LOCAL-V1");
+    assert_eq!(
+        fs::read(local_dir.join("report (1).txt")).unwrap(),
+        b"REMOTE-V2"
+    );
+
+    // 3. Overwrite replaces existing local file in place.
+    viewer.register_download_dest_with_name(3, local_dir.clone(), "report.txt".into());
+    let (msgs, _) = host.handle_message(ControlMsg::FileDownloadRequest {
+        remote_path: remote_file.to_string_lossy().to_string(),
+        transfer_id: 3,
+        conflict: FileConflictPolicy::Overwrite,
+    });
+    assert!(msgs.iter().any(|m| matches!(
+        m,
+        ControlMsg::FileTransferStart {
+            id: 3,
+            conflict: FileConflictPolicy::Overwrite,
+            ..
+        }
+    )));
+    pump(&mut host, &mut viewer, msgs);
+    assert_eq!(fs::read(&local_file).unwrap(), b"REMOTE-V2");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sanitize_path_and_filename_reject_drive_relative_colon_nul_and_traversal() {
+    // Windows drive-relative paths & ADS colons must be rejected cleanly.
+    assert_eq!(sanitize_filename("C:evil.txt"), "file.bin");
+    assert_eq!(sanitize_filename(r"C:\dir\C:evil.txt"), "file.bin");
+    assert_eq!(sanitize_filename(r"D:..\evil.dll"), "evil.dll");
+    assert_eq!(sanitize_filename("note.txt:hidden_ads"), "file.bin");
+    assert_eq!(sanitize_filename("C:"), "file.bin");
+
+    assert_eq!(sanitize_relative_path("C:evil.txt"), PathBuf::from("file.bin"));
+    assert_eq!(
+        sanitize_relative_path(r"D:..\evil.dll"),
+        PathBuf::from("file.bin")
+    );
+    assert_eq!(
+        sanitize_relative_path("sub/C:evil.txt"),
+        PathBuf::from("file.bin")
+    );
+    assert_eq!(
+        sanitize_relative_path("dir/note.txt:ads"),
+        PathBuf::from("file.bin")
+    );
+
+    // NUL bytes anywhere must be rejected cleanly.
+    assert_eq!(sanitize_filename("evil\0.txt"), "file.bin");
+    assert_eq!(sanitize_filename("dir\0/good.txt"), "file.bin");
+    assert_eq!(
+        sanitize_relative_path("evil\0.txt"),
+        PathBuf::from("file.bin")
+    );
+    assert_eq!(
+        sanitize_relative_path("dir/sub\0/file.txt"),
+        PathBuf::from("file.bin")
+    );
+
+    // Traversal and absolute paths stay strictly relative without `..`, root, or drive prefix.
+    let rel_trav = sanitize_relative_path("../../../../etc/passwd");
+    assert_eq!(rel_trav, PathBuf::from("etc/passwd"));
+    assert!(!rel_trav.is_absolute());
+    let rel_abs = sanitize_relative_path("/etc/shadow");
+    assert_eq!(rel_abs, PathBuf::from("etc/shadow"));
+    assert!(!rel_abs.is_absolute());
+    assert_eq!(sanitize_relative_path("../.."), PathBuf::from("file.bin"));
+    assert_eq!(sanitize_filename(".."), "file.bin");
+    assert_eq!(sanitize_filename("."), "file.bin");
+}
+
+#[test]
+fn viewer_rejects_unsolicited_direct_save_targeting_external_paths_and_keeps_clipboard_isolated() {
+    let root = std::env::temp_dir().join(format!("relaydesk-ft-confine-{}", uuid::Uuid::new_v4()));
+    let download_root = root.join("downloads");
+    let external_dir = root.join("outside_secret");
+    fs::create_dir_all(&download_root).unwrap();
+    fs::create_dir_all(&external_dir).unwrap();
+    let sentinel = external_dir.join("authorized_keys");
+    fs::write(&sentinel, b"TRUSTED-KEY").unwrap();
+
+    let mut viewer = FileTransferEngine::new_viewer_with_download_dir(download_root.clone());
+
+    // 1. Unsolicited DirectSave targeting `/etc`, `~/.ssh`, `../../outside`, Windows paths,
+    //    or an explicit sibling directory outside `download_root` must all be rejected.
+    let malicious_dests = [
+        "/etc".to_string(),
+        "~/.ssh".to_string(),
+        "/home/victim/.ssh".to_string(),
+        "../../outside_secret".to_string(),
+        "sub/../../outside_secret".to_string(),
+        r"C:\Windows\System32".to_string(),
+        "C:evil".to_string(),
+        r"\\evil-host\share".to_string(),
+        "bad\0dir".to_string(),
+        external_dir.to_string_lossy().to_string(),
+    ];
+    for (idx, bad_dest) in malicious_dests.into_iter().enumerate() {
+        let id = 100 + idx as u64;
+        let (msgs, evs) = viewer.handle_message(ControlMsg::FileTransferStart {
+            id,
+            name: "authorized_keys".into(),
+            total_bytes: 16,
+            dest_dir: bad_dest.clone(),
+            purpose: FileTransferPurpose::DirectSave,
+            conflict: FileConflictPolicy::Overwrite,
+        });
+        assert!(
+            matches!(
+                msgs.first(),
+                Some(ControlMsg::FileTransferFinish { id: fid, ok: false, error: Some(_) })
+                    if *fid == id
+            ),
+            "viewer must reject external dest_dir {bad_dest:?}, got {msgs:?}"
+        );
+        assert!(
+            matches!(evs.first(), Some(TransferEvent::Failed { id: fid, .. }) if *fid == id),
+            "viewer must emit Failed for external dest_dir {bad_dest:?}"
+        );
+    }
+    assert_eq!(fs::read(&sentinel).unwrap(), b"TRUSTED-KEY");
+    assert_eq!(fs::read_dir(&download_root).unwrap().count(), 0);
+
+    // 2. Legitimate relative subdirectory inside `download_root` succeeds for directory downloads.
+    let (ok_msgs, _) = viewer.handle_message(ControlMsg::FileTransferStart {
+        id: 200,
+        name: "nested/doc.txt".into(),
+        total_bytes: 5,
+        dest_dir: "project_a".into(),
+        purpose: FileTransferPurpose::DirectSave,
+        conflict: FileConflictPolicy::Rename,
+    });
+    assert!(ok_msgs.is_empty());
+    let (fin_msgs, _) = viewer.handle_message(ControlMsg::FileTransferChunk {
+        id: 200,
+        offset: 0,
+        data: b"hello".to_vec(),
+    });
+    assert!(matches!(
+        fin_msgs.first(),
+        Some(ControlMsg::FileTransferFinish { id: 200, ok: true, .. })
+    ));
+    assert_eq!(
+        fs::read(download_root.join("project_a/nested/doc.txt")).unwrap(),
+        b"hello"
+    );
+
+    // 3. Symlink escape inside `download_root` pointing to `external_dir` is also blocked.
+    #[cfg(unix)]
+    {
+        let escape_link = download_root.join("escape_link");
+        std::os::unix::fs::symlink(&external_dir, &escape_link).unwrap();
+        let (sym_msgs, _) = viewer.handle_message(ControlMsg::FileTransferStart {
+            id: 201,
+            name: "escape_link/authorized_keys".into(),
+            total_bytes: 5,
+            dest_dir: String::new(),
+            purpose: FileTransferPurpose::DirectSave,
+            conflict: FileConflictPolicy::Overwrite,
+        });
+        assert!(matches!(
+            sym_msgs.first(),
+            Some(ControlMsg::FileTransferFinish { id: 201, ok: false, error: Some(_) })
+        ));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"TRUSTED-KEY");
+    }
+
+    // 4. ClipboardStage still lands in its own dedicated unique per-batch temp dir,
+    //    and consecutive batches never collide on the same staging directory.
+    let b1 = next_clipboard_batch_id();
+    let b2 = next_clipboard_batch_id();
+    assert_ne!(b1, b2);
+    let mut run_clip = |id: u64, batch_id: u64| -> PathBuf {
+        let _ = viewer.handle_message(ControlMsg::FileTransferStart {
+            id,
+            name: "clip.txt".into(),
+            total_bytes: 4,
+            dest_dir: "/etc".into(), // ignored by ClipboardStage
+            purpose: FileTransferPurpose::ClipboardStage {
+                batch_id,
+                batch_total: 1,
+            },
+            conflict: FileConflictPolicy::Rename,
+        });
+        let (_, evs) = viewer.handle_message(ControlMsg::FileTransferChunk {
+            id,
+            offset: 0,
+            data: b"clip".to_vec(),
+        });
+        evs.into_iter()
+            .find_map(|ev| match ev {
+                TransferEvent::ClipboardFilesReady(mut paths) => paths.pop(),
+                _ => None,
+            })
+            .expect("clipboard file should stage")
+    };
+    let staged1 = run_clip(301, 555);
+    let staged2 = run_clip(302, 555); // Even with identical batch_id, unique UUID dir avoids collision!
+    assert_ne!(staged1.parent(), staged2.parent());
+    assert!(!staged1.starts_with(&download_root));
+    assert!(!staged2.starts_with(&download_root));
+    for p in [&staged1, &staged2] {
+        let _ = fs::remove_file(p);
+        if let Some(d) = p.parent() {
+            let _ = fs::remove_dir(d);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
 }

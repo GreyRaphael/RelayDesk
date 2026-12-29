@@ -423,14 +423,22 @@ fn read_dir_entries(dir: &Path) -> Result<Vec<FileEntry>> {
     Ok(entries)
 }
 
-/// Strip directory components so a malicious or cross-OS filename cannot escape `dest_dir`.
+/// Strip directory components and unsafe characters so a malicious or cross-OS filename
+/// cannot escape `dest_dir` or inject Windows drive prefixes, ADS colons, or NUL bytes.
 pub fn sanitize_filename(raw: &str) -> String {
+    if raw.contains('\0') {
+        return "file.bin".to_string();
+    }
     let candidate = raw
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("file.bin")
         .trim();
-    if candidate.is_empty() || candidate == "." || candidate == ".." {
+    if candidate.is_empty()
+        || candidate == "."
+        || candidate == ".."
+        || candidate.contains(':')
+    {
         "file.bin".to_string()
     } else {
         candidate.to_string()
@@ -438,25 +446,143 @@ pub fn sanitize_filename(raw: &str) -> String {
 }
 
 /// Sanitize a relative subpath (e.g. `folder/sub/file.txt`), removing root prefixes, drive letters,
-/// and `..` traversal components so directory transfers stay strictly inside `dest_dir`.
+/// and `..` traversal components, and rejecting NUL bytes or components containing `:` (such as
+/// Windows drive-relative paths like `C:evil.txt` or alternate data streams) so directory
+/// transfers stay strictly inside `dest_dir`.
 pub fn sanitize_relative_path(raw: &str) -> PathBuf {
+    if raw.contains('\0') {
+        return PathBuf::from("file.bin");
+    }
     let mut out = PathBuf::new();
     for seg in raw.split(['/', '\\']) {
         let s = seg.trim();
         if s.is_empty() || s == "." || s == ".." {
             continue;
         }
-        // Reject Windows drive letter segments like `C:`.
-        if s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        // Skip pure Windows drive-root segments like `C:` (e.g. from `C:\work\dir\a.txt`).
+        let bytes = s.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             continue;
         }
-        out.push(s);
+        // Reject any component containing `:` (e.g. drive-relative `C:evil.txt` or ADS).
+        if s.contains(':') {
+            return PathBuf::from("file.bin");
+        }
+        let mut comps = Path::new(s).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => out.push(s),
+            _ => return PathBuf::from("file.bin"),
+        }
     }
     if out.as_os_str().is_empty() {
         PathBuf::from("file.bin")
     } else {
         out
     }
+}
+
+/// Validate and anchor a `dest_dir` sent by a remote peer strictly within `anchor` (viewer side).
+/// Empty or virtual-drives `dest_dir` resolves to `anchor`. Clean relative subdirectories
+/// (e.g. `sub/nested`) or absolute paths strictly beneath `anchor` are allowed; any external,
+/// absolute, home-relative (`~`), Windows drive/UNC, NUL, or `..` path is rejected.
+pub(super) fn resolve_confined_dest_dir(anchor: &Path, raw_dest_dir: &str) -> Result<PathBuf, String> {
+    let trimmed = raw_dest_dir.trim();
+    if trimmed.is_empty() || trimmed == WINDOWS_DRIVES_VIRTUAL_PATH {
+        return Ok(anchor.to_path_buf());
+    }
+    if trimmed.contains('\0') {
+        return Err("destination directory rejected: contains NUL byte".to_string());
+    }
+
+    // If the sender specified an absolute path that happens to be strictly inside `anchor`,
+    // keep only its validated relative suffix.
+    if let Ok(stripped) = Path::new(trimmed).strip_prefix(anchor) {
+        let mut rel = PathBuf::new();
+        for comp in stripped.components() {
+            match comp {
+                std::path::Component::Normal(os) => {
+                    let s = os.to_string_lossy();
+                    if s.contains(':') || s.contains('\0') {
+                        return Err(format!(
+                            "destination directory rejected: unsafe component in {trimmed:?}"
+                        ));
+                    }
+                    rel.push(os);
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    return Err(format!(
+                        "destination directory rejected: traversal outside download root ({trimmed:?})"
+                    ));
+                }
+            }
+        }
+        return Ok(anchor.join(rel));
+    }
+
+    // Reject absolute POSIX/UNC paths, tilde home paths, and Windows drive-prefixed paths.
+    if trimmed.starts_with(['/', '\\'])
+        || trimmed == "~"
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+        || Path::new(trimmed).is_absolute()
+    {
+        return Err(format!(
+            "destination directory rejected: outside download root ({trimmed:?})"
+        ));
+    }
+
+    let mut rel = PathBuf::new();
+    for seg in trimmed.split(['/', '\\']) {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." || s.contains(':') {
+            return Err(format!(
+                "destination directory rejected: unsafe path component in {trimmed:?}"
+            ));
+        }
+        let mut comps = Path::new(s).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => rel.push(s),
+            _ => {
+                return Err(format!(
+                    "destination directory rejected: invalid path component in {trimmed:?}"
+                ));
+            }
+        }
+    }
+    Ok(anchor.join(rel))
+}
+
+/// Verify that the deepest existing ancestor of `target_parent` (and `target_parent` itself if
+/// present) resolves canonically within `anchor`, preventing symlink escapes out of `anchor`.
+pub(super) fn verify_existing_ancestor_within(anchor: &Path, target_parent: &Path) -> Result<(), String> {
+    let Ok(anchor_canon) = fs::canonicalize(anchor) else {
+        // Anchor does not exist yet; lexical checks from `resolve_confined_dest_dir` and
+        // `sanitize_relative_path` already guarantee containment.
+        return Ok(());
+    };
+    let mut cur = target_parent;
+    while !cur.exists() {
+        let Some(p) = cur.parent() else {
+            break;
+        };
+        if p == cur {
+            break;
+        }
+        cur = p;
+    }
+    let cur_canon = fs::canonicalize(cur)
+        .map_err(|e| format!("cannot verify destination directory {}: {e}", cur.display()))?;
+    if !cur_canon.starts_with(&anchor_canon) {
+        return Err(format!(
+            "destination escapes download root {} via symlink",
+            anchor.display()
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn collect_dir_recursive(
