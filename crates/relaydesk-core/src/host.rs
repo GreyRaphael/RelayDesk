@@ -623,6 +623,10 @@ struct PrewarmedSession {
     preencoded_idr_ready: Arc<AtomicBool>,
 }
 
+/// Cap the pre-encoded initial IDR bitrate so fresh WSS relay connections avoid 300-450 KB
+/// first-frame bursts during TCP slow start; steady-state quality ramps immediately after frame #1.
+const INITIAL_IDR_MAX_BPS: u32 = 1_500_000;
+
 struct PrewarmedInitialFrame {
     cached_frame: Option<crate::codec::BgraFrame>,
     initial_idr: Option<crate::codec::EncodedPacket>,
@@ -637,6 +641,7 @@ fn preencode_initial_idr(
     backend_kind: &mut crate::codec::CodecBackend,
     effective_enc_cfg: EncoderConfig,
 ) -> PrewarmedInitialFrame {
+    let cap_started = Instant::now();
     let mut cached_frame = None;
     for attempt in 0..2 {
         match capturer.capture_frame() {
@@ -654,14 +659,18 @@ fn preencode_initial_idr(
             }
         }
     }
+    let capture_ms = cap_started.elapsed().as_millis() as u64;
 
     let Some(ref bgra) = cached_frame else {
+        debug!(capture_ms, "prewarm initial capture returned no frame");
         return PrewarmedInitialFrame {
             cached_frame: None,
             initial_idr: None,
         };
     };
 
+    let enc_started = Instant::now();
+    let mut repeat_passes: u8 = 0;
     let mut encode_res = encoder.encode(bgra, true);
     if let Err(ref e) = encode_res
         && effective_enc_cfg.preference == crate::codec::CodecPreference::Auto
@@ -683,6 +692,7 @@ fn preencode_initial_idr(
             // Async hardware MFTs may buffer the initial IDR until 1–3 repeat frames are fed.
             let mut pkt_out = None;
             for _ in 0..4 {
+                repeat_passes = repeat_passes.saturating_add(1);
                 std::thread::sleep(Duration::from_millis(2));
                 match encoder.encode_repeat(bgra) {
                     Ok(Some(pkt)) => {
@@ -703,6 +713,7 @@ fn preencode_initial_idr(
             None
         }
     };
+    let encode_ms = enc_started.elapsed().as_millis() as u64;
 
     if let Some(ref pkt) = initial_idr {
         debug!(
@@ -710,11 +721,22 @@ fn preencode_initial_idr(
             width = pkt.width,
             height = pkt.height,
             keyframe = pkt.keyframe,
+            capture_ms,
+            encode_ms,
+            repeat_passes,
+            startup_bps = effective_enc_cfg.bitrate_bps,
             "pre-encoded initial H.264 IDR frame during handshake window"
         );
         if !pkt.keyframe {
             initial_idr = None;
         }
+    } else {
+        debug!(
+            capture_ms,
+            encode_ms,
+            repeat_passes,
+            "prewarm initial IDR did not emit packet; deferring to main loop"
+        );
     }
 
     PrewarmedInitialFrame {
@@ -732,12 +754,14 @@ impl PrewarmedSession {
 
         let worker_thread = std::thread::spawn(move || {
             let mut effective_enc_cfg = enc_cfg;
-            let (mut encoder, mut backend_kind) = match create_encoder(effective_enc_cfg) {
+            let mut startup_enc_cfg = effective_enc_cfg;
+            startup_enc_cfg.bitrate_bps = startup_enc_cfg.bitrate_bps.min(INITIAL_IDR_MAX_BPS);
+            let (mut encoder, mut backend_kind) = match create_encoder(startup_enc_cfg) {
                 Ok(pair) => pair,
                 Err(e) => {
                     warn!(error = %e, "failed to initialize requested H.264 encoder; falling back to OpenH264");
                     (
-                        Box::new(crate::codec::OpenH264Encoder::new(effective_enc_cfg))
+                        Box::new(crate::codec::OpenH264Encoder::new(startup_enc_cfg))
                             as Box<dyn crate::codec::VideoEncoder>,
                         crate::codec::CodecBackend::OpenH264,
                     )
@@ -754,6 +778,7 @@ impl PrewarmedSession {
             let reports_idle = capturer.reports_idle_frames();
             if reports_idle {
                 effective_enc_cfg.skip_identical_frames = false;
+                startup_enc_cfg.skip_identical_frames = false;
                 encoder.set_skip_identical_frames(false);
             }
 
@@ -766,7 +791,7 @@ impl PrewarmedSession {
                         error = %e,
                         "hardware H.264 encoder prewarm failed; falling back to OpenH264"
                     );
-                    encoder = Box::new(crate::codec::OpenH264Encoder::new(effective_enc_cfg));
+                    encoder = Box::new(crate::codec::OpenH264Encoder::new(startup_enc_cfg));
                     backend_kind = crate::codec::CodecBackend::OpenH264;
                     let _ = encoder.prewarm(init.dims.0, init.dims.1);
                 } else {
@@ -782,7 +807,7 @@ impl PrewarmedSession {
                 &mut capturer,
                 &mut encoder,
                 &mut backend_kind,
-                effective_enc_cfg,
+                startup_enc_cfg,
             );
             if preencoded.initial_idr.is_some() {
                 preencoded_idr_ready_worker.store(true, Ordering::Release);
@@ -797,6 +822,7 @@ impl PrewarmedSession {
                 encoder,
                 backend_kind,
                 effective_enc_cfg,
+                startup_enc_cfg.bitrate_bps,
                 reports_idle,
                 init,
                 preencoded,
@@ -1238,12 +1264,102 @@ impl StaticRefinementTracker {
     }
 }
 
+/// Host-side send-queue backpressure throttle.
+/// When `video_tx.try_send()` overflows (meaning the video TCP/WSS socket cannot drain at the
+/// current bitrate), immediately caps the active encoder bitrate and throttles backpressure
+/// IDR requests to break the "queue full -> giant IDR -> queue full" death spiral.
+struct SendBackpressureThrottle {
+    cap_bps: Option<u32>,
+    last_drop_at: Option<Instant>,
+    last_cut_at: Option<Instant>,
+    last_recover_at: Option<Instant>,
+    last_idr_at: Option<Instant>,
+    needs_recovery_idr: bool,
+}
+
+impl SendBackpressureThrottle {
+    const FLOOR_BPS: u32 = 800_000;
+    const CUT_COOLDOWN: Duration = Duration::from_millis(500);
+    const IDR_COOLDOWN: Duration = Duration::from_millis(500);
+    const RECOVERY_QUIET_WINDOW: Duration = Duration::from_secs(3);
+    const RECOVERY_STEP_INTERVAL: Duration = Duration::from_secs(2);
+
+    fn new() -> Self {
+        Self {
+            cap_bps: None,
+            last_drop_at: None,
+            last_cut_at: None,
+            last_recover_at: None,
+            last_idr_at: None,
+            needs_recovery_idr: false,
+        }
+    }
+
+    fn on_drop(&mut self, now: Instant, current_effective_bps: u32) {
+        self.last_drop_at = Some(now);
+        self.needs_recovery_idr = true;
+        let should_cut = self
+            .last_cut_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Self::CUT_COOLDOWN);
+        if should_cut {
+            self.last_cut_at = Some(now);
+            let reduced = ((current_effective_bps as f64) * 0.70).round() as u32;
+            let next_cap = reduced.max(Self::FLOOR_BPS);
+            self.cap_bps = Some(self.cap_bps.map_or(next_cap, |c| c.min(next_cap)));
+        }
+    }
+
+    fn take_recovery_idr(&mut self, now: Instant, queue_has_room: bool) -> bool {
+        if !self.needs_recovery_idr || !queue_has_room {
+            return false;
+        }
+        let cooled_down = self
+            .last_idr_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Self::IDR_COOLDOWN);
+        if !cooled_down {
+            return false;
+        }
+        self.needs_recovery_idr = false;
+        self.last_idr_at = Some(now);
+        true
+    }
+
+    fn effective_bitrate(&mut self, now: Instant, desired_bps: u32) -> u32 {
+        let Some(cap) = self.cap_bps else {
+            return desired_bps;
+        };
+        if desired_bps <= cap {
+            self.cap_bps = None;
+            return desired_bps;
+        }
+        let quiet_ok = self
+            .last_drop_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Self::RECOVERY_QUIET_WINDOW);
+        let step_ok = self
+            .last_recover_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Self::RECOVERY_STEP_INTERVAL);
+        if quiet_ok && step_ok {
+            self.last_recover_at = Some(now);
+            let step = (((cap as f64) * 0.20).round() as u32).max(250_000);
+            let raised = cap.saturating_add(step);
+            if raised >= desired_bps {
+                self.cap_bps = None;
+                return desired_bps;
+            }
+            self.cap_bps = Some(raised);
+            return raised;
+        }
+        cap
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_capture_encode_loop(
     mut capturer: Box<dyn ScreenCapturer>,
     mut encoder: Box<dyn crate::codec::VideoEncoder>,
     mut backend_kind: crate::codec::CodecBackend,
     effective_enc_cfg: EncoderConfig,
+    initial_applied_bitrate: u32,
     reports_idle: bool,
     init: InitialDisplaySnapshot,
     preencoded: PrewarmedInitialFrame,
@@ -1251,7 +1367,8 @@ fn run_capture_encode_loop(
     video_tx: mpsc::Sender<WireFrame>,
     cap_ctrl_tx: mpsc::Sender<ControlMsg>,
 ) {
-    let mut applied_bitrate = effective_enc_cfg.bitrate_bps;
+    let mut applied_bitrate = initial_applied_bitrate;
+    let mut backpressure = SendBackpressureThrottle::new();
     let mut cached_frame: Option<crate::codec::BgraFrame> = preencoded.cached_frame;
     let mut emitted_any_packet = false;
     let mut consecutive_encode_errors: u32 = 0;
@@ -1262,7 +1379,18 @@ fn run_capture_encode_loop(
     let mut last_display_count = init.display_count;
     let mut last_display_count_check = Instant::now();
 
+    let mut diag_window_start = Instant::now();
+    let mut diag_captures: u32 = 0;
+    let mut diag_cap_us: u64 = 0;
+    let mut diag_encodes: u32 = 0;
+    let mut diag_enc_us: u64 = 0;
+    let mut diag_packets: u32 = 0;
+    let mut diag_bytes: u64 = 0;
+    let mut diag_max_bytes: usize = 0;
+    let mut diag_tx_drops: u32 = 0;
+
     if let Some(pkt) = preencoded.initial_idr {
+        let pkt_len = pkt.data.len();
         ctrl.force_idr.store(false, Ordering::Release);
         emitted_any_packet = true;
         if reports_idle {
@@ -1270,7 +1398,12 @@ fn run_capture_encode_loop(
         }
         let wf = WireFrame::Video(pkt.into_video_frame(now_ms()));
         if video_tx.try_send(wf).is_err() {
-            ctrl.request_keyframe();
+            diag_tx_drops = diag_tx_drops.saturating_add(1);
+            backpressure.on_drop(Instant::now(), applied_bitrate);
+        } else {
+            diag_packets = diag_packets.saturating_add(1);
+            diag_bytes = diag_bytes.saturating_add(pkt_len as u64);
+            diag_max_bytes = diag_max_bytes.max(pkt_len);
         }
     }
 
@@ -1281,10 +1414,14 @@ fn run_capture_encode_loop(
                 continue;
             }
             let loop_start = Instant::now();
+            if backpressure.take_recovery_idr(loop_start, video_tx.capacity() > 0) {
+                ctrl.request_keyframe();
+            }
             let desired_bps = ctrl.target_bitrate.load(Ordering::Relaxed);
-            if desired_bps != applied_bitrate {
-                encoder.set_bitrate(desired_bps);
-                applied_bitrate = desired_bps;
+            let effective_bps = backpressure.effective_bitrate(loop_start, desired_bps);
+            if effective_bps != applied_bitrate {
+                encoder.set_bitrate(effective_bps);
+                applied_bitrate = effective_bps;
             }
             let cur_fps = ctrl.target_fps.load(Ordering::Relaxed).clamp(5, 120) as f32;
             let frame_interval = Duration::from_secs_f32(1.0 / cur_fps);
@@ -1360,8 +1497,13 @@ fn run_capture_encode_loop(
                 // IDR, feed the cached frame directly instead of blocking inside DXGI capture.
                 (cached_frame.as_ref(), Some(FrameOrigin::Prime))
             } else {
-                match capturer.capture_frame() {
+                let cap_t0 = Instant::now();
+                let cap_res = capturer.capture_frame();
+                match cap_res {
                     Ok(Some(bgra)) => {
+                        diag_captures = diag_captures.saturating_add(1);
+                        diag_cap_us = diag_cap_us
+                            .saturating_add(cap_t0.elapsed().as_micros() as u64);
                         if let Some(old) = cached_frame.replace(bgra) {
                             capturer.recycle_frame(old);
                         }
@@ -1451,11 +1593,14 @@ fn run_capture_encode_loop(
                         frame_origin,
                         Some(FrameOrigin::Prime | FrameOrigin::Refine(_))
                     );
+                let enc_t0 = Instant::now();
                 let mut encode_res = if use_repeat {
                     encoder.encode_repeat(bgra)
                 } else {
                     encoder.encode(bgra, idr)
                 };
+                diag_encodes = diag_encodes.saturating_add(1);
+                diag_enc_us = diag_enc_us.saturating_add(enc_t0.elapsed().as_micros() as u64);
 
                 // Runtime fallback: if a hardware encoder fails in `Auto` mode (e.g. driver
                 // rejects input media type or CPU buffers), transparently switch to OpenH264.
@@ -1483,6 +1628,7 @@ fn run_capture_encode_loop(
 
                 match encode_res {
                     Ok(Some(pkt)) => {
+                        let pkt_len = pkt.data.len();
                         emitted_any_packet = true;
                         consecutive_encode_errors = 0;
                         prime_frames_left = 0;
@@ -1492,8 +1638,14 @@ fn run_capture_encode_loop(
                         let ts = now_ms();
                         let wf = WireFrame::Video(pkt.into_video_frame(ts));
                         if video_tx.try_send(wf).is_err() {
-                            // Network backpressure: drop frame and request an IDR once queue clears.
-                            ctrl.request_keyframe();
+                            // Network backpressure: drop frame, step down bitrate locally, and
+                            // schedule a cooldown-throttled recovery IDR once queue drains.
+                            diag_tx_drops = diag_tx_drops.saturating_add(1);
+                            backpressure.on_drop(Instant::now(), applied_bitrate);
+                        } else {
+                            diag_packets = diag_packets.saturating_add(1);
+                            diag_bytes = diag_bytes.saturating_add(pkt_len as u64);
+                            diag_max_bytes = diag_max_bytes.max(pkt_len);
                         }
                     }
                     Ok(None) => {
@@ -1516,6 +1668,50 @@ fn run_capture_encode_loop(
                         warn!(error = %e, "video encode error");
                     }
                 }
+            }
+
+            if diag_window_start.elapsed() >= Duration::from_secs(2) {
+                if tracing::enabled!(tracing::Level::DEBUG)
+                    && (diag_captures > 0 || diag_encodes > 0 || diag_tx_drops > 0)
+                {
+                    let elapsed_s = diag_window_start.elapsed().as_secs_f64().max(0.1);
+                    let avg_cap_ms = if diag_captures > 0 {
+                        (diag_cap_us as f64) / (diag_captures as f64) / 1000.0
+                    } else {
+                        0.0
+                    };
+                    let avg_enc_ms = if diag_encodes > 0 {
+                        (diag_enc_us as f64) / (diag_encodes as f64) / 1000.0
+                    } else {
+                        0.0
+                    };
+                    let avg_kb = if diag_packets > 0 {
+                        (diag_bytes as f64) / (diag_packets as f64) / 1024.0
+                    } else {
+                        0.0
+                    };
+                    debug!(
+                        fps = format_args!("{:.1}", (diag_packets as f64) / elapsed_s),
+                        kbps = ((diag_bytes as f64 * 8.0) / 1000.0 / elapsed_s) as u32,
+                        avg_cap_ms = format_args!("{avg_cap_ms:.1}"),
+                        avg_enc_ms = format_args!("{avg_enc_ms:.1}"),
+                        avg_kb = format_args!("{avg_kb:.1}"),
+                        max_kb = format_args!("{:.1}", (diag_max_bytes as f64) / 1024.0),
+                        tx_drops = diag_tx_drops,
+                        effective_bps = applied_bitrate,
+                        desired_bps,
+                        "host video pipeline telemetry"
+                    );
+                }
+                diag_window_start = Instant::now();
+                diag_captures = 0;
+                diag_cap_us = 0;
+                diag_encodes = 0;
+                diag_enc_us = 0;
+                diag_packets = 0;
+                diag_bytes = 0;
+                diag_max_bytes = 0;
+                diag_tx_drops = 0;
             }
 
             let target_interval = if !emitted_any_packet || prime_frames_left > 0 {
@@ -1852,6 +2048,38 @@ async fn run_host_session_with_shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_backpressure_throttle_cuts_bitrate_throttles_idr_and_recovers() {
+        let mut bp = SendBackpressureThrottle::new();
+        let t0 = Instant::now();
+        assert_eq!(bp.effective_bitrate(t0, 4_000_000), 4_000_000);
+        assert!(!bp.take_recovery_idr(t0, true));
+
+        // Burst of send drops within 500ms cuts bitrate once (0.7x) and emits one recovery IDR
+        // only when queue has room and cooldown has passed.
+        bp.on_drop(t0, 4_000_000);
+        let cut1 = bp.effective_bitrate(t0, 4_000_000);
+        assert_eq!(cut1, 2_800_000);
+        bp.on_drop(t0 + Duration::from_millis(50), cut1);
+        assert_eq!(bp.effective_bitrate(t0 + Duration::from_millis(50), 4_000_000), 2_800_000);
+        assert!(!bp.take_recovery_idr(t0 + Duration::from_millis(60), false));
+        assert!(bp.take_recovery_idr(t0 + Duration::from_millis(60), true));
+        // Second drop immediately after IDR must wait for 500ms IDR cooldown.
+        bp.on_drop(t0 + Duration::from_millis(100), cut1);
+        assert!(!bp.take_recovery_idr(t0 + Duration::from_millis(200), true));
+        assert!(bp.take_recovery_idr(t0 + Duration::from_millis(600), true));
+
+        // Quiet period >= 3s starts relaxing the cap back up toward desired bitrate.
+        let t_quiet = t0 + Duration::from_secs(4);
+        let raised = bp.effective_bitrate(t_quiet, 4_000_000);
+        assert!(raised > cut1);
+        assert!(raised < 4_000_000);
+
+        // Explicit user switch to a lower bitrate immediately clears the cap.
+        assert_eq!(bp.effective_bitrate(t_quiet, 1_500_000), 1_500_000);
+        assert_eq!(bp.effective_bitrate(t_quiet, 4_000_000), 4_000_000);
+    }
 
     #[test]
     fn static_refinement_drains_async_pipeline_and_converges_up_to_backend_budget() {

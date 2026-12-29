@@ -77,6 +77,15 @@ impl QualityPreset {
             Self::High => (8_000_000, 60),
         }
     }
+
+    /// Transport-aware target `(bitrate_bps, max_fps)` so `AutoAbr` starts conservatively over
+    /// WSS relay links while keeping LAN direct and manual presets unchanged.
+    pub const fn target_params_for(self, kind: TransportKind) -> (u32, u8) {
+        match (self, kind) {
+            (Self::AutoAbr, TransportKind::RelayWss) => (AbrController::RELAY_INIT_BPS, 30),
+            _ => self.target_params(),
+        }
+    }
 }
 
 /// Relative-RTT + drop-aware Adaptive Bitrate (ABR) controller.
@@ -85,6 +94,7 @@ impl QualityPreset {
 #[derive(Debug, Clone)]
 pub struct AbrController {
     current_bps: u32,
+    max_bps: u32,
     clean_intervals: u32,
     rtt_window: VecDeque<u64>,
 }
@@ -98,13 +108,28 @@ impl Default for AbrController {
 impl AbrController {
     pub const MIN_BPS: u32 = 1_000_000;
     pub const MAX_BPS: u32 = 8_000_000;
+    pub const RELAY_INIT_BPS: u32 = 2_000_000;
+    pub const RELAY_MAX_BPS: u32 = 4_000_000;
     const RTT_WINDOW_SAMPLES: usize = 15;
 
     pub fn new(initial_bps: u32) -> Self {
+        Self::with_max_bps(initial_bps, Self::MAX_BPS)
+    }
+
+    pub fn with_max_bps(initial_bps: u32, max_bps: u32) -> Self {
+        let ceiling = max_bps.clamp(Self::MIN_BPS, Self::MAX_BPS);
         Self {
-            current_bps: initial_bps.clamp(Self::MIN_BPS, Self::MAX_BPS),
+            current_bps: initial_bps.clamp(Self::MIN_BPS, ceiling),
+            max_bps: ceiling,
             clean_intervals: 0,
             rtt_window: VecDeque::with_capacity(Self::RTT_WINDOW_SAMPLES),
+        }
+    }
+
+    pub fn for_transport(kind: TransportKind, initial_bps: u32) -> Self {
+        match kind {
+            TransportKind::RelayWss => Self::with_max_bps(initial_bps, Self::RELAY_MAX_BPS),
+            TransportKind::LanDirect => Self::with_max_bps(initial_bps, Self::MAX_BPS),
         }
     }
 
@@ -131,18 +156,18 @@ impl AbrController {
         if dropped_frames > 0 || inflation >= 100 || rtt_ms >= 260 {
             self.clean_intervals = 0;
             let next = ((self.current_bps as f64) * 0.75).round() as u32;
-            self.current_bps = next.clamp(Self::MIN_BPS, Self::MAX_BPS);
+            self.current_bps = next.clamp(Self::MIN_BPS, self.max_bps);
         } else if inflation >= 50 || rtt_ms >= 180 {
             self.clean_intervals = 0;
             let next = ((self.current_bps as f64) * 0.90).round() as u32;
-            self.current_bps = next.clamp(Self::MIN_BPS, Self::MAX_BPS);
+            self.current_bps = next.clamp(Self::MIN_BPS, self.max_bps);
         } else if inflation < 30 && rtt_ms < 180 {
             self.clean_intervals += 1;
             if self.clean_intervals >= 2 {
                 self.clean_intervals = 0;
                 let step = (((self.current_bps as f64) * 0.20).round() as u32).max(500_000);
                 let next = self.current_bps.saturating_add(step);
-                self.current_bps = next.clamp(Self::MIN_BPS, Self::MAX_BPS);
+                self.current_bps = next.clamp(Self::MIN_BPS, self.max_bps);
             }
         } else {
             self.clean_intervals = 0;
@@ -1133,8 +1158,8 @@ async fn handle_viewer_command(
         }
         ViewerCommand::SetQualityPreset(preset) => {
             *st.quality_preset = preset;
-            let (bps, max_fps) = preset.target_params();
-            st.abr = AbrController::new(bps);
+            let (bps, max_fps) = preset.target_params_for(st.kind);
+            st.abr = AbrController::for_transport(st.kind, bps);
             ctrl_tx
                 .send(&WireFrame::Control(ControlMsg::SetQuality {
                     bitrate_bps: bps,
@@ -1638,7 +1663,7 @@ async fn run_viewer_transport(
     }
 
     // Apply initial/persisted quality preset right away.
-    let (init_bps, init_fps) = quality_preset.target_params();
+    let (init_bps, init_fps) = quality_preset.target_params_for(kind);
     let _ = ctrl_tx
         .send(&WireFrame::Control(ControlMsg::SetQuality {
             bitrate_bps: init_bps,
@@ -1701,7 +1726,7 @@ async fn run_viewer_transport(
         latest_mouse,
         last_mouse_sent: Instant::now() - MOUSE_MOVE_MIN_INTERVAL,
         quality_preset,
-        abr: AbrController::new(init_bps),
+        abr: AbrController::for_transport(kind, init_bps),
         rtt_ms: Arc::clone(&rtt_ms),
         clipboard,
         file_engine: FileTransferEngine::new_viewer(),
@@ -2055,6 +2080,37 @@ mod tests {
         // Sustained absolute severe latency (>=260ms) still steps down even without drops.
         let severe = abr.on_sample(280, 0).expect("severe RTT must step down");
         assert!(severe < recovered);
+    }
+
+    #[test]
+    fn abr_controller_caps_relay_auto_bitrate_while_preserving_lan_and_manual_presets() {
+        assert_eq!(
+            QualityPreset::AutoAbr.target_params_for(TransportKind::RelayWss),
+            (AbrController::RELAY_INIT_BPS, 30)
+        );
+        assert_eq!(
+            QualityPreset::AutoAbr.target_params_for(TransportKind::LanDirect),
+            (3_500_000, 30)
+        );
+        assert_eq!(
+            QualityPreset::High.target_params_for(TransportKind::RelayWss),
+            (8_000_000, 60)
+        );
+
+        let mut relay_abr = AbrController::for_transport(
+            TransportKind::RelayWss,
+            AbrController::RELAY_INIT_BPS,
+        );
+        for _ in 0..20 {
+            let _ = relay_abr.on_sample(20, 0);
+        }
+        assert_eq!(relay_abr.current_bps(), AbrController::RELAY_MAX_BPS);
+
+        let mut lan_abr = AbrController::for_transport(TransportKind::LanDirect, 3_500_000);
+        for _ in 0..20 {
+            let _ = lan_abr.on_sample(2, 0);
+        }
+        assert_eq!(lan_abr.current_bps(), AbrController::MAX_BPS);
     }
 
     #[test]
