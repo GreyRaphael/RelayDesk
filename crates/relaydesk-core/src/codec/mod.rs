@@ -41,10 +41,24 @@ pub enum CodecError {
     HardwareUnavailable(String),
 }
 
-/// Steady-state minimum QP floor used by Windows Media Foundation encoders so complex desktops
-/// avoid wasteful near-lossless spikes while converging razor-sharp text clarity.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+/// Steady-state minimum QP floor used by Windows Media Foundation H.264 encoders so complex
+/// desktops avoid wasteful near-lossless spikes while converging razor-sharp text clarity.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) const STEADY_MIN_QP: u32 = 22;
+
+/// Optional `CODECAPI_AVEncVideoMinQP` for Windows Media Foundation hardware encoders.
+///
+/// Verified on Glenfly Arise1020 (`AriseMFT_H265Encoder_64.dll`): explicitly setting `MinQP` on
+/// H.265 hijacks CBR into a near-CQP mode that spikes to 25–35 Mbps during fast scrolling, whereas
+/// omitting `MinQP` keeps strict CBR tracking (`1.4–3.0 Mbps` at `1.5–4.0 Mbps` targets, ~40 dB
+/// PSNR). Keep `STEADY_MIN_QP` only on H.264 where hardware CBR remains bounded.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const fn mf_encoder_min_qp(codec: VideoCodec) -> Option<u32> {
+    match codec {
+        VideoCodec::H264 => Some(STEADY_MIN_QP),
+        VideoCodec::H265 => None,
+    }
+}
 
 /// Global user preference for video compression standard (H.265 vs H.264).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1840,5 +1854,11 @@ mod tests {
         assert_eq!(recommended_mf_output_buf_size(0, 3840, 2160), 3840 * 2160 * 2);
         assert_eq!(recommended_mf_output_buf_size(0, 7680, 4320), 16 * 1024 * 1024);
         assert_eq!(recommended_mf_output_buf_size(20 * 1024 * 1024, 1920, 1080), 20 * 1024 * 1024);
+    }
+
+    #[test]
+    fn mf_encoder_min_qp_only_applies_to_h264_so_h265_cbr_stays_bounded() {
+        assert_eq!(mf_encoder_min_qp(VideoCodec::H264), Some(STEADY_MIN_QP));
+        assert_eq!(mf_encoder_min_qp(VideoCodec::H265), None);
     }
 }

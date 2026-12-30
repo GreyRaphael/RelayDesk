@@ -1417,13 +1417,13 @@ impl StaticRefinementTracker {
     }
 }
 
-/// Host-side send-queue backpressure throttle.
-/// When `video_tx.try_send()` overflows (meaning the video TCP/WSS socket cannot drain at the
-/// current bitrate), immediately caps the active encoder bitrate and throttles backpressure
-/// IDR requests to break the "queue full -> giant IDR -> queue full" death spiral.
+/// Host-side video-channel congestion & backpressure throttle.
+/// Caps active encoder bitrate whenever the video TX queue overflows (`on_drop`), TCP/WSS write
+/// latency spikes (`on_congestion`), or a hardware encoder significantly overshoots its CBR
+/// target. Only actual dropped frames schedule a cooldown-throttled recovery IDR.
 struct SendBackpressureThrottle {
     cap_bps: Option<u32>,
-    last_drop_at: Option<Instant>,
+    last_congestion_at: Option<Instant>,
     last_cut_at: Option<Instant>,
     last_recover_at: Option<Instant>,
     last_idr_at: Option<Instant>,
@@ -1440,7 +1440,7 @@ impl SendBackpressureThrottle {
     fn new() -> Self {
         Self {
             cap_bps: None,
-            last_drop_at: None,
+            last_congestion_at: None,
             last_cut_at: None,
             last_recover_at: None,
             last_idr_at: None,
@@ -1448,9 +1448,8 @@ impl SendBackpressureThrottle {
         }
     }
 
-    fn on_drop(&mut self, now: Instant, current_effective_bps: u32) {
-        self.last_drop_at = Some(now);
-        self.needs_recovery_idr = true;
+    fn on_congestion(&mut self, now: Instant, current_effective_bps: u32) {
+        self.last_congestion_at = Some(now);
         let should_cut = self
             .last_cut_at
             .is_none_or(|t| now.saturating_duration_since(t) >= Self::CUT_COOLDOWN);
@@ -1460,6 +1459,11 @@ impl SendBackpressureThrottle {
             let next_cap = reduced.max(Self::FLOOR_BPS);
             self.cap_bps = Some(self.cap_bps.map_or(next_cap, |c| c.min(next_cap)));
         }
+    }
+
+    fn on_drop(&mut self, now: Instant, current_effective_bps: u32) {
+        self.needs_recovery_idr = true;
+        self.on_congestion(now, current_effective_bps);
     }
 
     fn take_recovery_idr(&mut self, now: Instant, queue_has_room: bool) -> bool {
@@ -1486,7 +1490,7 @@ impl SendBackpressureThrottle {
             return desired_bps;
         }
         let quiet_ok = self
-            .last_drop_at
+            .last_congestion_at
             .is_none_or(|t| now.saturating_duration_since(t) >= Self::RECOVERY_QUIET_WINDOW);
         let step_ok = self
             .last_recover_at
@@ -1896,10 +1900,30 @@ fn run_capture_encode_loop(
             }
 
             if diag_window_start.elapsed() >= Duration::from_secs(2) {
+                let now_diag = Instant::now();
+                let elapsed_s = now_diag
+                    .saturating_duration_since(diag_window_start)
+                    .as_secs_f64()
+                    .max(0.1);
+                let actual_bps = ((diag_bytes as f64 * 8.0) / elapsed_s) as u64;
+                // Bitrate overshoot guard: if sustained motion (>=8 frames / 2s) exceeds 2.5x the
+                // active bitrate target (e.g. a driver with loose CBR control), step down the
+                // encoder target to protect relay links without forcing an extra IDR.
+                if diag_packets >= 8
+                    && actual_bps > (applied_bitrate as u64).saturating_mul(5) / 2
+                {
+                    backpressure.on_congestion(now_diag, applied_bitrate);
+                    debug!(
+                        codec = encoder.codec().label(),
+                        actual_kbps = (actual_bps / 1000) as u32,
+                        effective_bps = applied_bitrate,
+                        capped_bps = backpressure.effective_bitrate(now_diag, desired_bps),
+                        "host video bitrate overshoot detected; stepping down target bitrate"
+                    );
+                }
                 if tracing::enabled!(tracing::Level::DEBUG)
                     && (diag_captures > 0 || diag_encodes > 0 || diag_tx_drops > 0)
                 {
-                    let elapsed_s = diag_window_start.elapsed().as_secs_f64().max(0.1);
                     let avg_cap_ms = if diag_captures > 0 {
                         (diag_cap_us as f64) / (diag_captures as f64) / 1000.0
                     } else {
@@ -1918,7 +1942,7 @@ fn run_capture_encode_loop(
                     debug!(
                         codec = encoder.codec().label(),
                         fps = format_args!("{:.1}", (diag_packets as f64) / elapsed_s),
-                        kbps = ((diag_bytes as f64 * 8.0) / 1000.0 / elapsed_s) as u32,
+                        kbps = (actual_bps / 1000) as u32,
                         avg_cap_ms = format_args!("{avg_cap_ms:.1}"),
                         avg_enc_ms = format_args!("{avg_enc_ms:.1}"),
                         avg_kb = format_args!("{avg_kb:.1}"),
@@ -1929,7 +1953,7 @@ fn run_capture_encode_loop(
                         "host video pipeline telemetry"
                     );
                 }
-                diag_window_start = Instant::now();
+                diag_window_start = now_diag;
                 diag_captures = 0;
                 diag_cap_us = 0;
                 diag_encodes = 0;
@@ -2371,6 +2395,13 @@ mod tests {
         // Explicit user switch to a lower bitrate immediately clears the cap.
         assert_eq!(bp.effective_bitrate(t_quiet, 1_500_000), 1_500_000);
         assert_eq!(bp.effective_bitrate(t_quiet, 4_000_000), 4_000_000);
+
+        // Non-drop congestion signal (send stall / CBR overshoot) caps bitrate cleanly without
+        // requesting a redundant recovery IDR.
+        let t_sig = t_quiet + Duration::from_secs(1);
+        bp.on_congestion(t_sig, 4_000_000);
+        assert_eq!(bp.effective_bitrate(t_sig, 4_000_000), 2_800_000);
+        assert!(!bp.take_recovery_idr(t_sig + Duration::from_secs(1), true));
     }
 
     #[test]

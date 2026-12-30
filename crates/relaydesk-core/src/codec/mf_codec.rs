@@ -2,8 +2,8 @@
 
 use crate::codec::{
     AnnexBParamSetInjector, BgraFrame, CodecError, EncodedPacket, EncoderConfig, MfKeyFrameAction,
-    MfKeyFrameController, STEADY_MIN_QP, VideoCodec, VideoDecoder, VideoEncoder,
-    WallClockPtsTracker, bgra_to_nv12_packed, nv12_to_bgra_with_scratch,
+    MfKeyFrameController, VideoCodec, VideoDecoder, VideoEncoder, WallClockPtsTracker,
+    bgra_to_nv12_packed, mf_encoder_min_qp, nv12_to_bgra_with_scratch,
     recommended_mf_output_buf_size, update_if_changed,
 };
 use bytes::Bytes;
@@ -1375,10 +1375,12 @@ fn activate_mf_encoder(
                 "QualityVsSpeed",
                 33,
             );
-            // Always initialize at steady `STEADY_MIN_QP` (22): some HW MFTs (including Glenfly
-            // H.265) accept runtime MinQP changes with S_OK but silently ignore them, which would
-            // permanently lock session clarity if initialized at a higher startup QP.
-            let _ = set_codec_u32(api, &CODECAPI_AVEncVideoMinQP, "MinQP", STEADY_MIN_QP);
+            // Only set `MinQP` when appropriate for the codec (H.264 only). Omitting `MinQP` on
+            // H.265 prevents drivers like Glenfly MFT H.265 from turning CBR into near-CQP 30+ Mbps
+            // bursts during scrolling while preserving strict `MeanBitRate` tracking.
+            if let Some(min_qp) = mf_encoder_min_qp(codec) {
+                let _ = set_codec_u32(api, &CODECAPI_AVEncVideoMinQP, "MinQP", min_qp);
+            }
         }
 
         // Media Foundation encoders require configuring OUTPUT type BEFORE INPUT type.
@@ -1474,12 +1476,15 @@ fn activate_mf_encoder(
             .SetInputType(0, &in_type, 0)
             .map_err(|e| CodecError::H264(format!("SetInputType NV12 failed: {e}")))?;
 
-        // Re-assert bitrate/GOP/MinQP after media type negotiation because some Intel QSV / AMD
-        // AMF MFTs reset ICodecAPI rate-control targets when SetOutputType/SetInputType runs.
+        // Re-assert bitrate/GOP (and H.264 MinQP) after media type negotiation because some Intel
+        // QSV / AMD AMF MFTs reset ICodecAPI rate-control targets when SetOutputType/SetInputType
+        // runs.
         if let Some(api) = &codec_api {
             apply_mf_bitrate(api, 0, bitrate_bps, is_cbr);
             let _ = set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, "GOPSize", long_gop);
-            let _ = set_codec_u32(api, &CODECAPI_AVEncVideoMinQP, "MinQP", STEADY_MIN_QP);
+            if let Some(min_qp) = mf_encoder_min_qp(codec) {
+                let _ = set_codec_u32(api, &CODECAPI_AVEncVideoMinQP, "MinQP", min_qp);
+            }
         }
 
         let out_info = transform
@@ -1521,7 +1526,7 @@ fn activate_mf_encoder(
                 profile = selected_profile,
                 rc = rc_label,
                 bitrate_bps,
-                min_qp = STEADY_MIN_QP,
+                min_qp = ?mf_encoder_min_qp(codec),
                 gop = long_gop,
                 "Media Foundation HW encoder activated for standby priming"
             );
@@ -1537,7 +1542,7 @@ fn activate_mf_encoder(
                 profile = selected_profile,
                 rc = rc_label,
                 bitrate_bps,
-                min_qp = STEADY_MIN_QP,
+                min_qp = ?mf_encoder_min_qp(codec),
                 gop = long_gop,
                 "Media Foundation HW encoder ready"
             );
@@ -1864,7 +1869,7 @@ impl MfH264Encoder {
                 param_sets_bytes = primed.param_injector.cached_param_sets_len(),
                 rc = if primed.is_cbr { "CBR" } else { "VBR" },
                 bitrate_bps = primed.bitrate_bps,
-                min_qp = STEADY_MIN_QP,
+                min_qp = ?mf_encoder_min_qp(primed.codec),
                 "reused pre-primed Media Foundation HW encoder"
             );
             self.last_frame.clear();
