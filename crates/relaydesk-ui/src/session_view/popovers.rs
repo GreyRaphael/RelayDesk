@@ -311,6 +311,7 @@ struct ConnectionDetailsSnapshot {
     remote_os: String,
     transport: Option<relaydesk_core::transport::TransportKind>,
     video_codec: Option<relaydesk_core::codec::VideoCodec>,
+    codec_fallback: Option<String>,
     decoder: String,
     quality: relaydesk_core::viewer::QualityPreset,
     width: u32,
@@ -360,6 +361,14 @@ fn format_connection_details_report(
         .map(relaydesk_core::codec::VideoCodec::label)
         .unwrap_or("-");
     lines.push(format!("{}: {video_codec}", tr.conn_video_codec()));
+    if let Some(fb) = snap
+        .codec_fallback
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("{}: {fb}", tr.conn_codec_fallback()));
+    }
     let decoder = if snap.decoder.trim().is_empty() {
         "-"
     } else {
@@ -515,6 +524,7 @@ pub(super) fn connection_info_popover(
                         remote_os: t_c.remote_os.get_untracked(),
                         transport: t_c.transport.get_untracked(),
                         video_codec: t_c.video_codec.get_untracked(),
+                        codec_fallback: t_c.codec_fallback_reason.get_untracked(),
                         decoder: t_c.decoder_backend.get_untracked(),
                         quality: t_c.quality_preset.get_untracked(),
                         width: w,
@@ -998,6 +1008,7 @@ mod tests {
             remote_os: "windows".to_string(),
             transport: Some(TransportKind::RelayWss),
             video_codec: Some(relaydesk_core::codec::VideoCodec::H265),
+            codec_fallback: None,
             decoder: "HW: MediaCodec".to_string(),
             quality: QualityPreset::AutoAbr,
             width: 1920,
@@ -1014,6 +1025,7 @@ mod tests {
         assert!(zh.contains("目标设备: YSP-HLW-29410 (Windows)"));
         assert!(zh.contains("传输通道: WSS 中继"));
         assert!(zh.contains("视频编码: H.265"));
+        assert!(!zh.contains("编码回退:"));
         assert!(zh.contains("解码后端: HW: MediaCodec"));
         assert!(zh.contains("画质模式: 自动"));
         assert!(zh.contains("画面分辨率: 1920x1080 (2/2)"));
@@ -1024,11 +1036,26 @@ mod tests {
         assert!(en.contains("Device: YSP-HLW-29410 (Windows)"));
         assert!(en.contains("Transport: WSS Relay"));
         assert!(en.contains("Video Codec: H.265"));
+        assert!(!en.contains("Codec Fallback:"));
         assert!(en.contains("Decoder: HW: MediaCodec"));
         assert!(en.contains("Quality: Auto"));
         assert!(en.contains("Resolution: 1920x1080 (2/2)"));
         assert!(en.contains("FPS / Latency: 28.5 fps / 20 ms"));
         assert!(en.contains("Bitrate: 850 kbps"));
+
+        let fb_snap = ConnectionDetailsSnapshot {
+            video_codec: Some(relaydesk_core::codec::VideoCodec::H264),
+            codec_fallback: Some("H.265 -> H.264 (decode error)".to_string()),
+            ..snap
+        };
+        assert!(
+            format_connection_details_report(&fb_snap, Tr(UiLanguage::Zh))
+                .contains("编码回退: H.265 -> H.264 (decode error)")
+        );
+        assert!(
+            format_connection_details_report(&fb_snap, Tr(UiLanguage::En))
+                .contains("Codec Fallback: H.265 -> H.264 (decode error)")
+        );
     }
 
     #[test]

@@ -1177,6 +1177,7 @@ fn handle_viewer_event(
             tab.connected.set(true);
             tab.transport.set(Some(transport));
             tab.video_codec.set(Some(video_codec));
+            tab.codec_fallback_reason.set(None);
             tab.decoder_backend.set(decoder_backend.to_string());
             if !hostname.is_empty() {
                 tab.title.set(hostname.clone());
@@ -1486,6 +1487,12 @@ fn handle_viewer_event(
         }
         ViewerEvent::VideoCodecChanged(codec) => {
             tab.video_codec.set(Some(codec));
+            if codec == relaydesk_core::codec::VideoCodec::H265 {
+                tab.codec_fallback_reason.set(None);
+            }
+        }
+        ViewerEvent::CodecFallback(reason) => {
+            tab.codec_fallback_reason.set(Some(reason));
         }
         ViewerEvent::Stats { fps, rtt_ms, kbps } => {
             tab.fps.set(fps);

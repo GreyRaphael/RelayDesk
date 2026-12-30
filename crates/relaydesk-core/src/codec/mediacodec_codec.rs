@@ -740,85 +740,126 @@ mod imp {
                 self.teardown();
             }
             let mime = mime_for(self.video_codec);
-            let codec = match self.codec {
-                Some(c) => c,
-                None => {
-                    let c = unsafe { AMediaCodec_createDecoderByType(mime.as_ptr()) };
-                    if c.is_null() {
-                        return Err(CodecError::HardwareUnavailable(format!(
-                            "Android MediaCodec {} decoder unavailable",
-                            self.video_codec.label()
-                        )));
-                    }
-                    self.codec = Some(c);
-                    c
-                }
-            };
+            let max_input = width
+                .saturating_mul(height)
+                .max(512 * 1024)
+                .min(i32::MAX as u32) as i32;
+            // Explicitly negotiate linear YUV420 formats (`NV12 = 21`, then `I420 = 19`) in
+            // ByteBuffer mode so Qualcomm/MediaTek/Exynos HEVC decoders do not default to opaque
+            // UBWC/compressed vendor layouts (e.g. 0x7FA30C06). Fall back to minimal default
+            // configuration if a device rejects explicit `color-format` or `low-latency`.
+            let attempts: [(Option<i32>, bool); 3] = [
+                (Some(COLOR_FORMAT_YUV420_SEMI_PLANAR), true),
+                (Some(COLOR_FORMAT_YUV420_PLANAR), true),
+                (None, false),
+            ];
+            let mut last_err: Option<CodecError> = None;
 
-            let fmt = unsafe { AMediaFormat_new() };
-            if fmt.is_null() {
-                return Err(CodecError::H264("AMediaFormat_new returned null".into()));
-            }
-            let max_input = width.saturating_mul(height).max(512 * 1024).min(i32::MAX as u32) as i32;
-            unsafe {
-                AMediaFormat_setString(fmt, c"mime".as_ptr(), mime.as_ptr());
-                AMediaFormat_setInt32(fmt, c"width".as_ptr(), width as i32);
-                AMediaFormat_setInt32(fmt, c"height".as_ptr(), height as i32);
-                AMediaFormat_setInt32(fmt, c"max-input-size".as_ptr(), max_input);
-                AMediaFormat_setBuffer(
-                    fmt,
-                    c"csd-0".as_ptr(),
-                    csd0.as_ptr().cast(),
-                    csd0.len(),
-                );
-                if let Some(c1) = csd1 {
+            for (color_fmt, low_latency) in attempts {
+                let codec = match self.codec {
+                    Some(c) => c,
+                    None => {
+                        let c = unsafe { AMediaCodec_createDecoderByType(mime.as_ptr()) };
+                        if c.is_null() {
+                            return Err(CodecError::HardwareUnavailable(format!(
+                                "Android MediaCodec {} decoder unavailable",
+                                self.video_codec.label()
+                            )));
+                        }
+                        self.codec = Some(c);
+                        c
+                    }
+                };
+
+                let fmt = unsafe { AMediaFormat_new() };
+                if fmt.is_null() {
+                    self.teardown();
+                    return Err(CodecError::H264("AMediaFormat_new returned null".into()));
+                }
+                unsafe {
+                    AMediaFormat_setString(fmt, c"mime".as_ptr(), mime.as_ptr());
+                    AMediaFormat_setInt32(fmt, c"width".as_ptr(), width as i32);
+                    AMediaFormat_setInt32(fmt, c"height".as_ptr(), height as i32);
+                    AMediaFormat_setInt32(fmt, c"max-input-size".as_ptr(), max_input);
+                    if let Some(cf) = color_fmt {
+                        AMediaFormat_setInt32(fmt, c"color-format".as_ptr(), cf);
+                    }
                     AMediaFormat_setBuffer(
                         fmt,
-                        c"csd-1".as_ptr(),
-                        c1.as_ptr().cast(),
-                        c1.len(),
+                        c"csd-0".as_ptr(),
+                        csd0.as_ptr().cast(),
+                        csd0.len(),
                     );
+                    if let Some(c1) = csd1 {
+                        AMediaFormat_setBuffer(
+                            fmt,
+                            c"csd-1".as_ptr(),
+                            c1.as_ptr().cast(),
+                            c1.len(),
+                        );
+                    }
+                    if low_latency {
+                        // Hint low-latency realtime decode (ignored cleanly on Android < 11).
+                        AMediaFormat_setInt32(fmt, c"low-latency".as_ptr(), 1);
+                        AMediaFormat_setInt32(fmt, c"priority".as_ptr(), 0);
+                    }
                 }
-                // Hint low-latency realtime decode (ignored cleanly on Android < 11).
-                AMediaFormat_setInt32(fmt, c"low-latency".as_ptr(), 1);
-                AMediaFormat_setInt32(fmt, c"priority".as_ptr(), 0);
+
+                let cfg_status = unsafe {
+                    AMediaCodec_configure(codec, fmt, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+                };
+                unsafe {
+                    let _ = AMediaFormat_delete(fmt);
+                }
+                if cfg_status != media_status_t::AMEDIA_OK {
+                    debug!(
+                        codec = self.video_codec.label(),
+                        color_format = ?color_fmt,
+                        low_latency,
+                        status = cfg_status.0,
+                        "AMediaCodec_configure rejected attempt; trying fallback"
+                    );
+                    self.teardown();
+                    last_err = Some(CodecError::H264(format!(
+                        "AMediaCodec_configure ({}) failed: status={}",
+                        self.video_codec.label(),
+                        cfg_status.0
+                    )));
+                    continue;
+                }
+
+                let start_status = unsafe { AMediaCodec_start(codec) };
+                if start_status != media_status_t::AMEDIA_OK {
+                    self.teardown();
+                    last_err = Some(CodecError::H264(format!(
+                        "AMediaCodec_start ({}) failed: status={}",
+                        self.video_codec.label(),
+                        start_status.0
+                    )));
+                    continue;
+                }
+
+                self.started = true;
+                self.configured_size = Some((width, height));
+                self.output_format = None;
+                self.emitted_any = false;
+                info!(
+                    codec = self.video_codec.label(),
+                    width,
+                    height,
+                    color_format = ?color_fmt,
+                    low_latency,
+                    "Android MediaCodec decoder started"
+                );
+                return Ok(());
             }
 
-            let cfg_status =
-                unsafe { AMediaCodec_configure(codec, fmt, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
-            unsafe {
-                let _ = AMediaFormat_delete(fmt);
-            }
-            if cfg_status != media_status_t::AMEDIA_OK {
-                self.teardown();
-                return Err(CodecError::H264(format!(
-                    "AMediaCodec_configure ({}) failed: status={}",
-                    self.video_codec.label(),
-                    cfg_status.0
-                )));
-            }
-
-            let start_status = unsafe { AMediaCodec_start(codec) };
-            if start_status != media_status_t::AMEDIA_OK {
-                self.teardown();
-                return Err(CodecError::H264(format!(
-                    "AMediaCodec_start ({}) failed: status={}",
-                    self.video_codec.label(),
-                    start_status.0
-                )));
-            }
-
-            self.started = true;
-            self.configured_size = Some((width, height));
-            self.output_format = None;
-            self.emitted_any = false;
-            info!(
-                codec = self.video_codec.label(),
-                width,
-                height,
-                "Android MediaCodec decoder started"
-            );
-            Ok(())
+            Err(last_err.unwrap_or_else(|| {
+                CodecError::H264(format!(
+                    "AMediaCodec_configure ({}) failed",
+                    self.video_codec.label()
+                ))
+            }))
         }
 
         fn configure_and_start_h264(&mut self, sps: &[u8], pps: &[u8]) -> Result<(), CodecError> {
@@ -980,6 +1021,18 @@ mod imp {
             if nal_annex_b.is_empty() {
                 return Ok(None);
             }
+            // Defensively strip non-zero HEVC `max_num_reorder_pics` on incoming VPS/SPS
+            // (zero-alloc no-op when already patched by the host) so Android MediaCodec never
+            // holds frames inside its DPB waiting for nonexistent B-frames.
+            let packet_buf: std::borrow::Cow<'_, [u8]> = if self.video_codec == VideoCodec::H265 {
+                match crate::codec::patch_hevc_annex_b_zero_reorder(nal_annex_b) {
+                    Some(patched) => std::borrow::Cow::Owned(patched),
+                    None => std::borrow::Cow::Borrowed(nal_annex_b),
+                }
+            } else {
+                std::borrow::Cow::Borrowed(nal_annex_b)
+            };
+            let nal_annex_b = packet_buf.as_ref();
             let (has_idr, has_slice, has_config) = match self.video_codec {
                 VideoCodec::H264 => {
                     let pkt = extract_annex_b_info(nal_annex_b);

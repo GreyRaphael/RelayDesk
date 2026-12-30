@@ -268,6 +268,7 @@ pub enum ViewerEvent {
     Notice(String),
     DecoderChanged(&'static str),
     VideoCodecChanged(VideoCodec),
+    CodecFallback(String),
     Stats {
         fps: f32,
         rtt_ms: u64,
@@ -982,7 +983,7 @@ impl VideoDecodeWorker {
             h265_fallback_requested: false,
             poll_interval: Duration::from_millis(10),
             stall_fallback_timeout: Duration::from_millis(1500),
-            silent_grace: Duration::from_millis(300),
+            silent_grace: Duration::from_millis(600),
             post_first_poll_cap: Duration::from_millis(400),
         }
     }
@@ -1033,6 +1034,9 @@ impl VideoDecodeWorker {
             self.hw_pending_since = None;
             let _ = event_tx.try_send(ViewerEvent::VideoCodecChanged(VideoCodec::H264));
             let _ = event_tx.try_send(ViewerEvent::DecoderChanged(self.backend.label()));
+            let _ = event_tx.try_send(ViewerEvent::CodecFallback(format!(
+                "H.265 -> H.264 ({reason})"
+            )));
         }
         let _ = cmd_tx.try_send(ViewerCommand::SendControl(ControlMsg::SwitchVideoCodec {
             codec: VideoCodec::H264,
@@ -1191,8 +1195,8 @@ impl VideoDecodeWorker {
                         .is_some_and(|t| t.elapsed() >= self.silent_grace);
                     if self.codec_pref == CodecPreference::Auto
                         && self.backend != CodecBackend::OpenH264
-                        && (self.silent_packets_without_frame >= 6
-                            || (self.silent_packets_without_frame >= 3 && stalled_long_enough))
+                        && (self.silent_packets_without_frame >= 10
+                            || (self.silent_packets_without_frame >= 5 && stalled_long_enough))
                     {
                         let replay = self.last_idr_nal.clone();
                         self.switch_to_openh264(

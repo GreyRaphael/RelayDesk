@@ -288,7 +288,10 @@ impl WallClockPtsTracker {
 }
 
 /// Split an Annex-B bitstream (`00 00 01` or `00 00 00 01` start codes) into raw NAL payloads.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
 pub(crate) fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
@@ -336,10 +339,343 @@ pub(crate) struct AnnexBFrameSummary {
     pub(crate) has_param_sets: bool,
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
 fn push_nal_with_start_code(dst: &mut Vec<u8>, nal_payload: &[u8]) {
     dst.extend_from_slice(&[0, 0, 0, 1]);
     dst.extend_from_slice(nal_payload);
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
+fn unescape_rbsp(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len());
+    let mut zeros = 0u8;
+    for &b in payload {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        out.push(b);
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+    }
+    out
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
+fn escape_rbsp(rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rbsp.len() + 4);
+    let mut zeros = 0u8;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        out.push(b);
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+    }
+    out
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
+struct HevcBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
+impl<'a> HevcBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        let byte = *self.data.get(self.pos / 8)?;
+        let bit = (byte >> (7 - (self.pos % 8))) & 1;
+        self.pos += 1;
+        Some(bit as u32)
+    }
+
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        let mut val = 0u32;
+        for _ in 0..n {
+            val = (val << 1) | self.read_bit()?;
+        }
+        Some(val)
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut leading_zeros = 0u32;
+        while self.read_bit()? == 0 {
+            leading_zeros += 1;
+            if leading_zeros > 30 {
+                return None;
+            }
+        }
+        if leading_zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(leading_zeros)?;
+        Some(((1u32 << leading_zeros) - 1) + suffix)
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
+struct HevcBitWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    cur_bits: u8,
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
+impl HevcBitWriter {
+    fn with_capacity(cap_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(cap_bytes),
+            cur: 0,
+            cur_bits: 0,
+        }
+    }
+
+    fn write_bit(&mut self, bit: u32) {
+        self.cur = (self.cur << 1) | ((bit & 1) as u8);
+        self.cur_bits += 1;
+        if self.cur_bits == 8 {
+            self.bytes.push(self.cur);
+            self.cur = 0;
+            self.cur_bits = 0;
+        }
+    }
+
+    fn write_bits(&mut self, val: u32, n: u32) {
+        for i in (0..n).rev() {
+            self.write_bit((val >> i) & 1);
+        }
+    }
+
+    fn write_ue(&mut self, val: u32) {
+        let code_num = (val as u64) + 1;
+        let bits = 64 - code_num.leading_zeros();
+        let leading_zeros = bits - 1;
+        for _ in 0..leading_zeros {
+            self.write_bit(0);
+        }
+        for i in (0..bits).rev() {
+            self.write_bit(((code_num >> i) & 1) as u32);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.cur_bits > 0 {
+            self.cur <<= 8 - self.cur_bits;
+            self.bytes.push(self.cur);
+        }
+        self.bytes
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
+fn copy_bits(br: &mut HevcBitReader<'_>, bw: &mut HevcBitWriter, n: u32) -> Option<u32> {
+    let v = br.read_bits(n)?;
+    bw.write_bits(v, n);
+    Some(v)
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
+fn copy_ue(br: &mut HevcBitReader<'_>, bw: &mut HevcBitWriter) -> Option<u32> {
+    let v = br.read_ue()?;
+    bw.write_ue(v);
+    Some(v)
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
+fn copy_hevc_ptl(br: &mut HevcBitReader<'_>, bw: &mut HevcBitWriter, max_sub: usize) -> Option<()> {
+    // general_profile_space(2) + tier(1) + profile_idc(5) + compat(32) + constraint(48) + level(8) = 96 bits.
+    for _ in 0..3 {
+        copy_bits(br, bw, 32)?;
+    }
+    let mut sub_profile = [false; 6];
+    let mut sub_level = [false; 6];
+    for i in 0..max_sub {
+        sub_profile[i] = copy_bits(br, bw, 1)? != 0;
+        sub_level[i] = copy_bits(br, bw, 1)? != 0;
+    }
+    if max_sub > 0 {
+        for _ in max_sub..8 {
+            copy_bits(br, bw, 2)?;
+        }
+    }
+    for i in 0..max_sub {
+        if sub_profile[i] {
+            copy_bits(br, bw, 32)?;
+            copy_bits(br, bw, 32)?;
+            copy_bits(br, bw, 24)?;
+        }
+        if sub_level[i] {
+            copy_bits(br, bw, 8)?;
+        }
+    }
+    Some(())
+}
+
+/// Rewrite HEVC VPS (`nal_type == 32`) or SPS (`nal_type == 33`) so `max_num_reorder_pics` and
+/// `max_latency_increase_plus1` are `0` while preserving `max_dec_pic_buffering_minus1` and all
+/// other fields verbatim.
+///
+/// Several hardware HEVC encoders (including `Glenfly MFT H.265`) hardcode `max_num_reorder_pics=4`
+/// even when configured with `B=0` (`num_positive_pics=0`), forcing compliant decoders such as
+/// Android `MediaCodec(video/hevc)` to buffer 4 frames in the DPB before emitting frame #0.
+/// Returns `None` when already zero-reorder or when the NAL is not a valid VPS/SPS.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
+pub(crate) fn patch_hevc_nal_zero_reorder(nal: &[u8]) -> Option<Vec<u8>> {
+    if nal.len() < 4 {
+        return None;
+    }
+    let nal_type = (nal[0] >> 1) & 0x3F;
+    let is_vps = match nal_type {
+        32 => true,
+        33 => false,
+        _ => return None,
+    };
+
+    let rbsp = unescape_rbsp(&nal[2..]);
+    let last_one_bit = (0..(rbsp.len() * 8))
+        .rev()
+        .find(|&pos| ((rbsp[pos / 8] >> (7 - (pos % 8))) & 1) != 0)?;
+
+    let mut br = HevcBitReader::new(&rbsp);
+    let mut bw = HevcBitWriter::with_capacity(rbsp.len() + 2);
+
+    let max_sub: usize = if is_vps {
+        copy_bits(&mut br, &mut bw, 4)?; // vps_video_parameter_set_id
+        copy_bits(&mut br, &mut bw, 1)?; // vps_base_layer_internal_flag
+        copy_bits(&mut br, &mut bw, 1)?; // vps_base_layer_available_flag
+        copy_bits(&mut br, &mut bw, 6)?; // vps_max_layers_minus1
+        let ms = copy_bits(&mut br, &mut bw, 3)? as usize;
+        if ms > 6 {
+            return None;
+        }
+        copy_bits(&mut br, &mut bw, 1)?; // vps_temporal_id_nesting_flag
+        copy_bits(&mut br, &mut bw, 16)?; // vps_reserved_0xffff_16bits
+        copy_hevc_ptl(&mut br, &mut bw, ms)?;
+        ms
+    } else {
+        copy_bits(&mut br, &mut bw, 4)?; // sps_video_parameter_set_id
+        let ms = copy_bits(&mut br, &mut bw, 3)? as usize;
+        if ms > 6 {
+            return None;
+        }
+        copy_bits(&mut br, &mut bw, 1)?; // sps_temporal_id_nesting_flag
+        copy_hevc_ptl(&mut br, &mut bw, ms)?;
+        copy_ue(&mut br, &mut bw)?; // sps_seq_parameter_set_id
+        let chroma = copy_ue(&mut br, &mut bw)?;
+        if chroma > 3 {
+            return None;
+        }
+        if chroma == 3 {
+            copy_bits(&mut br, &mut bw, 1)?; // separate_colour_plane_flag
+        }
+        copy_ue(&mut br, &mut bw)?; // pic_width_in_luma_samples
+        copy_ue(&mut br, &mut bw)?; // pic_height_in_luma_samples
+        let conf = copy_bits(&mut br, &mut bw, 1)?;
+        if conf == 1 {
+            for _ in 0..4 {
+                copy_ue(&mut br, &mut bw)?;
+            }
+        }
+        copy_ue(&mut br, &mut bw)?; // bit_depth_luma_minus8
+        copy_ue(&mut br, &mut bw)?; // bit_depth_chroma_minus8
+        copy_ue(&mut br, &mut bw)?; // log2_max_pic_order_cnt_lsb_minus4
+        ms
+    };
+
+    let sub_ord = copy_bits(&mut br, &mut bw, 1)?;
+    let start = if sub_ord == 1 { 0 } else { max_sub };
+    let mut changed = false;
+    for _ in start..=max_sub {
+        let max_dec = br.read_ue()?;
+        let max_reorder = br.read_ue()?;
+        let max_latency = br.read_ue()?;
+        if max_reorder != 0 || max_latency != 0 {
+            changed = true;
+        }
+        bw.write_ue(max_dec);
+        bw.write_ue(0);
+        bw.write_ue(0);
+    }
+    if !changed || br.pos > last_one_bit {
+        return None;
+    }
+
+    while br.pos <= last_one_bit {
+        bw.write_bit(br.read_bit()?);
+    }
+    let escaped = escape_rbsp(&bw.finish());
+    let mut out = Vec::with_capacity(2 + escaped.len());
+    out.extend_from_slice(&nal[..2]);
+    out.extend_from_slice(&escaped);
+    Some(out)
+}
+
+/// Rewrite any HEVC VPS/SPS NALs inside an Annex-B access unit to declare zero picture reordering.
+/// Returns `None` when no NAL needed modification (zero allocations on clean encoders).
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android", test)),
+    allow(dead_code)
+)]
+pub(crate) fn patch_hevc_annex_b_zero_reorder(data: &[u8]) -> Option<Vec<u8>> {
+    let nals = split_annex_b_nals(data);
+    let mut patched: Vec<Option<Vec<u8>>> = Vec::with_capacity(nals.len());
+    let mut any_changed = false;
+    for nal in &nals {
+        let p = patch_hevc_nal_zero_reorder(nal);
+        if p.is_some() {
+            any_changed = true;
+        }
+        patched.push(p);
+    }
+    if !any_changed {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len());
+    for (orig, rep) in nals.into_iter().zip(patched) {
+        match rep {
+            Some(buf) => push_nal_with_start_code(&mut out, &buf),
+            None => push_nal_with_start_code(&mut out, orig),
+        }
+    }
+    Some(out)
 }
 
 /// Inspect an H.264 or H.265 Annex-B access unit for real VCL slices, keyframes, and parameter sets.
@@ -433,9 +769,16 @@ impl AnnexBParamSetInjector {
         &mut self,
         codec: VideoCodec,
         clean_point: bool,
-        data: Vec<u8>,
+        mut data: Vec<u8>,
     ) -> (Vec<u8>, bool, AnnexBFrameSummary) {
-        let summary = inspect_annex_b(codec, &data);
+        let mut summary = inspect_annex_b(codec, &data);
+        if codec == VideoCodec::H265
+            && summary.has_param_sets
+            && let Some(patched) = patch_hevc_annex_b_zero_reorder(&data)
+        {
+            data = patched;
+            summary = inspect_annex_b(codec, &data);
+        }
         if let Some(ref ps) = summary.param_sets {
             self.cached_param_sets = Some(ps.clone());
         }
@@ -1285,13 +1628,104 @@ mod tests {
         assert!(!summary.has_keyframe_slice);
         assert!(summary.has_param_sets);
         assert!(!is_kf, "empty 6-byte IDR stub must never count as a keyframe");
-        assert_eq!(injector.cached_param_sets_len(), 77);
+        // VPS(29->28B) + SPS(37->36B) + PPS(11B) = 75B after patching reorder=4 -> 0.
+        assert_eq!(injector.cached_param_sets_len(), 75);
 
         // Exp1_2A Frame 1: exact 6-byte empty TRAIL_R(1) stub.
         let empty_trail = vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01];
         let (_, is_kf2, summary2) = injector.process_packet(VideoCodec::H265, false, empty_trail);
         assert!(!summary2.has_vcl_slice);
         assert!(!is_kf2);
+    }
+
+    #[test]
+    fn hevc_vps_sps_zero_reorder_patcher_rewrites_glenfly_param_sets_bit_exactly() {
+        let orig_vps: Vec<u8> = vec![
+            0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x30, 0x00,
+            0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0x14, 0xa5, 0x02, 0x40,
+        ];
+        let orig_sps: Vec<u8> = vec![
+            0x42, 0x01, 0x01, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x30, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x96, 0xa0, 0x03, 0xc0, 0x80, 0x11, 0x07, 0xcb, 0x94, 0x52, 0x96,
+            0x49, 0x08, 0x42, 0x4b, 0xa2,
+        ];
+        let orig_pps: Vec<u8> = vec![0x44, 0x01, 0xc1, 0x71, 0x81, 0x98, 0x88];
+
+        let patched_vps = patch_hevc_nal_zero_reorder(&orig_vps)
+            .expect("Glenfly VPS with max_num_reorder_pics=4 must be patched");
+        let patched_sps = patch_hevc_nal_zero_reorder(&orig_sps)
+            .expect("Glenfly SPS with max_num_reorder_pics=4 must be patched");
+
+        // Idempotent: already-zero VPS/SPS must return None (zero-alloc no-op).
+        assert!(patch_hevc_nal_zero_reorder(&patched_vps).is_none());
+        assert!(patch_hevc_nal_zero_reorder(&patched_sps).is_none());
+        assert!(patch_hevc_nal_zero_reorder(&orig_pps).is_none());
+
+        // Re-parse patched SPS completely to verify every field including width/height/crop/RPS.
+        let rbsp = unescape_rbsp(&patched_sps[2..]);
+        let mut br = HevcBitReader::new(&rbsp);
+        assert_eq!(br.read_bits(4), Some(0)); // vps_id
+        assert_eq!(br.read_bits(3), Some(0)); // max_sub_layers_minus1
+        assert_eq!(br.read_bits(1), Some(1)); // temporal_id_nesting
+        assert_eq!(br.read_bits(2), Some(0)); // profile_space
+        assert_eq!(br.read_bits(1), Some(0)); // tier
+        assert_eq!(br.read_bits(5), Some(1)); // Main profile
+        assert_eq!(br.read_bits(32), Some(0)); // compat
+        assert_eq!(br.read_bits(32), Some(0x3000_0000)); // constraint hi
+        assert_eq!(br.read_bits(16), Some(0)); // constraint lo
+        assert_eq!(br.read_bits(8), Some(150)); // level 5.0
+        assert_eq!(br.read_ue(), Some(0)); // sps_id
+        assert_eq!(br.read_ue(), Some(1)); // 4:2:0
+        assert_eq!(br.read_ue(), Some(1920));
+        assert_eq!(br.read_ue(), Some(1088));
+        assert_eq!(br.read_bits(1), Some(1)); // conformance_window
+        assert_eq!(
+            (br.read_ue(), br.read_ue(), br.read_ue(), br.read_ue()),
+            (Some(0), Some(0), Some(0), Some(4))
+        );
+        assert_eq!(br.read_ue(), Some(0)); // bit_depth_luma_minus8
+        assert_eq!(br.read_ue(), Some(0)); // bit_depth_chroma_minus8
+        assert_eq!(br.read_ue(), Some(4)); // log2_max_poc_lsb_minus4
+        assert_eq!(br.read_bits(1), Some(0)); // sub_layer_ordering_info_present
+        assert_eq!(br.read_ue(), Some(4)); // max_dec_pic_buffering_minus1 preserved
+        assert_eq!(br.read_ue(), Some(0)); // max_num_reorder_pics == 0!
+        assert_eq!(br.read_ue(), Some(0)); // max_latency_increase_plus1 == 0!
+        // Verify trailing syntax (CTU sizes + RPS) stayed intact after bit shift.
+        assert_eq!(br.read_ue(), Some(0));
+        assert_eq!(br.read_ue(), Some(3));
+        assert_eq!(br.read_ue(), Some(0));
+        assert_eq!(br.read_ue(), Some(3));
+        assert_eq!(br.read_ue(), Some(3));
+        assert_eq!(br.read_ue(), Some(3));
+        assert_eq!(
+            (br.read_bits(1), br.read_bits(1), br.read_bits(1), br.read_bits(1)),
+            (Some(0), Some(0), Some(1), Some(0))
+        );
+        assert_eq!(br.read_ue(), Some(1)); // num_short_term_ref_pic_sets
+        assert_eq!(br.read_ue(), Some(1)); // num_negative_pics
+        assert_eq!(br.read_ue(), Some(0)); // num_positive_pics
+
+        // End-to-end through AnnexBParamSetInjector: frame 0 gets patched inline AND cached,
+        // frame 1 bare IDR receives the patched 75-byte VPS+SPS+PPS prefix.
+        let mut frame0 = Vec::new();
+        push_nal_with_start_code(&mut frame0, &orig_vps);
+        push_nal_with_start_code(&mut frame0, &orig_sps);
+        push_nal_with_start_code(&mut frame0, &orig_pps);
+        let idr_slice = [0x00, 0x00, 0x00, 0x01, 0x28, 0x01, 0xAA, 0xBB, 0xCC];
+        frame0.extend_from_slice(&idr_slice);
+
+        let mut injector = AnnexBParamSetInjector::default();
+        let (out0, kf0, _) = injector.process_packet(VideoCodec::H265, false, frame0);
+        assert!(kf0);
+        assert!(patch_hevc_annex_b_zero_reorder(&out0).is_none());
+        assert!(out0.ends_with(&idr_slice));
+        assert_eq!(injector.cached_param_sets_len(), 75);
+
+        let (out1, kf1, _) = injector.process_packet(VideoCodec::H265, false, idr_slice.to_vec());
+        assert!(kf1);
+        assert!(patch_hevc_annex_b_zero_reorder(&out1).is_none());
+        assert_eq!(out1.len(), 75 + idr_slice.len());
+        assert!(out1.ends_with(&idr_slice));
     }
 
     #[test]

@@ -292,6 +292,7 @@ tr_strings! {
     conn_device => ("目标设备", "Device"),
     conn_transport => ("传输通道", "Transport"),
     conn_video_codec => ("视频编码", "Video Codec"),
+    conn_codec_fallback => ("编码回退", "Codec Fallback"),
     conn_decoder => ("解码后端", "Decoder"),
     conn_quality => ("画质模式", "Quality"),
     conn_resolution => ("画面分辨率", "Resolution"),
