@@ -65,6 +65,56 @@ fn with_start_code(nal_payload: &[u8]) -> Vec<u8> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HevcAnnexBPacketInfo {
+    pub(crate) vps: Option<Vec<u8>>,
+    pub(crate) sps: Option<Vec<u8>>,
+    pub(crate) pps: Option<Vec<u8>>,
+    pub(crate) has_idr: bool,
+    pub(crate) has_slice: bool,
+}
+
+/// Extract HEVC (H.265) VPS/SPS/PPS (normalized with 4-byte Annex-B start codes) and slice flags.
+pub(crate) fn extract_hevc_annex_b_info(data: &[u8]) -> HevcAnnexBPacketInfo {
+    let mut info = HevcAnnexBPacketInfo {
+        vps: None,
+        sps: None,
+        pps: None,
+        has_idr: false,
+        has_slice: false,
+    };
+    for nal in split_annex_b_nals(data) {
+        if nal.len() < 2 {
+            continue;
+        }
+        // HEVC NAL header is 2 bytes: `[forbidden(1)][nal_unit_type(6)][nuh_layer_id(6)][tid(3)]`.
+        let nal_type = (nal[0] >> 1) & 0x3F;
+        match nal_type {
+            // Trailing/leading/RASL/RADL non-IDR VCL slices
+            0..=9 | 16..=18 => info.has_slice = true,
+            // IDR_W_RADL (19), IDR_N_LP (20), CRA_NUT (21)
+            19..=21 => {
+                info.has_idr = true;
+                info.has_slice = true;
+            }
+            32 => info.vps = Some(with_start_code(nal)),
+            33 => info.sps = Some(with_start_code(nal)),
+            34 => info.pps = Some(with_start_code(nal)),
+            _ => {}
+        }
+    }
+    info
+}
+
+/// Android `AMediaCodec` (`video/hevc`) expects VPS + SPS + PPS concatenated into a single `csd-0`.
+pub(crate) fn build_hevc_csd0(vps: &[u8], sps: &[u8], pps: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vps.len() + sps.len() + pps.len());
+    out.extend_from_slice(vps);
+    out.extend_from_slice(sps);
+    out.extend_from_slice(pps);
+    out
+}
+
 /// Extract SPS/PPS (normalized with 4-byte Annex-B start codes) and slice flags.
 pub(crate) fn extract_annex_b_info(data: &[u8]) -> AnnexBPacketInfo {
     let mut info = AnnexBPacketInfo {
@@ -508,7 +558,7 @@ pub(crate) fn unpack_mediacodec_yuv_to_bgra(
 #[cfg(target_os = "android")]
 mod imp {
     use super::*;
-    use crate::codec::VideoDecoder;
+    use crate::codec::{VideoCodec, VideoDecoder};
     use ndk_sys::{
         AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG, AMEDIACODEC_BUFFER_FLAG_KEY_FRAME,
         AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED, AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED,
@@ -522,12 +572,35 @@ mod imp {
         media_status_t,
     };
     use std::ffi::CStr;
+    use std::sync::OnceLock;
     use std::time::{Duration, Instant};
     use tracing::{debug, info};
 
     const FIRST_OUTPUT_TIMEOUT_US: i64 = 150_000;
     const STEADY_OUTPUT_TIMEOUT_US: i64 = 15_000;
     const INPUT_TIMEOUT_US: i64 = 20_000;
+
+    fn mime_for(codec: VideoCodec) -> &'static CStr {
+        match codec {
+            VideoCodec::H264 => c"video/avc",
+            VideoCodec::H265 => c"video/hevc",
+        }
+    }
+
+    pub(crate) fn supports_hw_h265_decoder() -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let codec = unsafe { AMediaCodec_createDecoderByType(c"video/hevc".as_ptr()) };
+            if codec.is_null() {
+                false
+            } else {
+                unsafe {
+                    let _ = AMediaCodec_delete(codec);
+                }
+                true
+            }
+        })
+    }
 
     struct OutputBufferGuard {
         codec: *mut AMediaCodec,
@@ -590,38 +663,50 @@ mod imp {
         })
     }
 
-    /// Android hardware H.264 decoder backed by NDK `AMediaCodec` (`libmediandk.so`).
-    pub struct MediaCodecH264Decoder {
+    /// Android hardware H.264 / H.265 decoder backed by NDK `AMediaCodec` (`libmediandk.so`).
+    pub struct MediaCodecVideoDecoder {
+        video_codec: VideoCodec,
         codec: Option<*mut AMediaCodec>,
         started: bool,
         configured_size: Option<(u32, u32)>,
+        last_vps: Option<Vec<u8>>,
         last_sps: Option<Vec<u8>>,
         last_pps: Option<Vec<u8>>,
+        last_hevc_csd0: Option<Vec<u8>>,
         output_format: Option<OutputFormatInfo>,
         pts_us: u64,
         emitted_any: bool,
     }
 
-    impl Drop for MediaCodecH264Decoder {
+    impl Drop for MediaCodecVideoDecoder {
         fn drop(&mut self) {
             self.teardown();
         }
     }
 
-    impl MediaCodecH264Decoder {
+    impl MediaCodecVideoDecoder {
         pub fn new() -> Result<Self, CodecError> {
-            let codec = unsafe { AMediaCodec_createDecoderByType(c"video/avc".as_ptr()) };
+            Self::new_for(VideoCodec::H264)
+        }
+
+        pub fn new_for(video_codec: VideoCodec) -> Result<Self, CodecError> {
+            let mime = mime_for(video_codec);
+            let codec = unsafe { AMediaCodec_createDecoderByType(mime.as_ptr()) };
             if codec.is_null() {
-                return Err(CodecError::HardwareUnavailable(
-                    "Android MediaCodec video/avc decoder unavailable".into(),
-                ));
+                return Err(CodecError::HardwareUnavailable(format!(
+                    "Android MediaCodec {} decoder unavailable",
+                    video_codec.label()
+                )));
             }
             Ok(Self {
+                video_codec,
                 codec: Some(codec),
                 started: false,
                 configured_size: None,
+                last_vps: None,
                 last_sps: None,
                 last_pps: None,
+                last_hevc_csd0: None,
                 output_format: None,
                 pts_us: 0,
                 emitted_any: false,
@@ -641,21 +726,29 @@ mod imp {
             self.configured_size = None;
             self.output_format = None;
             self.emitted_any = false;
+            self.last_hevc_csd0 = None;
         }
 
-        fn configure_and_start(&mut self, sps: &[u8], pps: &[u8]) -> Result<(), CodecError> {
-            let (width, height) = parse_sps_dimensions(sps).unwrap_or((1280, 720));
+        fn configure_and_start_raw(
+            &mut self,
+            width: u32,
+            height: u32,
+            csd0: &[u8],
+            csd1: Option<&[u8]>,
+        ) -> Result<(), CodecError> {
             if self.started {
                 self.teardown();
             }
+            let mime = mime_for(self.video_codec);
             let codec = match self.codec {
                 Some(c) => c,
                 None => {
-                    let c = unsafe { AMediaCodec_createDecoderByType(c"video/avc".as_ptr()) };
+                    let c = unsafe { AMediaCodec_createDecoderByType(mime.as_ptr()) };
                     if c.is_null() {
-                        return Err(CodecError::HardwareUnavailable(
-                            "Android MediaCodec video/avc decoder unavailable".into(),
-                        ));
+                        return Err(CodecError::HardwareUnavailable(format!(
+                            "Android MediaCodec {} decoder unavailable",
+                            self.video_codec.label()
+                        )));
                     }
                     self.codec = Some(c);
                     c
@@ -668,22 +761,24 @@ mod imp {
             }
             let max_input = width.saturating_mul(height).max(512 * 1024).min(i32::MAX as u32) as i32;
             unsafe {
-                AMediaFormat_setString(fmt, c"mime".as_ptr(), c"video/avc".as_ptr());
+                AMediaFormat_setString(fmt, c"mime".as_ptr(), mime.as_ptr());
                 AMediaFormat_setInt32(fmt, c"width".as_ptr(), width as i32);
                 AMediaFormat_setInt32(fmt, c"height".as_ptr(), height as i32);
                 AMediaFormat_setInt32(fmt, c"max-input-size".as_ptr(), max_input);
                 AMediaFormat_setBuffer(
                     fmt,
                     c"csd-0".as_ptr(),
-                    sps.as_ptr().cast(),
-                    sps.len(),
+                    csd0.as_ptr().cast(),
+                    csd0.len(),
                 );
-                AMediaFormat_setBuffer(
-                    fmt,
-                    c"csd-1".as_ptr(),
-                    pps.as_ptr().cast(),
-                    pps.len(),
-                );
+                if let Some(c1) = csd1 {
+                    AMediaFormat_setBuffer(
+                        fmt,
+                        c"csd-1".as_ptr(),
+                        c1.as_ptr().cast(),
+                        c1.len(),
+                    );
+                }
                 // Hint low-latency realtime decode (ignored cleanly on Android < 11).
                 AMediaFormat_setInt32(fmt, c"low-latency".as_ptr(), 1);
                 AMediaFormat_setInt32(fmt, c"priority".as_ptr(), 0);
@@ -697,7 +792,8 @@ mod imp {
             if cfg_status != media_status_t::AMEDIA_OK {
                 self.teardown();
                 return Err(CodecError::H264(format!(
-                    "AMediaCodec_configure failed: status={}",
+                    "AMediaCodec_configure ({}) failed: status={}",
+                    self.video_codec.label(),
                     cfg_status.0
                 )));
             }
@@ -706,7 +802,8 @@ mod imp {
             if start_status != media_status_t::AMEDIA_OK {
                 self.teardown();
                 return Err(CodecError::H264(format!(
-                    "AMediaCodec_start failed: status={}",
+                    "AMediaCodec_start ({}) failed: status={}",
+                    self.video_codec.label(),
                     start_status.0
                 )));
             }
@@ -715,9 +812,39 @@ mod imp {
             self.configured_size = Some((width, height));
             self.output_format = None;
             self.emitted_any = false;
+            info!(
+                codec = self.video_codec.label(),
+                width,
+                height,
+                "Android MediaCodec decoder started"
+            );
+            Ok(())
+        }
+
+        fn configure_and_start_h264(&mut self, sps: &[u8], pps: &[u8]) -> Result<(), CodecError> {
+            let (width, height) = parse_sps_dimensions(sps).unwrap_or((1280, 720));
+            self.configure_and_start_raw(width, height, sps, Some(pps))?;
             self.last_sps = Some(sps.to_vec());
             self.last_pps = Some(pps.to_vec());
-            info!(width, height, "Android MediaCodec H.264 decoder started");
+            Ok(())
+        }
+
+        fn configure_and_start_hevc(
+            &mut self,
+            width: u32,
+            height: u32,
+            vps: &[u8],
+            sps: &[u8],
+            pps: &[u8],
+        ) -> Result<(), CodecError> {
+            let w = if width >= 64 { width } else { 1920 };
+            let h = if height >= 64 { height } else { 1080 };
+            let csd0 = build_hevc_csd0(vps, sps, pps);
+            self.configure_and_start_raw(w, h, &csd0, None)?;
+            self.last_vps = Some(vps.to_vec());
+            self.last_sps = Some(sps.to_vec());
+            self.last_pps = Some(pps.to_vec());
+            self.last_hevc_csd0 = Some(csd0);
             Ok(())
         }
 
@@ -839,47 +966,97 @@ mod imp {
         }
     }
 
-    impl VideoDecoder for MediaCodecH264Decoder {
+    impl VideoDecoder for MediaCodecVideoDecoder {
         fn decode(&mut self, nal_annex_b: &[u8]) -> Result<Option<BgraFrame>, CodecError> {
+            self.decode_with_dims(nal_annex_b, 0, 0)
+        }
+
+        fn decode_with_dims(
+            &mut self,
+            nal_annex_b: &[u8],
+            width: u32,
+            height: u32,
+        ) -> Result<Option<BgraFrame>, CodecError> {
             if nal_annex_b.is_empty() {
                 return Ok(None);
             }
-            let pkt = extract_annex_b_info(nal_annex_b);
-            if let Some(sps) = pkt.sps.as_ref() {
-                let sps_size = parse_sps_dimensions(sps);
-                let size_changed = sps_size.is_some() && sps_size != self.configured_size;
-                if !self.started || size_changed {
-                    // Require a fresh PPS when resizing so we never mix new SPS with old stream PPS.
-                    let pps_opt = if size_changed && self.started {
-                        pkt.pps.as_deref()
-                    } else {
-                        pkt.pps.as_deref().or(self.last_pps.as_deref())
-                    };
-                    if let Some(pps) = pps_opt {
-                        let sps_copy = sps.clone();
-                        let pps_copy = pps.to_vec();
-                        self.configure_and_start(&sps_copy, &pps_copy)?;
-                    } else {
-                        if size_changed && self.started {
-                            self.teardown();
-                            self.last_pps = None;
+            let (has_idr, has_slice, has_config) = match self.video_codec {
+                VideoCodec::H264 => {
+                    let pkt = extract_annex_b_info(nal_annex_b);
+                    if let Some(sps) = pkt.sps.as_ref() {
+                        let sps_size = parse_sps_dimensions(sps);
+                        let size_changed = sps_size.is_some() && sps_size != self.configured_size;
+                        if !self.started || size_changed {
+                            // Require a fresh PPS when resizing so we never mix new SPS with old PPS.
+                            let pps_opt = if size_changed && self.started {
+                                pkt.pps.as_deref()
+                            } else {
+                                pkt.pps.as_deref().or(self.last_pps.as_deref())
+                            };
+                            if let Some(pps) = pps_opt {
+                                let sps_copy = sps.clone();
+                                let pps_copy = pps.to_vec();
+                                self.configure_and_start_h264(&sps_copy, &pps_copy)?;
+                            } else {
+                                if size_changed && self.started {
+                                    self.teardown();
+                                    self.last_pps = None;
+                                }
+                                self.last_sps = Some(sps.clone());
+                                return Ok(None);
+                            }
                         }
-                        self.last_sps = Some(sps.clone());
-                        return Ok(None);
+                    } else if let Some(pps) = pkt.pps.as_ref() {
+                        if !self.started {
+                            if let Some(sps) = self.last_sps.clone() {
+                                let pps_copy = pps.clone();
+                                self.configure_and_start_h264(&sps, &pps_copy)?;
+                            } else {
+                                self.last_pps = Some(pps.clone());
+                            }
+                        } else {
+                            self.last_pps = Some(pps.clone());
+                        }
                     }
+                    (
+                        pkt.has_idr,
+                        pkt.has_slice,
+                        pkt.sps.is_some() || pkt.pps.is_some(),
+                    )
                 }
-            } else if let Some(pps) = pkt.pps.as_ref() {
-                if !self.started {
-                    if let Some(sps) = self.last_sps.clone() {
-                        let pps_copy = pps.clone();
-                        self.configure_and_start(&sps, &pps_copy)?;
-                    } else {
-                        self.last_pps = Some(pps.clone());
+                VideoCodec::H265 => {
+                    let pkt = extract_hevc_annex_b_info(nal_annex_b);
+                    if let Some(v) = pkt.vps.as_ref() {
+                        self.last_vps = Some(v.clone());
                     }
-                } else {
-                    self.last_pps = Some(pps.clone());
+                    if let Some(s) = pkt.sps.as_ref() {
+                        self.last_sps = Some(s.clone());
+                    }
+                    if let Some(p) = pkt.pps.as_ref() {
+                        self.last_pps = Some(p.clone());
+                    }
+                    let has_param_sets =
+                        pkt.vps.is_some() || pkt.sps.is_some() || pkt.pps.is_some();
+                    let dims_changed = width >= 64
+                        && height >= 64
+                        && self.configured_size.is_some()
+                        && self.configured_size != Some((width, height));
+                    if (!self.started || dims_changed || has_param_sets)
+                        && let (Some(vps), Some(sps), Some(pps)) = (
+                            self.last_vps.clone(),
+                            self.last_sps.clone(),
+                            self.last_pps.clone(),
+                        )
+                    {
+                        let next_csd0 = build_hevc_csd0(&vps, &sps, &pps);
+                        let csd_changed = self.last_hevc_csd0.as_deref() != Some(next_csd0.as_slice());
+                        if !self.started || dims_changed || csd_changed {
+                            self.configure_and_start_hevc(width, height, &vps, &sps, &pps)?;
+                        }
+                    }
+                    (pkt.has_idr, pkt.has_slice, has_param_sets)
                 }
-            }
+            };
 
             if !self.started {
                 return Ok(None);
@@ -914,16 +1091,17 @@ mod imp {
                     AMediaCodec_queueInputBuffer(codec, in_idx as usize, 0, 0, self.pts_us, 0)
                 };
                 return Err(CodecError::H264(format!(
-                    "H.264 packet ({} bytes) exceeds MediaCodec input buffer ({cap} bytes)",
+                    "{} packet ({} bytes) exceeds MediaCodec input buffer ({cap} bytes)",
+                    self.video_codec.label(),
                     nal_annex_b.len()
                 )));
             }
             unsafe {
                 std::ptr::copy_nonoverlapping(nal_annex_b.as_ptr(), ptr, nal_annex_b.len());
             }
-            let flags = if pkt.has_idr {
+            let flags = if has_idr {
                 AMEDIACODEC_BUFFER_FLAG_KEY_FRAME
-            } else if !pkt.has_slice && (pkt.sps.is_some() || pkt.pps.is_some()) {
+            } else if !has_slice && has_config {
                 AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG
             } else {
                 0
@@ -946,7 +1124,7 @@ mod imp {
                 )));
             }
 
-            if !pkt.has_slice {
+            if !has_slice {
                 return Ok(None);
             }
 
@@ -971,7 +1149,9 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
-pub use imp::MediaCodecH264Decoder;
+pub use imp::{MediaCodecVideoDecoder, supports_hw_h265_decoder};
+#[cfg(target_os = "android")]
+pub type MediaCodecH264Decoder = MediaCodecVideoDecoder;
 
 #[cfg(test)]
 mod tests {
@@ -1003,6 +1183,41 @@ mod tests {
         assert!(info2.pps.is_some());
         assert!(!info2.has_idr);
         assert!(!info2.has_slice);
+    }
+
+    #[test]
+    fn extract_hevc_annex_b_handles_vps_sps_pps_idr_and_csd0() {
+        let mut pkt = Vec::new();
+        // VPS (nal_type = 32 -> 0x40, 0x01)
+        pkt.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01]);
+        // SPS (nal_type = 33 -> 0x42, 0x01) with 3-byte start code
+        pkt.extend_from_slice(&[0, 0, 1, 0x42, 0x01, 0x01, 0x60]);
+        // PPS (nal_type = 34 -> 0x44, 0x01)
+        pkt.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x73]);
+        // IDR_W_RADL (nal_type = 19 -> 0x26, 0x01)
+        pkt.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x09]);
+
+        let info = extract_hevc_annex_b_info(&pkt);
+        let vps = info.vps.as_deref().expect("VPS extracted");
+        let sps = info.sps.as_deref().expect("SPS extracted");
+        let pps = info.pps.as_deref().expect("PPS extracted");
+        assert_eq!(vps, &[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01]);
+        assert_eq!(sps, &[0, 0, 0, 1, 0x42, 0x01, 0x01, 0x60]);
+        assert_eq!(pps, &[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x73]);
+        assert!(info.has_idr);
+        assert!(info.has_slice);
+
+        let csd0 = build_hevc_csd0(vps, sps, pps);
+        assert_eq!(csd0.len(), vps.len() + sps.len() + pps.len());
+        assert!(csd0.starts_with(vps));
+        assert!(csd0.ends_with(pps));
+
+        // Non-IDR TRAIL_R P-slice (nal_type = 1 -> 0x02, 0x01)
+        let p_slice = [0, 0, 0, 1, 0x02, 0x01, 0xD0, 0x11];
+        let p_info = extract_hevc_annex_b_info(&p_slice);
+        assert!(!p_info.has_idr);
+        assert!(p_info.has_slice);
+        assert!(p_info.vps.is_none());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #![cfg(target_os = "windows")]
 
 use crate::codec::{
-    BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoDecoder, VideoEncoder,
+    BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoCodec, VideoDecoder, VideoEncoder,
     WallClockPtsTracker, bgra_to_nv12_packed, nv12_to_bgra_with_scratch, update_if_changed,
 };
 use bytes::Bytes;
@@ -1792,7 +1792,24 @@ pub struct MfH264Encoder {
     nv12_valid: bool,
 }
 
+pub(crate) fn supports_hw_h265_encoder() -> bool {
+    false
+}
+
+pub(crate) fn supports_hw_h265_decoder() -> bool {
+    false
+}
+
 impl MfH264Encoder {
+    pub fn new_for(codec: VideoCodec, cfg: EncoderConfig) -> Result<Self, CodecError> {
+        if codec != VideoCodec::H264 {
+            return Err(CodecError::HardwareUnavailable(
+                "MF H.265 encoder not enabled yet".into(),
+            ));
+        }
+        Self::new(cfg)
+    }
+
     pub fn new(cfg: EncoderConfig) -> Result<Self, CodecError> {
         ensure_com_and_mf()?;
         if has_healthy_standby_primed() {
@@ -2110,6 +2127,7 @@ unsafe fn pull_encoded_output(spec: &MfOutputSpec<'_>) -> Result<Option<EncodedP
                 return Ok(None);
             }
             Ok(Some(EncodedPacket {
+                codec: VideoCodec::H264,
                 width: spec.width,
                 height: spec.height,
                 keyframe,
@@ -2163,6 +2181,15 @@ impl Drop for MfH264Decoder {
 }
 
 impl MfH264Decoder {
+    pub fn new_for(codec: VideoCodec) -> Result<Self, CodecError> {
+        if codec != VideoCodec::H264 {
+            return Err(CodecError::HardwareUnavailable(
+                "MF H.265 decoder not enabled yet".into(),
+            ));
+        }
+        Self::new()
+    }
+
     pub fn new() -> Result<Self, CodecError> {
         ensure_com_and_mf()?;
         unsafe {

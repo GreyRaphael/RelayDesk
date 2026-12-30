@@ -1,17 +1,18 @@
 #![cfg(target_os = "linux")]
 
 use crate::codec::{
-    BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoDecoder, VideoEncoder,
+    BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoCodec, VideoDecoder, VideoEncoder,
     bgra_to_nv12_packed, nv12_to_bgra, update_if_changed,
 };
 use bytes::Bytes;
 use kodecs_vaapi::{
     Codec, Color, Display, DrmDeviceIterator,
-    decode::{Config as VaDecodeConfig, Decoder as VaDecoder},
+    decode::{Config as VaDecodeConfig, Decoder as VaDecoder, probe as probe_decode},
     encode::{Config as VaEncodeConfig, Encoder as VaEncoder, probe as probe_encode},
 };
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use tracing::{debug, info};
 
 #[inline]
@@ -19,22 +20,55 @@ fn align_even(v: u32) -> u32 {
     v & !1
 }
 
-fn find_h264_encode_device() -> Result<PathBuf, CodecError> {
+fn to_va_codec(codec: VideoCodec) -> Codec {
+    match codec {
+        VideoCodec::H264 => Codec::H264,
+        VideoCodec::H265 => Codec::H265,
+    }
+}
+
+fn find_encode_device(codec: VideoCodec) -> Result<PathBuf, CodecError> {
+    let va_codec = to_va_codec(codec);
     for path in DrmDeviceIterator::default() {
         let Ok(display) = Display::open_drm_display(&path) else {
             continue;
         };
-        if probe_encode(&display, Codec::H264).is_ok() {
+        if probe_encode(&display, va_codec).is_ok() {
             return Ok(path);
         }
     }
-    Err(CodecError::HardwareUnavailable(
-        "no Linux VA-API DRM render node with H.264 hardware encode found".into(),
-    ))
+    Err(CodecError::HardwareUnavailable(format!(
+        "no Linux VA-API DRM render node with {} hardware encode found",
+        codec.label()
+    )))
 }
 
-/// Hardware H.264 encoder backed by Linux VA-API (`kodecs-vaapi`, runtime `dlopen` of `libva.so.2`).
-pub struct VaapiH264Encoder {
+fn find_decode_device(codec: VideoCodec) -> bool {
+    let va_codec = to_va_codec(codec);
+    for path in DrmDeviceIterator::default() {
+        let Ok(display) = Display::open_drm_display(&path) else {
+            continue;
+        };
+        if probe_decode(&display, va_codec, None).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn supports_hw_h265_encoder() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| find_encode_device(VideoCodec::H265).is_ok())
+}
+
+pub(crate) fn supports_hw_h265_decoder() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| find_decode_device(VideoCodec::H265))
+}
+
+/// Hardware H.264 / H.265 encoder backed by Linux VA-API (`kodecs-vaapi`, runtime `dlopen` of `libva.so.2`).
+pub struct VaapiVideoEncoder {
+    codec: VideoCodec,
     cfg: EncoderConfig,
     device: PathBuf,
     encoder: Option<VaEncoder>,
@@ -46,11 +80,22 @@ pub struct VaapiH264Encoder {
     nv12_valid: bool,
 }
 
-impl VaapiH264Encoder {
+pub type VaapiH264Encoder = VaapiVideoEncoder;
+
+impl VaapiVideoEncoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self, CodecError> {
-        let device = find_h264_encode_device()?;
-        info!(device = %device.display(), "detected Linux VA-API H.264 hardware encoder");
+        Self::new_for(VideoCodec::H264, cfg)
+    }
+
+    pub fn new_for(codec: VideoCodec, cfg: EncoderConfig) -> Result<Self, CodecError> {
+        let device = find_encode_device(codec)?;
+        info!(
+            device = %device.display(),
+            codec = codec.label(),
+            "detected Linux VA-API hardware encoder"
+        );
         Ok(Self {
+            codec,
             cfg,
             device,
             encoder: None,
@@ -77,7 +122,7 @@ impl VaapiH264Encoder {
             .ok_or_else(|| CodecError::H264("invalid gop".into()))?;
 
         let va_cfg = VaEncodeConfig {
-            codec: Codec::H264,
+            codec: to_va_codec(self.codec),
             width,
             height,
             framerate: fps,
@@ -88,8 +133,12 @@ impl VaapiH264Encoder {
             color: Color::infer(height),
         };
 
-        let encoder = VaEncoder::new(va_cfg)
-            .map_err(|e| CodecError::H264(format!("VA-API H.264 encoder init failed: {e:#}")))?;
+        let encoder = VaEncoder::new(va_cfg).map_err(|e| {
+            CodecError::H264(format!(
+                "VA-API {} encoder init failed: {e:#}",
+                self.codec.label()
+            ))
+        })?;
 
         self.last_frame.clear();
         self.nv12_valid = false;
@@ -100,7 +149,11 @@ impl VaapiH264Encoder {
     }
 }
 
-impl VideoEncoder for VaapiH264Encoder {
+impl VideoEncoder for VaapiVideoEncoder {
+    fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
     fn encode(
         &mut self,
         frame: &BgraFrame,
@@ -163,6 +216,7 @@ impl VideoEncoder for VaapiH264Encoder {
         }
 
         Ok(Some(EncodedPacket {
+            codec: self.codec,
             width: w,
             height: h,
             keyframe: encoded.keyframe,
@@ -185,6 +239,7 @@ impl VideoEncoder for VaapiH264Encoder {
                 return Ok(None);
             }
             return Ok(Some(EncodedPacket {
+                codec: self.codec,
                 width: w,
                 height: h,
                 keyframe: encoded.keyframe,
@@ -218,21 +273,36 @@ impl VideoEncoder for VaapiH264Encoder {
     }
 }
 
-/// Hardware H.264 decoder backed by Linux VA-API (`kodecs-vaapi`, runtime `dlopen` of `libva.so.2`).
-pub struct VaapiH264Decoder {
+/// Hardware H.264 / H.265 decoder backed by Linux VA-API (`kodecs-vaapi`, runtime `dlopen` of `libva.so.2`).
+pub struct VaapiVideoDecoder {
     decoder: VaDecoder,
     pts: u64,
 }
 
-impl VaapiH264Decoder {
+pub type VaapiH264Decoder = VaapiVideoDecoder;
+
+impl VaapiVideoDecoder {
     pub fn new() -> Result<Self, CodecError> {
-        let decoder = VaDecoder::new(VaDecodeConfig::new())
-            .map_err(|e| CodecError::HardwareUnavailable(format!("VA-API H.264 decoder unavailable: {e:#}")))?;
+        Self::new_for(VideoCodec::H264)
+    }
+
+    pub fn new_for(codec: VideoCodec) -> Result<Self, CodecError> {
+        let cfg = VaDecodeConfig {
+            codec: to_va_codec(codec),
+            device: None,
+        };
+        let decoder = VaDecoder::new(cfg).map_err(|e| {
+            CodecError::HardwareUnavailable(format!(
+                "VA-API {} decoder unavailable: {e:#}",
+                codec.label()
+            ))
+        })?;
+        info!(codec = codec.label(), "Linux VA-API hardware decoder initialized");
         Ok(Self { decoder, pts: 0 })
     }
 }
 
-impl VideoDecoder for VaapiH264Decoder {
+impl VideoDecoder for VaapiVideoDecoder {
     fn decode(&mut self, nal_annex_b: &[u8]) -> Result<Option<BgraFrame>, CodecError> {
         self.pts = self.pts.wrapping_add(1);
         let frames = self

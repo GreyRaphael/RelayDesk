@@ -7,12 +7,13 @@ mod openh264_codec;
 mod vaapi_codec;
 
 #[cfg(target_os = "android")]
-pub use mediacodec_codec::MediaCodecH264Decoder;
+pub use mediacodec_codec::{MediaCodecH264Decoder, MediaCodecVideoDecoder};
 #[cfg(target_os = "windows")]
 pub use mf_codec::{MfH264Decoder, MfH264Encoder};
 pub use openh264_codec::{OpenH264Decoder, OpenH264Encoder};
+pub use relaydesk_proto::VideoCodec;
 #[cfg(target_os = "linux")]
-pub use vaapi_codec::{VaapiH264Decoder, VaapiH264Encoder};
+pub use vaapi_codec::{VaapiH264Decoder, VaapiH264Encoder, VaapiVideoDecoder, VaapiVideoEncoder};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -40,7 +41,28 @@ pub enum CodecError {
     HardwareUnavailable(String),
 }
 
-/// User preference for H.264 hardware vs software encoding/decoding.
+/// Global user preference for video compression standard (H.265 vs H.264).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodecPreference {
+    /// Prefer H.265 (HEVC) when both host and viewer support hardware H.265, with automatic
+    /// seamless fallback to H.264 otherwise.
+    #[default]
+    Auto,
+    /// Force H.264 compatibility mode (disables H.265 negotiation).
+    H264Only,
+}
+
+impl VideoCodecPreference {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::H264Only,
+            Self::H264Only => Self::Auto,
+        }
+    }
+}
+
+/// User preference for hardware vs software encoding/decoding.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodecPreference {
@@ -119,9 +141,10 @@ impl BgraFrame {
     }
 }
 
-/// Encoded H.264 Annex-B output packet.
+/// Encoded H.264 / H.265 Annex-B output packet.
 #[derive(Debug, Clone)]
 pub struct EncodedPacket {
+    pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
     pub keyframe: bool,
@@ -131,7 +154,7 @@ pub struct EncodedPacket {
 impl EncodedPacket {
     pub fn into_video_frame(self, timestamp_ms: u64) -> relaydesk_proto::VideoFrame {
         relaydesk_proto::VideoFrame {
-            codec: relaydesk_proto::VideoCodec::H264,
+            codec: self.codec,
             width: self.width,
             height: self.height,
             keyframe: self.keyframe,
@@ -178,6 +201,15 @@ pub trait VideoEncoder {
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32);
+
+    /// Video compression standard produced by this encoder instance.
+    fn codec(&self) -> VideoCodec {
+        VideoCodec::H264
+    }
+
+    /// Optional runtime minimum QP floor (used by Windows Media Foundation encoders to keep the
+    /// very first IDR frame lightweight before restoring sharp steady-state QP).
+    fn set_min_qp(&mut self, _min_qp: Option<u32>) {}
 
     /// Pre-initialize internal encoder state for `(width, height)` before the first frame
     /// arrives so hardware/software setup is hidden behind session network handshakes.
@@ -254,10 +286,21 @@ impl WallClockPtsTracker {
     }
 }
 
-/// Abstraction over H.264 video decoders (OpenH264 software, MediaFoundation DXVA, VA-API HW).
-/// Always constructed and used on the dedicated decode thread.
+/// Abstraction over H.264 / H.265 video decoders (OpenH264 SW, MediaFoundation DXVA, VA-API,
+/// Android MediaCodec). Always constructed and used on the dedicated decode thread.
 pub trait VideoDecoder {
     fn decode(&mut self, nal_annex_b: &[u8]) -> Result<Option<BgraFrame>, CodecError>;
+
+    /// Decode a packet while providing authoritative frame dimensions from the wire header
+    /// (avoids complex HEVC SPS parsing when configuring Android `MediaCodec` for H.265).
+    fn decode_with_dims(
+        &mut self,
+        nal_annex_b: &[u8],
+        _width: u32,
+        _height: u32,
+    ) -> Result<Option<BgraFrame>, CodecError> {
+        self.decode(nal_annex_b)
+    }
 
     /// Non-blocking poll for asynchronously buffered output frames (e.g. Android `MediaCodec`)
     /// when a static remote desktop stops sending new input packets.
@@ -266,8 +309,102 @@ pub trait VideoDecoder {
     }
 }
 
+/// Probe whether this platform has a working hardware H.265 (HEVC) decoder.
+pub fn supports_hw_h265_decoder() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        mediacodec_codec::supports_hw_h265_decoder()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        vaapi_codec::supports_hw_h265_decoder()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        mf_codec::supports_hw_h265_decoder()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Probe whether this platform has a working hardware H.265 (HEVC) encoder.
+pub fn supports_hw_h265_encoder() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        vaapi_codec::supports_hw_h265_encoder()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        mf_codec::supports_hw_h265_encoder()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Ordered video codecs this viewer can decode given the user's global codec preferences.
+pub fn supported_viewer_codecs(
+    pref: CodecPreference,
+    video_pref: VideoCodecPreference,
+) -> Vec<VideoCodec> {
+    if pref != CodecPreference::SoftwareOnly
+        && video_pref == VideoCodecPreference::Auto
+        && supports_hw_h265_decoder()
+    {
+        vec![VideoCodec::H265, VideoCodec::H264]
+    } else {
+        vec![VideoCodec::H264]
+    }
+}
+
+/// Pure codec negotiation helper shared by host invite prewarm and `SessionHello` handshake.
+pub fn negotiate_video_codec(
+    viewer_codecs: &[VideoCodec],
+    pref: CodecPreference,
+    video_pref: VideoCodecPreference,
+    host_has_hw_h265: bool,
+) -> VideoCodec {
+    if pref != CodecPreference::SoftwareOnly
+        && video_pref == VideoCodecPreference::Auto
+        && host_has_hw_h265
+        && viewer_codecs.contains(&VideoCodec::H265)
+    {
+        VideoCodec::H265
+    } else {
+        VideoCodec::H264
+    }
+}
+
+/// Preferred codec to pre-warm on an idle host (H.265 when allowed & hardware-backed, else H.264).
+#[cfg(feature = "host")]
+pub fn host_preferred_video_codec(
+    pref: CodecPreference,
+    video_pref: VideoCodecPreference,
+) -> VideoCodec {
+    if pref != CodecPreference::SoftwareOnly
+        && video_pref == VideoCodecPreference::Auto
+        && supports_hw_h265_encoder()
+    {
+        VideoCodec::H265
+    } else {
+        VideoCodec::H264
+    }
+}
+
 /// Create the best available H.264 encoder according to `cfg.preference`.
 pub fn create_encoder(
+    cfg: EncoderConfig,
+) -> Result<(Box<dyn VideoEncoder>, CodecBackend), CodecError> {
+    create_encoder_for(VideoCodec::H264, cfg)
+}
+
+/// Create the best available encoder for `codec` according to `cfg.preference`.
+/// Under `CodecPreference::Auto`, transparently cascades `HW H.265 -> HW H.264 -> SW OpenH264`.
+pub fn create_encoder_for(
+    codec: VideoCodec,
     cfg: EncoderConfig,
 ) -> Result<(Box<dyn VideoEncoder>, CodecBackend), CodecError> {
     match cfg.preference {
@@ -276,12 +413,17 @@ pub fn create_encoder(
             CodecBackend::OpenH264,
         )),
         CodecPreference::Auto => {
-            if let Ok(hw) = try_create_hw_encoder(cfg) {
+            if let Ok(hw) = try_create_hw_encoder_for(codec, cfg) {
                 return Ok(hw);
+            }
+            if codec == VideoCodec::H265
+                && let Ok(hw_h264) = try_create_hw_encoder_for(VideoCodec::H264, cfg)
+            {
+                return Ok(hw_h264);
             }
             Ok((Box::new(OpenH264Encoder::new(cfg)), CodecBackend::OpenH264))
         }
-        CodecPreference::HardwareOnly => try_create_hw_encoder(cfg),
+        CodecPreference::HardwareOnly => try_create_hw_encoder_for(codec, cfg),
     }
 }
 
@@ -289,60 +431,84 @@ pub fn create_encoder(
 pub fn create_decoder(
     pref: CodecPreference,
 ) -> Result<(Box<dyn VideoDecoder>, CodecBackend), CodecError> {
+    create_decoder_for(VideoCodec::H264, pref)
+}
+
+/// Create the best available decoder for `codec` according to `pref`.
+pub fn create_decoder_for(
+    codec: VideoCodec,
+    pref: CodecPreference,
+) -> Result<(Box<dyn VideoDecoder>, CodecBackend), CodecError> {
+    if codec == VideoCodec::H265 {
+        if pref == CodecPreference::SoftwareOnly {
+            return Err(CodecError::HardwareUnavailable(
+                "software H.265 decoder is not available; use H.264".into(),
+            ));
+        }
+        return try_create_hw_decoder_for(VideoCodec::H265);
+    }
     match pref {
         CodecPreference::SoftwareOnly => Ok((
             Box::new(OpenH264Decoder::new()?),
             CodecBackend::OpenH264,
         )),
         CodecPreference::Auto => {
-            if let Ok(hw) = try_create_hw_decoder() {
+            if let Ok(hw) = try_create_hw_decoder_for(VideoCodec::H264) {
                 return Ok(hw);
             }
             Ok((Box::new(OpenH264Decoder::new()?), CodecBackend::OpenH264))
         }
-        CodecPreference::HardwareOnly => try_create_hw_decoder(),
+        CodecPreference::HardwareOnly => try_create_hw_decoder_for(VideoCodec::H264),
     }
 }
 
-fn try_create_hw_encoder(
+fn try_create_hw_encoder_for(
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_variables))]
+    codec: VideoCodec,
     #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_variables))]
     cfg: EncoderConfig,
 ) -> Result<(Box<dyn VideoEncoder>, CodecBackend), CodecError> {
     #[cfg(target_os = "linux")]
     {
-        let enc = VaapiH264Encoder::new(cfg)?;
+        let enc = VaapiVideoEncoder::new_for(codec, cfg)?;
         Ok((Box::new(enc), CodecBackend::Vaapi))
     }
     #[cfg(target_os = "windows")]
     {
-        let enc = MfH264Encoder::new(cfg)?;
+        let enc = MfH264Encoder::new_for(codec, cfg)?;
         Ok((Box::new(enc), CodecBackend::MediaFoundation))
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     Err(CodecError::HardwareUnavailable(
-        "no hardware H.264 encoder registered for this platform".into(),
+        "no hardware video encoder registered for this platform".into(),
     ))
 }
 
-fn try_create_hw_decoder() -> Result<(Box<dyn VideoDecoder>, CodecBackend), CodecError> {
+fn try_create_hw_decoder_for(
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "linux", target_os = "windows")),
+        allow(unused_variables)
+    )]
+    codec: VideoCodec,
+) -> Result<(Box<dyn VideoDecoder>, CodecBackend), CodecError> {
     #[cfg(target_os = "android")]
     {
-        let dec = MediaCodecH264Decoder::new()?;
+        let dec = MediaCodecVideoDecoder::new_for(codec)?;
         Ok((Box::new(dec), CodecBackend::MediaCodec))
     }
     #[cfg(target_os = "linux")]
     {
-        let dec = VaapiH264Decoder::new()?;
+        let dec = VaapiVideoDecoder::new_for(codec)?;
         Ok((Box::new(dec), CodecBackend::Vaapi))
     }
     #[cfg(target_os = "windows")]
     {
-        let dec = MfH264Decoder::new()?;
+        let dec = MfH264Decoder::new_for(codec)?;
         Ok((Box::new(dec), CodecBackend::MediaFoundation))
     }
     #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
     Err(CodecError::HardwareUnavailable(
-        "no hardware H.264 decoder registered for this platform".into(),
+        "no hardware video decoder registered for this platform".into(),
     ))
 }
 
@@ -796,5 +962,51 @@ mod tests {
         let (p4, d4) = pts.next_sample_timing(t0 + Duration::from_secs(120));
         assert_eq!(p4, p3 + d3);
         assert_eq!(d4, 333_333);
+    }
+
+    #[test]
+    fn video_codec_negotiation_prefers_h265_only_when_both_sides_support_and_allow_it() {
+        let both = [VideoCodec::H265, VideoCodec::H264];
+        let h264_only = [VideoCodec::H264];
+
+        assert_eq!(
+            negotiate_video_codec(&both, CodecPreference::Auto, VideoCodecPreference::Auto, true),
+            VideoCodec::H265
+        );
+        assert_eq!(
+            negotiate_video_codec(
+                &both,
+                CodecPreference::Auto,
+                VideoCodecPreference::H264Only,
+                true
+            ),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            negotiate_video_codec(
+                &both,
+                CodecPreference::SoftwareOnly,
+                VideoCodecPreference::Auto,
+                true
+            ),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            negotiate_video_codec(&both, CodecPreference::Auto, VideoCodecPreference::Auto, false),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            negotiate_video_codec(
+                &h264_only,
+                CodecPreference::Auto,
+                VideoCodecPreference::Auto,
+                true
+            ),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            negotiate_video_codec(&[], CodecPreference::Auto, VideoCodecPreference::Auto, true),
+            VideoCodec::H264
+        );
     }
 }

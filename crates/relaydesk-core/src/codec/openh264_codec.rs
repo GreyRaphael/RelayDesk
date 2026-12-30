@@ -129,6 +129,7 @@ impl OpenH264Encoder {
         }
 
         Ok(Some(EncodedPacket {
+            codec: crate::codec::VideoCodec::H264,
             width: w,
             height: h,
             keyframe,
