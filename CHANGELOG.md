@@ -1,5 +1,44 @@
 # 更新日志 (Changelog)
 
+## v0.6.27
+
+发布 **RelayDesk v0.6.27**（2026-12-30）—— 零新增依赖全链路落地 **H.265 (HEVC) 硬件编解码自动协商**（Windows Media Foundation / Android MediaCodec / Linux VA-API），配合 **`DisplayRemoting` 场景优化、首帧动态 MinQP 控峰、延后分辨率枚举**，并在「连接详情」展示实时编码标准、在「应用设置」提供全局视频编码偏好设置。
+
+> **升级提示**：本版本将控制通道协议升级至 `PROTOCOL_VERSION = 3`（用于握手协商 H.265 / H.264 及运行期无缝回退），请将**控制端与被控端同步升级至 `v0.6.27`**；中继服务端推荐同步升级（旧版中继服务端亦可兼容运行，由 `SessionHello` 完成自动协商）。
+
+### 全链路 H.265 (HEVC) 零额外依赖自动协商
+
+- **协议层与服务端零额外 RTT 能力协商（`7f5a8dd`）**：
+  - 复用 `VideoFrame` 现有 `flags` 第 2 位（`VIDEO_FLAG_HEVC = 0x02`）标识 H.265 / H.264，零额外包头开销，保持服务端零拷贝 IDR 感知丢帧逻辑不变。
+  - `CreateSessionRequest` / `SessionInvite`（向后兼容 JSON）及 `SessionHello` 携带控制端支持的视频编码列表；新增 `ControlMsg::SwitchVideoCodec` 支持运行期解码异常时通知被控端毫秒级无缝切换回 H.264。
+- **跨平台 H.265 硬编/硬解抽象与 Linux / Android 适配（`030e052`）**：
+  - 新增 `VideoCodecPreference`（`Auto` 优先 H.265 / `H264Only` 兼容模式）及跨平台能力探测与纯协商逻辑。
+  - **Android**：`MediaCodecVideoDecoder` 原生扩展支持 `video/hevc` 硬解，提取 HEVC Annex-B `VPS(32)/SPS(33)/PPS(34)` 拼装 `csd-0`、识别 `IDR/CRA(19..=21)` 并直接使用帧头分辨率配置，零额外依赖。
+  - **Linux**：基于现有 `kodecs-vaapi` 扩展支持 VA-API `Codec::H265` 硬件编码与硬件解码（覆盖 AMD Mesa / Intel iHD）。
+- **Windows Media Foundation H.265 硬编、`DisplayRemoting` 与首帧动态 MinQP（`97a7229`）**：
+  - 泛化 MF 硬件编码器同时支持 `MFVideoFormat_HEVC` 与 `MFVideoFormat_H264`（显式要求 `MFT_ENUM_FLAG_HARDWARE` 且不做 DXGI Adapter VendorId 过滤，完整兼容 Glenfly Arise1020、AMD AMF、Intel QSV、NVIDIA NVENC，**无需安装微软商店 HEVC 扩展**）。
+  - Windows 控制端自动探测 `CLSID_MSH265DecoderMFT`：已装扩展走 DXVA H.265 硬解，未装扩展（如 Win10 政府版/企业版）自动声明仅支持 H.264 无感回退。
+  - 新增 `CODECAPI_AVScenarioInfo = eAVScenarioInfo_DisplayRemoting` 远控场景提示；待命热身池按协商首选编码器自动预激活热身（如 Glenfly 65fps H.265 MFT）；首帧 IDR 临时使用 `MinQP = 34` 控峰，首帧发出后立刻恢复 `MinQP = 22` 配合静态锐化收敛文字清晰度。
+- **双端零 RTT 协商与延后分辨率枚举（`cb678f4`）**：
+  - 将 `build_display_list()` 的 Win32 分辨率枚举（`EnumDisplaySettingsW`）从首帧抓屏前移至首帧 IDR 发出后立即补发，首帧建连链路直接再省 `~25–33 ms`。
+  - Host `PrewarmedSession` 与 Viewer `PrewarmedDecoder` 并行按协商编码器预热；当 Android/Linux 硬件 H.265 解码出现连续错误或超时时自动发送 `SwitchVideoCodec(H264)` 无缝回退 H.264。
+
+### UI 与全局设置
+
+- **连接详情与全局视频编码设置（`8cf43df`）**：
+  - 「连接详情」面板与「复制连接详情」调试报告新增 **`视频编码 / Video Codec`** 字段，实时显示当前协商/运行中的 `H.265` 或 `H.264`。
+  - 「应用设置 → 画质与外观」新增全局 **`视频编码格式`** 切换项（`优先 H.265` / `仅 H.264`），持久化至 `config.json`，桌面端切换后自动重载并按新偏好重新预热被控端硬编缓存。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.6.27-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（支持在 `SessionInvite` 中零 RTT 透传控制端 H.265/H.264 编解码能力） |
+| `relaydesk-app-v0.6.27-windows-x86_64.zip` | Windows 10/11 客户端（MF 原生 H.265/H.264 硬编免 HEVC 扩展、`DisplayRemoting`、首帧动态 MinQP、延后分辨率枚举、连接详情编码显示与全局设置） |
+| `relaydesk-app-v0.6.27-linux-x86_64.tar.gz` | Linux 客户端（VA-API H.265/H.264 硬编硬解自动协商、连接详情编码显示与全局设置） |
+| `relaydesk-app-v0.6.27-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）控制端（`MediaCodec` H.265/H.264 硬解自动协商与失败回退、连接详情编码显示与全局设置，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.6.26
 
 发布 **RelayDesk v0.6.26**（2026-12-29）—— 针对实机 Android 控制 Windows 10（`Glenfly MFT H.264 Video Encoder` 等硬编显卡）经 WSS 中继在复杂画面下暴露的 **`1.0 fps / 3.4 Mbps` 关键帧风暴**以及 **首帧 ~504 ms 硬件编码器冷启动 + ~150 ms DXGI 建设备耗时**，分 3 项完成端到端根治与首帧再提速。
