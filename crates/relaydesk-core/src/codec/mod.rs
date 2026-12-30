@@ -877,7 +877,6 @@ static HW_H265_ENCODER_UNRELIABLE: AtomicBool = AtomicBool::new(false);
 /// Mark this host's hardware H.265 encoder unreliable for the rest of the process lifetime so
 /// active/future sessions and standby pre-warming stay on H.264.
 #[cfg(any(feature = "host", test))]
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn mark_hw_h265_encoder_unreliable(reason: &str) {
     if !HW_H265_ENCODER_UNRELIABLE.swap(true, Ordering::AcqRel) {
         tracing::warn!(
@@ -1094,13 +1093,66 @@ pub(crate) fn update_if_changed(prev: &mut Vec<u8>, curr: &[u8]) -> bool {
     true
 }
 
+/// Last video codec negotiated/active on this host (`0 = unset`, `1 = H.264`, `2 = H.265`).
+/// Used when replenishing standby HW pre-warming so a viewer consistently using H.264 does not
+/// pay a cold-start penalty on every reconnect.
+#[cfg(feature = "host")]
+static LAST_NEGOTIATED_HOST_CODEC: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "host")]
+pub(crate) fn record_last_negotiated_host_codec(codec: VideoCodec) {
+    let encoded = match codec {
+        VideoCodec::H264 => 1,
+        VideoCodec::H265 => 2,
+    };
+    LAST_NEGOTIATED_HOST_CODEC.store(encoded, Ordering::Release);
+}
+
+#[cfg(all(feature = "host", target_os = "windows"))]
+fn last_negotiated_host_codec() -> Option<VideoCodec> {
+    match LAST_NEGOTIATED_HOST_CODEC.load(Ordering::Acquire) {
+        1 => Some(VideoCodec::H264),
+        2 => Some(VideoCodec::H265),
+        _ => None,
+    }
+}
+
+/// Choose which codec to pre-warm on an idle host after a session ends: respects global host
+/// preferences and H.265 hardware availability, while following the last negotiated codec so
+/// viewers pinned to H.264 reuse a pre-primed H.264 encoder across reconnects.
+#[cfg(any(feature = "host", test))]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn resolve_standby_prewarm_codec(
+    pref: CodecPreference,
+    video_pref: VideoCodecPreference,
+    last_negotiated: Option<VideoCodec>,
+    host_has_hw_h265: bool,
+) -> VideoCodec {
+    if pref == CodecPreference::SoftwareOnly
+        || video_pref == VideoCodecPreference::H264Only
+        || !host_has_hw_h265
+    {
+        return VideoCodec::H264;
+    }
+    match last_negotiated {
+        Some(VideoCodec::H264) => VideoCodec::H264,
+        _ => VideoCodec::H265,
+    }
+}
+
 /// Pre-warm platform hardware GPU/MFT caches (including a standby primed encoder instance on
 /// Windows) while the host is idle so incoming sessions skip both probing and VPU cold start.
 #[cfg(feature = "host")]
 pub(crate) fn prewarm_host_hw_cache(pref: CodecPreference, video_pref: VideoCodecPreference) {
     #[cfg(target_os = "windows")]
     if pref != CodecPreference::SoftwareOnly {
-        let target = host_preferred_video_codec(pref, video_pref);
+        let target = resolve_standby_prewarm_codec(
+            pref,
+            video_pref,
+            last_negotiated_host_codec(),
+            supports_hw_h265_encoder(),
+        );
         mf_codec::prewarm_host_hw_cache(target);
     }
     #[cfg(not(target_os = "windows"))]
@@ -1112,7 +1164,12 @@ pub(crate) fn prewarm_host_hw_cache(pref: CodecPreference, video_pref: VideoCode
 pub(crate) fn replenish_host_hw_cache(pref: CodecPreference, video_pref: VideoCodecPreference) {
     #[cfg(target_os = "windows")]
     if pref != CodecPreference::SoftwareOnly {
-        let target = host_preferred_video_codec(pref, video_pref);
+        let target = resolve_standby_prewarm_codec(
+            pref,
+            video_pref,
+            last_negotiated_host_codec(),
+            supports_hw_h265_encoder(),
+        );
         mf_codec::replenish_host_hw_cache(target);
     }
     #[cfg(not(target_os = "windows"))]
@@ -1122,6 +1179,7 @@ pub(crate) fn replenish_host_hw_cache(pref: CodecPreference, video_pref: VideoCo
 /// Release cached host GPU/MFT probe handles when the host engine stops.
 #[cfg(feature = "host")]
 pub(crate) fn clear_host_hw_cache() {
+    LAST_NEGOTIATED_HOST_CODEC.store(0, Ordering::Release);
     #[cfg(target_os = "windows")]
     mf_codec::clear_host_hw_cache();
 }
@@ -1795,5 +1853,45 @@ mod tests {
     fn mf_encoder_min_qp_only_applies_to_h264_so_h265_cbr_stays_bounded() {
         assert_eq!(mf_encoder_min_qp(VideoCodec::H264), Some(STEADY_MIN_QP));
         assert_eq!(mf_encoder_min_qp(VideoCodec::H265), None);
+    }
+
+    #[test]
+    fn resolve_standby_prewarm_codec_tracks_last_negotiated_and_h265_availability() {
+        assert_eq!(
+            resolve_standby_prewarm_codec(
+                CodecPreference::Auto,
+                VideoCodecPreference::Auto,
+                None,
+                true
+            ),
+            VideoCodec::H265
+        );
+        assert_eq!(
+            resolve_standby_prewarm_codec(
+                CodecPreference::Auto,
+                VideoCodecPreference::Auto,
+                Some(VideoCodec::H264),
+                true
+            ),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            resolve_standby_prewarm_codec(
+                CodecPreference::Auto,
+                VideoCodecPreference::Auto,
+                Some(VideoCodec::H265),
+                false
+            ),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            resolve_standby_prewarm_codec(
+                CodecPreference::Auto,
+                VideoCodecPreference::H264Only,
+                Some(VideoCodec::H265),
+                true
+            ),
+            VideoCodec::H264
+        );
     }
 }
