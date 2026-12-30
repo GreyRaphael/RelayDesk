@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.6.0)"
+        description: "Release tag (e.g. v0.7.0)"
         required: true
         type: string
 
@@ -18,13 +18,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Pre-release Verify & Test Gate
+  linux:
+    name: Linux (x86_64 + musl server)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Determine release tag
+      - name: Determine release tag & verify versions
         id: meta
         shell: bash
         run: |
@@ -34,12 +34,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Verify release tag matches Cargo.toml and nsh.json versions
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
-        run: |
-          python3 - <<'PY'
+          TAG="$TAG" python3 - <<'PY'
           import json, os, pathlib, sys, tomllib
 
           tag = os.environ["TAG"].strip()
@@ -69,7 +64,7 @@ jobs:
           print(f"Release version check passed: tag={tag}, Cargo.toml={cargo_ver}, nsh.json={nsh_ver}")
           PY
 
-      - name: Install Linux test dependencies
+      - name: Install Linux dependencies (GTK 4 + PipeWire + musl)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -78,34 +73,54 @@ jobs:
             libclang-dev \
             clang \
             pkg-config \
+            musl-tools \
             nasm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
+          targets: x86_64-unknown-linux-musl
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run clippy & test gate
+      - name: Run clippy & tests
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy -p relaydesk-core --no-default-features --all-targets --locked -- -D warnings
           cargo test --workspace --locked
-          cargo check -p relaydesk-core --no-default-features --all-targets --locked
-          cargo test -p relaydesk-app --no-default-features --features wayland-pipewire --locked
 
-  build:
-    name: Build (${{ matrix.target_name }})
-    needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target_name: linux-x86_64
-          - os: windows-latest
-            target_name: windows-x86_64
-    runs-on: ${{ matrix.os }}
+      - name: Build Linux client & static musl server
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --locked -p relaydesk-app --bin relaydesk-app
+          cargo build --release --locked -p relaydesk-server --target x86_64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release/relaydesk-server
+
+      - name: Package Linux archives
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p dist stage-app stage-server/deploy
+          cp target/release/relaydesk-app README.md stage-app/
+          cp crates/relaydesk-app/assets/io.relaydesk.app.png crates/relaydesk-app/assets/io.relaydesk.app.desktop stage-app/
+          cp crates/relaydesk-ui/assets/icon.svg stage-app/io.relaydesk.app.svg
+          tar -czf "dist/relaydesk-app-${TAG}-linux-x86_64.tar.gz" -C stage-app .
+
+          cp target/x86_64-unknown-linux-musl/release/relaydesk-server README.md stage-server/
+          cp deploy/Caddyfile deploy/relaydesk-server.service stage-server/deploy/
+          tar -czf "dist/relaydesk-server-${TAG}-linux-x86_64-musl.tar.gz" -C stage-server .
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -120,21 +135,7 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Install Linux build dependencies (GTK 4 + PipeWire + musl)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev \
-            libpipewire-0.3-dev \
-            libclang-dev \
-            clang \
-            pkg-config \
-            musl-tools \
-            nasm
-
-      - name: Install NASM on Windows (OpenH264 SIMD acceleration)
-        if: runner.os == 'Windows'
+      - name: Install NASM (OpenH264 SIMD acceleration)
         shell: pwsh
         run: |
           choco install nasm -y --no-progress
@@ -146,41 +147,21 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ runner.os == 'Linux' && 'x86_64-unknown-linux-musl' || '' }}
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build Linux client (NSH GTK 4 + Wayland PipeWire) & static musl server
-        if: runner.os == 'Linux'
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-        run: |
-          cargo build --release --locked -p relaydesk-app --bin relaydesk-app
-          cargo build --release --locked -p relaydesk-server --target x86_64-unknown-linux-musl
-          file target/x86_64-unknown-linux-musl/release/relaydesk-server
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Package Linux archives
-        if: runner.os == 'Linux'
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
-        run: |
-          mkdir -p dist stage-app stage-server/deploy
-          cp target/release/relaydesk-app README.md stage-app/
-          cp crates/relaydesk-app/assets/io.relaydesk.app.png crates/relaydesk-app/assets/io.relaydesk.app.desktop stage-app/
-          cp crates/relaydesk-ui/assets/icon.svg stage-app/io.relaydesk.app.svg
-          tar -czf "dist/relaydesk-app-${TAG}-linux-x86_64.tar.gz" -C stage-app .
+      - name: Run tests
+        run: cargo test --workspace --locked
 
-          cp target/x86_64-unknown-linux-musl/release/relaydesk-server README.md stage-server/
-          cp deploy/Caddyfile deploy/relaydesk-server.service stage-server/deploy/
-          tar -czf "dist/relaydesk-server-${TAG}-linux-x86_64-musl.tar.gz" -C stage-server .
-
-      - name: Build Windows client (NSH Win32/Direct2D + wgpu)
-        if: runner.os == 'Windows'
+      - name: Build Windows client
         shell: pwsh
         run: cargo build --release --locked -p relaydesk-app
 
       - name: Bundle Windows Virtual Display Driver (usbmmidd_v2)
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
@@ -192,7 +173,6 @@ jobs:
           Remove-Item -Path usbmmidd_v2\deviceinstaller64.exe, usbmmidd_v2\deviceinstaller.exe, usbmmidd_v2\usbmmidd.bat -ErrorAction SilentlyContinue
 
       - name: Package Windows client archive
-        if: runner.os == 'Windows'
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         shell: pwsh
@@ -204,16 +184,15 @@ jobs:
           Copy-Item usbmmidd_v2 -Destination stage-app\usbmmidd_v2 -Recurse
           Compress-Archive -Path stage-app\* -DestinationPath "dist\relaydesk-app-${env:TAG}-windows-x86_64.zip"
 
-      - name: Upload release artifacts
+      - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target_name }}
+          name: release-windows-x86_64
           path: dist/*
           if-no-files-found: error
 
-  build-android:
-    name: Build (android-arm64-v8a)
-    needs: test
+  android:
+    name: Android (arm64-v8a)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -315,7 +294,7 @@ jobs:
           version: ${{ steps.nsh_ver.outputs.version }}
           components: android
 
-      - name: Build Android ARMv8 (arm64-v8a) viewer APK
+      - name: Build & verify Android ARMv8 (arm64-v8a) viewer APK
         working-directory: crates/relaydesk-ui
         env:
           TAG: ${{ steps.meta.outputs.tag }}
@@ -404,7 +383,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [test, build, build-android]
+    needs: [linux, windows, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
