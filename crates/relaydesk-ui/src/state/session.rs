@@ -7,6 +7,7 @@ use crate::video_renderer::{ScaleMode, VideoFrameHub};
 use nsh_base::{Terminal, TerminalApi};
 use nsh_core::prelude::*;
 use relaydesk_core::{
+    codec::VideoCodec,
     config::UiLanguage,
     file_transfer::default_downloads_dir,
     transport::TransportKind,
@@ -114,6 +115,7 @@ pub struct SessionTab {
     // Telemetry & connection status
     pub connected: Signal<bool>,
     pub transport: Signal<Option<TransportKind>>,
+    pub video_codec: Signal<Option<VideoCodec>>,
     pub decoder_backend: Signal<String>,
     pub remote_size: Signal<(u32, u32)>,
     pub fps: Signal<f32>,
@@ -190,6 +192,7 @@ impl SessionTab {
             video_hub,
             connected: signal(false),
             transport: signal(None),
+            video_codec: signal(None),
             decoder_backend: signal(String::new()),
             remote_size: signal((0, 0)),
             fps: signal(0.0),

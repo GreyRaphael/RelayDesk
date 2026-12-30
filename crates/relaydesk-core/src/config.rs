@@ -892,28 +892,34 @@ mod tests {
         obj.insert("privacy_blackout".into(), serde_json::json!(true));
         obj.insert("virtual_display".into(), serde_json::json!(false));
         obj.remove("quality_preset");
+        obj.remove("video_codec_preference");
         let cfg: AppConfig =
             serde_json::from_value(val).expect("legacy config with virtual_display should parse");
         assert_eq!(cfg.device_name, "win-box");
         assert!(cfg.privacy_blackout);
         assert_eq!(cfg.quality_preset, QualityPreset::AutoAbr);
+        assert_eq!(cfg.video_codec_preference, VideoCodecPreference::Auto);
     }
 
     #[test]
-    fn quality_preset_roundtrips_in_config_json() {
+    fn quality_preset_and_video_codec_preference_roundtrip_in_config_json() {
         for preset in [
             QualityPreset::AutoAbr,
             QualityPreset::Smooth,
             QualityPreset::Balanced,
             QualityPreset::High,
         ] {
-            let cfg = AppConfig {
-                quality_preset: preset,
-                ..Default::default()
-            };
-            let json = serde_json::to_string(&cfg).unwrap();
-            let parsed: AppConfig = serde_json::from_str(&json).unwrap();
-            assert_eq!(parsed.quality_preset, preset);
+            for vcodec in [VideoCodecPreference::Auto, VideoCodecPreference::H264Only] {
+                let cfg = AppConfig {
+                    quality_preset: preset,
+                    video_codec_preference: vcodec,
+                    ..Default::default()
+                };
+                let json = serde_json::to_string(&cfg).unwrap();
+                let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+                assert_eq!(parsed.quality_preset, preset);
+                assert_eq!(parsed.video_codec_preference, vcodec);
+            }
         }
     }
 }

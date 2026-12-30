@@ -1,5 +1,8 @@
 use relaydesk_core::{
-    codec::CodecPreference, config::UiLanguage, transport::TransportKind, viewer::QualityPreset,
+    codec::{CodecPreference, VideoCodecPreference},
+    config::UiLanguage,
+    transport::TransportKind,
+    viewer::QualityPreset,
 };
 
 /// Lightweight bilingual UI copy helper (Simplified Chinese default + English).
@@ -79,6 +82,24 @@ impl Tr {
             CodecPreference::Auto => self.pick("自动（优先硬解）", "Auto (HW -> SW)"),
             CodecPreference::SoftwareOnly => self.pick("仅软件 (OpenH264)", "Software (OpenH264)"),
             CodecPreference::HardwareOnly => self.pick("仅硬件加速", "Hardware Only"),
+        }
+    }
+
+    pub fn video_codec_short(self, pref: VideoCodecPreference) -> &'static str {
+        match pref {
+            VideoCodecPreference::Auto => self.pick("优先 H.265", "Auto (H.265)"),
+            VideoCodecPreference::H264Only => self.pick("仅 H.264", "H.264 Only"),
+        }
+    }
+
+    pub fn video_codec_detail(self, pref: VideoCodecPreference) -> &'static str {
+        match pref {
+            VideoCodecPreference::Auto => {
+                self.pick("两端支持时用 H.265，否则回退 H.264", "Uses H.265 when supported")
+            }
+            VideoCodecPreference::H264Only => {
+                self.pick("强制 H.264 兼容模式", "Force H.264 compatibility")
+            }
         }
     }
 
@@ -231,7 +252,8 @@ tr_strings! {
     not_signed_in => ("当前未登录中继服务器", "Not signed in to a relay server"),
     group_video_system => ("画质与外观", "Video & Appearance"),
     quality_preset_label => ("画质模式", "Video Quality"),
-    codec_label => ("H.264 编解码策略", "H.264 Video Codec"),
+    video_codec_label => ("视频编码格式", "Video Codec"),
+    codec_label => ("硬解 / 软解加速", "Codec Acceleration"),
     close_to_tray => ("关闭窗口时最小化到系统托盘", "Minimize to tray on close"),
     appearance_dark => ("深色外观", "Dark Appearance"),
     language_label => ("界面语言", "Language"),
@@ -269,6 +291,7 @@ tr_strings! {
     conn_info_title => ("连接详情", "Connection Details"),
     conn_device => ("目标设备", "Device"),
     conn_transport => ("传输通道", "Transport"),
+    conn_video_codec => ("视频编码", "Video Codec"),
     conn_decoder => ("解码后端", "Decoder"),
     conn_quality => ("画质模式", "Quality"),
     conn_resolution => ("画面分辨率", "Resolution"),

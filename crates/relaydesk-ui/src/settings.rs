@@ -290,16 +290,22 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                             }))
                             // Section 3: Video & Appearance (All platforms)
                             .child(dynamic(move || {
+                                use relaydesk_core::codec::VideoCodecPreference;
                                 use relaydesk_core::viewer::QualityPreset;
                                 let pal = Palette::for_dark(st_video.dark_mode.get());
                                 let tr = st_video.tr();
                                 let cfg = st_video.get_config();
                                 let cur_quality = cfg.quality_preset;
+                                let cur_vcodec = cfg.video_codec_preference;
                                 let presets = [
                                     QualityPreset::AutoAbr,
                                     QualityPreset::Smooth,
                                     QualityPreset::Balanced,
                                     QualityPreset::High,
+                                ];
+                                let vcodec_opts = [
+                                    VideoCodecPreference::Auto,
+                                    VideoCodecPreference::H264Only,
                                 ];
                                 let st_codec = st_video.clone();
                                 let st_dark = st_video.clone();
@@ -350,6 +356,57 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                                 },
                                                                 (!active).then_some(pal.border),
                                                                 move || st_q.set_quality_preset(p),
+                                                            )
+                                                            .flex_1()
+                                                        }),
+                                                    ),
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .gap_2()
+                                                .py(px(4.0))
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            text(tr.video_codec_label())
+                                                                .text_size(px(13.0))
+                                                                .text_color(pal.fg),
+                                                        )
+                                                        .child(
+                                                            text(tr.video_codec_detail(cur_vcodec))
+                                                                .text_size(px(11.5))
+                                                                .text_color(pal.muted),
+                                                        ),
+                                                )
+                                                .child(
+                                                    view().flex_row().gap_1().children(
+                                                        vcodec_opts.into_iter().map(|opt| {
+                                                            let active = opt == cur_vcodec;
+                                                            let st_vc = st_video.clone();
+                                                            action_btn(
+                                                                tr.video_codec_short(opt),
+                                                                if active {
+                                                                    pal.primary
+                                                                } else {
+                                                                    pal.surface_alt
+                                                                },
+                                                                if active {
+                                                                    pal.primary_fg
+                                                                } else {
+                                                                    pal.fg
+                                                                },
+                                                                (!active).then_some(pal.border),
+                                                                move || {
+                                                                    st_vc.set_video_codec_preference(
+                                                                        opt,
+                                                                    )
+                                                                },
                                                             )
                                                             .flex_1()
                                                         }),

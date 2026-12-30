@@ -28,7 +28,7 @@ use crate::video_renderer::{
 use nsh_core::prelude::*;
 use relaydesk_core::{
     HostStatus,
-    codec::CodecPreference,
+    codec::{CodecPreference, VideoCodecPreference},
     config::{AppConfig, SavedDeviceKind, UiLanguage},
     transport::{
         api_client::RelayApiClient,
@@ -440,6 +440,17 @@ impl AppState {
     pub fn cycle_codec_preference(&self) {
         self.update_config(|c| c.codec_preference = c.codec_preference.next());
         self.save_config();
+        if self.is_host_capable() {
+            self.reload_running_host();
+        }
+    }
+
+    pub fn set_video_codec_preference(&self, pref: VideoCodecPreference) {
+        self.update_config(|c| c.video_codec_preference = pref);
+        self.save_config();
+        if self.is_host_capable() {
+            self.reload_running_host();
+        }
     }
 
     pub fn set_quality_preset(&self, preset: relaydesk_core::viewer::QualityPreset) {
@@ -923,6 +934,7 @@ impl AppState {
             os,
             target,
             cfg.codec_preference,
+            cfg.video_codec_preference,
             cfg.quality_preset,
             None,
         );
@@ -993,6 +1005,7 @@ impl AppState {
             resolved_os,
             target,
             cfg.codec_preference,
+            cfg.video_codec_preference,
             cfg.quality_preset,
             Some(key),
         );
@@ -1027,12 +1040,17 @@ impl AppState {
         os: String,
         target: ConnectTarget,
         codec_pref: CodecPreference,
+        video_codec_pref: VideoCodecPreference,
         quality_preset: relaydesk_core::viewer::QualityPreset,
         lan_pin_key: Option<String>,
     ) {
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        let (handle, mut event_rx, driver_fut) =
-            ViewerSession::prepare_managed_with_quality(target, codec_pref, quality_preset);
+        let (handle, mut event_rx, driver_fut) = ViewerSession::prepare_managed_with_options(
+            target,
+            codec_pref,
+            video_codec_pref,
+            quality_preset,
+        );
         let video_hub = Arc::new(VideoFrameHub::new());
         video_hub.set_mobile_cursor_dot(crate::theme::is_mobile());
 
@@ -1154,10 +1172,11 @@ fn handle_viewer_event(
             width,
             height,
             decoder_backend,
-            ..
+            video_codec,
         } => {
             tab.connected.set(true);
             tab.transport.set(Some(transport));
+            tab.video_codec.set(Some(video_codec));
             tab.decoder_backend.set(decoder_backend.to_string());
             if !hostname.is_empty() {
                 tab.title.set(hostname.clone());
@@ -1465,7 +1484,9 @@ fn handle_viewer_event(
         ViewerEvent::DecoderChanged(label) => {
             tab.decoder_backend.set(label.to_string());
         }
-        ViewerEvent::VideoCodecChanged(_) => {}
+        ViewerEvent::VideoCodecChanged(codec) => {
+            tab.video_codec.set(Some(codec));
+        }
         ViewerEvent::Stats { fps, rtt_ms, kbps } => {
             tab.fps.set(fps);
             tab.rtt_ms.set(rtt_ms);

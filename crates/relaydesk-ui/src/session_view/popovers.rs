@@ -310,6 +310,7 @@ struct ConnectionDetailsSnapshot {
     device_title: String,
     remote_os: String,
     transport: Option<relaydesk_core::transport::TransportKind>,
+    video_codec: Option<relaydesk_core::codec::VideoCodec>,
     decoder: String,
     quality: relaydesk_core::viewer::QualityPreset,
     width: u32,
@@ -354,6 +355,11 @@ fn format_connection_details_report(
         tr.conn_transport(),
         tr.transport_label(snap.transport)
     ));
+    let video_codec = snap
+        .video_codec
+        .map(relaydesk_core::codec::VideoCodec::label)
+        .unwrap_or("-");
+    lines.push(format!("{}: {video_codec}", tr.conn_video_codec()));
     let decoder = if snap.decoder.trim().is_empty() {
         "-"
     } else {
@@ -426,6 +432,12 @@ pub(super) fn connection_info_popover(
             let pal = Palette::for_dark(dark.get());
             let tr = crate::i18n::Tr(lang.get());
             let (rw, rh) = t_body.remote_size.get();
+            let video_codec = t_body
+                .video_codec
+                .get()
+                .map(relaydesk_core::codec::VideoCodec::label)
+                .unwrap_or("-")
+                .to_string();
             let decoder_raw = t_body.decoder_backend.get();
             let decoder = if decoder_raw.trim().is_empty() {
                 "-".to_string()
@@ -439,6 +451,7 @@ pub(super) fn connection_info_popover(
                     tr.transport_label(t_body.transport.get()).to_string(),
                     pal,
                 ))
+                .child(kv_row(tr.conn_video_codec(), video_codec, pal))
                 .child(kv_row(tr.conn_decoder(), decoder, pal))
                 .child(kv_row(
                     tr.conn_quality(),
@@ -501,6 +514,7 @@ pub(super) fn connection_info_popover(
                         device_title: t_c.title.get_untracked(),
                         remote_os: t_c.remote_os.get_untracked(),
                         transport: t_c.transport.get_untracked(),
+                        video_codec: t_c.video_codec.get_untracked(),
                         decoder: t_c.decoder_backend.get_untracked(),
                         quality: t_c.quality_preset.get_untracked(),
                         width: w,
@@ -978,40 +992,43 @@ mod tests {
     #[test]
     fn formats_connection_details_report_for_debug_copy() {
         let snap = ConnectionDetailsSnapshot {
-            app_version: "0.6.20",
+            app_version: "0.6.27",
             client_os: "Android",
             device_title: "YSP-HLW-29410".to_string(),
             remote_os: "windows".to_string(),
             transport: Some(TransportKind::RelayWss),
+            video_codec: Some(relaydesk_core::codec::VideoCodec::H265),
             decoder: "HW: MediaCodec".to_string(),
             quality: QualityPreset::AutoAbr,
             width: 1920,
             height: 1080,
             display_index: 1,
             display_count: 2,
-            fps: 8.0,
-            rtt_ms: 30,
-            kbps: 400,
+            fps: 28.5,
+            rtt_ms: 20,
+            kbps: 850,
         };
 
         let zh = format_connection_details_report(&snap, Tr(UiLanguage::Zh));
-        assert!(zh.contains("RelayDesk v0.6.20 (Android)"));
+        assert!(zh.contains("RelayDesk v0.6.27 (Android)"));
         assert!(zh.contains("目标设备: YSP-HLW-29410 (Windows)"));
         assert!(zh.contains("传输通道: WSS 中继"));
+        assert!(zh.contains("视频编码: H.265"));
         assert!(zh.contains("解码后端: HW: MediaCodec"));
         assert!(zh.contains("画质模式: 自动"));
         assert!(zh.contains("画面分辨率: 1920x1080 (2/2)"));
-        assert!(zh.contains("帧率 / 延迟: 8.0 fps / 30 ms"));
-        assert!(zh.contains("实时码率: 400 kbps"));
+        assert!(zh.contains("帧率 / 延迟: 28.5 fps / 20 ms"));
+        assert!(zh.contains("实时码率: 850 kbps"));
 
         let en = format_connection_details_report(&snap, Tr(UiLanguage::En));
         assert!(en.contains("Device: YSP-HLW-29410 (Windows)"));
         assert!(en.contains("Transport: WSS Relay"));
+        assert!(en.contains("Video Codec: H.265"));
         assert!(en.contains("Decoder: HW: MediaCodec"));
         assert!(en.contains("Quality: Auto"));
         assert!(en.contains("Resolution: 1920x1080 (2/2)"));
-        assert!(en.contains("FPS / Latency: 8.0 fps / 30 ms"));
-        assert!(en.contains("Bitrate: 400 kbps"));
+        assert!(en.contains("FPS / Latency: 28.5 fps / 20 ms"));
+        assert!(en.contains("Bitrate: 850 kbps"));
     }
 
     #[test]
@@ -1029,6 +1046,7 @@ mod tests {
             st.connect_lan("127.0.0.1".into(), 1, "123456".into(), None);
             let tab = st.sessions.get_untracked()[0].clone();
             tab.transport.set(Some(TransportKind::RelayWss));
+            tab.video_codec.set(Some(relaydesk_core::codec::VideoCodec::H265));
             tab.decoder_backend.set("HW: MediaCodec".to_string());
             tab.remote_size.set((1920, 1080));
             tab.fps.set(8.0);
@@ -1042,6 +1060,7 @@ mod tests {
         cfg.environment.os = Os::Android;
         let mut app = Headless::start(cfg).expect("headless starts");
         app.wait_for("连接详情").expect("conn info visible");
+        app.wait_for("H.265").expect("video codec visible");
         app.wait_for("HW: MediaCodec").expect("decoder visible");
         app.wait_for("复制连接详情").expect("copy button visible");
 
