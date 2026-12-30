@@ -7,23 +7,18 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use relaydesk_proto::{FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD, SessionChannel};
 use serde::Deserialize;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
 
 const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 /// Exact max wire frame size (`FRAME_HEADER_LEN` + `MAX_FRAME_PAYLOAD` = 16 MiB + 5 B).
 const WS_SESSION_MAX_MESSAGE_SIZE: usize = MAX_FRAME_PAYLOAD + FRAME_HEADER_LEN;
-/// Max queued video frames per direction when the viewer falls behind.
-/// Stale frames are evicted instead of accumulating latency or OOMing the relay.
-const VIDEO_QUEUE_CAP: usize = 8;
 
 #[derive(Debug, Deserialize)]
 pub struct SessionQuery {
@@ -225,15 +220,18 @@ async fn handle_session_socket(
     guard.mark_active();
 
     info!(%session_id, ?ch, "relay channel paired");
-    match ch {
-        SessionChannel::Ctrl => bridge_reliable(host_ws, viewer_ws, cancel_rx).await,
-        SessionChannel::Video => bridge_video_drop_stale(host_ws, viewer_ws, cancel_rx).await,
-    }
+    // Forward both Ctrl and Video via backpressure-preserving pass-through (like RustDesk hbbr).
+    // Deliberately avoid silent relay-side P-frame dropping ("dropping until IDR"): with a long
+    // 60s GOP (1800 frames), silent drops hide congestion from the host (tx_drops=0) while
+    // freezing the viewer at 0 kbps until the next natural IDR. Direct pass-through bounds relay
+    // RAM to a single in-flight frame and propagates TCP backpressure straight back to the host's
+    // `SendBackpressureThrottle`.
+    bridge_passthrough(host_ws, viewer_ws, cancel_rx).await;
     debug!(%session_id, ?ch, "relay channel closed");
 }
 
-/// Low-latency bidirectional forwarding for control messages (mouse, keyboard, clipboard).
-async fn bridge_reliable(
+/// Low-latency, backpressure-preserving bidirectional WebSocket pass-through.
+async fn bridge_passthrough(
     host_ws: WebSocket,
     viewer_ws: WebSocket,
     mut cancel_rx: watch::Receiver<bool>,
@@ -286,190 +284,14 @@ async fn bridge_reliable(
     }
 }
 
-/// Bounded H.264 IDR-aware video relay queue.
-/// - When a fresh IDR keyframe arrives while the queue is backed up (or after drops), evicts all
-///   stale frames so the viewer jumps straight to the newest clean keyframe with minimal latency.
-/// - Once a P-frame is dropped due to overflow, suppresses subsequent broken P-frames until the
-///   next IDR arrives, avoiding macroblock corruption and wasted WAN bandwidth.
-struct VideoRelayQueue {
-    frames: VecDeque<Bytes>,
-    cap: usize,
-    dropping_until_idr: bool,
-}
-
-impl VideoRelayQueue {
-    fn new(cap: usize) -> Self {
-        Self {
-            frames: VecDeque::with_capacity(cap),
-            cap: cap.max(1),
-            dropping_until_idr: false,
-        }
-    }
-
-    fn push(&mut self, frame: Bytes) {
-        let is_idr = relaydesk_proto::is_encoded_video_keyframe(&frame);
-        if is_idr {
-            if self.dropping_until_idr || self.frames.len() >= 2 {
-                self.frames.clear();
-            }
-            self.dropping_until_idr = false;
-            self.frames.push_back(frame);
-            return;
-        }
-        if self.dropping_until_idr {
-            return;
-        }
-        if self.frames.len() >= self.cap {
-            self.dropping_until_idr = true;
-            return;
-        }
-        self.frames.push_back(frame);
-    }
-
-    fn pop(&mut self) -> Option<Bytes> {
-        self.frames.pop_front()
-    }
-}
-
-/// Bounded IDR-aware forwarding for the video channel.
-/// Protects VPS RAM, avoids H.264 P-frame corruption, and keeps latency low on slow links.
-async fn bridge_video_drop_stale(
-    host_ws: WebSocket,
-    viewer_ws: WebSocket,
-    mut cancel_rx: watch::Receiver<bool>,
-) {
-    let (mut h_tx, mut h_rx) = host_ws.split();
-    let (mut v_tx, mut v_rx) = viewer_ws.split();
-
-    let queue = Arc::new(Mutex::new(VideoRelayQueue::new(VIDEO_QUEUE_CAP)));
-    let notify = Arc::new(Notify::new());
-    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    let q_in = Arc::clone(&queue);
-    let n_in = Arc::clone(&notify);
-    let c_in = Arc::clone(&closed);
-
-    let q_out = Arc::clone(&queue);
-    let n_out = Arc::clone(&notify);
-    let c_out = Arc::clone(&closed);
-
-    let cancelled = {
-        let host_reader = async {
-            while let Some(Ok(msg)) = h_rx.next().await {
-                match msg {
-                    Message::Binary(data) => {
-                        if let Ok(mut guard) = q_in.lock() {
-                            guard.push(data);
-                        }
-                        n_in.notify_one();
-                    }
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-            c_in.store(true, std::sync::atomic::Ordering::Release);
-            n_in.notify_one();
-        };
-
-        let viewer_writer = async {
-            loop {
-                let next_frame = q_out.lock().ok().and_then(|mut guard| guard.pop());
-                if let Some(frame) = next_frame {
-                    if v_tx.send(Message::Binary(frame)).await.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                if c_out.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                n_out.notified().await;
-            }
-        };
-
-        // Viewer -> Host on the video channel is normally idle, just observe close/reverse packets.
-        let viewer_reader = async {
-            while let Some(Ok(msg)) = v_rx.next().await {
-                match msg {
-                    Message::Binary(data) => {
-                        if h_tx.send(Message::Binary(data)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-        };
-
-        tokio::select! {
-            _ = wait_cancelled(&mut cancel_rx) => true,
-            _ = async {
-                tokio::select! {
-                    _ = async {
-                        host_reader.await;
-                        std::future::pending::<()>().await;
-                    } => {},
-                    _ = viewer_writer => {},
-                }
-            } => false,
-            _ = viewer_reader => false,
-        }
-    };
-
-    if cancelled {
-        let _ = tokio::time::timeout(CANCEL_CLOSE_TIMEOUT, async {
-            let _ = h_tx.send(Message::Close(None)).await;
-            let _ = v_tx.send(Message::Close(None)).await;
-        })
-        .await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use relaydesk_proto::{VideoFrame, WireFrame};
-
-    fn make_frame(keyframe: bool, tag: u8) -> Bytes {
-        WireFrame::Video(VideoFrame {
-            codec: relaydesk_proto::VideoCodec::H264,
-            width: 1280,
-            height: 720,
-            keyframe,
-            timestamp_ms: tag as u64,
-            data: Bytes::from(vec![tag]),
-        })
-        .encode_bytes()
-        .unwrap()
-    }
+    use super::constant_time_eq;
 
     #[test]
-    fn idr_aware_video_queue_drops_broken_p_frames_and_recovers_on_idr() {
-        let mut q = VideoRelayQueue::new(3);
-        let idr1 = make_frame(true, 1);
-        let p2 = make_frame(false, 2);
-        let p3 = make_frame(false, 3);
-        let p4 = make_frame(false, 4);
-        let p5 = make_frame(false, 5);
-        let idr6 = make_frame(true, 6);
-        let p7 = make_frame(false, 7);
-
-        q.push(idr1.clone());
-        q.push(p2.clone());
-        q.push(p3.clone());
-        // Overflow: p4 triggers dropping_until_idr, and p5 is suppressed cleanly.
-        q.push(p4);
-        q.push(p5);
-        assert!(q.dropping_until_idr);
-        assert_eq!(q.frames.len(), 3);
-
-        // Fresh IDR flushes stale queue immediately and restores P-frame forwarding.
-        q.push(idr6.clone());
-        assert!(!q.dropping_until_idr);
-        q.push(p7.clone());
-        assert_eq!(q.pop(), Some(idr6));
-        assert_eq!(q.pop(), Some(p7));
-        assert_eq!(q.pop(), None);
+    fn constant_time_eq_rejects_mismatched_tokens() {
+        assert!(constant_time_eq(b"session-tok-123", b"session-tok-123"));
+        assert!(!constant_time_eq(b"session-tok-123", b"session-tok-124"));
+        assert!(!constant_time_eq(b"short", b"shorter"));
     }
 }
