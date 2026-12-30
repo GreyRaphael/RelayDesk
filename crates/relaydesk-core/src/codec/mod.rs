@@ -876,7 +876,7 @@ static HW_H265_ENCODER_UNRELIABLE: AtomicBool = AtomicBool::new(false);
 
 /// Mark this host's hardware H.265 encoder unreliable for the rest of the process lifetime so
 /// active/future sessions and standby pre-warming stay on H.264.
-#[cfg(any(feature = "host", test))]
+#[cfg(feature = "host")]
 pub(crate) fn mark_hw_h265_encoder_unreliable(reason: &str) {
     if !HW_H265_ENCODER_UNRELIABLE.swap(true, Ordering::AcqRel) {
         tracing::warn!(
