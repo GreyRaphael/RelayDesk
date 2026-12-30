@@ -1149,7 +1149,9 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
-pub use imp::{MediaCodecVideoDecoder, supports_hw_h265_decoder};
+pub use imp::MediaCodecVideoDecoder;
+#[cfg(target_os = "android")]
+pub(crate) use imp::supports_hw_h265_decoder;
 #[cfg(target_os = "android")]
 pub type MediaCodecH264Decoder = MediaCodecVideoDecoder;
 
