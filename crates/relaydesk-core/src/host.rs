@@ -1322,6 +1322,7 @@ struct StaticRefinementTracker {
     drain_attempts: u8,
     emitted_passes: u16,
     no_output_streak: u8,
+    small_clarity_streak: u8,
 }
 
 impl StaticRefinementTracker {
@@ -1329,6 +1330,10 @@ impl StaticRefinementTracker {
     const HW_CLARITY_BUDGET: u16 = 40;
     const SW_CLARITY_BUDGET: u16 = 12;
     const MAX_NO_OUTPUT_STREAK: u8 = 6;
+    /// Stop static clarity passes early once 2 consecutive packets drop below 2 KB (text already
+    /// razor-sharp), preventing 20 fps idle GPU churn and CBR VBV bit-reservoir inflation.
+    const CLARITY_CONVERGED_MAX_BYTES: usize = 2048;
+    const CLARITY_CONVERGED_STREAK: u8 = 2;
     const DRAIN_INTERVAL: Duration = Duration::from_millis(16);
     const INITIAL_DELAY: Duration = Duration::from_millis(100);
     const MIN_REPEAT_INTERVAL: Duration = Duration::from_millis(33);
@@ -1340,6 +1345,7 @@ impl StaticRefinementTracker {
             drain_attempts: 0,
             emitted_passes: 0,
             no_output_streak: 0,
+            small_clarity_streak: 0,
         }
     }
 
@@ -1360,6 +1366,7 @@ impl StaticRefinementTracker {
         self.drain_attempts = 0;
         self.emitted_passes = 0;
         self.no_output_streak = 0;
+        self.small_clarity_streak = 0;
     }
 
     fn reset(&mut self) {
@@ -1368,6 +1375,7 @@ impl StaticRefinementTracker {
         self.drain_attempts = 0;
         self.emitted_passes = 0;
         self.no_output_streak = 0;
+        self.small_clarity_streak = 0;
     }
 
     fn next_step(
@@ -1415,14 +1423,21 @@ impl StaticRefinementTracker {
     fn on_step_result(
         &mut self,
         kind: RefinementKind,
-        emitted_packet: bool,
+        emitted_bytes: Option<usize>,
         backend: crate::codec::CodecBackend,
     ) {
-        if emitted_packet {
+        if let Some(bytes) = emitted_bytes {
             self.no_output_streak = 0;
             if kind == RefinementKind::ClarityPass {
                 self.emitted_passes = self.emitted_passes.saturating_add(1);
-                if self.emitted_passes >= Self::budget_for(backend) {
+                if bytes < Self::CLARITY_CONVERGED_MAX_BYTES {
+                    self.small_clarity_streak = self.small_clarity_streak.saturating_add(1);
+                } else {
+                    self.small_clarity_streak = 0;
+                }
+                if self.emitted_passes >= Self::budget_for(backend)
+                    || self.small_clarity_streak >= Self::CLARITY_CONVERGED_STREAK
+                {
                     self.active = false;
                 }
             }
@@ -1964,7 +1979,7 @@ fn run_capture_encode_loop(
                             ctrl.request_codec_switch(VideoCodec::H264);
                         }
                         if let Some(FrameOrigin::Refine(kind)) = frame_origin {
-                            refinement.on_step_result(kind, true, backend_kind);
+                            refinement.on_step_result(kind, Some(pkt_len), backend_kind);
                         }
                         let ts = now_ms();
                         let wf = WireFrame::Video(pkt.into_video_frame(ts));
@@ -1992,7 +2007,7 @@ fn run_capture_encode_loop(
                     Ok(None) => {
                         consecutive_encode_errors = 0;
                         if let Some(FrameOrigin::Refine(kind)) = frame_origin {
-                            refinement.on_step_result(kind, false, backend_kind);
+                            refinement.on_step_result(kind, None, backend_kind);
                         }
                         if idr {
                             // Async HW encoders may buffer the first keyframe until 1–3 more frames
@@ -2004,7 +2019,7 @@ fn run_capture_encode_loop(
                     }
                     Err(e) => {
                         if let Some(FrameOrigin::Refine(kind)) = frame_origin {
-                            refinement.on_step_result(kind, false, backend_kind);
+                            refinement.on_step_result(kind, None, backend_kind);
                         }
                         warn!(error = %e, "video encode error");
                     }
@@ -2595,10 +2610,15 @@ mod tests {
                 tracker.next_step(cursor, fps30, CodecBackend::MediaFoundation, true),
                 Some(RefinementKind::AsyncDrain)
             );
-            tracker.on_step_result(RefinementKind::AsyncDrain, true, CodecBackend::MediaFoundation);
+            tracker.on_step_result(
+                RefinementKind::AsyncDrain,
+                Some(512),
+                CodecBackend::MediaFoundation,
+            );
         }
 
-        // Phase 2 runs exactly HW_CLARITY_BUDGET (40) emitted clarity passes at >=33ms spacing.
+        // Phase 2 runs up to HW_CLARITY_BUDGET (40) emitted clarity passes while frames are still
+        // refining (>= 2 KB) at >=33ms spacing.
         for i in 0..StaticRefinementTracker::HW_CLARITY_BUDGET {
             assert_eq!(
                 tracker.next_step(cursor + Duration::from_millis(10), fps30, CodecBackend::MediaFoundation, true),
@@ -2610,7 +2630,11 @@ mod tests {
                 Some(RefinementKind::ClarityPass),
                 "expected clarity pass #{i}"
             );
-            tracker.on_step_result(RefinementKind::ClarityPass, true, CodecBackend::MediaFoundation);
+            tracker.on_step_result(
+                RefinementKind::ClarityPass,
+                Some(8192),
+                CodecBackend::MediaFoundation,
+            );
         }
         // Silent once budget is reached.
         assert_eq!(
@@ -2619,7 +2643,7 @@ mod tests {
         );
 
         // 2. Synchronous SW OpenH264 waits INITIAL_DELAY (100ms), uses smaller SW budget (12),
-        //    and stops early if the encoder keeps skipping frames (`emitted_packet = false`).
+        //    and stops early if the encoder keeps skipping frames (`emitted_bytes = None`).
         let t2 = cursor + Duration::from_secs(2);
         tracker.on_real_frame(t2);
         assert_eq!(
@@ -2632,7 +2656,7 @@ mod tests {
                 tracker.next_step(t_sw, fps30, CodecBackend::OpenH264, false),
                 Some(RefinementKind::ClarityPass)
             );
-            tracker.on_step_result(RefinementKind::ClarityPass, false, CodecBackend::OpenH264);
+            tracker.on_step_result(RefinementKind::ClarityPass, None, CodecBackend::OpenH264);
             t_sw += Duration::from_millis(33);
         }
         assert_eq!(
@@ -2641,11 +2665,46 @@ mod tests {
             "consecutive skipped outputs must terminate refinement early"
         );
 
-        // 3. Reset (display switch / pause) suppresses all pending passes.
-        tracker.on_real_frame(t_sw + Duration::from_secs(2));
+        // 3. Clarity passes early-stop once 2 consecutive packets converge below 2 KB (after
+        //    Phase 1 async drain finishes, even if drain packets themselves were tiny).
+        let t3 = t_sw + Duration::from_secs(2);
+        tracker.on_real_frame(t3);
+        let mut c3 = t3;
+        for _ in 0..StaticRefinementTracker::ASYNC_DRAIN_PASSES {
+            c3 += Duration::from_millis(16);
+            assert_eq!(
+                tracker.next_step(c3, fps30, CodecBackend::MediaFoundation, true),
+                Some(RefinementKind::AsyncDrain)
+            );
+            tracker.on_step_result(
+                RefinementKind::AsyncDrain,
+                Some(256),
+                CodecBackend::MediaFoundation,
+            );
+        }
+        for bytes in [12_000usize, 1_500, 4_000, 1_200, 600] {
+            c3 += Duration::from_millis(33);
+            assert_eq!(
+                tracker.next_step(c3, fps30, CodecBackend::MediaFoundation, true),
+                Some(RefinementKind::ClarityPass)
+            );
+            tracker.on_step_result(
+                RefinementKind::ClarityPass,
+                Some(bytes),
+                CodecBackend::MediaFoundation,
+            );
+        }
+        assert_eq!(
+            tracker.next_step(c3 + Duration::from_secs(1), fps30, CodecBackend::MediaFoundation, true),
+            None,
+            "two consecutive <2KB clarity passes must stop idle refinement early"
+        );
+
+        // 4. Reset (display switch / pause) suppresses all pending passes.
+        tracker.on_real_frame(c3 + Duration::from_secs(2));
         tracker.reset();
         assert_eq!(
-            tracker.next_step(t_sw + Duration::from_secs(3), fps30, CodecBackend::MediaFoundation, true),
+            tracker.next_step(c3 + Duration::from_secs(3), fps30, CodecBackend::MediaFoundation, true),
             None
         );
     }
