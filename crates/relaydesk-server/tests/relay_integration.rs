@@ -134,6 +134,10 @@ async fn end_to_end_login_register_and_dual_channel_relay() {
                 .header("Authorization", &auth)
                 .send_json(&CreateSessionRequest {
                     target_device_id: "win10-work".into(),
+                    supported_codecs: vec![
+                        relaydesk_proto::VideoCodec::H265,
+                        relaydesk_proto::VideoCodec::H264,
+                    ],
                 })
                 .unwrap();
             assert_eq!(resp.status(), 200);
@@ -150,10 +154,18 @@ async fn end_to_end_login_register_and_dual_channel_relay() {
             session_id,
             session_token,
             viewer_name,
+            viewer_codecs,
         } => {
             assert_eq!(session_id, session.session_id);
             assert_eq!(session_token, session.session_token);
             assert_eq!(viewer_name, "gewei");
+            assert_eq!(
+                viewer_codecs,
+                vec![
+                    relaydesk_proto::VideoCodec::H265,
+                    relaydesk_proto::VideoCodec::H264,
+                ]
+            );
         }
         other => panic!("unexpected agent message: {other:?}"),
     }
@@ -183,6 +195,7 @@ async fn end_to_end_login_register_and_dual_channel_relay() {
 
     // Host sends a VideoFrame -> Viewer receives exact frame.
     let vframe = WireFrame::Video(VideoFrame {
+        codec: relaydesk_proto::VideoCodec::H265,
         width: 1920,
         height: 1080,
         keyframe: true,
@@ -312,6 +325,7 @@ async fn tenant_isolation_prevents_cross_user_device_access() {
                 .header("Authorization", &auth)
                 .send_json(&CreateSessionRequest {
                     target_device_id: "alice-pc".into(),
+                    supported_codecs: Vec::new(),
                 })
                 .unwrap()
                 .status()
@@ -1079,6 +1093,7 @@ async fn session_ttl_expiry_and_post_pair_replay_rejection() {
                 .header("Authorization", &auth)
                 .send_json(&CreateSessionRequest {
                     target_device_id: "dev-replay".into(),
+                    supported_codecs: Vec::new(),
                 })
                 .unwrap()
                 .body_mut()
@@ -1125,6 +1140,7 @@ async fn session_ttl_expiry_and_post_pair_replay_rejection() {
     let (mut vh, _) = connect_async(&video_host_url).await.unwrap();
     let (mut vv, _) = connect_async(&video_viewer_url).await.unwrap();
     let vframe = WireFrame::Video(VideoFrame {
+        codec: relaydesk_proto::VideoCodec::H264,
         width: 640,
         height: 480,
         keyframe: true,
@@ -1239,6 +1255,7 @@ async fn active_relay_bridges_terminated_on_kick_device_and_kick_user() {
                 .header("Authorization", &auth)
                 .send_json(&CreateSessionRequest {
                     target_device_id: "dev-1".into(),
+                    supported_codecs: Vec::new(),
                 })
                 .unwrap()
                 .body_mut()
@@ -1283,6 +1300,7 @@ async fn active_relay_bridges_terminated_on_kick_device_and_kick_user() {
     assert_eq!(ch1.next().await.unwrap().unwrap().into_data(), ping);
 
     let keyframe = WireFrame::Video(VideoFrame {
+        codec: relaydesk_proto::VideoCodec::H264,
         width: 320,
         height: 240,
         keyframe: true,
@@ -1343,6 +1361,7 @@ async fn active_relay_bridges_terminated_on_kick_device_and_kick_user() {
                 .header("Authorization", &auth)
                 .send_json(&CreateSessionRequest {
                     target_device_id: "dev-2".into(),
+                    supported_codecs: Vec::new(),
                 })
                 .unwrap()
                 .body_mut()
@@ -1617,6 +1636,7 @@ async fn create_session_filters_lan_addrs_by_peer_public_ip() {
                 .header("X-Real-IP", viewer_ip)
                 .send_json(&CreateSessionRequest {
                     target_device_id: "office-win10".into(),
+                    supported_codecs: Vec::new(),
                 })
                 .unwrap()
                 .body_mut()

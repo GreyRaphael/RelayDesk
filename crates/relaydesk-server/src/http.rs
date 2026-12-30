@@ -272,6 +272,7 @@ pub async fn create_session(
         session_id: session_id.clone(),
         session_token: session_token.clone(),
         viewer_name: user.username,
+        viewer_codecs: req.supported_codecs,
     };
 
     if agent_tx.send(invite).await.is_err() {

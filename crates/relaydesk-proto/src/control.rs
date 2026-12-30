@@ -1,3 +1,4 @@
+use crate::frame::VideoCodec;
 use crate::key::UnifiedKeyCode;
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +64,8 @@ pub enum ControlMsg {
         height: u32,
         hostname: String,
         os: String,
+        /// Ordered video codecs supported by the sender (empty defaults to H.264 only).
+        supported_codecs: Vec<VideoCodec>,
     },
     /// Normalized screen coordinates in [0.0, 1.0].
     MouseMove {
@@ -258,5 +261,9 @@ pub enum ControlMsg {
     /// Human-readable status or error notice sent from host to viewer (e.g. SAS requires service).
     HostNotice {
         message: String,
+    },
+    /// Request the host to switch active video codec mid-session (e.g. H.265 decode fallback to H.264).
+    SwitchVideoCodec {
+        codec: VideoCodec,
     },
 }

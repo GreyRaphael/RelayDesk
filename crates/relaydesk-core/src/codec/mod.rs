@@ -131,6 +131,7 @@ pub struct EncodedPacket {
 impl EncodedPacket {
     pub fn into_video_frame(self, timestamp_ms: u64) -> relaydesk_proto::VideoFrame {
         relaydesk_proto::VideoFrame {
+            codec: relaydesk_proto::VideoCodec::H264,
             width: self.width,
             height: self.height,
             keyframe: self.keyframe,

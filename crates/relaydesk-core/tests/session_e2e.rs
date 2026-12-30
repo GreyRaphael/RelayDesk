@@ -1356,6 +1356,7 @@ async fn e2e_session_hello_protocol_mismatch_disconnects_cleanly() {
             height: 1080,
             hostname: "old-host".into(),
             os: "linux".into(),
+            supported_codecs: Vec::new(),
         }))
         .await
         .unwrap();
@@ -1458,6 +1459,7 @@ async fn e2e_session_hello_protocol_mismatch_disconnects_cleanly() {
             height: 0,
             hostname: String::new(),
             os: "linux".into(),
+            supported_codecs: Vec::new(),
         }))
         .await
         .unwrap();

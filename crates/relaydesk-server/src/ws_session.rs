@@ -433,6 +433,7 @@ mod tests {
 
     fn make_frame(keyframe: bool, tag: u8) -> Bytes {
         WireFrame::Video(VideoFrame {
+            codec: relaydesk_proto::VideoCodec::H264,
             width: 1280,
             height: 720,
             keyframe,

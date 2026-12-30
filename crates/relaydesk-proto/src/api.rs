@@ -1,3 +1,4 @@
+use crate::frame::VideoCodec;
 use serde::{Deserialize, Serialize};
 
 pub const LAN_DISCOVERY_PORT: u16 = 21120;
@@ -34,6 +35,9 @@ pub struct DeviceListResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
     pub target_device_id: String,
+    /// Ordered video codecs decodable by the viewer (optional for older clients/servers).
+    #[serde(default)]
+    pub supported_codecs: Vec<VideoCodec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +87,9 @@ pub enum ServerToAgent {
         session_id: String,
         session_token: String,
         viewer_name: String,
+        /// Ordered video codecs decodable by the inviting viewer (empty on older servers).
+        #[serde(default)]
+        viewer_codecs: Vec<VideoCodec>,
     },
     Pong,
     Error {
@@ -179,5 +186,21 @@ mod tests {
             serde_json::from_slice::<DirectHandshakeReply>(&encoded).unwrap(),
             reply
         );
+    }
+
+    #[test]
+    fn session_api_codecs_default_for_legacy_json() {
+        let req: CreateSessionRequest =
+            serde_json::from_str(r#"{"target_device_id":"dev-1"}"#).unwrap();
+        assert!(req.supported_codecs.is_empty());
+
+        let invite: ServerToAgent = serde_json::from_str(
+            r#"{"type":"session_invite","session_id":"s1","session_token":"t1","viewer_name":"u1"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            invite,
+            ServerToAgent::SessionInvite { viewer_codecs, .. } if viewer_codecs.is_empty()
+        ));
     }
 }

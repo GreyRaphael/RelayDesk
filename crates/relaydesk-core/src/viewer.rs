@@ -1307,6 +1307,7 @@ async fn handle_host_control_msg(
             height,
             hostname,
             os,
+            ..
         } => {
             if protocol_version != PROTOCOL_VERSION {
                 let reason = format!(
@@ -1664,6 +1665,7 @@ async fn run_viewer_transport(
             height: 0,
             hostname: String::new(),
             os: std::env::consts::OS.to_string(),
+            supported_codecs: Vec::new(),
         }))
         .await
     {

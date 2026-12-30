@@ -571,6 +571,7 @@ async fn run_agent_loop(mut ctx: AgentLoopCtx) {
                                             session_id,
                                             session_token,
                                             viewer_name,
+                                            ..
                                         }) => {
                                             info!(%session_id, %viewer_name, "received session invite");
                                             ctx.spawn_invited_session(session_id, session_token);
@@ -972,6 +973,7 @@ async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
                                 height: 0,
                                 hostname: invite.hostname.clone(),
                                 os: std::env::consts::OS.to_string(),
+                                supported_codecs: Vec::new(),
                             }))
                             .await;
                         let _ = relay_transport
@@ -1968,6 +1970,7 @@ async fn run_host_session_with_shutdown(
             height: init_h,
             hostname: hostname.to_string(),
             os: std::env::consts::OS.to_string(),
+            supported_codecs: Vec::new(),
         }))
         .await?;
     transport

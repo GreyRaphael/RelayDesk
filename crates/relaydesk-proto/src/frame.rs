@@ -1,13 +1,33 @@
 use crate::control::ControlMsg;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 pub const FRAME_HEADER_LEN: usize = 5;
 pub const VIDEO_SUBHEADER_LEN: usize = 17; // width(4) + height(4) + flags(1) + ts_ms(8)
 pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;
 
 pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
+pub const VIDEO_FLAG_HEVC: u8 = 0x02;
+
+/// Video compression standard carried inside [`VideoFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    H265,
+}
+
+impl VideoCodec {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::H265 => "H.265",
+        }
+    }
+}
 
 /// Fast zero-copy check on an encoded binary wire frame (`[type:1][len:4][w:4][h:4][flags:1]...`)
 /// used by the relay server to perform H.264 IDR-aware queue eviction without decoding video.
@@ -51,9 +71,10 @@ impl TryFrom<u8> for FrameType {
     }
 }
 
-/// Encoded H.264 video frame (Annex-B byte stream).
+/// Encoded H.264 / H.265 video frame (Annex-B byte stream).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoFrame {
+    pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
     pub keyframe: bool,
@@ -82,7 +103,14 @@ impl WireFrame {
                 buf.put_u32(payload_len as u32);
                 buf.put_u32(v.width);
                 buf.put_u32(v.height);
-                buf.put_u8(if v.keyframe { VIDEO_FLAG_KEYFRAME } else { 0 });
+                let mut flags = 0u8;
+                if v.keyframe {
+                    flags |= VIDEO_FLAG_KEYFRAME;
+                }
+                if v.codec == VideoCodec::H265 {
+                    flags |= VIDEO_FLAG_HEVC;
+                }
+                buf.put_u8(flags);
                 buf.put_u64(v.timestamp_ms);
                 buf.extend_from_slice(&v.data);
                 Ok(buf.freeze())
@@ -139,6 +167,11 @@ impl WireFrame {
                 let flags = payload.get_u8();
                 let timestamp_ms = payload.get_u64();
                 Ok(Self::Video(VideoFrame {
+                    codec: if (flags & VIDEO_FLAG_HEVC) != 0 {
+                        VideoCodec::H265
+                    } else {
+                        VideoCodec::H264
+                    },
                     width,
                     height,
                     keyframe: (flags & VIDEO_FLAG_KEYFRAME) != 0,
@@ -166,6 +199,7 @@ mod tests {
     #[test]
     fn roundtrip_video_frame() {
         let frame = WireFrame::Video(VideoFrame {
+            codec: VideoCodec::H264,
             width: 1920,
             height: 1080,
             keyframe: true,
@@ -178,12 +212,25 @@ mod tests {
         let decoded = WireFrame::decode_bytes(encoded).unwrap();
         assert_eq!(decoded, frame);
 
+        let hevc_frame = WireFrame::Video(VideoFrame {
+            codec: VideoCodec::H265,
+            width: 2560,
+            height: 1440,
+            keyframe: true,
+            timestamp_ms: 42_140,
+            data: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x40, 0x01]),
+        });
+        let hevc_encoded = hevc_frame.encode_bytes().unwrap();
+        assert!(is_encoded_video_keyframe(&hevc_encoded));
+        assert_eq!(WireFrame::decode_bytes(hevc_encoded).unwrap(), hevc_frame);
+
         let p_frame = WireFrame::Video(VideoFrame {
+            codec: VideoCodec::H265,
             width: 1920,
             height: 1080,
             keyframe: false,
             timestamp_ms: 42_156,
-            data: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x41]),
+            data: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x02, 0x01]),
         });
         assert!(!is_encoded_video_keyframe(&p_frame.encode_bytes().unwrap()));
         assert!(!is_encoded_video_keyframe(&[1, 0, 0]));
@@ -191,7 +238,7 @@ mod tests {
 
     #[test]
     fn roundtrip_control_messages() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 3);
         let samples = vec![
             ControlMsg::SessionHello {
                 protocol_version: PROTOCOL_VERSION,
@@ -199,6 +246,10 @@ mod tests {
                 height: 1440,
                 hostname: "work-win10".to_string(),
                 os: "windows".to_string(),
+                supported_codecs: vec![VideoCodec::H265, VideoCodec::H264],
+            },
+            ControlMsg::SwitchVideoCodec {
+                codec: VideoCodec::H264,
             },
             ControlMsg::MouseMove {
                 x_norm: 0.5,
