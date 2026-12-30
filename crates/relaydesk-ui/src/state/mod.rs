@@ -1154,6 +1154,7 @@ fn handle_viewer_event(
             width,
             height,
             decoder_backend,
+            ..
         } => {
             tab.connected.set(true);
             tab.transport.set(Some(transport));
@@ -1464,6 +1465,7 @@ fn handle_viewer_event(
         ViewerEvent::DecoderChanged(label) => {
             tab.decoder_backend.set(label.to_string());
         }
+        ViewerEvent::VideoCodecChanged(_) => {}
         ViewerEvent::Stats { fps, rtt_ms, kbps } => {
             tab.fps.set(fps);
             tab.rtt_ms.set(rtt_ms);

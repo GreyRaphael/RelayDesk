@@ -1,7 +1,11 @@
 use crate::capture::{CursorUpdate, ScreenCapturer};
 use crate::now_ms;
 use crate::clipboard::{ClipboardChange, ClipboardWorker};
-use crate::codec::{EncoderConfig, create_encoder};
+use crate::codec::{
+    EncoderConfig, STARTUP_IDR_MIN_QP, STEADY_MIN_QP, VideoCodec, VideoCodecPreference,
+    create_encoder_for, host_preferred_video_codec, negotiate_video_codec,
+    supports_hw_h265_encoder,
+};
 use crate::file_transfer::{FileTransferEngine, TransferEvent, next_clipboard_batch_id};
 use crate::input::InputInjector;
 use crate::platform::privacy::PrivacyBlackoutGuard;
@@ -38,6 +42,7 @@ pub struct HostConfig {
     pub direct_port: u16,
     pub direct_token: Option<String>,
     pub encoder_cfg: EncoderConfig,
+    pub video_codec_preference: VideoCodecPreference,
     pub enable_lan_discovery: bool,
     /// Report local LAN IPs to the relay server so same-LAN viewers auto-upgrade to direct TCP.
     pub advertise_lan: bool,
@@ -55,6 +60,7 @@ impl HostConfig {
             || self.auth_token != next.auth_token
             || self.direct_port != next.direct_port
             || self.encoder_cfg != next.encoder_cfg
+            || self.video_codec_preference != next.video_codec_preference
             || self.enable_lan_discovery != next.enable_lan_discovery
             || self.advertise_lan != next.advertise_lan
             || (relay_active && self.device_name != next.device_name)
@@ -227,6 +233,7 @@ impl HostEngine {
             let sessions_cnt = Arc::clone(&active_sessions);
             let privacy_lan = Arc::clone(&privacy_coord);
             let cfg_enc = cfg.encoder_cfg;
+            let cfg_vcodec = cfg.video_codec_preference;
             let host_name = Arc::clone(&device_name);
             tokio::spawn(async move {
                 loop {
@@ -250,6 +257,8 @@ impl HostEngine {
                                     b,
                                     None,
                                     cfg_enc,
+                                    cfg_vcodec,
+                                    None,
                                     &hn,
                                     privacy_notice,
                                     sess_sd.clone(),
@@ -260,7 +269,7 @@ impl HostEngine {
                                 }
                                 sc.fetch_sub(1, Ordering::Relaxed);
                                 if !*sess_sd.borrow() {
-                                    spawn_replenish_host_hw_caches(cfg_enc.preference);
+                                    spawn_replenish_host_hw_caches(cfg_enc.preference, cfg_vcodec);
                                 }
                             });
                         }
@@ -288,16 +297,14 @@ impl HostEngine {
 
         ACTIVE_HOST_ENGINES.fetch_add(1, Ordering::AcqRel);
         let prewarm_pref = cfg.encoder_cfg.preference;
+        let prewarm_vcodec = cfg.video_codec_preference;
         tokio::task::spawn_blocking(move || {
             #[cfg(target_os = "windows")]
             {
                 crate::platform::windows::enable_per_monitor_dpi_awareness();
                 crate::platform::windows::prewarm_dxgi_capture_cache();
             }
-            crate::codec::prewarm_host_hw_cache(
-                prewarm_pref,
-                crate::codec::VideoCodecPreference::Auto,
-            );
+            crate::codec::prewarm_host_hw_cache(prewarm_pref, prewarm_vcodec);
         });
 
         Ok(Self {
@@ -456,21 +463,29 @@ struct InvitedSession {
     direct_listener: DirectTcpListener,
     session_id: String,
     session_token: String,
+    viewer_codecs: Vec<VideoCodec>,
     backend: Arc<dyn HostBackendFactory>,
     enc_cfg: EncoderConfig,
+    video_codec_pref: VideoCodecPreference,
     hostname: String,
     privacy_notice: Option<String>,
     shutdown: watch::Receiver<bool>,
 }
 
 impl AgentLoopCtx {
-    fn spawn_invited_session(&self, session_id: String, session_token: String) {
+    fn spawn_invited_session(
+        &self,
+        session_id: String,
+        session_token: String,
+        viewer_codecs: Vec<VideoCodec>,
+    ) {
         let sc = Arc::clone(&self.active_sessions);
         let pc = Arc::clone(&self.privacy_coord);
         let endpoint = self.endpoint.clone();
         let direct_listener = self.direct_listener.clone();
         let backend = Arc::clone(&self.backend);
         let enc_cfg = self.cfg.encoder_cfg;
+        let video_codec_pref = self.cfg.video_codec_preference;
         let hostname = self.cfg.device_name.clone();
         let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
@@ -481,8 +496,10 @@ impl AgentLoopCtx {
                 direct_listener,
                 session_id,
                 session_token,
+                viewer_codecs,
                 backend,
                 enc_cfg,
+                video_codec_pref,
                 hostname,
                 privacy_notice,
                 shutdown: shutdown.clone(),
@@ -492,17 +509,20 @@ impl AgentLoopCtx {
             }
             sc.fetch_sub(1, Ordering::Relaxed);
             if !*shutdown.borrow() {
-                spawn_replenish_host_hw_caches(enc_cfg.preference);
+                spawn_replenish_host_hw_caches(enc_cfg.preference, video_codec_pref);
             }
         });
     }
 }
 
-fn spawn_replenish_host_hw_caches(pref: crate::codec::CodecPreference) {
+fn spawn_replenish_host_hw_caches(
+    pref: crate::codec::CodecPreference,
+    video_pref: VideoCodecPreference,
+) {
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         crate::platform::windows::replenish_dxgi_capture_cache();
-        crate::codec::replenish_host_hw_cache(pref, crate::codec::VideoCodecPreference::Auto);
+        crate::codec::replenish_host_hw_cache(pref, video_pref);
     });
 }
 
@@ -574,10 +594,19 @@ async fn run_agent_loop(mut ctx: AgentLoopCtx) {
                                             session_id,
                                             session_token,
                                             viewer_name,
-                                            ..
+                                            viewer_codecs,
                                         }) => {
-                                            info!(%session_id, %viewer_name, "received session invite");
-                                            ctx.spawn_invited_session(session_id, session_token);
+                                            info!(
+                                                %session_id,
+                                                %viewer_name,
+                                                ?viewer_codecs,
+                                                "received session invite"
+                                            );
+                                            ctx.spawn_invited_session(
+                                                session_id,
+                                                session_token,
+                                                viewer_codecs,
+                                            );
                                         }
                                         Ok(ServerToAgent::Error { message }) => {
                                             warn!(%message, "relay error message");
@@ -617,23 +646,40 @@ type PrewarmedCapturePayload = (Box<dyn ScreenCapturer>, InitialDisplaySnapshot)
 struct PrewarmedIoMeta {
     injector: Box<dyn InputInjector>,
     init_dims: (u32, u32),
-    init_display_list: ControlMsg,
 }
 
 struct CaptureStartParams {
     ctrl: Arc<CaptureControl>,
+    target_codec: VideoCodec,
     video_tx: mpsc::Sender<WireFrame>,
     cap_ctrl_tx: mpsc::Sender<ControlMsg>,
 }
 
-/// Pre-warms BOTH the OS capture/input backend (`create_session_io`) and the H.264 encoder
-/// (`create_encoder` + `prewarm(w, h)`) in parallel with session network handshakes, keeping
+#[inline]
+fn codec_to_u8(codec: VideoCodec) -> u8 {
+    match codec {
+        VideoCodec::H264 => 0,
+        VideoCodec::H265 => 1,
+    }
+}
+
+#[inline]
+fn codec_from_u8(v: u8) -> VideoCodec {
+    match v {
+        1 => VideoCodec::H265,
+        _ => VideoCodec::H264,
+    }
+}
+
+/// Pre-warms BOTH the OS capture/input backend (`create_session_io`) and the video encoder
+/// (`create_encoder_for` + `prewarm(w, h)`) in parallel with session network handshakes, keeping
 /// COM/GPU encoder handles pinned to the dedicated capture/encode OS thread.
 struct PrewarmedSession {
     io_meta_task: tokio::task::JoinHandle<Result<PrewarmedIoMeta>>,
     start_tx: Option<std::sync::mpsc::SyncSender<CaptureStartParams>>,
     worker_thread: Option<std::thread::JoinHandle<()>>,
     preencoded_idr_ready: Arc<AtomicBool>,
+    prewarmed_codec: Arc<AtomicU8>,
 }
 
 /// Cap the pre-encoded initial IDR bitrate so fresh WSS relay connections avoid 300-450 KB
@@ -730,6 +776,7 @@ fn preencode_initial_idr(
 
     if let Some(ref pkt) = initial_idr {
         debug!(
+            codec = pkt.codec.label(),
             bytes = pkt.data.len(),
             width = pkt.width,
             height = pkt.height,
@@ -738,7 +785,7 @@ fn preencode_initial_idr(
             encode_ms,
             repeat_passes,
             startup_bps = effective_enc_cfg.bitrate_bps,
-            "pre-encoded initial H.264 IDR frame during handshake window"
+            "pre-encoded initial video IDR frame during handshake window"
         );
         if !pkt.keyframe {
             initial_idr = None;
@@ -759,20 +806,26 @@ fn preencode_initial_idr(
 }
 
 impl PrewarmedSession {
-    fn spawn(backend: Arc<dyn HostBackendFactory>, enc_cfg: EncoderConfig) -> Self {
+    fn spawn(
+        backend: Arc<dyn HostBackendFactory>,
+        enc_cfg: EncoderConfig,
+        prewarm_codec: VideoCodec,
+    ) -> Self {
         let (cap_tx, cap_rx) = std::sync::mpsc::sync_channel::<PrewarmedCapturePayload>(1);
         let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<CaptureStartParams>(1);
         let preencoded_idr_ready = Arc::new(AtomicBool::new(false));
         let preencoded_idr_ready_worker = Arc::clone(&preencoded_idr_ready);
+        let prewarmed_codec = Arc::new(AtomicU8::new(codec_to_u8(prewarm_codec)));
+        let prewarmed_codec_worker = Arc::clone(&prewarmed_codec);
 
         let worker_thread = std::thread::spawn(move || {
             let mut effective_enc_cfg = enc_cfg;
             let mut startup_enc_cfg = effective_enc_cfg;
             startup_enc_cfg.bitrate_bps = startup_enc_cfg.bitrate_bps.min(INITIAL_IDR_MAX_BPS);
-            let (mut encoder, mut backend_kind) = match create_encoder(startup_enc_cfg) {
+            let (mut encoder, mut backend_kind) = match create_encoder_for(prewarm_codec, startup_enc_cfg) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    warn!(error = %e, "failed to initialize requested H.264 encoder; falling back to OpenH264");
+                    warn!(error = %e, "failed to initialize requested video encoder; falling back to OpenH264");
                     (
                         Box::new(crate::codec::OpenH264Encoder::new(startup_enc_cfg))
                             as Box<dyn crate::codec::VideoEncoder>,
@@ -780,7 +833,13 @@ impl PrewarmedSession {
                     )
                 }
             };
-            info!(encoder = backend_kind.label(), "host H.264 encoder started");
+            encoder.set_min_qp(Some(STARTUP_IDR_MIN_QP));
+            prewarmed_codec_worker.store(codec_to_u8(encoder.codec()), Ordering::Release);
+            info!(
+                encoder = backend_kind.label(),
+                codec = encoder.codec().label(),
+                "host video encoder started"
+            );
 
             let Ok((mut capturer, init)) = cap_rx.recv() else {
                 return;
@@ -801,27 +860,30 @@ impl PrewarmedSession {
                 {
                     warn!(
                         encoder = backend_kind.label(),
+                        codec = encoder.codec().label(),
                         error = %e,
-                        "hardware H.264 encoder prewarm failed; falling back to OpenH264"
+                        "hardware video encoder prewarm failed; falling back to OpenH264"
                     );
                     encoder = Box::new(crate::codec::OpenH264Encoder::new(startup_enc_cfg));
                     backend_kind = crate::codec::CodecBackend::OpenH264;
+                    prewarmed_codec_worker.store(codec_to_u8(encoder.codec()), Ordering::Release);
                     let _ = encoder.prewarm(init.dims.0, init.dims.1);
                 } else {
                     warn!(
                         encoder = backend_kind.label(),
                         error = %e,
-                        "H.264 encoder prewarm failed; will retry on first frame"
+                        "video encoder prewarm failed; will retry on first frame"
                     );
                 }
             }
 
-            let preencoded = preencode_initial_idr(
+            let mut preencoded = preencode_initial_idr(
                 &mut capturer,
                 &mut encoder,
                 &mut backend_kind,
                 startup_enc_cfg,
             );
+            prewarmed_codec_worker.store(codec_to_u8(encoder.codec()), Ordering::Release);
             if preencoded.initial_idr.is_some() {
                 preencoded_idr_ready_worker.store(true, Ordering::Release);
             }
@@ -829,6 +891,27 @@ impl PrewarmedSession {
             let Ok(start) = start_rx.recv() else {
                 return;
             };
+
+            if encoder.codec() != start.target_codec {
+                debug!(
+                    prewarmed = encoder.codec().label(),
+                    negotiated = start.target_codec.label(),
+                    "reconfiguring host encoder to match negotiated viewer codec"
+                );
+                preencoded.initial_idr = None;
+                preencoded_idr_ready_worker.store(false, Ordering::Release);
+                if let Ok((mut switched, switched_backend)) =
+                    create_encoder_for(start.target_codec, startup_enc_cfg)
+                {
+                    switched.set_min_qp(Some(STARTUP_IDR_MIN_QP));
+                    if reports_idle {
+                        switched.set_skip_identical_frames(false);
+                    }
+                    let _ = switched.prewarm(init.dims.0, init.dims.1);
+                    encoder = switched;
+                    backend_kind = switched_backend;
+                }
+            }
 
             run_capture_encode_loop(
                 capturer,
@@ -849,11 +932,9 @@ impl PrewarmedSession {
             let (capturer, injector) = backend.create_session_io()?;
             let init_dims = capturer.dimensions();
             let init_headless = capturer.is_headless();
-            let init_display_list = build_display_list(capturer.as_ref());
-            let init_display_count = match &init_display_list {
-                ControlMsg::DisplayList { displays, .. } => displays.len(),
-                _ => 0,
-            };
+            // Defer `available_resolutions()` (`EnumDisplaySettingsW` loop on Windows) until
+            // right after frame #0 IDR is sent so initial capture starts ~25-33 ms sooner.
+            let init_display_count = capturer.displays().len();
             let snapshot = InitialDisplaySnapshot {
                 dims: init_dims,
                 is_headless: init_headless,
@@ -865,7 +946,6 @@ impl PrewarmedSession {
             Ok(PrewarmedIoMeta {
                 injector,
                 init_dims,
-                init_display_list,
             })
         });
 
@@ -874,11 +954,16 @@ impl PrewarmedSession {
             start_tx: Some(start_tx),
             worker_thread: Some(worker_thread),
             preencoded_idr_ready,
+            prewarmed_codec,
         }
     }
 
     fn preencoded_idr_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.preencoded_idr_ready)
+    }
+
+    fn prewarmed_codec(&self) -> VideoCodec {
+        codec_from_u8(self.prewarmed_codec.load(Ordering::Acquire))
     }
 
     async fn await_io_meta(&mut self) -> Result<PrewarmedIoMeta> {
@@ -890,6 +975,7 @@ impl PrewarmedSession {
     fn attach(
         mut self,
         ctrl: Arc<CaptureControl>,
+        target_codec: VideoCodec,
         video_tx: mpsc::Sender<WireFrame>,
         cap_ctrl_tx: mpsc::Sender<ControlMsg>,
     ) -> Result<std::thread::JoinHandle<()>> {
@@ -904,6 +990,7 @@ impl PrewarmedSession {
         start_tx
             .send(CaptureStartParams {
                 ctrl,
+                target_codec,
                 video_tx,
                 cap_ctrl_tx,
             })
@@ -925,7 +1012,20 @@ impl Drop for PrewarmedSession {
 /// Pre-warms both the capture/input backend and the H.264 encoder in parallel with
 /// network handshakes so DXGI and Media Foundation setup are hidden behind pairing RTT.
 async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
-    let prewarm = PrewarmedSession::spawn(Arc::clone(&invite.backend), invite.enc_cfg);
+    // Select prewarm codec immediately at `t = 0`: when the relay server forwarded `viewer_codecs`,
+    // use exact negotiation; on older servers (empty `viewer_codecs`), prewarm the host's preferred
+    // codec and re-verify once `SessionHello` arrives.
+    let prewarm_codec = if !invite.viewer_codecs.is_empty() {
+        negotiate_video_codec(
+            &invite.viewer_codecs,
+            invite.enc_cfg.preference,
+            invite.video_codec_pref,
+            supports_hw_h265_encoder(),
+        )
+    } else {
+        host_preferred_video_codec(invite.enc_cfg.preference, invite.video_codec_pref)
+    };
+    let prewarm = PrewarmedSession::spawn(Arc::clone(&invite.backend), invite.enc_cfg, prewarm_codec);
 
     let lan_rx = invite
         .direct_listener
@@ -941,13 +1041,14 @@ async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
     .await?;
 
     // Wait for either a LAN direct viewer OR the first control message arriving on the relay channel.
-    let chosen: DualSessionTransport = tokio::select! {
+    let (chosen, viewer_codecs_hello): (DualSessionTransport, Option<Vec<VideoCodec>>) = tokio::select! {
         lan_res = lan_rx => {
             if let Ok(lan_t) = lan_res {
                 info!(session_id = %invite.session_id, "session upgraded to LAN direct");
-                lan_t
+                let fallback_codecs = (!invite.viewer_codecs.is_empty()).then_some(invite.viewer_codecs);
+                (lan_t, fallback_codecs)
             } else {
-                relay_transport
+                (relay_transport, None)
             }
         }
         first_ctrl = tokio::time::timeout(Duration::from_secs(15), relay_transport.ctrl.rx.recv()) => {
@@ -955,6 +1056,7 @@ async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
             match first_ctrl {
                 Ok(Ok(Some(WireFrame::Control(ControlMsg::SessionHello {
                     protocol_version,
+                    supported_codecs,
                     ..
                 })))) => {
                     if protocol_version != PROTOCOL_VERSION {
@@ -990,7 +1092,7 @@ async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
                         anyhow::bail!("{msg}");
                     }
                     info!(session_id = %invite.session_id, "session running over WSS relay");
-                    relay_transport
+                    (relay_transport, Some(supported_codecs))
                 }
                 Ok(Ok(Some(_other))) => {
                     let msg = format!(
@@ -1028,6 +1130,8 @@ async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
         invite.backend,
         Some(prewarm),
         invite.enc_cfg,
+        invite.video_codec_pref,
+        viewer_codecs_hello,
         &invite.hostname,
         invite.privacy_notice,
         invite.shutdown,
@@ -1055,6 +1159,7 @@ struct CaptureControl {
     target_fps: AtomicU8,
     pending_display: AtomicI32,
     pending_resolution: Mutex<Option<(u32, u32)>>,
+    pending_codec: Mutex<Option<VideoCodec>>,
     stream_paused: AtomicBool,
     stop: AtomicBool,
 }
@@ -1074,6 +1179,7 @@ impl CaptureControl {
             target_fps: AtomicU8::new((enc_cfg.max_fps.round() as u8).clamp(5, 120)),
             pending_display: AtomicI32::new(-1),
             pending_resolution: Mutex::new(None),
+            pending_codec: Mutex::new(None),
             stream_paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         })
@@ -1129,6 +1235,16 @@ impl CaptureControl {
         }
     }
 
+    fn request_codec_switch(&self, codec: VideoCodec) {
+        if let Ok(mut slot) = self.pending_codec.lock() {
+            *slot = Some(codec);
+        }
+    }
+
+    fn take_pending_codec(&self) -> Option<VideoCodec> {
+        self.pending_codec.lock().ok().and_then(|mut slot| slot.take())
+    }
+
     fn set_quality(&self, bitrate_bps: u32, max_fps: u8) {
         self.target_bitrate
             .store(bitrate_bps.clamp(250_000, 20_000_000), Ordering::Relaxed);
@@ -1145,6 +1261,8 @@ impl CaptureControl {
 
 struct HostSessionState {
     capture: Arc<CaptureControl>,
+    enc_cfg: EncoderConfig,
+    video_codec_pref: VideoCodecPreference,
     injector: Box<dyn InputInjector>,
     clipboard: ClipboardWorker,
     file_engine: FileTransferEngine,
@@ -1426,6 +1544,8 @@ fn run_capture_encode_loop(
     let mut diag_bytes: u64 = 0;
     let mut diag_max_bytes: usize = 0;
     let mut diag_tx_drops: u32 = 0;
+    let mut steady_min_qp_restored = false;
+    let mut initial_display_list_sent = false;
 
     if let Some(pkt) = preencoded.initial_idr {
         let pkt_len = pkt.data.len();
@@ -1433,6 +1553,8 @@ fn run_capture_encode_loop(
         ctrl.force_idr.store(false, Ordering::Release);
         ctrl.mark_idr_emitted(now);
         emitted_any_packet = true;
+        encoder.set_min_qp(Some(STEADY_MIN_QP));
+        steady_min_qp_restored = true;
         if reports_idle {
             refinement.on_real_frame(now);
         }
@@ -1445,6 +1567,16 @@ fn run_capture_encode_loop(
             diag_bytes = diag_bytes.saturating_add(pkt_len as u64);
             diag_max_bytes = diag_max_bytes.max(pkt_len);
         }
+        // Send full display + resolution modes list right after frame #0 IDR is queued for TX
+        // so `EnumDisplaySettingsW` never blocks first-frame latency.
+        let dl = build_display_list(capturer.as_ref());
+        if let ControlMsg::DisplayList { displays, .. } = &dl {
+            last_display_count = displays.len();
+        }
+        last_display_count_check = Instant::now();
+        if cap_ctrl_tx.try_send(dl).is_ok() {
+            initial_display_list_sent = true;
+        }
     }
 
     while !ctrl.stop.load(Ordering::Relaxed) {
@@ -1454,6 +1586,40 @@ fn run_capture_encode_loop(
                 continue;
             }
             let loop_start = Instant::now();
+            if let Some(next_codec) = ctrl.take_pending_codec()
+                && next_codec != encoder.codec()
+            {
+                let mut switch_cfg = effective_enc_cfg;
+                switch_cfg.bitrate_bps = applied_bitrate;
+                match create_encoder_for(next_codec, switch_cfg) {
+                    Ok((mut switched, switched_backend)) => {
+                        switched.set_min_qp(Some(STEADY_MIN_QP));
+                        if reports_idle {
+                            switched.set_skip_identical_frames(false);
+                        }
+                        let _ = switched.prewarm(last_dims.0, last_dims.1);
+                        encoder = switched;
+                        backend_kind = switched_backend;
+                        steady_min_qp_restored = true;
+                        consecutive_encode_errors = 0;
+                        prime_frames_left = 0;
+                        refinement.reset();
+                        ctrl.request_keyframe();
+                        info!(
+                            codec = encoder.codec().label(),
+                            encoder = backend_kind.label(),
+                            "switched active host video encoder codec"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            requested = next_codec.label(),
+                            error = %e,
+                            "failed to switch host video codec; keeping current encoder"
+                        );
+                    }
+                }
+            }
             if backpressure.take_recovery_idr(loop_start, video_tx.capacity() > 0) {
                 ctrl.request_keyframe();
             }
@@ -1623,7 +1789,20 @@ fn run_capture_encode_loop(
                         visible,
                     },
                 };
-                let _ = cap_ctrl_tx.try_send(msg);
+                if cap_ctrl_tx.try_send(msg).is_err() {
+                    // Best-effort cursor updates; drop under transient backpressure.
+                }
+            }
+
+            if !initial_display_list_sent && frame_to_encode.is_none() {
+                let dl = build_display_list(capturer.as_ref());
+                if let ControlMsg::DisplayList { displays, .. } = &dl {
+                    last_display_count = displays.len();
+                }
+                last_display_count_check = Instant::now();
+                if cap_ctrl_tx.try_send(dl).is_ok() {
+                    initial_display_list_sent = true;
+                }
             }
 
             if let Some(bgra) = frame_to_encode {
@@ -1673,6 +1852,10 @@ fn run_capture_encode_loop(
                         emitted_any_packet = true;
                         consecutive_encode_errors = 0;
                         prime_frames_left = 0;
+                        if !steady_min_qp_restored {
+                            encoder.set_min_qp(Some(STEADY_MIN_QP));
+                            steady_min_qp_restored = true;
+                        }
                         if pkt_is_idr {
                             ctrl.mark_idr_emitted(Instant::now());
                         }
@@ -1690,6 +1873,16 @@ fn run_capture_encode_loop(
                             diag_packets = diag_packets.saturating_add(1);
                             diag_bytes = diag_bytes.saturating_add(pkt_len as u64);
                             diag_max_bytes = diag_max_bytes.max(pkt_len);
+                        }
+                        if !initial_display_list_sent {
+                            let dl = build_display_list(capturer.as_ref());
+                            if let ControlMsg::DisplayList { displays, .. } = &dl {
+                                last_display_count = displays.len();
+                            }
+                            last_display_count_check = Instant::now();
+                            if cap_ctrl_tx.try_send(dl).is_ok() {
+                                initial_display_list_sent = true;
+                            }
                         }
                     }
                     Ok(None) => {
@@ -1735,6 +1928,7 @@ fn run_capture_encode_loop(
                         0.0
                     };
                     debug!(
+                        codec = encoder.codec().label(),
                         fps = format_args!("{:.1}", (diag_packets as f64) / elapsed_s),
                         kbps = ((diag_bytes as f64 * 8.0) / 1000.0 / elapsed_s) as u32,
                         avg_cap_ms = format_args!("{avg_cap_ms:.1}"),
@@ -1788,7 +1982,9 @@ async fn handle_host_control_msg(
 ) -> HostControlStep {
     match msg {
         ControlMsg::SessionHello {
-            protocol_version, ..
+            protocol_version,
+            supported_codecs,
+            ..
         } => {
             if protocol_version != PROTOCOL_VERSION {
                 let reason = format!(
@@ -1806,6 +2002,25 @@ async fn handle_host_control_msg(
                     .await;
                 return HostControlStep::ProtocolMismatch(reason);
             }
+            let negotiated = negotiate_video_codec(
+                &supported_codecs,
+                state.enc_cfg.preference,
+                state.video_codec_pref,
+                supports_hw_h265_encoder(),
+            );
+            state.capture.request_codec_switch(negotiated);
+        }
+        ControlMsg::SwitchVideoCodec { codec } => {
+            let target = match codec {
+                VideoCodec::H265 => negotiate_video_codec(
+                    &[VideoCodec::H265],
+                    state.enc_cfg.preference,
+                    state.video_codec_pref,
+                    supports_hw_h265_encoder(),
+                ),
+                VideoCodec::H264 => VideoCodec::H264,
+            };
+            state.capture.request_codec_switch(target);
         }
         ControlMsg::RequestKeyframe => state.capture.request_keyframe_from_peer(),
         ControlMsg::SetStreamPaused { paused } => state.capture.set_paused(paused),
@@ -1948,21 +2163,40 @@ async fn handle_host_clipboard_change(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_host_session_with_shutdown(
     mut transport: DualSessionTransport,
     backend: Arc<dyn HostBackendFactory>,
     prewarmed: Option<PrewarmedSession>,
     enc_cfg: EncoderConfig,
+    video_codec_pref: VideoCodecPreference,
+    viewer_codecs_hello: Option<Vec<VideoCodec>>,
     hostname: &str,
     privacy_notice: Option<String>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     // Run platform backend + encoder initialization off Tokio async workers (and in parallel
     // with network handshakes when prewarmed by `accept_invited_session`).
-    let mut prewarm = prewarmed.unwrap_or_else(|| PrewarmedSession::spawn(backend, enc_cfg));
+    let mut prewarm = prewarmed
+        .unwrap_or_else(|| PrewarmedSession::spawn(backend, enc_cfg, VideoCodec::H264));
     let io_meta = prewarm.await_io_meta().await?;
     let (init_w, init_h) = io_meta.init_dims;
     let injector = io_meta.injector;
+
+    let target_codec = match viewer_codecs_hello.as_deref() {
+        Some(codecs) => negotiate_video_codec(
+            codecs,
+            enc_cfg.preference,
+            video_codec_pref,
+            supports_hw_h265_encoder(),
+        ),
+        None => VideoCodec::H264,
+    };
+    let active_codec = if prewarm.prewarmed_codec() == target_codec {
+        prewarm.prewarmed_codec()
+    } else {
+        target_codec
+    };
 
     transport
         .ctrl
@@ -1973,13 +2207,8 @@ async fn run_host_session_with_shutdown(
             height: init_h,
             hostname: hostname.to_string(),
             os: std::env::consts::OS.to_string(),
-            supported_codecs: Vec::new(),
+            supported_codecs: vec![active_codec],
         }))
-        .await?;
-    transport
-        .ctrl
-        .tx
-        .send(&WireFrame::Control(io_meta.init_display_list))
         .await?;
     if let Some(message) = privacy_notice {
         let _ = transport
@@ -1992,7 +2221,7 @@ async fn run_host_session_with_shutdown(
     let capture = CaptureControl::new(enc_cfg, prewarm.preencoded_idr_flag());
     let (video_tx, mut video_rx) = mpsc::channel::<WireFrame>(4);
     let (cap_ctrl_tx, mut cap_ctrl_rx) = mpsc::channel::<ControlMsg>(64);
-    let capture_thread = prewarm.attach(Arc::clone(&capture), video_tx, cap_ctrl_tx)?;
+    let capture_thread = prewarm.attach(Arc::clone(&capture), target_codec, video_tx, cap_ctrl_tx)?;
 
     let mut video_sender = transport.video.tx;
     let video_send_task = tokio::spawn(async move {
@@ -2009,6 +2238,8 @@ async fn run_host_session_with_shutdown(
     let (aux_ctrl_tx, mut aux_ctrl_rx) = mpsc::channel::<ControlMsg>(256);
     let mut state = HostSessionState {
         capture,
+        enc_cfg,
+        video_codec_pref,
         injector,
         clipboard,
         file_engine: FileTransferEngine::new(),
@@ -2302,6 +2533,7 @@ mod tests {
                 dropped: Arc::clone(&dropped),
             }),
             enc_cfg,
+            VideoCodec::H264,
         );
         let _ = abandoned.await_io_meta().await.unwrap();
         let worker = abandoned.worker_thread.take().unwrap();
@@ -2319,6 +2551,7 @@ mod tests {
                 dropped: Arc::clone(&dropped2),
             }),
             enc_cfg,
+            VideoCodec::H264,
         );
         let meta = active.await_io_meta().await.unwrap();
         assert_eq!(meta.init_dims, (320, 180));
@@ -2333,13 +2566,20 @@ mod tests {
         );
         let ctrl = CaptureControl::new(enc_cfg, ready_flag);
         let (video_tx, mut video_rx) = mpsc::channel(4);
-        let (cap_ctrl_tx, _cap_ctrl_rx) = mpsc::channel(8);
-        let handle = active.attach(Arc::clone(&ctrl), video_tx, cap_ctrl_tx).unwrap();
+        let (cap_ctrl_tx, mut cap_ctrl_rx) = mpsc::channel(8);
+        let handle = active
+            .attach(Arc::clone(&ctrl), VideoCodec::H264, video_tx, cap_ctrl_tx)
+            .unwrap();
         let first = tokio::time::timeout(Duration::from_secs(3), video_rx.recv())
             .await
             .expect("first frame should arrive")
             .expect("video channel open");
         assert!(matches!(first, WireFrame::Video(vf) if vf.keyframe && vf.width == 320));
+        let deferred_dl = tokio::time::timeout(Duration::from_secs(3), cap_ctrl_rx.recv())
+            .await
+            .expect("deferred DisplayList should arrive right after initial IDR")
+            .expect("ctrl channel open");
+        assert!(matches!(deferred_dl, ControlMsg::DisplayList { .. }));
         // Startup peer RequestKeyframe is deduplicated once; immediate repeat stays rate-limited
         // by PEER_IDR_COOLDOWN after the pre-encoded IDR, then is honored once cooldown elapses.
         ctrl.force_idr.store(false, Ordering::Release);
@@ -2372,6 +2612,7 @@ mod tests {
                 preference: crate::codec::CodecPreference::SoftwareOnly,
                 ..Default::default()
             },
+            video_codec_preference: VideoCodecPreference::Auto,
             enable_lan_discovery: false,
             advertise_lan: false,
             privacy_blackout: false,

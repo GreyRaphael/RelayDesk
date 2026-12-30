@@ -1,4 +1,4 @@
-use crate::codec::CodecPreference;
+use crate::codec::{CodecPreference, VideoCodecPreference};
 use crate::viewer::QualityPreset;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -126,9 +126,12 @@ pub struct AppConfig {
     pub wayland_restore_token: Option<String>,
     pub bitrate_bps: u32,
     pub max_fps: u8,
-    /// Hardware/software H.264 codec preference (defaults to `Auto`).
+    /// Hardware/software codec backend preference (defaults to `Auto`).
     #[serde(default)]
     pub codec_preference: CodecPreference,
+    /// Video compression standard preference: `Auto` (prefer H.265) or `H264Only`.
+    #[serde(default)]
+    pub video_codec_preference: VideoCodecPreference,
     /// Default viewer video quality preset (defaults to `AutoAbr`).
     #[serde(default)]
     pub quality_preset: QualityPreset,
@@ -171,6 +174,7 @@ impl Default for AppConfig {
             bitrate_bps: 3_000_000,
             max_fps: 30,
             codec_preference: CodecPreference::Auto,
+            video_codec_preference: VideoCodecPreference::Auto,
             quality_preset: QualityPreset::AutoAbr,
             minimize_to_tray: true,
             saved_devices: Vec::new(),
@@ -212,6 +216,7 @@ impl AppConfig {
                 skip_identical_frames: true,
                 preference: self.codec_preference,
             },
+            video_codec_preference: self.video_codec_preference,
             enable_lan_discovery: true,
             advertise_lan: true,
             privacy_blackout: self.privacy_blackout,

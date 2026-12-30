@@ -3,7 +3,8 @@ use crate::clipboard::{
 };
 use crate::now_ms;
 use crate::codec::{
-    BgraFrame, CodecBackend, CodecPreference, OpenH264Decoder, VideoDecoder, create_decoder,
+    BgraFrame, CodecBackend, CodecPreference, OpenH264Decoder, VideoCodec, VideoCodecPreference,
+    VideoDecoder, create_decoder_for, supported_viewer_codecs,
 };
 use crate::file_transfer::{FileTransferEngine, TransferEvent, next_clipboard_batch_id};
 use crate::transport::{
@@ -206,6 +207,7 @@ pub enum ViewerEvent {
         width: u32,
         height: u32,
         decoder_backend: &'static str,
+        video_codec: VideoCodec,
     },
     Frame(BgraFrame),
     Displays {
@@ -265,6 +267,7 @@ pub enum ViewerEvent {
     TunnelsUpdated(Vec<TunnelRuleInfo>),
     Notice(String),
     DecoderChanged(&'static str),
+    VideoCodecChanged(VideoCodec),
     Stats {
         fps: f32,
         rtt_ms: u64,
@@ -596,6 +599,25 @@ impl ViewerSession {
         mpsc::Receiver<ViewerEvent>,
         impl std::future::Future<Output = ()> + Send + 'static,
     ) {
+        Self::prepare_managed_with_options(
+            target,
+            codec_pref,
+            VideoCodecPreference::Auto,
+            initial_quality,
+        )
+    }
+
+    /// Like [`Self::prepare_managed_with_quality`], with an explicit global [`VideoCodecPreference`].
+    pub fn prepare_managed_with_options(
+        target: ConnectTarget,
+        codec_pref: CodecPreference,
+        video_codec_pref: VideoCodecPreference,
+        initial_quality: QualityPreset,
+    ) -> (
+        ViewerHandle,
+        mpsc::Receiver<ViewerEvent>,
+        impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
         let (handle, event_rx, mut cmd_rx, channels) = ViewerDriverChannels::pair();
 
         let driver = async move {
@@ -611,16 +633,23 @@ impl ViewerSession {
                     break;
                 }
 
-                // Pre-create the OS H.264 decoder (Android MediaCodec / Windows MF / Linux VA-API)
+                let viewer_codecs = supported_viewer_codecs(codec_pref, video_codec_pref);
+                let preferred_codec = viewer_codecs
+                    .first()
+                    .copied()
+                    .unwrap_or(VideoCodec::H264);
+
+                // Pre-create the OS video decoder (Android MediaCodec / Windows MF / Linux VA-API)
                 // in parallel with network handshakes so decoder init is hidden behind connect RTT.
-                let prewarmed_decoder = PrewarmedDecoder::spawn(codec_pref);
-                let connect_res = connect_target(&target).await;
+                let prewarmed_decoder = PrewarmedDecoder::spawn(preferred_codec, codec_pref);
+                let connect_res = connect_target(&target, &viewer_codecs).await;
                 let (disconnect_reason, fatal_rejection) = match connect_res {
                     Ok(transport) => {
                         attempt = 0;
                         let exit = run_viewer_transport(
                             transport,
                             codec_pref,
+                            viewer_codecs,
                             Some(prewarmed_decoder),
                             &channels,
                             &mut cmd_rx,
@@ -703,11 +732,17 @@ impl ViewerSession {
         target: ConnectTarget,
         codec_pref: CodecPreference,
     ) -> Result<(ViewerHandle, mpsc::Receiver<ViewerEvent>)> {
-        let prewarmed_decoder = PrewarmedDecoder::spawn(codec_pref);
-        let transport = connect_target(&target).await?;
+        let viewer_codecs = supported_viewer_codecs(codec_pref, VideoCodecPreference::Auto);
+        let preferred_codec = viewer_codecs
+            .first()
+            .copied()
+            .unwrap_or(VideoCodec::H264);
+        let prewarmed_decoder = PrewarmedDecoder::spawn(preferred_codec, codec_pref);
+        let transport = connect_target(&target, &viewer_codecs).await?;
         Ok(Self::start_with_transport_and_decoder(
             transport,
             codec_pref,
+            viewer_codecs,
             Some(prewarmed_decoder),
         ))
     }
@@ -716,12 +751,14 @@ impl ViewerSession {
         transport: DualSessionTransport,
         codec_pref: CodecPreference,
     ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
-        Self::start_with_transport_and_decoder(transport, codec_pref, None)
+        let viewer_codecs = supported_viewer_codecs(codec_pref, VideoCodecPreference::Auto);
+        Self::start_with_transport_and_decoder(transport, codec_pref, viewer_codecs, None)
     }
 
     fn start_with_transport_and_decoder(
         transport: DualSessionTransport,
         codec_pref: CodecPreference,
+        viewer_codecs: Vec<VideoCodec>,
         prewarmed_decoder: Option<PrewarmedDecoder>,
     ) -> (ViewerHandle, mpsc::Receiver<ViewerEvent>) {
         let (handle, event_rx, mut cmd_rx, channels) = ViewerDriverChannels::pair();
@@ -731,6 +768,7 @@ impl ViewerSession {
             let exit = run_viewer_transport(
                 transport,
                 codec_pref,
+                viewer_codecs,
                 prewarmed_decoder,
                 &channels,
                 &mut cmd_rx,
@@ -748,7 +786,10 @@ impl ViewerSession {
     }
 }
 
-async fn connect_target(target: &ConnectTarget) -> Result<DualSessionTransport> {
+async fn connect_target(
+    target: &ConnectTarget,
+    viewer_codecs: &[VideoCodec],
+) -> Result<DualSessionTransport> {
     match target {
         ConnectTarget::Relay {
             endpoint,
@@ -756,7 +797,7 @@ async fn connect_target(target: &ConnectTarget) -> Result<DualSessionTransport> 
             target_device_id,
         } => {
             let api = RelayApiClient::new(endpoint.clone())?;
-            connect_relay_or_lan(&api, auth_token, target_device_id).await
+            connect_relay_or_lan(&api, auth_token, target_device_id, viewer_codecs).await
         }
         ConnectTarget::DirectLan {
             ip,
@@ -815,8 +856,11 @@ async fn connect_relay_or_lan(
     api: &RelayApiClient,
     auth_token: &str,
     target_device_id: &str,
+    viewer_codecs: &[VideoCodec],
 ) -> Result<DualSessionTransport> {
-    let session = api.create_session(auth_token, target_device_id).await?;
+    let session = api
+        .create_session_with_codecs(auth_token, target_device_id, viewer_codecs.to_vec())
+        .await?;
     if let Some(port) = session
         .target_direct_port
         .filter(|_| !session.target_lan_addrs.is_empty())
@@ -889,10 +933,19 @@ fn is_idr_annex_b(buf: &[u8]) -> bool {
     false
 }
 
-/// Stateful H.264 decode worker managing asynchronous HW decoders (e.g. Android MediaCodec),
-/// steady-state `poll_output()` draining, and transparent fallback to OpenH264 with IDR replay.
+struct EncodedVideoInput {
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    keyframe: bool,
+    data: bytes::Bytes,
+}
+
+/// Stateful H.264 / H.265 decode worker managing asynchronous HW decoders (e.g. Android MediaCodec),
+/// dynamic codec switching, steady-state `poll_output()` draining, and transparent fallback.
 struct VideoDecodeWorker {
     decoder: Box<dyn VideoDecoder>,
+    active_codec: VideoCodec,
     backend: CodecBackend,
     codec_pref: CodecPreference,
     consecutive_errors: u32,
@@ -901,6 +954,7 @@ struct VideoDecodeWorker {
     decoded_any: bool,
     hw_pending_since: Option<Instant>,
     last_idr_nal: Option<bytes::Bytes>,
+    h265_fallback_requested: bool,
     poll_interval: Duration,
     stall_fallback_timeout: Duration,
     silent_grace: Duration,
@@ -910,11 +964,13 @@ struct VideoDecodeWorker {
 impl VideoDecodeWorker {
     fn new(
         decoder: Box<dyn VideoDecoder>,
+        active_codec: VideoCodec,
         backend: CodecBackend,
         codec_pref: CodecPreference,
     ) -> Self {
         Self {
             decoder,
+            active_codec,
             backend,
             codec_pref,
             consecutive_errors: 0,
@@ -923,6 +979,7 @@ impl VideoDecodeWorker {
             decoded_any: false,
             hw_pending_since: None,
             last_idr_nal: None,
+            h265_fallback_requested: false,
             poll_interval: Duration::from_millis(10),
             stall_fallback_timeout: Duration::from_millis(1500),
             silent_grace: Duration::from_millis(300),
@@ -952,6 +1009,36 @@ impl VideoDecodeWorker {
         let _ = event_tx.try_send(ViewerEvent::Frame(bgra));
     }
 
+    fn fallback_from_h265_to_h264(
+        &mut self,
+        reason: &str,
+        event_tx: &mpsc::Sender<ViewerEvent>,
+        cmd_tx: &mpsc::Sender<ViewerCommand>,
+    ) {
+        warn!(
+            decoder = self.backend.label(),
+            reason,
+            "hardware H.265 decoder failed; requesting host switch to H.264"
+        );
+        self.h265_fallback_requested = true;
+        if let Ok((dec, backend)) = create_decoder_for(VideoCodec::H264, self.codec_pref) {
+            self.decoder = dec;
+            self.active_codec = VideoCodec::H264;
+            self.backend = backend;
+            self.decoded_any = false;
+            self.last_idr_nal = None;
+            self.consecutive_errors = 0;
+            self.silent_packets_without_frame = 0;
+            self.stalled_hw_since = None;
+            self.hw_pending_since = None;
+            let _ = event_tx.try_send(ViewerEvent::VideoCodecChanged(VideoCodec::H264));
+            let _ = event_tx.try_send(ViewerEvent::DecoderChanged(self.backend.label()));
+        }
+        let _ = cmd_tx.try_send(ViewerCommand::SendControl(ControlMsg::SwitchVideoCodec {
+            codec: VideoCodec::H264,
+        }));
+    }
+
     fn switch_to_openh264(
         &mut self,
         reason: &str,
@@ -960,6 +1047,10 @@ impl VideoDecodeWorker {
         cmd_tx: &mpsc::Sender<ViewerCommand>,
         frames_decoded: &AtomicU64,
     ) {
+        if self.active_codec == VideoCodec::H265 {
+            self.fallback_from_h265_to_h264(reason, event_tx, cmd_tx);
+            return;
+        }
         warn!(
             decoder = self.backend.label(),
             reason,
@@ -967,6 +1058,7 @@ impl VideoDecodeWorker {
         );
         if let Ok(sw) = OpenH264Decoder::new() {
             self.decoder = Box::new(sw);
+            self.active_codec = VideoCodec::H264;
             self.backend = CodecBackend::OpenH264;
             self.consecutive_errors = 0;
             self.silent_packets_without_frame = 0;
@@ -1027,16 +1119,64 @@ impl VideoDecodeWorker {
 
     fn decode_packet(
         &mut self,
-        nal: bytes::Bytes,
+        pkt: EncodedVideoInput,
         event_tx: &mpsc::Sender<ViewerEvent>,
         cmd_tx: &mpsc::Sender<ViewerCommand>,
         frames_decoded: &AtomicU64,
     ) {
-        if !self.decoded_any && (self.last_idr_nal.is_none() || is_idr_annex_b(&nal)) {
-            self.last_idr_nal = Some(nal.clone());
+        if pkt.codec != self.active_codec {
+            if pkt.codec == VideoCodec::H265 && self.h265_fallback_requested {
+                // Drop stale in-flight H.265 frames while waiting for host's H.264 IDR.
+                return;
+            }
+            match create_decoder_for(pkt.codec, self.codec_pref) {
+                Ok((dec, backend)) => {
+                    info!(
+                        codec = pkt.codec.label(),
+                        decoder = backend.label(),
+                        "switched viewer decoder to match incoming video stream"
+                    );
+                    self.decoder = dec;
+                    self.active_codec = pkt.codec;
+                    self.backend = backend;
+                    self.decoded_any = false;
+                    self.last_idr_nal = None;
+                    self.consecutive_errors = 0;
+                    self.silent_packets_without_frame = 0;
+                    self.stalled_hw_since = None;
+                    self.hw_pending_since = None;
+                    let _ = event_tx.try_send(ViewerEvent::VideoCodecChanged(pkt.codec));
+                    let _ = event_tx.try_send(ViewerEvent::DecoderChanged(backend.label()));
+                }
+                Err(e) => {
+                    warn!(
+                        codec = pkt.codec.label(),
+                        error = %e,
+                        "failed to switch viewer decoder"
+                    );
+                    if pkt.codec == VideoCodec::H265 && !self.h265_fallback_requested {
+                        self.fallback_from_h265_to_h264(
+                            "H.265 decoder initialization failed",
+                            event_tx,
+                            cmd_tx,
+                        );
+                    }
+                    return;
+                }
+            }
         }
 
-        match self.decoder.decode(&nal) {
+        if self.active_codec == VideoCodec::H264
+            && !self.decoded_any
+            && (self.last_idr_nal.is_none() || pkt.keyframe || is_idr_annex_b(&pkt.data))
+        {
+            self.last_idr_nal = Some(pkt.data.clone());
+        }
+
+        match self
+            .decoder
+            .decode_with_dims(&pkt.data, pkt.width, pkt.height)
+        {
             Ok(Some(bgra)) => self.emit_frame(bgra, event_tx, frames_decoded),
             Ok(None) => {
                 if self.backend != CodecBackend::OpenH264 {
@@ -1073,14 +1213,22 @@ impl VideoDecodeWorker {
                         || self.consecutive_errors >= 6);
                 if should_fallback {
                     let reason = format!("decode error: {e}");
-                    let replay = if is_idr_annex_b(&nal) {
-                        Some(nal)
+                    let replay = if self.active_codec == VideoCodec::H264 {
+                        if pkt.keyframe || is_idr_annex_b(&pkt.data) {
+                            Some(pkt.data)
+                        } else {
+                            self.last_idr_nal.clone().or(Some(pkt.data))
+                        }
                     } else {
-                        self.last_idr_nal.clone().or(Some(nal))
+                        None
                     };
                     self.switch_to_openh264(&reason, replay, event_tx, cmd_tx, frames_decoded);
                 } else {
-                    warn!(error = %e, "H.264 decode error; requesting keyframe");
+                    warn!(
+                        codec = self.active_codec.label(),
+                        error = %e,
+                        "video decode error; requesting keyframe"
+                    );
                     let _ =
                         cmd_tx.try_send(ViewerCommand::SendControl(ControlMsg::RequestKeyframe));
                 }
@@ -1090,15 +1238,15 @@ impl VideoDecodeWorker {
 
     fn run_loop(
         mut self,
-        raw_nal_rx: std::sync::mpsc::Receiver<bytes::Bytes>,
+        raw_nal_rx: std::sync::mpsc::Receiver<EncodedVideoInput>,
         event_tx: &mpsc::Sender<ViewerEvent>,
         cmd_tx: &mpsc::Sender<ViewerCommand>,
         frames_decoded: &AtomicU64,
     ) {
         loop {
-            let nal = if self.needs_async_poll() {
+            let pkt = if self.needs_async_poll() {
                 match raw_nal_rx.recv_timeout(self.poll_interval) {
-                    Ok(nal) => nal,
+                    Ok(pkt) => pkt,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         self.poll_async_output(event_tx, cmd_tx, frames_decoded);
                         continue;
@@ -1107,11 +1255,11 @@ impl VideoDecodeWorker {
                 }
             } else {
                 match raw_nal_rx.recv() {
-                    Ok(nal) => nal,
+                    Ok(pkt) => pkt,
                     Err(_) => break,
                 }
             };
-            self.decode_packet(nal, event_tx, cmd_tx, frames_decoded);
+            self.decode_packet(pkt, event_tx, cmd_tx, frames_decoded);
         }
     }
 }
@@ -1307,7 +1455,7 @@ async fn handle_host_control_msg(
             height,
             hostname,
             os,
-            ..
+            supported_codecs,
         } => {
             if protocol_version != PROTOCOL_VERSION {
                 let reason = format!(
@@ -1320,6 +1468,10 @@ async fn handle_host_control_msg(
                 );
                 return HostControlStep::Disconnect(TransportExit::fatal(reason));
             }
+            let video_codec = supported_codecs
+                .first()
+                .copied()
+                .unwrap_or(VideoCodec::H264);
             let _ = st
                 .event_tx
                 .send(ViewerEvent::Connected {
@@ -1329,6 +1481,7 @@ async fn handle_host_control_msg(
                     width,
                     height,
                     decoder_backend: st.decoder_label,
+                    video_codec,
                 })
                 .await;
         }
@@ -1553,7 +1706,7 @@ async fn handle_viewer_clipboard_change(
 }
 
 struct DecodeLoopParams {
-    raw_nal_rx: std::sync::mpsc::Receiver<bytes::Bytes>,
+    raw_nal_rx: std::sync::mpsc::Receiver<EncodedVideoInput>,
     event_tx: mpsc::Sender<ViewerEvent>,
     cmd_tx: mpsc::Sender<ViewerCommand>,
     frames_decoded: Arc<AtomicU64>,
@@ -1569,26 +1722,40 @@ struct PrewarmedDecoder {
 }
 
 impl PrewarmedDecoder {
-    fn spawn(codec_pref: CodecPreference) -> Self {
+    fn spawn(initial_codec: VideoCodec, codec_pref: CodecPreference) -> Self {
         let (label_tx, label_rx) = tokio::sync::oneshot::channel::<&'static str>();
         let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<DecodeLoopParams>(1);
-        let thread = std::thread::spawn(move || match create_decoder(codec_pref) {
-            Ok((dec, backend)) => {
-                info!(decoder = backend.label(), "viewer H.264 decoder initialized");
-                let _ = label_tx.send(backend.label());
-                let Ok(params) = start_rx.recv() else {
-                    return;
-                };
-                VideoDecodeWorker::new(dec, backend, codec_pref).run_loop(
-                    params.raw_nal_rx,
-                    &params.event_tx,
-                    &params.cmd_tx,
-                    &params.frames_decoded,
-                );
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to initialize requested decoder");
-                let _ = label_tx.send("Unavailable");
+        let thread = std::thread::spawn(move || {
+            let init = match create_decoder_for(initial_codec, codec_pref) {
+                Ok((dec, backend)) => Ok((dec, initial_codec, backend)),
+                Err(_) if initial_codec == VideoCodec::H265 => {
+                    create_decoder_for(VideoCodec::H264, codec_pref)
+                        .map(|(dec, backend)| (dec, VideoCodec::H264, backend))
+                }
+                Err(e) => Err(e),
+            };
+            match init {
+                Ok((dec, active_codec, backend)) => {
+                    info!(
+                        codec = active_codec.label(),
+                        decoder = backend.label(),
+                        "viewer video decoder initialized"
+                    );
+                    let _ = label_tx.send(backend.label());
+                    let Ok(params) = start_rx.recv() else {
+                        return;
+                    };
+                    VideoDecodeWorker::new(dec, active_codec, backend, codec_pref).run_loop(
+                        params.raw_nal_rx,
+                        &params.event_tx,
+                        &params.cmd_tx,
+                        &params.frames_decoded,
+                    );
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to initialize requested decoder");
+                    let _ = label_tx.send("Unavailable");
+                }
             }
         });
         Self {
@@ -1640,6 +1807,7 @@ fn should_request_overflow_idr(last_sent: &mut Option<Instant>, now: Instant) ->
 async fn run_viewer_transport(
     transport: DualSessionTransport,
     codec_pref: CodecPreference,
+    viewer_codecs: Vec<VideoCodec>,
     prewarmed_decoder: Option<PrewarmedDecoder>,
     channels: &ViewerDriverChannels,
     cmd_rx: &mut mpsc::Receiver<ViewerCommand>,
@@ -1657,7 +1825,11 @@ async fn run_viewer_transport(
     let mut ctrl_tx = transport.ctrl.tx;
     let mut ctrl_rx = transport.ctrl.rx;
 
-    // Announce our protocol version immediately (also wakes the host's relay branch).
+    // Announce our protocol version and supported video codecs immediately (also wakes host relay).
+    let preferred_codec = viewer_codecs
+        .first()
+        .copied()
+        .unwrap_or(VideoCodec::H264);
     if let Err(e) = ctrl_tx
         .send(&WireFrame::Control(ControlMsg::SessionHello {
             protocol_version: PROTOCOL_VERSION,
@@ -1665,7 +1837,7 @@ async fn run_viewer_transport(
             height: 0,
             hostname: String::new(),
             os: std::env::consts::OS.to_string(),
-            supported_codecs: Vec::new(),
+            supported_codecs: viewer_codecs,
         }))
         .await
     {
@@ -1694,11 +1866,12 @@ async fn run_viewer_transport(
     let frames_decoded = Arc::new(AtomicU64::new(0));
     let frames_dropped = Arc::new(AtomicU64::new(0));
 
-    // Dedicated blocking H.264 decode thread (reuses the pre-warmed decoder started alongside
+    // Dedicated blocking video decode thread (reuses the pre-warmed decoder started alongside
     // network handshakes when available) and non-blocking video receive task started immediately.
     let (raw_nal_tx, raw_nal_rx) =
-        std::sync::mpsc::sync_channel::<bytes::Bytes>(VIDEO_DECODE_QUEUE_CAP);
-    let prewarmed = prewarmed_decoder.unwrap_or_else(|| PrewarmedDecoder::spawn(codec_pref));
+        std::sync::mpsc::sync_channel::<EncodedVideoInput>(VIDEO_DECODE_QUEUE_CAP);
+    let prewarmed =
+        prewarmed_decoder.unwrap_or_else(|| PrewarmedDecoder::spawn(preferred_codec, codec_pref));
     let (label_rx, decode_thread) = prewarmed.attach(DecodeLoopParams {
         raw_nal_rx,
         event_tx: event_tx.clone(),
@@ -1715,7 +1888,14 @@ async fn run_viewer_transport(
         while let Ok(Some(frame)) = video_rx.recv().await {
             if let WireFrame::Video(vf) = frame {
                 bytes_in_v.fetch_add(vf.data.len() as u64, Ordering::Relaxed);
-                if raw_nal_tx.try_send(vf.data).is_err() {
+                let input = EncodedVideoInput {
+                    codec: vf.codec,
+                    width: vf.width,
+                    height: vf.height,
+                    keyframe: vf.keyframe,
+                    data: vf.data,
+                };
+                if raw_nal_tx.try_send(input).is_err() {
                     drops_v.fetch_add(1, Ordering::Relaxed);
                     if should_request_overflow_idr(&mut last_overflow_idr, Instant::now()) {
                         let _ = cmd_for_idr.try_send(ViewerCommand::SendControl(
@@ -2292,6 +2472,16 @@ mod tests {
             .data
     }
 
+    fn h264_input(data: bytes::Bytes, keyframe: bool) -> EncodedVideoInput {
+        EncodedVideoInput {
+            codec: VideoCodec::H264,
+            width: 320,
+            height: 180,
+            keyframe,
+            data,
+        }
+    }
+
     #[test]
     fn video_decode_worker_polls_steady_state_async_output_after_first_frame() {
         let mock = MockAsyncHwDecoder {
@@ -2303,6 +2493,7 @@ mod tests {
         };
         let mut worker = VideoDecodeWorker::new(
             Box::new(mock),
+            VideoCodec::H264,
             CodecBackend::MediaCodec,
             CodecPreference::Auto,
         );
@@ -2311,7 +2502,12 @@ mod tests {
         let frames = AtomicU64::new(0);
 
         // 1. Initial IDR buffered asynchronously (`Ok(None)`) -> `poll_async_output` delivers Frame 1.
-        worker.decode_packet(bytes::Bytes::from_static(&[0, 0, 0, 1, 0x65, 1]), &ev_tx, &cmd_tx, &frames);
+        worker.decode_packet(
+            h264_input(bytes::Bytes::from_static(&[0, 0, 0, 1, 0x65, 1]), true),
+            &ev_tx,
+            &cmd_tx,
+            &frames,
+        );
         assert!(worker.needs_async_poll());
         worker.poll_async_output(&ev_tx, &cmd_tx, &frames);
         assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (640, 360)));
@@ -2319,7 +2515,12 @@ mod tests {
 
         // 2. Post-first-frame resize packet buffered asynchronously (`Ok(None)`) -> must STILL poll
         //    and deliver Frame 2 without falling back to OpenH264.
-        worker.decode_packet(bytes::Bytes::from_static(&[0, 0, 0, 1, 0x65, 2]), &ev_tx, &cmd_tx, &frames);
+        worker.decode_packet(
+            h264_input(bytes::Bytes::from_static(&[0, 0, 0, 1, 0x65, 2]), true),
+            &ev_tx,
+            &cmd_tx,
+            &frames,
+        );
         assert!(worker.needs_async_poll());
         worker.poll_async_output(&ev_tx, &cmd_tx, &frames);
         assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (1280, 720)));
@@ -2344,6 +2545,7 @@ mod tests {
         };
         let mut worker = VideoDecodeWorker::new(
             Box::new(failing_hw),
+            VideoCodec::H264,
             CodecBackend::MediaCodec,
             CodecPreference::Auto,
         );
@@ -2351,9 +2553,9 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
         let frames = AtomicU64::new(0);
 
-        worker.decode_packet(real_idr.clone(), &ev_tx, &cmd_tx, &frames);
-        worker.decode_packet(non_idr.clone(), &ev_tx, &cmd_tx, &frames);
-        worker.decode_packet(non_idr, &ev_tx, &cmd_tx, &frames);
+        worker.decode_packet(h264_input(real_idr.clone(), true), &ev_tx, &cmd_tx, &frames);
+        worker.decode_packet(h264_input(non_idr.clone(), false), &ev_tx, &cmd_tx, &frames);
+        worker.decode_packet(h264_input(non_idr, false), &ev_tx, &cmd_tx, &frames);
         assert_eq!(worker.backend, CodecBackend::OpenH264);
         assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::DecoderChanged("SW: OpenH264"))));
         assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (320, 180)));
@@ -2369,6 +2571,7 @@ mod tests {
         };
         let mut stalled_worker = VideoDecodeWorker::new(
             Box::new(stalled_hw),
+            VideoCodec::H264,
             CodecBackend::MediaCodec,
             CodecPreference::Auto,
         );
@@ -2377,11 +2580,63 @@ mod tests {
         let (cmd_tx2, _cmd_rx2) = mpsc::channel(8);
         let frames2 = AtomicU64::new(0);
 
-        stalled_worker.decode_packet(real_idr, &ev_tx2, &cmd_tx2, &frames2);
+        stalled_worker.decode_packet(h264_input(real_idr, true), &ev_tx2, &cmd_tx2, &frames2);
         stalled_worker.poll_async_output(&ev_tx2, &cmd_tx2, &frames2);
         assert_eq!(stalled_worker.backend, CodecBackend::OpenH264);
         assert!(matches!(ev_rx2.try_recv(), Ok(ViewerEvent::DecoderChanged("SW: OpenH264"))));
         assert!(matches!(ev_rx2.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (320, 180)));
+    }
+
+    #[test]
+    fn video_decode_worker_falls_back_from_h265_to_h264_by_requesting_host_codec_switch() {
+        let failing_hevc = MockAsyncHwDecoder {
+            decode_responses: VecDeque::from([
+                Err(crate::codec::CodecError::H264("hevc err1".into())),
+                Err(crate::codec::CodecError::H264("hevc err2".into())),
+                Err(crate::codec::CodecError::H264("hevc err3".into())),
+            ]),
+            poll_responses: VecDeque::new(),
+        };
+        let mut worker = VideoDecodeWorker::new(
+            Box::new(failing_hevc),
+            VideoCodec::H265,
+            CodecBackend::MediaCodec,
+            CodecPreference::Auto,
+        );
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let frames = AtomicU64::new(0);
+        let hevc_pkt = || EncodedVideoInput {
+            codec: VideoCodec::H265,
+            width: 1920,
+            height: 1080,
+            keyframe: true,
+            data: bytes::Bytes::from_static(&[0, 0, 0, 1, 0x26, 0x01]),
+        };
+
+        worker.decode_packet(hevc_pkt(), &ev_tx, &cmd_tx, &frames);
+        worker.decode_packet(hevc_pkt(), &ev_tx, &cmd_tx, &frames);
+        worker.decode_packet(hevc_pkt(), &ev_tx, &cmd_tx, &frames);
+
+        assert_eq!(worker.active_codec, VideoCodec::H264);
+        assert!(worker.h265_fallback_requested);
+        assert!(matches!(
+            ev_rx.try_recv(),
+            Ok(ViewerEvent::VideoCodecChanged(VideoCodec::H264))
+        ));
+        assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::DecoderChanged(_))));
+        let mut saw_switch = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                ViewerCommand::SendControl(ControlMsg::SwitchVideoCodec {
+                    codec: VideoCodec::H264
+                })
+            ) {
+                saw_switch = true;
+            }
+        }
+        assert!(saw_switch, "H.265 fallback must instruct host to switch to H.264");
     }
 
     #[tokio::test]
@@ -2389,7 +2644,7 @@ mod tests {
         use crate::codec::{EncoderConfig, OpenH264Encoder, VideoEncoder};
 
         // 1. Abandoned prewarmed decoder (e.g. connect failed) exits its OS thread cleanly on Drop.
-        let mut abandoned = PrewarmedDecoder::spawn(CodecPreference::SoftwareOnly);
+        let mut abandoned = PrewarmedDecoder::spawn(VideoCodec::H264, CodecPreference::SoftwareOnly);
         let label = abandoned.label_rx.take().unwrap().await.unwrap();
         assert_eq!(label, "SW: OpenH264");
         let thread = abandoned.thread.take().unwrap();
@@ -2406,7 +2661,7 @@ mod tests {
         let sample = BgraFrame::from_tight(160, 90, vec![0x44; 160 * 90 * 4]).unwrap();
         let pkt = enc.encode(&sample, true).unwrap().unwrap();
 
-        let prewarm = PrewarmedDecoder::spawn(CodecPreference::SoftwareOnly);
+        let prewarm = PrewarmedDecoder::spawn(VideoCodec::H264, CodecPreference::SoftwareOnly);
         let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel(4);
         let (ev_tx, mut ev_rx) = mpsc::channel(8);
         let (cmd_tx, _cmd_rx) = mpsc::channel(8);
@@ -2418,7 +2673,15 @@ mod tests {
             frames_decoded: Arc::clone(&frames),
         });
         assert_eq!(label_rx.await.unwrap(), "SW: OpenH264");
-        raw_tx.send(pkt.data).unwrap();
+        raw_tx
+            .send(EncodedVideoInput {
+                codec: pkt.codec,
+                width: pkt.width,
+                height: pkt.height,
+                keyframe: pkt.keyframe,
+                data: pkt.data,
+            })
+            .unwrap();
         let ev = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
             .await
             .expect("decoded frame should arrive")
