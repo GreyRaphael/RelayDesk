@@ -146,6 +146,18 @@ impl AbrController {
 
     /// Feed a 2-second telemetry sample; returns `Some(new_bps)` when target bitrate should change.
     pub fn on_sample(&mut self, rtt_ms: u64, dropped_frames: u64) -> Option<u32> {
+        self.on_sample_with_activity(rtt_ms, dropped_frames, true)
+    }
+
+    /// Activity-aware 2-second ABR update: only ramps bitrate upward when `video_active` is true
+    /// (frames actually arrived over the video channel) so low Ctrl-channel RTT never inflates
+    /// target bitrate during static idle periods or video-channel stalls.
+    pub fn on_sample_with_activity(
+        &mut self,
+        rtt_ms: u64,
+        dropped_frames: u64,
+        video_active: bool,
+    ) -> Option<u32> {
         // Skip pre-Pong ticks (`rtt_ms == 0` with zero drops) so baseline RTT is never poisoned.
         if rtt_ms == 0 && dropped_frames == 0 {
             return None;
@@ -168,7 +180,7 @@ impl AbrController {
             self.clean_intervals = 0;
             let next = ((self.current_bps as f64) * 0.90).round() as u32;
             self.current_bps = next.clamp(Self::MIN_BPS, self.max_bps);
-        } else if inflation < 30 && rtt_ms < 180 {
+        } else if video_active && inflation < 30 && rtt_ms < 180 {
             self.clean_intervals += 1;
             if self.clean_intervals >= 2 {
                 self.clean_intervals = 0;
@@ -180,6 +192,63 @@ impl AbrController {
             self.clean_intervals = 0;
         }
         (self.current_bps.abs_diff(prev) >= 200_000).then_some(self.current_bps)
+    }
+}
+
+/// Detects post-input video stalls (for example a congested or legacy relay server silently
+/// waiting for the next natural IDR) and triggers a cooldown-throttled `RequestKeyframe`.
+struct VideoStallWatchdog {
+    /// `(first_unacked_input_at, rx_frame_count_at_input)`
+    pending_input: Option<(Instant, u64)>,
+    last_recovery_at: Option<Instant>,
+}
+
+impl VideoStallWatchdog {
+    const STALL_TIMEOUT: Duration = Duration::from_millis(1200);
+    const RECOVERY_COOLDOWN: Duration = Duration::from_secs(3);
+
+    fn new() -> Self {
+        Self {
+            pending_input: None,
+            last_recovery_at: None,
+        }
+    }
+
+    fn on_active_input(&mut self, now: Instant, rx_frames: u64) {
+        match self.pending_input {
+            // Still zero frames arrived since the first input: keep the original timestamp so
+            // continuous scrolling triggers recovery at 1.2s rather than resetting forever.
+            Some((_, recorded_rx)) if recorded_rx == rx_frames => {}
+            _ => {
+                self.pending_input = Some((now, rx_frames));
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending_input = None;
+    }
+
+    fn poll_recovery(&mut self, now: Instant, rx_frames: u64) -> bool {
+        let Some((since, recorded_rx)) = self.pending_input else {
+            return false;
+        };
+        if rx_frames != recorded_rx {
+            self.pending_input = None;
+            return false;
+        }
+        if now.saturating_duration_since(since) < Self::STALL_TIMEOUT {
+            return false;
+        }
+        if self
+            .last_recovery_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Self::RECOVERY_COOLDOWN)
+        {
+            return false;
+        }
+        self.pending_input = None;
+        self.last_recovery_at = Some(now);
+        true
     }
 }
 
@@ -1278,6 +1347,9 @@ struct ViewerControlState<'a> {
     quality_preset: &'a mut QualityPreset,
     abr: AbrController,
     rtt_ms: Arc<AtomicU64>,
+    frames_received_total: Arc<AtomicU64>,
+    stall_watchdog: VideoStallWatchdog,
+    stream_paused: bool,
     clipboard: ClipboardWorker,
     file_engine: FileTransferEngine,
     next_transfer_id: u64,
@@ -1292,6 +1364,26 @@ async fn handle_viewer_command(
 ) -> bool {
     match cmd {
         ViewerCommand::SendControl(out_msg) => {
+            match &out_msg {
+                ControlMsg::SetStreamPaused { paused } => {
+                    st.stream_paused = *paused;
+                    if *paused {
+                        st.stall_watchdog.reset();
+                    }
+                }
+                ControlMsg::MouseWheel { .. }
+                | ControlMsg::MouseButton { .. }
+                | ControlMsg::KeyEvent { .. }
+                | ControlMsg::TextInput { .. }
+                    if !st.stream_paused =>
+                {
+                    st.stall_watchdog.on_active_input(
+                        Instant::now(),
+                        st.frames_received_total.load(Ordering::Relaxed),
+                    );
+                }
+                _ => {}
+            }
             // Before sending a click or wheel event, flush any pending mouse coordinate
             // so the click always lands at the exact latest cursor position.
             if matches!(
@@ -1867,6 +1959,7 @@ async fn run_viewer_transport(
 
     let rtt_ms = Arc::new(AtomicU64::new(0));
     let bytes_in = Arc::new(AtomicU64::new(0));
+    let frames_received_total = Arc::new(AtomicU64::new(0));
     let frames_decoded = Arc::new(AtomicU64::new(0));
     let frames_dropped = Arc::new(AtomicU64::new(0));
 
@@ -1885,6 +1978,7 @@ async fn run_viewer_transport(
 
     // Start receiving video frames immediately without waiting for decoder label resolution.
     let bytes_in_v = Arc::clone(&bytes_in);
+    let rx_total_v = Arc::clone(&frames_received_total);
     let drops_v = Arc::clone(&frames_dropped);
     let cmd_for_idr = cmd_tx.clone();
     let video_task = tokio::spawn(async move {
@@ -1892,6 +1986,7 @@ async fn run_viewer_transport(
         while let Ok(Some(frame)) = video_rx.recv().await {
             if let WireFrame::Video(vf) = frame {
                 bytes_in_v.fetch_add(vf.data.len() as u64, Ordering::Relaxed);
+                rx_total_v.fetch_add(1, Ordering::Relaxed);
                 let input = EncodedVideoInput {
                     codec: vf.codec,
                     width: vf.width,
@@ -1913,11 +2008,13 @@ async fn run_viewer_transport(
 
     let decoder_label = label_rx.await.unwrap_or("Unavailable");
 
-    // Control + Ping + Stats + ABR + Coalesced Mouse + Background Clipboard + File Transfer loop
+    // Control + Ping + Stats + ABR + Stall Watchdog + Coalesced Mouse + Background Clipboard + File Transfer loop
     let mut ping_tick = tokio::time::interval(Duration::from_secs(2));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
     let mut abr_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut watchdog_tick = tokio::time::interval(Duration::from_millis(400));
     let mut last_stats_at = Instant::now();
+    let mut last_abr_rx_frames = frames_received_total.load(Ordering::Relaxed);
     let (clipboard, mut clip_rx) = ClipboardWorker::spawn();
     let mut clip_open = true;
     let (tunnel_ctrl_tx, mut tunnel_ctrl_rx) = mpsc::channel::<ControlMsg>(128);
@@ -1934,6 +2031,9 @@ async fn run_viewer_transport(
         quality_preset,
         abr: AbrController::for_transport(kind, init_bps),
         rtt_ms: Arc::clone(&rtt_ms),
+        frames_received_total: Arc::clone(&frames_received_total),
+        stall_watchdog: VideoStallWatchdog::new(),
+        stream_paused: false,
         clipboard,
         file_engine: FileTransferEngine::new_viewer(),
         next_transfer_id: 1,
@@ -2006,9 +2106,15 @@ async fn run_viewer_transport(
             }
             _ = abr_tick.tick() => {
                 let dropped = frames_dropped.swap(0, Ordering::Relaxed);
+                let cur_rx = st.frames_received_total.load(Ordering::Relaxed);
+                let video_active = cur_rx != last_abr_rx_frames;
+                last_abr_rx_frames = cur_rx;
                 if *st.quality_preset == QualityPreset::AutoAbr
-                    && let Some(next_bps) =
-                        st.abr.on_sample(rtt_ms.load(Ordering::Relaxed), dropped)
+                    && let Some(next_bps) = st.abr.on_sample_with_activity(
+                        rtt_ms.load(Ordering::Relaxed),
+                        dropped,
+                        video_active,
+                    )
                 {
                     let _ = ctrl_tx
                         .send(&WireFrame::Control(ControlMsg::SetQuality {
@@ -2016,6 +2122,23 @@ async fn run_viewer_transport(
                             max_fps: 30,
                         }))
                         .await;
+                }
+            }
+            _ = watchdog_tick.tick() => {
+                if !st.stream_paused
+                    && st.stall_watchdog.poll_recovery(
+                        Instant::now(),
+                        st.frames_received_total.load(Ordering::Relaxed),
+                    )
+                {
+                    tracing::debug!("post-input video stall detected; requesting recovery keyframe");
+                    if ctrl_tx
+                        .send(&WireFrame::Control(ControlMsg::RequestKeyframe))
+                        .await
+                        .is_err()
+                    {
+                        break TransportExit::recoverable("control send failed");
+                    }
                 }
             }
             Some(conn) = tunnel_accept_rx.recv() => {
@@ -2263,6 +2386,38 @@ mod tests {
         assert!(abr.on_sample(20, 0).is_none());
         let raised = abr.on_sample(20, 0).expect("should ramp up after 2 clean intervals");
         assert!(raised > lowered);
+
+        // Low Ctrl RTT with zero incoming video frames must never ramp bitrate upward.
+        let before_idle = abr.current_bps();
+        for _ in 0..5 {
+            assert!(abr.on_sample_with_activity(18, 0, false).is_none());
+        }
+        assert_eq!(abr.current_bps(), before_idle);
+        // Active frames resume clean ramp-up.
+        assert!(abr.on_sample_with_activity(18, 0, true).is_none());
+        assert!(abr.on_sample_with_activity(18, 0, true).is_some());
+    }
+
+    #[test]
+    fn video_stall_watchdog_recovers_after_scroll_blackhole_without_false_triggers() {
+        let mut wd = VideoStallWatchdog::new();
+        let t0 = Instant::now();
+
+        // Continuous scrolling while rx_frames stays frozen at 10 must fire at 1.2s (not reset).
+        wd.on_active_input(t0, 10);
+        wd.on_active_input(t0 + Duration::from_millis(500), 10);
+        assert!(!wd.poll_recovery(t0 + Duration::from_millis(1100), 10));
+        assert!(wd.poll_recovery(t0 + Duration::from_millis(1250), 10));
+
+        // Cooldown prevents spamming another IDR within 3s even if user keeps scrolling.
+        wd.on_active_input(t0 + Duration::from_millis(1300), 10);
+        assert!(!wd.poll_recovery(t0 + Duration::from_millis(2600), 10));
+        assert!(wd.poll_recovery(t0 + Duration::from_millis(4300), 10));
+
+        // Any incoming frame after input cancels pending recovery cleanly.
+        let t_ok = t0 + Duration::from_secs(10);
+        wd.on_active_input(t_ok, 11);
+        assert!(!wd.poll_recovery(t_ok + Duration::from_secs(2), 12));
     }
 
     #[test]

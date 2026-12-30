@@ -1157,6 +1157,10 @@ struct CaptureControl {
     pending_display: AtomicI32,
     pending_resolution: Mutex<Option<(u32, u32)>>,
     pending_codec: Mutex<Option<VideoCodec>>,
+    /// Worst recent video-channel TCP/WSS write latency (`>= VIDEO_SEND_STALL_THRESHOLD_MS`)
+    /// observed by the async video TX task; drained by the capture loop to step down bitrate
+    /// before `video_tx` overflows even when Ctrl-channel RTT still looks low.
+    video_send_stall_ms: AtomicU32,
     stream_paused: AtomicBool,
     stop: AtomicBool,
 }
@@ -1165,6 +1169,8 @@ impl CaptureControl {
     /// Minimum interval between peer-requested IDR keyframes so a bursty viewer queue cannot
     /// lock a hardware encoder (e.g. 420 KB IDRs) into an infinite 1 fps keyframe storm.
     const PEER_IDR_COOLDOWN: Duration = Duration::from_millis(1500);
+    /// Single-frame socket write latency threshold that signals video-channel TCP backpressure.
+    const VIDEO_SEND_STALL_THRESHOLD_MS: u32 = 150;
 
     fn new(enc_cfg: EncoderConfig, preencoded_idr_ready: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
@@ -1177,9 +1183,21 @@ impl CaptureControl {
             pending_display: AtomicI32::new(-1),
             pending_resolution: Mutex::new(None),
             pending_codec: Mutex::new(None),
+            video_send_stall_ms: AtomicU32::new(0),
             stream_paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         })
+    }
+
+    fn record_video_send_ms(&self, send_ms: u32) {
+        if send_ms >= Self::VIDEO_SEND_STALL_THRESHOLD_MS {
+            self.video_send_stall_ms
+                .fetch_max(send_ms, Ordering::Relaxed);
+        }
+    }
+
+    fn take_video_send_stall_ms(&self) -> u32 {
+        self.video_send_stall_ms.swap(0, Ordering::AcqRel)
     }
 
     fn request_keyframe(&self) {
@@ -1545,6 +1563,7 @@ fn run_capture_encode_loop(
     let mut diag_bytes: u64 = 0;
     let mut diag_max_bytes: usize = 0;
     let mut diag_tx_drops: u32 = 0;
+    let mut diag_max_tx_ms: u32 = 0;
     let mut initial_display_list_sent = false;
 
     if let Some(pkt) = preencoded.initial_idr {
@@ -1615,6 +1634,11 @@ fn run_capture_encode_loop(
                         );
                     }
                 }
+            }
+            let send_stall_ms = ctrl.take_video_send_stall_ms();
+            if send_stall_ms > 0 {
+                diag_max_tx_ms = diag_max_tx_ms.max(send_stall_ms);
+                backpressure.on_congestion(loop_start, applied_bitrate);
             }
             if backpressure.take_recovery_idr(loop_start, video_tx.capacity() > 0) {
                 ctrl.request_keyframe();
@@ -1948,6 +1972,7 @@ fn run_capture_encode_loop(
                         avg_kb = format_args!("{avg_kb:.1}"),
                         max_kb = format_args!("{:.1}", (diag_max_bytes as f64) / 1024.0),
                         tx_drops = diag_tx_drops,
+                        max_tx_ms = diag_max_tx_ms,
                         effective_bps = applied_bitrate,
                         desired_bps,
                         "host video pipeline telemetry"
@@ -1962,6 +1987,7 @@ fn run_capture_encode_loop(
                 diag_bytes = 0;
                 diag_max_bytes = 0;
                 diag_tx_drops = 0;
+                diag_max_tx_ms = 0;
             }
 
             let target_interval = if !emitted_any_packet || prime_frames_left > 0 {
@@ -2236,11 +2262,15 @@ async fn run_host_session_with_shutdown(
     let capture_thread = prewarm.attach(Arc::clone(&capture), target_codec, video_tx, cap_ctrl_tx)?;
 
     let mut video_sender = transport.video.tx;
+    let capture_for_tx = Arc::clone(&capture);
     let video_send_task = tokio::spawn(async move {
         while let Some(wf) = video_rx.recv().await {
+            let send_t0 = Instant::now();
             if video_sender.send(&wf).await.is_err() {
                 break;
             }
+            let send_ms = send_t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            capture_for_tx.record_video_send_ms(send_ms);
         }
     });
 
@@ -2402,6 +2432,16 @@ mod tests {
         bp.on_congestion(t_sig, 4_000_000);
         assert_eq!(bp.effective_bitrate(t_sig, 4_000_000), 2_800_000);
         assert!(!bp.take_recovery_idr(t_sig + Duration::from_secs(1), true));
+
+        // CaptureControl records only write stalls >= 150ms and keeps the max until drained.
+        let ctrl = CaptureControl::new(EncoderConfig::default(), Arc::new(AtomicBool::new(false)));
+        ctrl.record_video_send_ms(40);
+        assert_eq!(ctrl.take_video_send_stall_ms(), 0);
+        ctrl.record_video_send_ms(180);
+        ctrl.record_video_send_ms(320);
+        ctrl.record_video_send_ms(200);
+        assert_eq!(ctrl.take_video_send_stall_ms(), 320);
+        assert_eq!(ctrl.take_video_send_stall_ms(), 0);
     }
 
     #[test]
