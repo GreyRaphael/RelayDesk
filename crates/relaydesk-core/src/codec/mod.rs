@@ -17,6 +17,7 @@ pub use vaapi_codec::{VaapiH264Decoder, VaapiH264Encoder, VaapiVideoDecoder, Vaa
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use yuvutils_rs::{
     BufferStoreMut, YuvBiPlanarImage, YuvBiPlanarImageMut, YuvConversionMode, YuvRange,
@@ -812,73 +813,6 @@ impl AnnexBParamSetInjector {
     }
 }
 
-/// Action applied to `ICodecAPI` immediately before submitting an input frame to an MF encoder.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MfKeyFrameAction {
-    None,
-    /// Standard `CODECAPI_AVEncVideoForceKeyFrame = 1`.
-    SetForceKeyFrame,
-    /// Temporarily adjust `CODECAPI_AVEncMPVGOPSize` (`1` to force IDR, then restore `long_gop`).
-    SetGopSize(u32),
-}
-
-/// Manages on-demand keyframe forcing for Windows Media Foundation hardware encoders, including
-/// automatic `GOPSize=1 -> IDR -> restore` workaround for drivers (such as Glenfly MFT H.265)
-/// where `CODECAPI_AVEncVideoForceKeyFrame` returns `S_OK` but is silently ignored.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-#[derive(Debug, Clone)]
-pub(crate) struct MfKeyFrameController {
-    long_gop: u32,
-    use_gop_workaround: bool,
-    gop_override_active: bool,
-    expecting_forced_idr: bool,
-}
-
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-impl MfKeyFrameController {
-    pub(crate) fn new(codec: VideoCodec, mft_name: &str, long_gop: u32) -> Self {
-        let use_gop_workaround =
-            codec == VideoCodec::H265 && mft_name.to_ascii_lowercase().contains("glenfly");
-        Self {
-            long_gop: long_gop.max(2),
-            use_gop_workaround,
-            gop_override_active: false,
-            expecting_forced_idr: false,
-        }
-    }
-
-    pub(crate) fn before_input(&mut self, force_idr: bool) -> MfKeyFrameAction {
-        if force_idr {
-            self.expecting_forced_idr = true;
-            if self.use_gop_workaround {
-                self.gop_override_active = true;
-                MfKeyFrameAction::SetGopSize(1)
-            } else {
-                MfKeyFrameAction::SetForceKeyFrame
-            }
-        } else if self.gop_override_active {
-            self.gop_override_active = false;
-            MfKeyFrameAction::SetGopSize(self.long_gop)
-        } else {
-            MfKeyFrameAction::None
-        }
-    }
-
-    /// Observe whether the emitted frame was a real keyframe. Returns `true` when a silent
-    /// `ForceKeyFrame` failure was just detected and the `GOPSize=1` fallback was auto-enabled.
-    pub(crate) fn on_output_packet(&mut self, is_keyframe: bool) -> bool {
-        if self.expecting_forced_idr {
-            self.expecting_forced_idr = false;
-            if !is_keyframe && !self.use_gop_workaround {
-                self.use_gop_workaround = true;
-                return true;
-            }
-        }
-        false
-    }
-}
-
 /// Compute a safe caller-allocated MF encoder output buffer size when the MFT does not provide
 /// its own output samples (`provides_samples == false`). Scales generously with resolution
 /// (2 MB floor, ~4 MB for 1080p, 16 MB ceiling) so complex 1.3+ MB IDRs never hit `BUFFERTOOSMALL`.
@@ -934,8 +868,35 @@ pub fn supports_hw_h265_decoder() -> bool {
     }
 }
 
-/// Probe whether this platform has a working hardware H.265 (HEVC) encoder.
+/// Process-wide latch set once a hardware H.265 encoder proves unreliable via behavioral checks
+/// (for example ignoring standard `ForceKeyFrame` or sustaining runaway CBR overshoot). Checked
+/// by [`supports_hw_h265_encoder`] and [`try_create_hw_encoder_for`] so negotiation and standby
+/// pre-warming fall back cleanly to H.264 without any GPU vendor name hardcoding.
+static HW_H265_ENCODER_UNRELIABLE: AtomicBool = AtomicBool::new(false);
+
+/// Mark this host's hardware H.265 encoder unreliable for the rest of the process lifetime so
+/// active/future sessions and standby pre-warming stay on H.264.
+#[cfg(any(feature = "host", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn mark_hw_h265_encoder_unreliable(reason: &str) {
+    if !HW_H265_ENCODER_UNRELIABLE.swap(true, Ordering::AcqRel) {
+        tracing::warn!(
+            reason,
+            "disabling hardware H.265 encoder for this process; falling back to H.264"
+        );
+    }
+}
+
+/// Returns `true` if a behavioral check has disabled hardware H.265 encoding for this process.
+pub(crate) fn is_hw_h265_encoder_marked_unreliable() -> bool {
+    HW_H265_ENCODER_UNRELIABLE.load(Ordering::Acquire)
+}
+
+/// Probe whether this platform has a working, reliable hardware H.265 (HEVC) encoder.
 pub fn supports_hw_h265_encoder() -> bool {
+    if is_hw_h265_encoder_marked_unreliable() {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         vaapi_codec::supports_hw_h265_encoder()
@@ -1073,6 +1034,11 @@ fn try_create_hw_encoder_for(
     #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_variables))]
     cfg: EncoderConfig,
 ) -> Result<(Box<dyn VideoEncoder>, CodecBackend), CodecError> {
+    if codec == VideoCodec::H265 && is_hw_h265_encoder_marked_unreliable() {
+        return Err(CodecError::HardwareUnavailable(
+            "hardware H.265 encoder disabled after behavioral check failure".into(),
+        ));
+    }
     #[cfg(target_os = "linux")]
     {
         let enc = VaapiVideoEncoder::new_for(codec, cfg)?;
@@ -1813,37 +1779,6 @@ mod tests {
         let (_, kf_stub, sum_stub) =
             injector.process_packet(VideoCodec::H264, true, empty_idr_stub);
         assert!(!kf_stub && !sum_stub.has_vcl_slice);
-    }
-
-    #[test]
-    fn mf_keyframe_controller_handles_glenfly_h265_and_auto_heals_broken_force_idr() {
-        // Glenfly H.265 immediately uses GOP=1 -> IDR -> restore 1800.
-        let mut gf_h265 =
-            MfKeyFrameController::new(VideoCodec::H265, "Glenfly MFT H.265 Video Encoder", 1800);
-        assert_eq!(gf_h265.before_input(false), MfKeyFrameAction::None);
-        assert_eq!(gf_h265.before_input(true), MfKeyFrameAction::SetGopSize(1));
-        assert!(!gf_h265.on_output_packet(true));
-        assert_eq!(gf_h265.before_input(false), MfKeyFrameAction::SetGopSize(1800));
-        assert_eq!(gf_h265.before_input(false), MfKeyFrameAction::None);
-
-        // Glenfly H.264 uses standard ForceKeyFrame cleanly.
-        let mut gf_h264 =
-            MfKeyFrameController::new(VideoCodec::H264, "Glenfly MFT H.264 Video Encoder", 1800);
-        assert_eq!(gf_h264.before_input(true), MfKeyFrameAction::SetForceKeyFrame);
-        assert!(!gf_h264.on_output_packet(true));
-        assert_eq!(gf_h264.before_input(false), MfKeyFrameAction::None);
-
-        // Any other driver where ForceKeyFrame silently fails auto-switches to GOP=1 workaround.
-        let mut other =
-            MfKeyFrameController::new(VideoCodec::H265, "Vendor X H.265 MFT", 1800);
-        assert_eq!(other.before_input(true), MfKeyFrameAction::SetForceKeyFrame);
-        assert!(
-            other.on_output_packet(false),
-            "silent ForceKeyFrame failure must activate GOP=1 workaround"
-        );
-        assert_eq!(other.before_input(true), MfKeyFrameAction::SetGopSize(1));
-        assert!(!other.on_output_packet(true));
-        assert_eq!(other.before_input(false), MfKeyFrameAction::SetGopSize(1800));
     }
 
     #[test]

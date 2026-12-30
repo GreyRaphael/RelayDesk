@@ -1,10 +1,9 @@
 #![cfg(target_os = "windows")]
 
 use crate::codec::{
-    AnnexBParamSetInjector, BgraFrame, CodecError, EncodedPacket, EncoderConfig, MfKeyFrameAction,
-    MfKeyFrameController, VideoCodec, VideoDecoder, VideoEncoder, WallClockPtsTracker,
-    bgra_to_nv12_packed, mf_encoder_min_qp, nv12_to_bgra_with_scratch,
-    recommended_mf_output_buf_size, update_if_changed,
+    AnnexBParamSetInjector, BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoCodec,
+    VideoDecoder, VideoEncoder, WallClockPtsTracker, bgra_to_nv12_packed, mf_encoder_min_qp,
+    nv12_to_bgra_with_scratch, recommended_mf_output_buf_size, update_if_changed,
 };
 use bytes::Bytes;
 use std::collections::VecDeque;
@@ -335,11 +334,10 @@ fn prime_standby_mf_encoder(codec: VideoCodec) -> Result<(), CodecError> {
         },
     )?;
 
-    // Feed 1 natural black NV12 frame (`Y=16, UV=128`) off the critical path to pay one-time VPU
-    // cold initialization (~500ms on GPUs such as Glenfly) and capture frame #0 parameter sets
-    // (`VPS+SPS+PPS` for H.265, `SPS+PPS` for H.264) into `active.param_injector`.
-    // Only cache when frame #0 emits a real non-empty keyframe cleanly (`!waiter_armed`) and,
-    // for H.265, parameter sets were captured so subsequent forced IDRs stay self-contained.
+    // Feed Frame #0 (black NV12 `Y=16, UV=128`) off the critical path to pay one-time VPU cold
+    // initialization and capture parameter sets (`VPS+SPS+PPS` / `SPS+PPS`) into `param_injector`.
+    // Only cache when Frame #0 emits a real non-empty keyframe cleanly (`!waiter_armed`) and, for
+    // H.265, parameter sets were captured so subsequent forced IDRs stay self-contained.
     let y_len = (width as usize) * (height as usize);
     let uv_len = y_len / 2;
     let mut dummy_nv12 = vec![16u8; y_len + uv_len];
@@ -369,6 +367,42 @@ fn prime_standby_mf_encoder(codec: VideoCodec) -> Result<(), CodecError> {
     let frame0_bytes = pkt.as_ref().map_or(0, |p| p.data.len());
     let param_sets_bytes = active.param_injector.cached_param_sets_len();
     active.queued_outputs.clear();
+
+    // Behavioral ForceKeyFrame check for hardware H.265 encoders (vendor-agnostic, off the
+    // critical path): feed Frame #1 (changed mid-gray NV12) with `ForceKeyFrame = 1`.
+    // Because Frame #0 already returned synchronously 1:1 (`!waiter_armed`), any compliant
+    // 0-lag H.265 MFT must emit an IDR slice here. If it silently emits a non-IDR frame,
+    // mark H.265 unreliable for this process so negotiation & standby immediately use H.264.
+    if codec == VideoCodec::H265 {
+        dummy_nv12[..y_len].fill(128u8);
+        let probe_pkt = encode_nv12_into_active(&mut active, &dummy_nv12, true)?;
+        let probe_waiter_armed = active.event_waiter.as_ref().is_some_and(|w| w.armed);
+        active.queued_outputs.clear();
+        match probe_pkt {
+            Some(p1) if !p1.keyframe => {
+                debug!(
+                    mft = %active.mft_name,
+                    codec = codec.label(),
+                    frame1_bytes = p1.data.len(),
+                    "standby MF H.265 encoder ignored CODECAPI_AVEncVideoForceKeyFrame"
+                );
+                crate::codec::mark_hw_h265_encoder_unreliable(
+                    "hardware H.265 encoder ignored ForceKeyFrame during standby probe",
+                );
+                return Ok(());
+            }
+            Some(_) if !probe_waiter_armed => {}
+            _ => {
+                debug!(
+                    mft = %active.mft_name,
+                    codec = codec.label(),
+                    probe_waiter_armed,
+                    "skipping standby MF H.265 cache after buffered ForceKeyFrame probe"
+                );
+                return Ok(());
+            }
+        }
+    }
 
     let mft_name = active.mft_name.clone();
     let provides_samples = active.provides_samples;
@@ -446,6 +480,13 @@ pub(crate) fn replenish_host_hw_cache(codec: VideoCodec) {
         if let Err(e) = prime_standby_mf_encoder(codec) {
             debug!(codec = codec.label(), error = %e, "standby MF HW encoder pre-priming skipped");
         }
+    }
+
+    // If standby behavioral verification just disqualified H.265, immediately pre-warm H.264 off
+    // the critical path so the very first viewer session gets a hot pre-primed H.264 encoder.
+    if codec == VideoCodec::H265 && crate::codec::is_hw_h265_encoder_marked_unreliable() {
+        replenish_host_hw_cache(VideoCodec::H264);
+        return;
     }
 
     let (need_activate, stale_activate) = {
@@ -1253,7 +1294,6 @@ struct ActiveMfEncoder {
     emitted_any_output: bool,
     pts: WallClockPtsTracker,
     param_injector: AnnexBParamSetInjector,
-    keyframe_ctrl: MfKeyFrameController,
     /// Unfulfilled `METransformNeedInput` credits emitted by async HW MFTs (must be honored 1:1
     /// with `ProcessInput` to avoid deadlocking `BeginGetEvent`).
     pending_need_input: usize,
@@ -1512,8 +1552,6 @@ fn activate_mf_encoder(
             None
         };
 
-        let keyframe_ctrl = MfKeyFrameController::new(codec, &mft_name, long_gop);
-
         if standby_prime {
             debug!(
                 mft = %mft_name,
@@ -1564,7 +1602,6 @@ fn activate_mf_encoder(
             emitted_any_output: false,
             pts: WallClockPtsTracker::new(max_fps),
             param_injector: AnnexBParamSetInjector::default(),
-            keyframe_ctrl,
             pending_need_input: 0,
             queued_outputs: VecDeque::new(),
         })
@@ -1578,25 +1615,19 @@ fn encode_nv12_into_active(
 ) -> Result<Option<EncodedPacket>, CodecError> {
     let (sample_time, duration_hns) = active.pts.next_sample_timing(Instant::now());
 
-    // Frame #0 of a freshly activated encoder is always a natural IDR; only trigger explicit
-    // keyframe forcing (or the GOP=1 workaround) once the encoder has already emitted output
-    // (including when reusing a pre-primed standby encoder).
+    // Frame #0 of a freshly activated encoder is always a natural IDR; only request explicit
+    // `CODECAPI_AVEncVideoForceKeyFrame` once the encoder has already emitted output (including
+    // when reusing a pre-primed standby encoder).
     let effective_force_idr = force_idr && active.emitted_any_output;
-    if let Some(api) = &active.codec_api {
-        match active.keyframe_ctrl.before_input(effective_force_idr) {
-            MfKeyFrameAction::None => {}
-            MfKeyFrameAction::SetForceKeyFrame => {
-                let _ = set_codec_u32(
-                    api,
-                    &CODECAPI_AVEncVideoForceKeyFrame,
-                    "ForceKeyFrame",
-                    1,
-                );
-            }
-            MfKeyFrameAction::SetGopSize(gop) => {
-                let _ = set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, "GOPSize", gop);
-            }
-        }
+    if effective_force_idr
+        && let Some(api) = &active.codec_api
+    {
+        let _ = set_codec_u32(
+            api,
+            &CODECAPI_AVEncVideoForceKeyFrame,
+            "ForceKeyFrame",
+            1,
+        );
     }
 
     let input_sample = create_sample_from_bytes(nv12_buf, sample_time, duration_hns)?;
@@ -1682,7 +1713,6 @@ fn encode_nv12_into_active(
                         output_buf_size: &mut active.output_buf_size,
                         output_sample: &mut active.output_sample,
                         param_injector: &mut active.param_injector,
-                        keyframe_ctrl: &mut active.keyframe_ctrl,
                         width: active.width,
                         height: active.height,
                     };
@@ -1724,7 +1754,6 @@ fn encode_nv12_into_active(
                             output_buf_size: &mut active.output_buf_size,
                             output_sample: &mut active.output_sample,
                             param_injector: &mut active.param_injector,
-                            keyframe_ctrl: &mut active.keyframe_ctrl,
                             width: active.width,
                             height: active.height,
                         };
@@ -1753,7 +1782,6 @@ fn encode_nv12_into_active(
                 output_buf_size: &mut active.output_buf_size,
                 output_sample: &mut active.output_sample,
                 param_injector: &mut active.param_injector,
-                keyframe_ctrl: &mut active.keyframe_ctrl,
                 width: active.width,
                 height: active.height,
             };
@@ -2037,7 +2065,6 @@ struct MfOutputContext<'a> {
     output_buf_size: &'a mut u32,
     output_sample: &'a mut Option<IMFSample>,
     param_injector: &'a mut AnnexBParamSetInjector,
-    keyframe_ctrl: &'a mut MfKeyFrameController,
     width: u32,
     height: u32,
 }
@@ -2116,13 +2143,6 @@ unsafe fn pull_encoded_output(
                         "ignoring non-VCL or empty MF encoder output sample"
                     );
                     return Ok(None);
-                }
-                if ctx.keyframe_ctrl.on_output_packet(keyframe) {
-                    info!(
-                        mft = %ctx.mft_name,
-                        codec = ctx.codec.label(),
-                        "MF ForceKeyFrame emitted non-IDR frame; enabling GOPSize=1 keyframe workaround"
-                    );
                 }
                 return Ok(Some(EncodedPacket {
                     codec: ctx.codec,
