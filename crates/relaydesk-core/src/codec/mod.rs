@@ -41,6 +41,15 @@ pub enum CodecError {
     HardwareUnavailable(String),
 }
 
+/// Initial minimum QP floor used for the very first IDR frame on Windows Media Foundation so
+/// complex 1080p desktops do not burst 400+ KB into fresh WSS TCP slow-start windows.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const STARTUP_IDR_MIN_QP: u32 = 34;
+
+/// Steady-state minimum QP floor restored immediately after frame #0 so text converges razor-sharp.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const STEADY_MIN_QP: u32 = 22;
+
 /// Global user preference for video compression standard (H.265 vs H.264).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -526,24 +535,26 @@ pub(crate) fn update_if_changed(prev: &mut Vec<u8>, curr: &[u8]) -> bool {
 /// Pre-warm platform hardware GPU/MFT caches (including a standby primed encoder instance on
 /// Windows) while the host is idle so incoming sessions skip both probing and VPU cold start.
 #[cfg(feature = "host")]
-pub(crate) fn prewarm_host_hw_cache(pref: CodecPreference) {
+pub(crate) fn prewarm_host_hw_cache(pref: CodecPreference, video_pref: VideoCodecPreference) {
     #[cfg(target_os = "windows")]
     if pref != CodecPreference::SoftwareOnly {
-        mf_codec::prewarm_host_hw_cache();
+        let target = host_preferred_video_codec(pref, video_pref);
+        mf_codec::prewarm_host_hw_cache(target);
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = pref;
+    let _ = (pref, video_pref);
 }
 
-/// Replenish the standby unactivated hardware encoder probe after a session ends.
+/// Replenish the standby primed hardware encoder and probe after a session ends.
 #[cfg(feature = "host")]
-pub(crate) fn replenish_host_hw_cache(pref: CodecPreference) {
+pub(crate) fn replenish_host_hw_cache(pref: CodecPreference, video_pref: VideoCodecPreference) {
     #[cfg(target_os = "windows")]
     if pref != CodecPreference::SoftwareOnly {
-        mf_codec::replenish_host_hw_cache();
+        let target = host_preferred_video_codec(pref, video_pref);
+        mf_codec::replenish_host_hw_cache(target);
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = pref;
+    let _ = (pref, video_pref);
 }
 
 /// Release cached host GPU/MFT probe handles when the host engine stops.

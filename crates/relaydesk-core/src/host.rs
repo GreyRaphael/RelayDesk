@@ -294,7 +294,10 @@ impl HostEngine {
                 crate::platform::windows::enable_per_monitor_dpi_awareness();
                 crate::platform::windows::prewarm_dxgi_capture_cache();
             }
-            crate::codec::prewarm_host_hw_cache(prewarm_pref);
+            crate::codec::prewarm_host_hw_cache(
+                prewarm_pref,
+                crate::codec::VideoCodecPreference::Auto,
+            );
         });
 
         Ok(Self {
@@ -499,7 +502,7 @@ fn spawn_replenish_host_hw_caches(pref: crate::codec::CodecPreference) {
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         crate::platform::windows::replenish_dxgi_capture_cache();
-        crate::codec::replenish_host_hw_cache(pref);
+        crate::codec::replenish_host_hw_cache(pref, crate::codec::VideoCodecPreference::Auto);
     });
 }
 
