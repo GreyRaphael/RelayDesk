@@ -1,5 +1,35 @@
 # 更新日志 (Changelog)
 
+## v0.7.3
+
+发布 **RelayDesk v0.7.3**（2026-12-30）—— 彻底根治 H.265 中继会话在快速滚动页面时出现 `34+ Mbps` 码率失控以及 `0.0 fps / 0 kbps` 长时间卡死黑洞的问题，同时保留原生硬件 H.265 低延迟编解码与双通道操控流畅度。
+
+### Windows MF H.265 严控 CBR 码率与宿主机过冲保护（`a14c0e8`）
+
+- **移除 Windows MF H.265 的 `CODECAPI_AVEncVideoMinQP` 覆盖**：新增 `mf_encoder_min_qp(codec)`（仅 H.264 保留 `STEADY_MIN_QP = 22`，H.265 不再写入 `MinQP`）。经实机验证，`Glenfly MFT H.265` 在设置 `MinQP` 时会劫持 CBR 为近似固定 QP 模式并在快速滚动期飙升至 `25–34.4 Mbps`（目标码率的 11.5×）；移除后严格服从 `MeanBitRate` CBR 码控（`1.4–3.0 Mbps`，~40 dB PSNR）。
+- **宿主机实际码率过冲保护**：在 `SendBackpressureThrottle` 中新增不触发冗余 IDR 的 `on_congestion` 信号；若 2 秒窗口内持续动态画面（`>= 8 帧`）的实际输出码率超过当前目标码率的 `2.5×`，自动下调编码器目标码率兜底。
+
+### 移除中继服务器静默丢帧黑洞（`f805962`）
+
+- **视频中继改为直转透传 TCP 背压**：删除 `crates/relaydesk-server/src/ws_session.rs` 中 `VideoRelayQueue` 的 `dropping_until_idr` 静默丢 P 帧逻辑（净精简 178 行），与控制通道统一使用直转透传 `bridge_passthrough`（对齐 RustDesk `hbbr` 透明转发原理）。
+- 单会话服务端内存缓冲收窄至单帧级别，且下行拥塞时 TCP 背压直接回传至被控端触发降码率与即时恢复，彻底消除 `GOP = 1800`（60 秒）期间被控端 `tx_drops = 0`、控制端 `0 kbps` 的假通死锁（推荐同步升级 VPS 上的 `relaydesk-server`）。
+
+### 视频通道拥塞感知与客户端输入停顿自愈（`a9193fb`）
+
+- **宿主机视频通道写阻塞感知**：`video_send_task` 测量单帧 `video_sender.send(&wf).await` 耗时，超过 `150 ms` 即通过 `CaptureControl::record_video_send_ms` 上报捕获循环触发 `SendBackpressureThrottle` 降码率，并在 `--log-level debug` 遥测中新增 `max_tx_ms` 观测字段，解决双通道架构下 `Ctrl` 通道低 RTT 掩盖 `Video` 通道拥塞的问题。
+- **控制端 ABR 活跃视频门控**：`AbrController::on_sample_with_activity` 仅在窗口内真实收到视频帧（`video_active == true`）时允许上调码率，避免静态空闲或视频断流期间盲目拉高目标码率。
+- **控制端输入后停顿自愈看门狗**：新增 `VideoStallWatchdog`（含单元测试），在非暂停状态下若用户发起滚动/点击/按键等活跃输入后超过 `1.2 s` 未收到任何新视频帧，自动下发带 `3 s` 冷却的 `RequestKeyframe`，即使连接旧版中继服务器也能快速自愈。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.7.3-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（**强烈推荐同步升级**：移除视频中继 `dropping_until_idr` 60 秒黑洞，直转透传 TCP 背压并支持 `viewer_codecs` 协商） |
+| `relaydesk-app-v0.7.3-windows-x86_64.zip` | Windows 10/11 客户端（修复 MF H.265 `MinQP` 破坏 CBR 码控问题，新增码率过冲保护与视频通道发送阻塞感知） |
+| `relaydesk-app-v0.7.3-linux-x86_64.tar.gz` | Linux 客户端（同步升级至 `v0.7.3`，含视频通道拥塞感知、ABR 活跃视频门控与输入停顿自愈） |
+| `relaydesk-app-v0.7.3-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）控制端（新增 ABR 活跃视频门控与输入后停顿 1.2 s 自动请求恢复关键帧，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.7.2
 
 发布 **RelayDesk v0.7.2**（2026-12-30）—— 根治硬件 H.265 编码器（如 `Glenfly MFT H.265`）在 0 B 帧模式下虚报 `max_num_reorder_pics = 4` 导致 Android `MediaCodec(video/hevc)` 攒帧触发 800 ms 自动回退的问题，并加固 Android 线性 YUV 颜色格式协商与回退诊断透出。
