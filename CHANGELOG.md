@@ -1,5 +1,30 @@
 # 更新日志 (Changelog)
 
+## v0.7.2
+
+发布 **RelayDesk v0.7.2**（2026-12-30）—— 根治硬件 H.265 编码器（如 `Glenfly MFT H.265`）在 0 B 帧模式下虚报 `max_num_reorder_pics = 4` 导致 Android `MediaCodec(video/hevc)` 攒帧触发 800 ms 自动回退的问题，并加固 Android 线性 YUV 颜色格式协商与回退诊断透出。
+
+### HEVC 零重排比特重写、Android MediaCodec 加固与回退可观测性（`00c648d`）
+
+- **HEVC VPS/SPS 零重排比特级修正**：
+  - 新增纯 Rust 比特级重写器 `patch_hevc_nal_zero_reorder` / `patch_hevc_annex_b_zero_reorder`（附基于真实 Glenfly 77B 参数集的完整比特级往返单元测试）：将 VPS/SPS 中的 `max_num_reorder_pics` 与 `max_latency_increase_plus1` 改写为 `0`，同时保留 `max_dec_pic_buffering_minus1` 及后续全部语法元素不变（原值已为 `0` 时零分配原样放行）。
+  - 在 Windows MF `AnnexBParamSetInjector` 与 Android `MediaCodecVideoDecoder` 双侧自动生效，彻底消除 4 帧（~200 ms）DPB 重排序缓冲，让 Android / Windows / Linux 解码端收到首帧 H.265 IDR 即刻出图。
+- **Android `MediaCodec` 线性 YUV 颜色格式级联协商**：
+  - `AMediaCodec_configure` 按 `NV12 (21) + low-latency` → `I420 (19) + low-latency` → 默认极简配置顺序级联（失败自动重建句柄再试），防止高通/联发科 `c2.*.hevc.decoder` 在 ByteBuffer 模式下默认输出 UBWC 等私有压缩格式。
+- **首帧静默窗口放宽与回退原因透出**：
+  - 将 `VideoDecodeWorker` 首帧静默回退窗口从 `3 包 / 300 ms`（上限 6 包）调整为 `5 包 / 600 ms`（上限 10 包），减少对多级流水硬件解码器的误判。
+  - 新增 `ViewerEvent::CodecFallback`，仅在真正发生 H.265 → H.264 回退时于「复制连接详情」中附带一行 `编码回退 / Codec Fallback` 原因（正常 H.265 运行时不显示，零界面干扰）。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.7.2-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（与 `v0.7.x` 协议完全兼容） |
+| `relaydesk-app-v0.7.2-windows-x86_64.zip` | Windows 10/11 客户端（新增 HEVC VPS/SPS 零重排比特重写，消除 H.265 解码端 4 帧 DPB 重排延迟） |
+| `relaydesk-app-v0.7.2-linux-x86_64.tar.gz` | Linux 客户端（同步升级至 `v0.7.2`，含回退原因复制与首帧静默窗口优化） |
+| `relaydesk-app-v0.7.2-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）控制端（新增线性 NV12/I420 级联协商、防御性零重排重写、首帧静默窗口优化与回退原因复制，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.7.1
 
 发布 **RelayDesk v0.7.1**（2026-12-30）—— 基于 Windows 10 + `Glenfly Arise1020` 原生 Media Foundation 实机实验数据，彻底修复 **Windows MF H.265 (HEVC) 硬件编码**在 CPU NV12 输入路径下的 6 字节空包、关键帧误判、参数集缺失、`ForceKeyFrame` 失效与 `MinQP` 锁定问题，让 Android `MediaCodec(video/hevc)` 与 Windows MF H.265 硬编端到端 0 错跑通。
