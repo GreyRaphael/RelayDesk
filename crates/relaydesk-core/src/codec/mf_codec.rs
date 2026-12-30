@@ -1,11 +1,10 @@
 #![cfg(target_os = "windows")]
 
-#[cfg(feature = "host")]
-use crate::codec::STARTUP_IDR_MIN_QP;
 use crate::codec::{
-    BgraFrame, CodecError, EncodedPacket, EncoderConfig, STEADY_MIN_QP, VideoCodec, VideoDecoder,
-    VideoEncoder, WallClockPtsTracker, bgra_to_nv12_packed, nv12_to_bgra_with_scratch,
-    update_if_changed,
+    AnnexBParamSetInjector, BgraFrame, CodecError, EncodedPacket, EncoderConfig, MfKeyFrameAction,
+    MfKeyFrameController, STEADY_MIN_QP, VideoCodec, VideoDecoder, VideoEncoder,
+    WallClockPtsTracker, bgra_to_nv12_packed, nv12_to_bgra_with_scratch,
+    recommended_mf_output_buf_size, update_if_changed,
 };
 use bytes::Bytes;
 use std::collections::VecDeque;
@@ -32,11 +31,11 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVLowLatencyMode, CODECAPI_AVScenarioInfo, ICodecAPI, IMF2DBuffer, IMF2DBuffer2,
     IMFActivate, IMFAsyncCallback, IMFAsyncResult, IMFDXGIBuffer, IMFDXGIDeviceManager,
     IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown,
-    IMFTransform, MEError, METransformHaveOutput, METransformNeedInput, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    IMFTransform, MEError, METransformHaveOutput, METransformNeedInput, MF_E_BUFFERTOOSMALL,
+    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
-    MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     MF2DBuffer_LockFlags_Read, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint, MFStartup,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
@@ -199,106 +198,21 @@ impl MfAsyncEventWaiter {
     }
 }
 
-struct SharedD3d11 {
-    // Release `IMFDXGIDeviceManager` before D3D11 immediate context and device.
-    manager: SendCom<IMFDXGIDeviceManager>,
-    context: SendCom<ID3D11DeviceContext>,
-    device: SendCom<ID3D11Device>,
-}
-
 struct SharedHwCache {
-    // Drop primed MFT and unactivated `IMFActivate` BEFORE releasing the shared D3D11 device.
+    /// Standby pre-primed hardware encoder MFT (system-memory NV12 mode, no D3D manager bound)
+    /// with cached frame #0 parameter sets (`VPS+SPS+PPS` for H.265, `SPS+PPS` for H.264).
     standby_primed: Option<SendCom<ActiveMfEncoder>>,
     /// Standby *unactivated* `IMFActivate` fallback paired with its target codec.
     standby_activate: Option<(VideoCodec, SendCom<IMFActivate>)>,
-    d3d11: Option<SharedD3d11>,
 }
 
 static HOST_CACHE_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "host")]
 static STANDBY_PRIME_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static D3D11_INIT_LOCK: Mutex<()> = Mutex::new(());
 static SHARED_HW_CACHE: Mutex<SharedHwCache> = Mutex::new(SharedHwCache {
     standby_primed: None,
     standby_activate: None,
-    d3d11: None,
 });
-
-#[inline]
-fn is_d3d11_healthy(device: &ID3D11Device) -> bool {
-    unsafe { device.GetDeviceRemovedReason().is_ok() }
-}
-
-/// Acquire a healthy multithread-protected D3D11 device + DXGI device manager.
-/// When the host engine is active, shares one cached device across DXGI capture and Media
-/// Foundation encoding (eliminating competing `D3D11CreateDevice` WDDM locks and ~150-250ms
-/// cold-start latency on first connect & reconnect). Outside host mode, creates a local device
-/// without retaining global state.
-fn acquire_shared_d3d11_and_manager()
--> Result<(ID3D11Device, ID3D11DeviceContext, IMFDXGIDeviceManager), CodecError> {
-    ensure_com_and_mf()?;
-    if !HOST_CACHE_ACTIVE.load(Ordering::Acquire) {
-        return create_dxgi_manager();
-    }
-
-    let stale = {
-        let mut cache = SHARED_HW_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(shared) = &cache.d3d11 {
-            if is_d3d11_healthy(&shared.device.0) {
-                return Ok((
-                    shared.device.0.clone(),
-                    shared.context.0.clone(),
-                    shared.manager.0.clone(),
-                ));
-            }
-            debug!("cached shared D3D11 device was removed (TDR/resume); rebuilding");
-            cache.d3d11.take()
-        } else {
-            None
-        }
-    };
-    drop(stale);
-
-    let _init_guard = D3D11_INIT_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    {
-        let cache = SHARED_HW_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(shared) = &cache.d3d11
-            && is_d3d11_healthy(&shared.device.0)
-        {
-            return Ok((
-                shared.device.0.clone(),
-                shared.context.0.clone(),
-                shared.manager.0.clone(),
-            ));
-        }
-    }
-
-    let (device, context, manager) = create_dxgi_manager()?;
-    if HOST_CACHE_ACTIVE.load(Ordering::Acquire) {
-        let old = {
-            let mut cache = SHARED_HW_CACHE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if HOST_CACHE_ACTIVE.load(Ordering::Acquire) {
-                cache.d3d11.replace(SharedD3d11 {
-                    device: SendCom(device.clone()),
-                    context: SendCom(context.clone()),
-                    manager: SendCom(manager.clone()),
-                })
-            } else {
-                None
-            }
-        };
-        drop(old);
-    }
-    Ok((device, context, manager))
-}
 
 #[inline]
 fn mf_subtype_for(codec: VideoCodec) -> GUID {
@@ -344,21 +258,13 @@ fn return_standby_activate_if_empty(codec: VideoCodec, activate: IMFActivate) {
 }
 
 fn has_healthy_standby_primed(codec: VideoCodec) -> bool {
-    let stale = {
-        let mut cache = SHARED_HW_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(primed) = &cache.standby_primed {
-            if is_d3d11_healthy(&primed.0.device) {
-                return primed.0.codec == codec;
-            }
-            cache.standby_primed.take()
-        } else {
-            None
-        }
-    };
-    drop(stale);
-    false
+    let cache = SHARED_HW_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache
+        .standby_primed
+        .as_ref()
+        .is_some_and(|primed| primed.0.codec == codec)
 }
 
 fn take_standby_primed_encoder(
@@ -372,10 +278,7 @@ fn take_standby_primed_encoder(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match cache.standby_primed.take() {
             Some(SendCom(primed))
-                if primed.codec == codec
-                    && primed.width == width
-                    && primed.height == height
-                    && is_d3d11_healthy(&primed.device) =>
+                if primed.codec == codec && primed.width == width && primed.height == height =>
             {
                 (Some(primed), None)
             }
@@ -385,18 +288,6 @@ fn take_standby_primed_encoder(
     };
     drop(discarded);
     matched
-}
-
-/// Evict the cached MF encoder D3D11 device and any primed MFT bound to it (e.g. after TDR).
-fn invalidate_shared_d3d11_device() {
-    let (old_primed, old_d3d11) = {
-        let mut cache = SHARED_HW_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (cache.standby_primed.take(), cache.d3d11.take())
-    };
-    drop(old_primed);
-    drop(old_d3d11);
 }
 
 #[cfg(feature = "host")]
@@ -428,12 +319,11 @@ fn primary_monitor_even_dims() -> (u32, u32) {
 }
 
 #[cfg(feature = "host")]
-fn prime_standby_mf_encoder(codec: VideoCodec, handles: MfD3d11Handles) -> Result<(), CodecError> {
+fn prime_standby_mf_encoder(codec: VideoCodec) -> Result<(), CodecError> {
     let activate = take_or_enumerate_hw_encoder_activate(codec)?;
     let (width, height) = primary_monitor_even_dims();
     let started = Instant::now();
     let mut active = activate_mf_encoder(
-        handles,
         activate,
         MfEncoderParams {
             codec,
@@ -441,35 +331,47 @@ fn prime_standby_mf_encoder(codec: VideoCodec, handles: MfD3d11Handles) -> Resul
             height,
             bitrate_bps: STANDBY_PRIME_BITRATE_BPS,
             max_fps: STANDBY_PRIME_FPS,
-            min_qp: STARTUP_IDR_MIN_QP,
             standby_prime: true,
         },
     )?;
 
-    // Feed 1 black NV12 frame (`Y=16, UV=128`) off the critical path to pay one-time VPU cold
-    // initialization (~500ms on GPUs such as Glenfly). Only cache when frame #0 emits output
-    // cleanly (`in_flight == 0`) so buffered multi-frame drivers never leak a dummy frame.
+    // Feed 1 natural black NV12 frame (`Y=16, UV=128`) off the critical path to pay one-time VPU
+    // cold initialization (~500ms on GPUs such as Glenfly) and capture frame #0 parameter sets
+    // (`VPS+SPS+PPS` for H.265, `SPS+PPS` for H.264) into `active.param_injector`.
+    // Only cache when frame #0 emits a real non-empty keyframe cleanly (`!waiter_armed`) and,
+    // for H.265, parameter sets were captured so subsequent forced IDRs stay self-contained.
     let y_len = (width as usize) * (height as usize);
     let uv_len = y_len / 2;
     let mut dummy_nv12 = vec![16u8; y_len + uv_len];
     dummy_nv12[y_len..].fill(128u8);
-    let pkt = encode_nv12_into_active(&mut active, &dummy_nv12, true)?;
+    let pkt = encode_nv12_into_active(&mut active, &dummy_nv12, false)?;
     let waiter_armed = active.event_waiter.as_ref().is_some_and(|w| w.armed);
-    if pkt.is_none() || !active.emitted_any_output || waiter_armed {
+    let has_params = active.param_injector.has_cached_param_sets();
+    let valid_frame0 = pkt.as_ref().is_some_and(|p| p.keyframe)
+        && active.emitted_any_output
+        && !waiter_armed
+        && (codec != VideoCodec::H265 || has_params);
+    if !valid_frame0 {
         debug!(
             mft = %active.mft_name,
             codec = codec.label(),
             width,
             height,
             emitted = pkt.is_some(),
+            keyframe = pkt.as_ref().is_some_and(|p| p.keyframe),
+            frame0_bytes = pkt.as_ref().map_or(0, |p| p.data.len()),
+            has_params,
             waiter_armed,
-            "skipping standby MF encoder cache (driver buffered or did not emit on frame #0)"
+            "skipping standby MF encoder cache (driver buffered, missing keyframe, or missing param sets)"
         );
         return Ok(());
     }
+    let frame0_bytes = pkt.as_ref().map_or(0, |p| p.data.len());
+    let param_sets_bytes = active.param_injector.cached_param_sets_len();
     active.queued_outputs.clear();
 
     let mft_name = active.mft_name.clone();
+    let provides_samples = active.provides_samples;
     let prime_ms = started.elapsed().as_millis() as u64;
     let extra = {
         let mut cache = SHARED_HW_CACHE
@@ -491,14 +393,17 @@ fn prime_standby_mf_encoder(codec: VideoCodec, handles: MfD3d11Handles) -> Resul
             width,
             height,
             prime_ms,
+            frame0_bytes,
+            param_sets_bytes,
+            provides_samples,
             "pre-primed standby Media Foundation HW encoder"
         );
     }
     Ok(())
 }
 
-/// Pre-warm the host's MF encoder D3D11 device, a standby pre-primed HW encoder instance, and
-/// a fallback unactivated `IMFActivate` while idle.
+/// Pre-warm a standby pre-primed HW encoder instance and fallback unactivated `IMFActivate`
+/// while the host is idle.
 #[cfg(feature = "host")]
 pub(crate) fn prewarm_host_hw_cache(codec: VideoCodec) {
     HOST_CACHE_ACTIVE.store(true, Ordering::Release);
@@ -516,20 +421,13 @@ pub(crate) fn replenish_host_hw_cache(codec: VideoCodec) {
         debug!(error = %e, "host HW cache prewarm skipped (MF unavailable)");
         return;
     }
-    let (device, context, manager) = match acquire_shared_d3d11_and_manager() {
-        Ok(handles) => handles,
-        Err(e) => {
-            debug!(error = %e, "host shared D3D11 prewarm unavailable");
-            return;
-        }
-    };
 
     let (need_primed, stale_primed) = {
         let mut cache = SHARED_HW_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(primed) = &cache.standby_primed {
-            if primed.0.codec == codec && is_d3d11_healthy(&primed.0.device) {
+            if primed.0.codec == codec {
                 (false, None)
             } else {
                 (true, cache.standby_primed.take())
@@ -545,14 +443,7 @@ pub(crate) fn replenish_host_hw_cache(codec: VideoCodec) {
         && !STANDBY_PRIME_IN_FLIGHT.swap(true, Ordering::AcqRel)
     {
         let _prime_guard = PrimeInFlightGuard;
-        if let Err(e) = prime_standby_mf_encoder(
-            codec,
-            MfD3d11Handles {
-                device,
-                context,
-                manager,
-            },
-        ) {
+        if let Err(e) = prime_standby_mf_encoder(codec) {
             debug!(codec = codec.label(), error = %e, "standby MF HW encoder pre-priming skipped");
         }
     }
@@ -574,7 +465,7 @@ pub(crate) fn replenish_host_hw_cache(codec: VideoCodec) {
                 return_standby_activate_if_empty(codec, activate);
                 debug!(
                     codec = codec.label(),
-                    "prewarmed Windows shared D3D11 device and standby MF encoder probe"
+                    "prewarmed standby MF encoder probe"
                 );
             }
             Err(e) => {
@@ -584,24 +475,19 @@ pub(crate) fn replenish_host_hw_cache(codec: VideoCodec) {
     }
 }
 
-/// Release all cached host GPU/MFT handles immediately when the host stops (allows laptop dGPU
+/// Release all cached host MFT handles immediately when the host stops (allows laptop dGPU
 /// power-down and leaves zero stale handles across restarts).
 #[cfg(feature = "host")]
 pub(crate) fn clear_host_hw_cache() {
     HOST_CACHE_ACTIVE.store(false, Ordering::Release);
-    let (old_primed, old_activate, old_d3d11) = {
+    let (old_primed, old_activate) = {
         let mut cache = SHARED_HW_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            cache.standby_primed.take(),
-            cache.standby_activate.take(),
-            cache.d3d11.take(),
-        )
+        (cache.standby_primed.take(), cache.standby_activate.take())
     };
     drop(old_primed);
     drop(old_activate);
-    drop(old_d3d11);
 }
 
 #[inline]
@@ -1349,26 +1235,13 @@ fn apply_mf_bitrate(codec_api: &ICodecAPI, prev_bps: u32, bitrate_bps: u32, is_c
     );
 }
 
-struct MfD3d11Handles {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    manager: IMFDXGIDeviceManager,
-}
-
-struct ProbedMfEncoder {
-    handles: MfD3d11Handles,
-    activate: IMFActivate,
-}
-
 struct ActiveMfEncoder {
-    // Drop MFT interfaces and shut down `activate` BEFORE releasing the D3D11 device/manager.
+    // Drop MFT interfaces and reusable output sample BEFORE shutting down `activate`.
     event_waiter: Option<MfAsyncEventWaiter>,
     codec_api: Option<ICodecAPI>,
+    output_sample: Option<IMFSample>,
     transform: IMFTransform,
     activate: IMFActivate,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    manager: IMFDXGIDeviceManager,
     codec: VideoCodec,
     mft_name: String,
     provides_samples: bool,
@@ -1376,10 +1249,11 @@ struct ActiveMfEncoder {
     width: u32,
     height: u32,
     bitrate_bps: u32,
-    min_qp: u32,
     is_cbr: bool,
     emitted_any_output: bool,
     pts: WallClockPtsTracker,
+    param_injector: AnnexBParamSetInjector,
+    keyframe_ctrl: MfKeyFrameController,
     /// Unfulfilled `METransformNeedInput` credits emitted by async HW MFTs (must be honored 1:1
     /// with `ProcessInput` to avoid deadlocking `BeginGetEvent`).
     pending_need_input: usize,
@@ -1397,9 +1271,6 @@ impl Drop for ActiveMfEncoder {
             let _ = self
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            let _ = self
-                .transform
-                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
             let _ = self.activate.ShutdownObject();
         }
     }
@@ -1411,44 +1282,27 @@ struct MfEncoderParams {
     height: u32,
     bitrate_bps: u32,
     max_fps: f32,
-    min_qp: u32,
     standby_prime: bool,
 }
 
 fn activate_mf_encoder(
-    handles: MfD3d11Handles,
     activate: IMFActivate,
     params: MfEncoderParams,
 ) -> Result<ActiveMfEncoder, CodecError> {
-    let MfD3d11Handles {
-        device,
-        context,
-        manager,
-    } = handles;
     let MfEncoderParams {
         codec,
         width,
         height,
         bitrate_bps,
         max_fps,
-        min_qp,
         standby_prime,
     } = params;
     unsafe {
         let mft_name = read_mft_friendly_name(&activate)
             .unwrap_or_else(|| format!("unknown-hw-{}", codec.label()));
-        let transform: IMFTransform = match activate.ActivateObject() {
-            Ok(t) => t,
-            Err(e) => {
-                if !is_d3d11_healthy(&device) {
-                    invalidate_shared_d3d11_device();
-                }
-                return Err(CodecError::H264(format!(
-                    "ActivateObject {} MFT failed: {e}",
-                    codec.label()
-                )));
-            }
-        };
+        let transform: IMFTransform = activate.ActivateObject().map_err(|e| {
+            CodecError::H264(format!("ActivateObject {} MFT failed: {e}", codec.label()))
+        })?;
         // Guarantee `IMFActivate::ShutdownObject()` runs if setup fails before `ActiveMfEncoder`
         // takes ownership.
         let activate_guard = ActivateShutdownGuard(Some(activate));
@@ -1462,13 +1316,11 @@ fn activate_mf_encoder(
             let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
         }
 
-        let manager_unknown: windows::core::IUnknown = manager
-            .cast()
-            .map_err(|e| CodecError::H264(format!("cast DXGI manager failed: {e}")))?;
-        let _ = transform.ProcessMessage(
-            MFT_MESSAGE_SET_D3D_MANAGER,
-            manager_unknown.as_raw() as usize,
-        );
+        // NOTE: Do NOT send `MFT_MESSAGE_SET_D3D_MANAGER` when feeding CPU `MFCreateMemoryBuffer`
+        // NV12 samples. Hardware MFTs selected via `MFT_ENUM_FLAG_HARDWARE` (NVENC / QSV / AMF /
+        // Glenfly) run on GPU without a D3D manager in system-memory mode (matching FFmpeg
+        // `mfenc.c`), whereas binding a D3D manager with CPU buffers breaks D3D11-aware encoders
+        // such as `Glenfly MFT H.265` (causing 6-byte empty NAL stubs).
 
         let fps = (max_fps.round() as u32).clamp(1, 120);
         // Remote desktop runs on reliable TCP/WSS, so avoid 2-second periodic IDR spikes
@@ -1523,10 +1375,14 @@ fn activate_mf_encoder(
                 "QualityVsSpeed",
                 33,
             );
-            let _ = set_codec_u32(api, &CODECAPI_AVEncVideoMinQP, "MinQP", min_qp);
+            // Always initialize at steady `STEADY_MIN_QP` (22): some HW MFTs (including Glenfly
+            // H.265) accept runtime MinQP changes with S_OK but silently ignore them, which would
+            // permanently lock session clarity if initialized at a higher startup QP.
+            let _ = set_codec_u32(api, &CODECAPI_AVEncVideoMinQP, "MinQP", STEADY_MIN_QP);
         }
 
         // Media Foundation encoders require configuring OUTPUT type BEFORE INPUT type.
+        // Always include `eAVEncH265VProfile_Main_420_8` for H.265 (required by Glenfly H.265 MFT).
         let subtype = mf_subtype_for(codec);
         let profile_candidates: &[(&str, Option<u32>)] = match codec {
             VideoCodec::H264 => &[
@@ -1606,6 +1462,14 @@ fn activate_mf_encoder(
         in_type
             .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
             .map_err(|e| CodecError::H264(e.to_string()))?;
+        let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
+        if let Some(sample_bytes) = width
+            .checked_mul(height)
+            .and_then(|px| px.checked_mul(3))
+            .map(|n| n / 2)
+        {
+            let _ = in_type.SetUINT32(&MF_MT_SAMPLE_SIZE, sample_bytes);
+        }
         transform
             .SetInputType(0, &in_type, 0)
             .map_err(|e| CodecError::H264(format!("SetInputType NV12 failed: {e}")))?;
@@ -1615,7 +1479,7 @@ fn activate_mf_encoder(
         if let Some(api) = &codec_api {
             apply_mf_bitrate(api, 0, bitrate_bps, is_cbr);
             let _ = set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, "GOPSize", long_gop);
-            let _ = set_codec_u32(api, &CODECAPI_AVEncVideoMinQP, "MinQP", min_qp);
+            let _ = set_codec_u32(api, &CODECAPI_AVEncVideoMinQP, "MinQP", STEADY_MIN_QP);
         }
 
         let out_info = transform
@@ -1625,6 +1489,7 @@ fn activate_mf_encoder(
             & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
                 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
             != 0;
+        let output_buf_size = recommended_mf_output_buf_size(out_info.cbSize, width, height);
 
         transform
             .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
@@ -1642,6 +1507,8 @@ fn activate_mf_encoder(
             None
         };
 
+        let keyframe_ctrl = MfKeyFrameController::new(codec, &mft_name, long_gop);
+
         if standby_prime {
             debug!(
                 mft = %mft_name,
@@ -1649,10 +1516,12 @@ fn activate_mf_encoder(
                 width,
                 height,
                 is_async,
+                provides_samples,
+                output_buf_size,
                 profile = selected_profile,
                 rc = rc_label,
                 bitrate_bps,
-                min_qp,
+                min_qp = STEADY_MIN_QP,
                 gop = long_gop,
                 "Media Foundation HW encoder activated for standby priming"
             );
@@ -1663,10 +1532,12 @@ fn activate_mf_encoder(
                 width,
                 height,
                 is_async,
+                provides_samples,
+                output_buf_size,
                 profile = selected_profile,
                 rc = rc_label,
                 bitrate_bps,
-                min_qp,
+                min_qp = STEADY_MIN_QP,
                 gop = long_gop,
                 "Media Foundation HW encoder ready"
             );
@@ -1674,22 +1545,21 @@ fn activate_mf_encoder(
         Ok(ActiveMfEncoder {
             event_waiter,
             codec_api,
+            output_sample: None,
             transform,
             activate: activate_guard.disarm(),
-            device,
-            context,
-            manager,
             codec,
             mft_name,
             provides_samples,
-            output_buf_size: out_info.cbSize.max(512 * 1024),
+            output_buf_size,
             width,
             height,
             bitrate_bps,
-            min_qp,
             is_cbr,
             emitted_any_output: false,
             pts: WallClockPtsTracker::new(max_fps),
+            param_injector: AnnexBParamSetInjector::default(),
+            keyframe_ctrl,
             pending_need_input: 0,
             queued_outputs: VecDeque::new(),
         })
@@ -1703,22 +1573,28 @@ fn encode_nv12_into_active(
 ) -> Result<Option<EncodedPacket>, CodecError> {
     let (sample_time, duration_hns) = active.pts.next_sample_timing(Instant::now());
 
-    if force_idr
-        && let Some(api) = &active.codec_api
-    {
-        let _ = set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, "ForceKeyFrame", 1);
+    // Frame #0 of a freshly activated encoder is always a natural IDR; only trigger explicit
+    // keyframe forcing (or the GOP=1 workaround) once the encoder has already emitted output
+    // (including when reusing a pre-primed standby encoder).
+    let effective_force_idr = force_idr && active.emitted_any_output;
+    if let Some(api) = &active.codec_api {
+        match active.keyframe_ctrl.before_input(effective_force_idr) {
+            MfKeyFrameAction::None => {}
+            MfKeyFrameAction::SetForceKeyFrame => {
+                let _ = set_codec_u32(
+                    api,
+                    &CODECAPI_AVEncVideoForceKeyFrame,
+                    "ForceKeyFrame",
+                    1,
+                );
+            }
+            MfKeyFrameAction::SetGopSize(gop) => {
+                let _ = set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, "GOPSize", gop);
+            }
+        }
     }
 
     let input_sample = create_sample_from_bytes(nv12_buf, sample_time, duration_hns)?;
-
-    let out_spec = MfOutputSpec {
-        transform: &active.transform,
-        codec: active.codec,
-        provides_samples: active.provides_samples,
-        output_buf_size: active.output_buf_size,
-        width: active.width,
-        height: active.height,
-    };
 
     unsafe {
         if let Some(waiter) = active.event_waiter.as_mut() {
@@ -1793,7 +1669,19 @@ fn encode_nv12_into_active(
                         return Ok(active.queued_outputs.pop_front());
                     }
                 } else if ev_type == METransformHaveOutput.0 as u32 {
-                    if let Some(pkt) = pull_encoded_output(&out_spec)? {
+                    let mut out_ctx = MfOutputContext {
+                        transform: &active.transform,
+                        codec: active.codec,
+                        mft_name: &active.mft_name,
+                        provides_samples: active.provides_samples,
+                        output_buf_size: &mut active.output_buf_size,
+                        output_sample: &mut active.output_sample,
+                        param_injector: &mut active.param_injector,
+                        keyframe_ctrl: &mut active.keyframe_ctrl,
+                        width: active.width,
+                        height: active.height,
+                    };
+                    if let Some(pkt) = pull_encoded_output(&mut out_ctx)? {
                         active.emitted_any_output = true;
                         active.queued_outputs.push_back(pkt);
                         if fed {
@@ -1823,7 +1711,19 @@ fn encode_nv12_into_active(
                         break;
                     }
                     Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                        if let Some(pkt) = pull_encoded_output(&out_spec)? {
+                        let mut out_ctx = MfOutputContext {
+                            transform: &active.transform,
+                            codec: active.codec,
+                            mft_name: &active.mft_name,
+                            provides_samples: active.provides_samples,
+                            output_buf_size: &mut active.output_buf_size,
+                            output_sample: &mut active.output_sample,
+                            param_injector: &mut active.param_injector,
+                            keyframe_ctrl: &mut active.keyframe_ctrl,
+                            width: active.width,
+                            height: active.height,
+                        };
+                        if let Some(pkt) = pull_encoded_output(&mut out_ctx)? {
                             active.emitted_any_output = true;
                             active.queued_outputs.push_back(pkt);
                         }
@@ -1840,7 +1740,19 @@ fn encode_nv12_into_active(
                     "sync MF encoder remained MF_E_NOTACCEPTING after draining output".into(),
                 ));
             }
-            if let Some(pkt) = pull_encoded_output(&out_spec)? {
+            let mut out_ctx = MfOutputContext {
+                transform: &active.transform,
+                codec: active.codec,
+                mft_name: &active.mft_name,
+                provides_samples: active.provides_samples,
+                output_buf_size: &mut active.output_buf_size,
+                output_sample: &mut active.output_sample,
+                param_injector: &mut active.param_injector,
+                keyframe_ctrl: &mut active.keyframe_ctrl,
+                width: active.width,
+                height: active.height,
+            };
+            if let Some(pkt) = pull_encoded_output(&mut out_ctx)? {
                 active.emitted_any_output = true;
                 active.queued_outputs.push_back(pkt);
             }
@@ -1853,10 +1765,8 @@ fn encode_nv12_into_active(
 pub struct MfH264Encoder {
     codec: VideoCodec,
     cfg: EncoderConfig,
-    min_qp: Option<u32>,
-    /// Retained D3D11 device + MFT activate from `new()` so first activation avoids repeating
-    /// `D3D11CreateDevice` and `MFTEnumEx`.
-    probed: Option<ProbedMfEncoder>,
+    /// Retained unactivated MFT from `new()` so first activation avoids repeating `MFTEnumEx`.
+    probed_activate: Option<IMFActivate>,
     active: Option<ActiveMfEncoder>,
     last_frame: Vec<u8>,
     tight_bgra: Vec<u8>,
@@ -1891,8 +1801,7 @@ impl MfH264Encoder {
             return Ok(Self {
                 codec,
                 cfg,
-                min_qp: None,
-                probed: None,
+                probed_activate: None,
                 active: None,
                 last_frame: Vec::new(),
                 tight_bgra: Vec::new(),
@@ -1900,9 +1809,8 @@ impl MfH264Encoder {
                 nv12_valid: false,
             });
         }
-        // Reuse the host's pre-warmed D3D11 device and standby unactivated `IMFActivate` when
-        // available, avoiding ~150-250ms of redundant device/MFT probing on every session.
-        let (device, context, manager) = acquire_shared_d3d11_and_manager()?;
+        // Reuse the host's standby unactivated `IMFActivate` when available, avoiding redundant
+        // MFT enumeration on every session.
         let activate = take_or_enumerate_hw_encoder_activate(codec)?;
         info!(
             codec = codec.label(),
@@ -1911,15 +1819,7 @@ impl MfH264Encoder {
         Ok(Self {
             codec,
             cfg,
-            min_qp: None,
-            probed: Some(ProbedMfEncoder {
-                handles: MfD3d11Handles {
-                    device,
-                    context,
-                    manager,
-                },
-                activate,
-            }),
+            probed_activate: Some(activate),
             active: None,
             last_frame: Vec::new(),
             tight_bgra: Vec::new(),
@@ -1936,12 +1836,11 @@ impl MfH264Encoder {
             return Ok(());
         }
 
-        let desired_min_qp = self.min_qp.unwrap_or(STEADY_MIN_QP);
         if self.active.is_none()
             && let Some(mut primed) = take_standby_primed_encoder(self.codec, width, height)
         {
-            if let Some(probed) = self.probed.take() {
-                return_standby_activate_if_empty(self.codec, probed.activate);
+            if let Some(activate) = self.probed_activate.take() {
+                return_standby_activate_if_empty(self.codec, activate);
             }
             primed.pts.retarget_fps(self.cfg.max_fps);
             if primed.bitrate_bps != self.cfg.bitrate_bps {
@@ -1955,26 +1854,17 @@ impl MfH264Encoder {
                 }
                 primed.bitrate_bps = self.cfg.bitrate_bps;
             }
-            if primed.min_qp != desired_min_qp {
-                if let Some(api) = &primed.codec_api {
-                    let _ = set_codec_u32(
-                        api,
-                        &CODECAPI_AVEncVideoMinQP,
-                        "MinQP",
-                        desired_min_qp,
-                    );
-                }
-                primed.min_qp = desired_min_qp;
-            }
             info!(
                 mft = %primed.mft_name,
                 codec = primed.codec.label(),
                 width,
                 height,
                 is_async = primed.event_waiter.is_some(),
+                provides_samples = primed.provides_samples,
+                param_sets_bytes = primed.param_injector.cached_param_sets_len(),
                 rc = if primed.is_cbr { "CBR" } else { "VBR" },
                 bitrate_bps = primed.bitrate_bps,
-                min_qp = primed.min_qp,
+                min_qp = STEADY_MIN_QP,
                 "reused pre-primed Media Foundation HW encoder"
             );
             self.last_frame.clear();
@@ -1983,62 +1873,15 @@ impl MfH264Encoder {
             return Ok(());
         }
 
-        // Reuse the probed D3D11 device/MFT on initial setup, and reuse healthy D3D11 device +
-        // DXGI manager across resolution or monitor changes after releasing the old MFT transform.
-        let (handles, activate) = if let Some(probed) = self.probed.take() {
-            if is_d3d11_healthy(&probed.handles.device) {
-                (probed.handles, probed.activate)
-            } else {
-                invalidate_shared_d3d11_device();
-                let (device, context, manager) = acquire_shared_d3d11_and_manager()?;
-                (
-                    MfD3d11Handles {
-                        device,
-                        context,
-                        manager,
-                    },
-                    probed.activate,
-                )
-            }
-        } else if let Some(old) = self.active.take() {
-            let healthy = is_d3d11_healthy(&old.device);
-            let reused = healthy.then(|| MfD3d11Handles {
-                device: old.device.clone(),
-                context: old.context.clone(),
-                manager: old.manager.clone(),
-            });
-            // Explicitly drop `old` first so `IMFActivate::ShutdownObject()` releases the old
-            // NVENC/QSV/AMF/Glenfly hardware session before activating a new encoder MFT.
-            drop(old);
-            let handles = match reused {
-                Some(handles) => handles,
-                None => {
-                    invalidate_shared_d3d11_device();
-                    let (device, context, manager) = acquire_shared_d3d11_and_manager()?;
-                    MfD3d11Handles {
-                        device,
-                        context,
-                        manager,
-                    }
-                }
-            };
-            let activate = take_or_enumerate_hw_encoder_activate(self.codec)?;
-            (handles, activate)
-        } else {
-            let (device, context, manager) = acquire_shared_d3d11_and_manager()?;
-            let activate = take_or_enumerate_hw_encoder_activate(self.codec)?;
-            (
-                MfD3d11Handles {
-                    device,
-                    context,
-                    manager,
-                },
-                activate,
-            )
+        // Explicitly drop any previous active encoder BEFORE activating a replacement MFT so
+        // `IMFActivate::ShutdownObject()` releases the old NVENC/QSV/AMF/Glenfly HW session first.
+        drop(self.active.take());
+        let activate = match self.probed_activate.take() {
+            Some(act) => act,
+            None => take_or_enumerate_hw_encoder_activate(self.codec)?,
         };
 
         let active = activate_mf_encoder(
-            handles,
             activate,
             MfEncoderParams {
                 codec: self.codec,
@@ -2046,7 +1889,6 @@ impl MfH264Encoder {
                 height,
                 bitrate_bps: self.cfg.bitrate_bps,
                 max_fps: self.cfg.max_fps,
-                min_qp: desired_min_qp,
                 standby_prime: false,
             },
         )?;
@@ -2068,19 +1910,6 @@ impl MfH264Encoder {
 impl VideoEncoder for MfH264Encoder {
     fn codec(&self) -> VideoCodec {
         self.codec
-    }
-
-    fn set_min_qp(&mut self, min_qp: Option<u32>) {
-        self.min_qp = min_qp;
-        let target = min_qp.unwrap_or(STEADY_MIN_QP);
-        if let Some(active) = self.active.as_mut()
-            && active.min_qp != target
-        {
-            if let Some(api) = &active.codec_api {
-                let _ = set_codec_u32(api, &CODECAPI_AVEncVideoMinQP, "MinQP", target);
-            }
-            active.min_qp = target;
-        }
     }
 
     fn encode(
@@ -2193,63 +2022,141 @@ impl VideoEncoder for MfH264Encoder {
     }
 }
 
-struct MfOutputSpec<'a> {
+const MAX_MF_OUTPUT_BUF_SIZE: u32 = 16 * 1024 * 1024;
+
+struct MfOutputContext<'a> {
     transform: &'a IMFTransform,
     codec: VideoCodec,
+    mft_name: &'a str,
     provides_samples: bool,
-    output_buf_size: u32,
+    output_buf_size: &'a mut u32,
+    output_sample: &'a mut Option<IMFSample>,
+    param_injector: &'a mut AnnexBParamSetInjector,
+    keyframe_ctrl: &'a mut MfKeyFrameController,
     width: u32,
     height: u32,
 }
 
-unsafe fn pull_encoded_output(spec: &MfOutputSpec<'_>) -> Result<Option<EncodedPacket>, CodecError> {
-    let pre_sample = if spec.provides_samples {
-        None
-    } else {
-        let s = unsafe { MFCreateSample() }
-            .map_err(|e| CodecError::H264(format!("MFCreateSample out failed: {e}")))?;
-        let b = unsafe { MFCreateMemoryBuffer(spec.output_buf_size) }
-            .map_err(|e| CodecError::H264(format!("MFCreateMemoryBuffer out failed: {e}")))?;
-        unsafe { s.AddBuffer(&b) }
-            .map_err(|e| CodecError::H264(format!("AddBuffer out failed: {e}")))?;
-        Some(s)
-    };
+unsafe fn prepare_reusable_output_sample(
+    slot: &mut Option<IMFSample>,
+    min_bytes: u32,
+) -> Result<IMFSample, CodecError> {
+    if let Some(existing) = slot.take()
+        && let Ok(buf) = unsafe { existing.GetBufferByIndex(0) }
+        && unsafe { buf.GetMaxLength() }.is_ok_and(|cap| cap >= min_bytes)
+        && unsafe { buf.SetCurrentLength(0) }.is_ok()
+    {
+        // Clear stale attributes (such as `MFSampleExtension_CleanPoint`) left over from a
+        // previous frame before handing the sample back to `ProcessOutput`.
+        let _ = unsafe { existing.DeleteAllItems() };
+        return Ok(existing);
+    }
+    let s = unsafe { MFCreateSample() }
+        .map_err(|e| CodecError::H264(format!("MFCreateSample out failed: {e}")))?;
+    let b = unsafe { MFCreateMemoryBuffer(min_bytes) }
+        .map_err(|e| CodecError::H264(format!("MFCreateMemoryBuffer out failed: {e}")))?;
+    unsafe { s.AddBuffer(&b) }
+        .map_err(|e| CodecError::H264(format!("AddBuffer out failed: {e}")))?;
+    Ok(s)
+}
 
-    let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
-        dwStreamID: 0,
-        pSample: ManuallyDrop::new(pre_sample),
-        dwStatus: 0,
-        pEvents: ManuallyDrop::new(None),
-    }];
-    let mut status = 0u32;
+unsafe fn pull_encoded_output(
+    ctx: &mut MfOutputContext<'_>,
+) -> Result<Option<EncodedPacket>, CodecError> {
+    for _ in 0..4 {
+        let pre_sample = if ctx.provides_samples {
+            None
+        } else {
+            Some(unsafe {
+                prepare_reusable_output_sample(ctx.output_sample, *ctx.output_buf_size)
+            }?)
+        };
 
-    let res = unsafe { spec.transform.ProcessOutput(0, &mut out_buf, &mut status) };
-    let [out] = out_buf;
-    let sample_opt = ManuallyDrop::into_inner(out.pSample);
-    let _events_opt = ManuallyDrop::into_inner(out.pEvents);
+        let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: 0,
+            pSample: ManuallyDrop::new(pre_sample),
+            dwStatus: 0,
+            pEvents: ManuallyDrop::new(None),
+        }];
+        let mut status = 0u32;
 
-    match res {
-        Ok(()) => {
-            let Some(sample) = sample_opt else {
-                return Ok(None);
-            };
-            let keyframe =
-                unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
-            let data = copy_sample_bytes(&sample)?;
-            if data.is_empty() {
+        let res = unsafe { ctx.transform.ProcessOutput(0, &mut out_buf, &mut status) };
+        let [out] = out_buf;
+        let sample_opt = ManuallyDrop::into_inner(out.pSample);
+        let _events_opt = ManuallyDrop::into_inner(out.pEvents);
+
+        match res {
+            Ok(()) => {
+                let Some(sample) = sample_opt else {
+                    return Ok(None);
+                };
+                let clean_point =
+                    unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+                let raw_data = copy_sample_bytes(&sample)?;
+                if !ctx.provides_samples {
+                    *ctx.output_sample = Some(sample);
+                }
+                if raw_data.is_empty() {
+                    return Ok(None);
+                }
+                let (data, keyframe, summary) =
+                    ctx.param_injector
+                        .process_packet(ctx.codec, clean_point, raw_data);
+                if !summary.has_vcl_slice {
+                    debug!(
+                        mft = %ctx.mft_name,
+                        codec = ctx.codec.label(),
+                        bytes = data.len(),
+                        has_param_sets = summary.has_param_sets,
+                        "ignoring non-VCL or empty MF encoder output sample"
+                    );
+                    return Ok(None);
+                }
+                if ctx.keyframe_ctrl.on_output_packet(keyframe) {
+                    info!(
+                        mft = %ctx.mft_name,
+                        codec = ctx.codec.label(),
+                        "MF ForceKeyFrame emitted non-IDR frame; enabling GOPSize=1 keyframe workaround"
+                    );
+                }
+                return Ok(Some(EncodedPacket {
+                    codec: ctx.codec,
+                    width: ctx.width,
+                    height: ctx.height,
+                    keyframe,
+                    data: Bytes::from(data),
+                }));
+            }
+            Err(e)
+                if e.code() == MF_E_BUFFERTOOSMALL
+                    && !ctx.provides_samples
+                    && *ctx.output_buf_size < MAX_MF_OUTPUT_BUF_SIZE =>
+            {
+                *ctx.output_buf_size = (*ctx.output_buf_size)
+                    .saturating_mul(2)
+                    .min(MAX_MF_OUTPUT_BUF_SIZE);
+                *ctx.output_sample = None;
+                debug!(
+                    mft = %ctx.mft_name,
+                    codec = ctx.codec.label(),
+                    next_buf_size = *ctx.output_buf_size,
+                    "MF encoder output buffer too small; resizing and retrying ProcessOutput"
+                );
+            }
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                if !ctx.provides_samples {
+                    *ctx.output_sample = sample_opt;
+                }
                 return Ok(None);
             }
-            Ok(Some(EncodedPacket {
-                codec: spec.codec,
-                width: spec.width,
-                height: spec.height,
-                keyframe,
-                data: Bytes::from(data),
-            }))
+            Err(e) => {
+                return Err(CodecError::H264(format!("MFT ProcessOutput failed: {e}")));
+            }
         }
-        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
-        Err(e) => Err(CodecError::H264(format!("MFT ProcessOutput failed: {e}"))),
     }
+    Err(CodecError::H264(format!(
+        "MFT ProcessOutput exceeded max output buffer size ({MAX_MF_OUTPUT_BUF_SIZE} bytes)"
+    )))
 }
 
 /// Hardware-accelerated H.264 decoder backed by Windows Media Foundation (`CMSH264DecoderMFT` + DXVA).

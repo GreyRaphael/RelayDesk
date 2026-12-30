@@ -41,12 +41,8 @@ pub enum CodecError {
     HardwareUnavailable(String),
 }
 
-/// Initial minimum QP floor used for the very first IDR frame on Windows Media Foundation so
-/// complex 1080p desktops do not burst 400+ KB into fresh WSS TCP slow-start windows.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) const STARTUP_IDR_MIN_QP: u32 = 34;
-
-/// Steady-state minimum QP floor restored immediately after frame #0 so text converges razor-sharp.
+/// Steady-state minimum QP floor used by Windows Media Foundation encoders so complex desktops
+/// avoid wasteful near-lossless spikes while converging razor-sharp text clarity.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const STEADY_MIN_QP: u32 = 22;
 
@@ -216,10 +212,6 @@ pub trait VideoEncoder {
         VideoCodec::H264
     }
 
-    /// Optional runtime minimum QP floor (used by Windows Media Foundation encoders to keep the
-    /// very first IDR frame lightweight before restoring sharp steady-state QP).
-    fn set_min_qp(&mut self, _min_qp: Option<u32>) {}
-
     /// Pre-initialize internal encoder state for `(width, height)` before the first frame
     /// arrives so hardware/software setup is hidden behind session network handshakes.
     fn prewarm(&mut self, _width: u32, _height: u32) -> Result<(), CodecError> {
@@ -293,6 +285,253 @@ impl WallClockPtsTracker {
         self.last_frame_at = Some(now);
         (pts_hns, duration_hns)
     }
+}
+
+/// Split an Annex-B bitstream (`00 00 01` or `00 00 00 01` start codes) into raw NAL payloads.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                starts.push((i, i + 4));
+                i += 4;
+                continue;
+            }
+            if data[i + 2] == 1 {
+                starts.push((i, i + 3));
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let mut out = Vec::with_capacity(starts.len());
+    for idx in 0..starts.len() {
+        let (_, payload_start) = starts[idx];
+        let payload_end = starts
+            .get(idx + 1)
+            .map(|(next_code, _)| *next_code)
+            .unwrap_or(data.len());
+        if payload_start < payload_end {
+            out.push(&data[payload_start..payload_end]);
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AnnexBFrameSummary {
+    /// Contains a real random-access IDR/CRA picture slice with non-empty payload bytes.
+    pub(crate) has_keyframe_slice: bool,
+    /// Contains any VCL picture slice with non-empty payload bytes (rejects 6-byte empty stubs).
+    pub(crate) has_vcl_slice: bool,
+    /// Complete parameter set block normalized with 4-byte Annex-B start codes
+    /// (`VPS+SPS+PPS` for H.265, `SPS+PPS` for H.264).
+    pub(crate) param_sets: Option<Vec<u8>>,
+    /// Whether this access unit already includes inline parameter sets.
+    pub(crate) has_param_sets: bool,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn push_nal_with_start_code(dst: &mut Vec<u8>, nal_payload: &[u8]) {
+    dst.extend_from_slice(&[0, 0, 0, 1]);
+    dst.extend_from_slice(nal_payload);
+}
+
+/// Inspect an H.264 or H.265 Annex-B access unit for real VCL slices, keyframes, and parameter sets.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn inspect_annex_b(codec: VideoCodec, data: &[u8]) -> AnnexBFrameSummary {
+    let mut summary = AnnexBFrameSummary::default();
+    match codec {
+        VideoCodec::H264 => {
+            let mut sps: Option<&[u8]> = None;
+            let mut pps: Option<&[u8]> = None;
+            for nal in split_annex_b_nals(data) {
+                let Some(&hdr) = nal.first() else {
+                    continue;
+                };
+                match hdr & 0x1F {
+                    1..=4 if nal.len() > 1 => summary.has_vcl_slice = true,
+                    5 if nal.len() > 1 => {
+                        summary.has_vcl_slice = true;
+                        summary.has_keyframe_slice = true;
+                    }
+                    7 if nal.len() > 1 => sps = Some(nal),
+                    8 if nal.len() > 1 => pps = Some(nal),
+                    _ => {}
+                }
+            }
+            if let (Some(s), Some(p)) = (sps, pps) {
+                let mut block = Vec::with_capacity(8 + s.len() + p.len());
+                push_nal_with_start_code(&mut block, s);
+                push_nal_with_start_code(&mut block, p);
+                summary.param_sets = Some(block);
+                summary.has_param_sets = true;
+            }
+        }
+        VideoCodec::H265 => {
+            let mut vps: Option<&[u8]> = None;
+            let mut sps: Option<&[u8]> = None;
+            let mut pps: Option<&[u8]> = None;
+            for nal in split_annex_b_nals(data) {
+                if nal.len() < 2 {
+                    continue;
+                }
+                let nal_type = (nal[0] >> 1) & 0x3F;
+                match nal_type {
+                    0..=9 | 16..=18 if nal.len() > 2 => summary.has_vcl_slice = true,
+                    19..=21 if nal.len() > 2 => {
+                        summary.has_vcl_slice = true;
+                        summary.has_keyframe_slice = true;
+                    }
+                    32 if nal.len() > 2 => vps = Some(nal),
+                    33 if nal.len() > 2 => sps = Some(nal),
+                    34 if nal.len() > 2 => pps = Some(nal),
+                    _ => {}
+                }
+            }
+            if let (Some(v), Some(s), Some(p)) = (vps, sps, pps) {
+                let mut block = Vec::with_capacity(12 + v.len() + s.len() + p.len());
+                push_nal_with_start_code(&mut block, v);
+                push_nal_with_start_code(&mut block, s);
+                push_nal_with_start_code(&mut block, p);
+                summary.param_sets = Some(block);
+                summary.has_param_sets = true;
+            }
+        }
+    }
+    summary
+}
+
+/// Caches parameter sets (`VPS+SPS+PPS` for H.265, `SPS+PPS` for H.264) emitted on frame #0 and
+/// prepends them onto subsequent keyframes that omit inline parameter sets (e.g. hardware MFTs
+/// like Glenfly H.265 that only emit VPS/SPS/PPS once per session).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Default, Clone)]
+pub(crate) struct AnnexBParamSetInjector {
+    cached_param_sets: Option<Vec<u8>>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl AnnexBParamSetInjector {
+    pub(crate) fn has_cached_param_sets(&self) -> bool {
+        self.cached_param_sets.is_some()
+    }
+
+    pub(crate) fn cached_param_sets_len(&self) -> usize {
+        self.cached_param_sets.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Analyze an encoded Annex-B packet, update cached parameter sets, compute authoritative
+    /// keyframe status (`CleanPoint` combined with real Annex-B NAL inspection), and prepend
+    /// cached parameter sets onto keyframes that lack them.
+    pub(crate) fn process_packet(
+        &mut self,
+        codec: VideoCodec,
+        clean_point: bool,
+        data: Vec<u8>,
+    ) -> (Vec<u8>, bool, AnnexBFrameSummary) {
+        let summary = inspect_annex_b(codec, &data);
+        if let Some(ref ps) = summary.param_sets {
+            self.cached_param_sets = Some(ps.clone());
+        }
+        // Only treat `clean_point` as a keyframe when a real non-empty VCL slice is present,
+        // and always trust Annex-B IDR/CRA slices even when drivers write `CleanPoint = 0`.
+        let is_keyframe = summary.has_keyframe_slice || (clean_point && summary.has_vcl_slice);
+        if is_keyframe
+            && !summary.has_param_sets
+            && let Some(ref ps) = self.cached_param_sets
+        {
+            let mut combined = Vec::with_capacity(ps.len() + data.len());
+            combined.extend_from_slice(ps);
+            combined.extend_from_slice(&data);
+            return (combined, true, summary);
+        }
+        (data, is_keyframe, summary)
+    }
+}
+
+/// Action applied to `ICodecAPI` immediately before submitting an input frame to an MF encoder.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MfKeyFrameAction {
+    None,
+    /// Standard `CODECAPI_AVEncVideoForceKeyFrame = 1`.
+    SetForceKeyFrame,
+    /// Temporarily adjust `CODECAPI_AVEncMPVGOPSize` (`1` to force IDR, then restore `long_gop`).
+    SetGopSize(u32),
+}
+
+/// Manages on-demand keyframe forcing for Windows Media Foundation hardware encoders, including
+/// automatic `GOPSize=1 -> IDR -> restore` workaround for drivers (such as Glenfly MFT H.265)
+/// where `CODECAPI_AVEncVideoForceKeyFrame` returns `S_OK` but is silently ignored.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct MfKeyFrameController {
+    long_gop: u32,
+    use_gop_workaround: bool,
+    gop_override_active: bool,
+    expecting_forced_idr: bool,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl MfKeyFrameController {
+    pub(crate) fn new(codec: VideoCodec, mft_name: &str, long_gop: u32) -> Self {
+        let use_gop_workaround =
+            codec == VideoCodec::H265 && mft_name.to_ascii_lowercase().contains("glenfly");
+        Self {
+            long_gop: long_gop.max(2),
+            use_gop_workaround,
+            gop_override_active: false,
+            expecting_forced_idr: false,
+        }
+    }
+
+    pub(crate) fn before_input(&mut self, force_idr: bool) -> MfKeyFrameAction {
+        if force_idr {
+            self.expecting_forced_idr = true;
+            if self.use_gop_workaround {
+                self.gop_override_active = true;
+                MfKeyFrameAction::SetGopSize(1)
+            } else {
+                MfKeyFrameAction::SetForceKeyFrame
+            }
+        } else if self.gop_override_active {
+            self.gop_override_active = false;
+            MfKeyFrameAction::SetGopSize(self.long_gop)
+        } else {
+            MfKeyFrameAction::None
+        }
+    }
+
+    /// Observe whether the emitted frame was a real keyframe. Returns `true` when a silent
+    /// `ForceKeyFrame` failure was just detected and the `GOPSize=1` fallback was auto-enabled.
+    pub(crate) fn on_output_packet(&mut self, is_keyframe: bool) -> bool {
+        if self.expecting_forced_idr {
+            self.expecting_forced_idr = false;
+            if !is_keyframe && !self.use_gop_workaround {
+                self.use_gop_workaround = true;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Compute a safe caller-allocated MF encoder output buffer size when the MFT does not provide
+/// its own output samples (`provides_samples == false`). Scales generously with resolution
+/// (2 MB floor, ~4 MB for 1080p, 16 MB ceiling) so complex 1.3+ MB IDRs never hit `BUFFERTOOSMALL`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn recommended_mf_output_buf_size(reported_cb_size: u32, width: u32, height: u32) -> u32 {
+    let scaled = width
+        .saturating_mul(height)
+        .saturating_mul(2)
+        .clamp(2 * 1024 * 1024, 16 * 1024 * 1024);
+    reported_cb_size.max(scaled)
 }
 
 /// Abstraction over H.264 / H.265 video decoders (OpenH264 SW, MediaFoundation DXVA, VA-API,
@@ -1019,5 +1258,153 @@ mod tests {
             negotiate_video_codec(&[], CodecPreference::Auto, VideoCodecPreference::Auto, true),
             VideoCodec::H264
         );
+    }
+
+    #[test]
+    fn annex_b_hevc_glenfly_empty_stubs_are_rejected_and_param_sets_are_extracted() {
+        // Exact 77-byte VPS(29B) + SPS(37B) + PPS(11B) observed from Glenfly MFT H.265.
+        let vps_sps_pps: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0x30, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0x14, 0xa5, 0x02,
+            0x40, // VPS (29 B)
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x30,
+            0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0xa0, 0x03, 0xc0, 0x80, 0x11, 0x07,
+            0xcb, 0x94, 0x52, 0x96, 0x49, 0x08, 0x42, 0x4b, 0xa2, // SPS (37 B)
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc1, 0x71, 0x81, 0x98, 0x88, // PPS (11 B)
+        ];
+        assert_eq!(vps_sps_pps.len(), 77);
+
+        // Exp1_2A Frame 0: VPS+SPS+PPS + empty 6-byte IDR_N_LP(20) header-only stub.
+        let mut empty_idr_frame = vps_sps_pps.clone();
+        empty_idr_frame.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x28, 0x01]);
+        assert_eq!(empty_idr_frame.len(), 83);
+
+        let mut injector = AnnexBParamSetInjector::default();
+        let (_, is_kf, summary) = injector.process_packet(VideoCodec::H265, true, empty_idr_frame);
+        assert!(!summary.has_vcl_slice);
+        assert!(!summary.has_keyframe_slice);
+        assert!(summary.has_param_sets);
+        assert!(!is_kf, "empty 6-byte IDR stub must never count as a keyframe");
+        assert_eq!(injector.cached_param_sets_len(), 77);
+
+        // Exp1_2A Frame 1: exact 6-byte empty TRAIL_R(1) stub.
+        let empty_trail = vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01];
+        let (_, is_kf2, summary2) = injector.process_packet(VideoCodec::H265, false, empty_trail);
+        assert!(!summary2.has_vcl_slice);
+        assert!(!is_kf2);
+    }
+
+    #[test]
+    fn annex_b_hevc_keyframe_detection_and_param_set_prepend_deduplicates_cleanly() {
+        let vps_sps_pps = vec![
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, // VPS
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, // SPS
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc1, 0x71, // PPS
+        ];
+        // Frame 0 with inline VPS+SPS+PPS + real IDR_N_LP(20) payload, but CleanPoint=0 (Glenfly).
+        let mut frame0 = vps_sps_pps.clone();
+        frame0.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x28, 0x01, 0xAA, 0xBB, 0xCC]);
+
+        let mut injector = AnnexBParamSetInjector::default();
+        let (out0, kf0, sum0) = injector.process_packet(VideoCodec::H265, false, frame0.clone());
+        assert!(kf0, "IDR_N_LP(20) must be detected even when CleanPoint=0");
+        assert!(sum0.has_vcl_slice && sum0.has_param_sets);
+        assert_eq!(out0, frame0, "must not duplicate inline VPS+SPS+PPS on frame 0");
+        assert!(injector.has_cached_param_sets());
+
+        // Frame 1: bare forced IDR_N_LP(20) without VPS/SPS/PPS (Glenfly GOP=1 output).
+        let bare_idr = vec![0x00, 0x00, 0x00, 0x01, 0x28, 0x01, 0xDE, 0xAD, 0xBE, 0xEF];
+        let (out1, kf1, sum1) = injector.process_packet(VideoCodec::H265, false, bare_idr.clone());
+        assert!(kf1);
+        assert!(sum1.has_keyframe_slice && !sum1.has_param_sets);
+        let mut expected1 = vps_sps_pps.clone();
+        expected1.extend_from_slice(&bare_idr);
+        assert_eq!(out1, expected1, "bare H.265 IDR must have cached VPS+SPS+PPS prepended");
+
+        // Frame 2: CRA_NUT(21) with 3-byte start code also counts as keyframe and gets prepended.
+        let bare_cra = vec![0x00, 0x00, 0x01, 0x2A, 0x01, 0x55, 0x66];
+        let (out2, kf2, _) = injector.process_packet(VideoCodec::H265, false, bare_cra.clone());
+        assert!(kf2);
+        assert!(out2.starts_with(&vps_sps_pps));
+        assert!(out2.ends_with(&bare_cra));
+
+        // Frame 3: normal TRAIL_R(1) P-frame stays untouched (no parameter set prepend).
+        let p_frame = vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x11, 0x22, 0x33];
+        let (out3, kf3, sum3) = injector.process_packet(VideoCodec::H265, false, p_frame.clone());
+        assert!(!kf3);
+        assert!(sum3.has_vcl_slice);
+        assert_eq!(out3, p_frame);
+    }
+
+    #[test]
+    fn annex_b_h264_keyframe_detection_and_sps_pps_prepend() {
+        let sps_pps = vec![
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, // SPS (7)
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80, // PPS (8)
+        ];
+        let mut frame0 = sps_pps.clone();
+        frame0.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]); // IDR (5)
+
+        let mut injector = AnnexBParamSetInjector::default();
+        let (out0, kf0, _) = injector.process_packet(VideoCodec::H264, false, frame0.clone());
+        assert!(kf0);
+        assert_eq!(out0, frame0);
+
+        let bare_idr = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x99, 0xAA];
+        let (out1, kf1, _) = injector.process_packet(VideoCodec::H264, false, bare_idr.clone());
+        assert!(kf1);
+        assert!(out1.starts_with(&sps_pps));
+        assert!(out1.ends_with(&bare_idr));
+
+        let p_frame = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x01];
+        let (out2, kf2, sum2) = injector.process_packet(VideoCodec::H264, false, p_frame.clone());
+        assert!(!kf2 && sum2.has_vcl_slice);
+        assert_eq!(out2, p_frame);
+
+        let empty_idr_stub = vec![0x00, 0x00, 0x00, 0x01, 0x65];
+        let (_, kf_stub, sum_stub) =
+            injector.process_packet(VideoCodec::H264, true, empty_idr_stub);
+        assert!(!kf_stub && !sum_stub.has_vcl_slice);
+    }
+
+    #[test]
+    fn mf_keyframe_controller_handles_glenfly_h265_and_auto_heals_broken_force_idr() {
+        // Glenfly H.265 immediately uses GOP=1 -> IDR -> restore 1800.
+        let mut gf_h265 =
+            MfKeyFrameController::new(VideoCodec::H265, "Glenfly MFT H.265 Video Encoder", 1800);
+        assert_eq!(gf_h265.before_input(false), MfKeyFrameAction::None);
+        assert_eq!(gf_h265.before_input(true), MfKeyFrameAction::SetGopSize(1));
+        assert!(!gf_h265.on_output_packet(true));
+        assert_eq!(gf_h265.before_input(false), MfKeyFrameAction::SetGopSize(1800));
+        assert_eq!(gf_h265.before_input(false), MfKeyFrameAction::None);
+
+        // Glenfly H.264 uses standard ForceKeyFrame cleanly.
+        let mut gf_h264 =
+            MfKeyFrameController::new(VideoCodec::H264, "Glenfly MFT H.264 Video Encoder", 1800);
+        assert_eq!(gf_h264.before_input(true), MfKeyFrameAction::SetForceKeyFrame);
+        assert!(!gf_h264.on_output_packet(true));
+        assert_eq!(gf_h264.before_input(false), MfKeyFrameAction::None);
+
+        // Any other driver where ForceKeyFrame silently fails auto-switches to GOP=1 workaround.
+        let mut other =
+            MfKeyFrameController::new(VideoCodec::H265, "Vendor X H.265 MFT", 1800);
+        assert_eq!(other.before_input(true), MfKeyFrameAction::SetForceKeyFrame);
+        assert!(
+            other.on_output_packet(false),
+            "silent ForceKeyFrame failure must activate GOP=1 workaround"
+        );
+        assert_eq!(other.before_input(true), MfKeyFrameAction::SetGopSize(1));
+        assert!(!other.on_output_packet(true));
+        assert_eq!(other.before_input(false), MfKeyFrameAction::SetGopSize(1800));
+    }
+
+    #[test]
+    fn recommended_mf_output_buf_size_scales_safely_for_1080p_and_4k() {
+        assert_eq!(recommended_mf_output_buf_size(0, 1280, 720), 2 * 1024 * 1024);
+        assert_eq!(recommended_mf_output_buf_size(0, 1920, 1080), 1920 * 1080 * 2);
+        assert!(recommended_mf_output_buf_size(0, 1920, 1080) > 4_000_000);
+        assert_eq!(recommended_mf_output_buf_size(0, 3840, 2160), 3840 * 2160 * 2);
+        assert_eq!(recommended_mf_output_buf_size(0, 7680, 4320), 16 * 1024 * 1024);
+        assert_eq!(recommended_mf_output_buf_size(20 * 1024 * 1024, 1920, 1080), 20 * 1024 * 1024);
     }
 }

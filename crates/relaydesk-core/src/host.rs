@@ -2,9 +2,8 @@ use crate::capture::{CursorUpdate, ScreenCapturer};
 use crate::now_ms;
 use crate::clipboard::{ClipboardChange, ClipboardWorker};
 use crate::codec::{
-    EncoderConfig, STARTUP_IDR_MIN_QP, STEADY_MIN_QP, VideoCodec, VideoCodecPreference,
-    create_encoder_for, host_preferred_video_codec, negotiate_video_codec,
-    supports_hw_h265_encoder,
+    EncoderConfig, VideoCodec, VideoCodecPreference, create_encoder_for,
+    host_preferred_video_codec, negotiate_video_codec, supports_hw_h265_encoder,
 };
 use crate::file_transfer::{FileTransferEngine, TransferEvent, next_clipboard_batch_id};
 use crate::input::InputInjector;
@@ -833,7 +832,6 @@ impl PrewarmedSession {
                     )
                 }
             };
-            encoder.set_min_qp(Some(STARTUP_IDR_MIN_QP));
             prewarmed_codec_worker.store(codec_to_u8(encoder.codec()), Ordering::Release);
             info!(
                 encoder = backend_kind.label(),
@@ -903,7 +901,6 @@ impl PrewarmedSession {
                 if let Ok((mut switched, switched_backend)) =
                     create_encoder_for(start.target_codec, startup_enc_cfg)
                 {
-                    switched.set_min_qp(Some(STARTUP_IDR_MIN_QP));
                     if reports_idle {
                         switched.set_skip_identical_frames(false);
                     }
@@ -1544,7 +1541,6 @@ fn run_capture_encode_loop(
     let mut diag_bytes: u64 = 0;
     let mut diag_max_bytes: usize = 0;
     let mut diag_tx_drops: u32 = 0;
-    let mut steady_min_qp_restored = false;
     let mut initial_display_list_sent = false;
 
     if let Some(pkt) = preencoded.initial_idr {
@@ -1553,8 +1549,6 @@ fn run_capture_encode_loop(
         ctrl.force_idr.store(false, Ordering::Release);
         ctrl.mark_idr_emitted(now);
         emitted_any_packet = true;
-        encoder.set_min_qp(Some(STEADY_MIN_QP));
-        steady_min_qp_restored = true;
         if reports_idle {
             refinement.on_real_frame(now);
         }
@@ -1593,14 +1587,12 @@ fn run_capture_encode_loop(
                 switch_cfg.bitrate_bps = applied_bitrate;
                 match create_encoder_for(next_codec, switch_cfg) {
                     Ok((mut switched, switched_backend)) => {
-                        switched.set_min_qp(Some(STEADY_MIN_QP));
                         if reports_idle {
                             switched.set_skip_identical_frames(false);
                         }
                         let _ = switched.prewarm(last_dims.0, last_dims.1);
                         encoder = switched;
                         backend_kind = switched_backend;
-                        steady_min_qp_restored = true;
                         consecutive_encode_errors = 0;
                         prime_frames_left = 0;
                         refinement.reset();
@@ -1852,10 +1844,6 @@ fn run_capture_encode_loop(
                         emitted_any_packet = true;
                         consecutive_encode_errors = 0;
                         prime_frames_left = 0;
-                        if !steady_min_qp_restored {
-                            encoder.set_min_qp(Some(STEADY_MIN_QP));
-                            steady_min_qp_restored = true;
-                        }
                         if pkt_is_idr {
                             ctrl.mark_idr_emitted(Instant::now());
                         }
