@@ -1,5 +1,28 @@
 # 更新日志 (Changelog)
 
+## v0.7.1
+
+发布 **RelayDesk v0.7.1**（2026-12-30）—— 基于 Windows 10 + `Glenfly Arise1020` 原生 Media Foundation 实机实验数据，彻底修复 **Windows MF H.265 (HEVC) 硬件编码**在 CPU NV12 输入路径下的 6 字节空包、关键帧误判、参数集缺失、`ForceKeyFrame` 失效与 `MinQP` 锁定问题，让 Android `MediaCodec(video/hevc)` 与 Windows MF H.265 硬编端到端 0 错跑通。
+
+### Windows Media Foundation H.265 硬编全面修复（`c8478cf`）
+
+- **修复 CPU 内存输入路径与 D3D Manager 冲突**：移除 MF 编码器侧多余的 `MFT_MESSAGE_SET_D3D_MANAGER` 绑定与 D3D11 设备缓存（仅解码端 DXVA 保留），对齐 FFmpeg `mfenc.c` 的纯 CPU `MFCreateMemoryBuffer` 模式；补齐 NV12 输入媒体类型 `MF_MT_DEFAULT_STRIDE` / `MF_MT_SAMPLE_SIZE`，并保留必需的 `MF_MT_MPEG2_PROFILE = Main`，彻底消除 `Glenfly MFT H.265` 空壳 6 字节 `TRAIL_R(1)` 输出。
+- **动态放大可复用输出缓冲（`provides_samples=0`）**：将调用方预分配输出缓冲从 `512 KB` 提升至按分辨率缩放（1080p ~`4 MB`、4K ~`16 MB`）并支持单个 `IMFSample` 跨帧复用（调用 `DeleteAllItems()` 清除旧属性避免伪关键帧）与 `MF_E_BUFFERTOOSMALL` 自动翻倍重试，避免高纹理复杂 H.265 IDR 溢出。
+- **Annex-B NAL 级关键帧判定与空壳过滤**：新增纯 Rust `inspect_annex_b` / `AnnexBParamSetInjector` 并附完整单元测试，结合 `MFSampleExtension_CleanPoint` 与真实非空 Annex-B VCL 切片（H.265 `IDR/CRA 19..=21` / H.264 `IDR 5`）判定关键帧，解决 `Glenfly MFT H.265` 恒定写入 `CleanPoint=0` 及过滤 6 字节空 NAL 头的问题。
+- **缓存并自动前置 `VPS+SPS+PPS`（与 H.264 `SPS+PPS`）**：在 Frame #0（含后台 standby 热身黑帧）提取并缓存 77 字节 `VPS(32)+SPS(33)+PPS(34)`，后续任意不含内联参数集的关键帧自动前置补齐，确保 Android `MediaCodec(video/hevc)` 首帧接入、切屏与重连 0 错解码。
+- **`ForceKeyFrame` 失效自愈（`GOPSize=1 → IDR → 恢复`）**：新增 `MfKeyFrameController`，对 `Glenfly MFT H.265` 默认启用（且对任意其他 `ForceKeyFrame=1` 静默失效的驱动自动切换），保障复用待命热身实例后的真实首帧与运行期按需关键帧 100% 立即产出 `IDR_N_LP(20)`。
+- **统一稳态 `MinQP = 22`**：移除启动期 `MinQP = 34 → 22` 动态切换，避免忽略运行期 `MinQP` 修改的显卡驱动整场会话锁死在模糊画质，改由运行期验证生效的 `1.5 Mbps` 起始 CBR 码控平衡首帧体积与稳态文字清晰度。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.7.1-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（与 `v0.7.0` 协议完全兼容） |
+| `relaydesk-app-v0.7.1-windows-x86_64.zip` | Windows 10/11 客户端（完整修复 MF H.265 硬编 CPU 模式、`VPS+SPS+PPS` 自动补发、`GOP=1` 强制 IDR、`CleanPoint` NAL 判定与大缓冲复用） |
+| `relaydesk-app-v0.7.1-linux-x86_64.tar.gz` | Linux 客户端（同步升级至 `v0.7.1`） |
+| `relaydesk-app-v0.7.1-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）控制端（同步升级至 `v0.7.1`，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.7.0
 
 发布 **RelayDesk v0.7.0**（2026-12-30）—— 零新增依赖全链路落地 **H.265 (HEVC) 硬件编解码自动协商**（Windows Media Foundation / Android MediaCodec / Linux VA-API），配合 **`DisplayRemoting` 场景优化、首帧动态 MinQP 控峰、延后分辨率枚举**，并在「连接详情」展示实时编码标准、在「应用设置」提供全局视频编码偏好设置。
