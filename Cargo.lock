@@ -3981,6 +3981,7 @@ dependencies = [
  "relaydesk-core",
  "relaydesk-proto",
  "relaydesk-ui",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

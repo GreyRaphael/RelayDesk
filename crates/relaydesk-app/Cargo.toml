@@ -36,6 +36,7 @@ nsh-platform-linux = { version = "=0.11.1", default-features = false, features =
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "=0.11.1", default-features = false, features = ["shader", "term", "svg"] }
+serde_json.workspace = true
 
 [build-dependencies]
 embed-resource = "3.0"

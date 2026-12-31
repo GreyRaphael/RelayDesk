@@ -1,7 +1,21 @@
 use nsh_gpu::{GpuContext, GpuFrame, GpuRenderer, GpuWaker, wgpu};
 use relaydesk_core::codec::BgraFrame;
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/// Registered NSH native component name used on Windows to render remote frames directly onto
+/// the window's Direct2D / D3D11 device (bypassing `wgpu` D3D12 / headless OpenGL readback).
+pub const NATIVE_VIDEO_COMPONENT_NAME: &str = "relaydesk.video";
+
+static NEXT_HUB_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_WAKER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn hub_registry() -> &'static Mutex<HashMap<u64, Weak<VideoFrameHub>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<u64, Weak<VideoFrameHub>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Display scaling mode for the remote desktop surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -147,6 +161,14 @@ impl VideoViewportRect {
     }
 }
 
+type ExternalWakeCallback = Arc<dyn Fn() + Send + Sync>;
+type HubWakers = (Option<GpuWaker>, Option<ExternalWakeCallback>);
+
+struct ExternalWaker {
+    token: u64,
+    callback: ExternalWakeCallback,
+}
+
 struct SharedVideoState {
     frame: Option<Arc<BgraFrame>>,
     frame_gen: u64,
@@ -159,11 +181,26 @@ struct SharedVideoState {
     pan_x: f32,
     pan_y: f32,
     waker: Option<GpuWaker>,
+    external_waker: Option<ExternalWaker>,
 }
 
-/// Thread-safe bridge between the Tokio `ViewerEvent` stream and NSH's off-thread `wgpu` renderer.
-/// Calling [`Self::push_frame`] wakes the GPU render thread on demand without 60 Hz idle polling.
+/// Snapshot of pending uploads and viewport state fetched once per render pass.
+pub struct VideoFrameSnapshot {
+    pub pending_frame: Option<(u64, Arc<BgraFrame>)>,
+    pub pending_cursor: Option<(u64, CursorBitmap)>,
+    pub cursor_pos: (f32, f32, bool),
+    pub mobile_cursor_dot: bool,
+    pub scale_mode: ScaleMode,
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+/// Thread-safe bridge between the Tokio `ViewerEvent` stream and the platform video renderer
+/// (NSH `wgpu` on Android/Linux, or Direct2D `NativeComponent` on Windows).
+/// Calling [`Self::push_frame`] wakes the active renderer on demand without 60 Hz idle polling.
 pub struct VideoFrameHub {
+    id: u64,
     inner: Mutex<SharedVideoState>,
 }
 
@@ -173,9 +210,18 @@ impl Default for VideoFrameHub {
     }
 }
 
+impl Drop for VideoFrameHub {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = hub_registry().lock() {
+            reg.remove(&self.id);
+        }
+    }
+}
+
 impl VideoFrameHub {
     pub fn new() -> Self {
         Self {
+            id: NEXT_HUB_ID.fetch_add(1, Ordering::Relaxed),
             inner: Mutex::new(SharedVideoState {
                 frame: None,
                 frame_gen: 0,
@@ -188,23 +234,77 @@ impl VideoFrameHub {
                 pan_x: 0.0,
                 pan_y: 0.0,
                 waker: None,
+                external_waker: None,
             }),
         }
     }
 
-    fn wake(&self, guard: &SharedVideoState) {
-        if let Some(w) = &guard.waker {
+    /// Register `hub` in the process-local weak lookup table and return its stable ID so a
+    /// platform [`nsh_core::prelude::native`] view can resolve it by prop without holding a strong
+    /// reference cycle. Automatically unregistered when the hub drops.
+    pub fn register(hub: &Arc<Self>) -> u64 {
+        if let Ok(mut reg) = hub_registry().lock() {
+            reg.insert(hub.id, Arc::downgrade(hub));
+        }
+        hub.id
+    }
+
+    /// Resolve a previously registered [`VideoFrameHub`] by its ID.
+    pub fn lookup(id: u64) -> Option<Arc<Self>> {
+        let mut reg = hub_registry().lock().ok()?;
+        let found = reg.get(&id).and_then(Weak::upgrade);
+        if found.is_none() {
+            reg.remove(&id);
+        }
+        found
+    }
+
+    /// Attach a thread-safe redraw callback (used by Windows Direct2D `NativeComponent`).
+    /// Returns a registration token that should be passed to [`Self::clear_external_waker`] on drop.
+    pub fn set_external_waker(&self, callback: ExternalWakeCallback) -> u64 {
+        let token = NEXT_WAKER_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = self.inner.lock() {
+            g.external_waker = Some(ExternalWaker { token, callback });
+        }
+        token
+    }
+
+    /// Detach the external redraw callback only if `token` still matches the active registration.
+    pub fn clear_external_waker(&self, token: u64) {
+        if let Ok(mut g) = self.inner.lock()
+            && g.external_waker.as_ref().is_some_and(|w| w.token == token)
+        {
+            g.external_waker = None;
+        }
+    }
+
+    fn take_wakers(guard: &SharedVideoState) -> HubWakers {
+        (
+            guard.waker.clone(),
+            guard.external_waker.as_ref().map(|w| Arc::clone(&w.callback)),
+        )
+    }
+
+    fn fire_wakers(wakers: HubWakers) {
+        if let Some(w) = wakers.0 {
             w.wake();
+        }
+        if let Some(cb) = wakers.1 {
+            cb();
         }
     }
 
     pub fn push_frame(&self, frame: BgraFrame) {
         let frame = Arc::new(frame);
-        if let Ok(mut g) = self.inner.lock() {
+        let wakers = {
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
             g.frame = Some(frame);
             g.frame_gen = g.frame_gen.wrapping_add(1);
-            self.wake(&g);
-        }
+            Self::take_wakers(&g)
+        };
+        Self::fire_wakers(wakers);
     }
 
     pub fn set_cursor_shape(
@@ -218,7 +318,10 @@ impl VideoFrameHub {
         if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
             return;
         }
-        if let Ok(mut g) = self.inner.lock() {
+        let wakers = {
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
             g.cursor_shape = Some(CursorBitmap {
                 width,
                 height,
@@ -227,41 +330,88 @@ impl VideoFrameHub {
                 bgra,
             });
             g.cursor_gen = g.cursor_gen.wrapping_add(1);
-            self.wake(&g);
-        }
+            Self::take_wakers(&g)
+        };
+        Self::fire_wakers(wakers);
     }
 
     pub fn set_cursor_pos(&self, x_norm: f32, y_norm: f32, visible: bool) {
-        if let Ok(mut g) = self.inner.lock() {
+        let wakers = {
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
             g.cursor_pos = (x_norm.clamp(0.0, 1.0), y_norm.clamp(0.0, 1.0), visible);
-            self.wake(&g);
-        }
+            Self::take_wakers(&g)
+        };
+        Self::fire_wakers(wakers);
     }
 
     pub fn set_mobile_cursor_dot(&self, enabled: bool) {
-        if let Ok(mut g) = self.inner.lock() {
+        let wakers = {
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
             g.mobile_cursor_dot = enabled;
             if enabled {
                 g.cursor_pos.2 = true;
             }
-            self.wake(&g);
-        }
+            Self::take_wakers(&g)
+        };
+        Self::fire_wakers(wakers);
     }
 
     pub fn set_view_transform(&self, scale_mode: ScaleMode, zoom: f32, pan_x: f32, pan_y: f32) {
-        if let Ok(mut g) = self.inner.lock() {
+        let wakers = {
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
             g.scale_mode = scale_mode;
             g.zoom = zoom.clamp(1.0, 5.0);
             g.pan_x = pan_x;
             g.pan_y = pan_y;
-            self.wake(&g);
-        }
+            Self::take_wakers(&g)
+        };
+        Self::fire_wakers(wakers);
     }
 
     pub fn request_redraw(&self) {
-        if let Ok(g) = self.inner.lock() {
-            self.wake(&g);
-        }
+        let wakers = {
+            let Ok(g) = self.inner.lock() else {
+                return;
+            };
+            Self::take_wakers(&g)
+        };
+        Self::fire_wakers(wakers);
+    }
+
+    /// Snapshot pending video/cursor uploads and transform state under a short mutex lock.
+    /// Uses O(1) `Arc::clone` for the video frame so large BGRA buffers are never copied under lock.
+    pub fn snapshot_for_render(
+        &self,
+        uploaded_frame_gen: u64,
+        uploaded_cursor_gen: u64,
+    ) -> Option<VideoFrameSnapshot> {
+        let g = self.inner.lock().ok()?;
+        let pending_frame = if g.frame_gen != uploaded_frame_gen {
+            g.frame.clone().map(|f| (g.frame_gen, f))
+        } else {
+            None
+        };
+        let pending_cursor = if g.cursor_gen != uploaded_cursor_gen {
+            g.cursor_shape.clone().map(|c| (g.cursor_gen, c))
+        } else {
+            None
+        };
+        Some(VideoFrameSnapshot {
+            pending_frame,
+            pending_cursor,
+            cursor_pos: g.cursor_pos,
+            mobile_cursor_dot: g.mobile_cursor_dot,
+            scale_mode: g.scale_mode,
+            zoom: g.zoom,
+            pan_x: g.pan_x,
+            pan_y: g.pan_y,
+        })
     }
 
     pub fn remote_dimensions(&self) -> (u32, u32) {
@@ -617,7 +767,7 @@ impl GpuRenderer for RemoteVideoRenderer {
         self.ensure_pipeline(device, frame.format());
 
         // Snapshot pending video/cursor uploads quickly under lock.
-        let (
+        let Some(VideoFrameSnapshot {
             pending_frame,
             pending_cursor,
             cursor_pos,
@@ -626,31 +776,11 @@ impl GpuRenderer for RemoteVideoRenderer {
             zoom,
             pan_x,
             pan_y,
-        ) = {
-            let Ok(g) = self.hub.inner.lock() else {
-                return;
-            };
-            let pf = if g.frame_gen != self.uploaded_frame_gen {
-                // O(1) `Arc::clone` — never deep-copies an 8–33 MB BGRA frame under mutex.
-                g.frame.clone().map(|f| (g.frame_gen, f))
-            } else {
-                None
-            };
-            let pc = if g.cursor_gen != self.uploaded_cursor_gen {
-                g.cursor_shape.clone().map(|c| (g.cursor_gen, c))
-            } else {
-                None
-            };
-            (
-                pf,
-                pc,
-                g.cursor_pos,
-                g.mobile_cursor_dot,
-                g.scale_mode,
-                g.zoom,
-                g.pan_x,
-                g.pan_y,
-            )
+        }) = self
+            .hub
+            .snapshot_for_render(self.uploaded_frame_gen, self.uploaded_cursor_gen)
+        else {
+            return;
         };
 
         let mut need_rebind = false;
@@ -836,6 +966,49 @@ impl GpuRenderer for RemoteVideoRenderer {
             pass.draw(0..3, 0..1);
         }
     }
+}
+
+/// Convert straight-alpha BGRA pixels (e.g. remote cursor shape) into premultiplied BGRA for
+/// Direct2D `D2D1_ALPHA_MODE_PREMULTIPLIED` bitmaps.
+pub fn premultiply_bgra(src: &[u8], dst: &mut Vec<u8>) {
+    dst.clear();
+    let (chunks, _) = src.as_chunks::<4>();
+    dst.reserve(chunks.len() * 4);
+    for &[b, g, r, a] in chunks {
+        match a {
+            0 => dst.extend_from_slice(&[0, 0, 0, 0]),
+            255 => dst.extend_from_slice(&[b, g, r, 255]),
+            _ => {
+                let a16 = a as u16;
+                dst.push(((b as u16 * a16 + 127) / 255) as u8);
+                dst.push(((g as u16 * a16 + 127) / 255) as u8);
+                dst.push(((r as u16 * a16 + 127) / 255) as u8);
+                dst.push(a);
+            }
+        }
+    }
+}
+
+/// Compute the destination rectangle `(left, top, right, bottom)` in canvas logical points for a
+/// remote cursor bitmap rendered over `vp`, matching `VIDEO_WGSL`'s cursor placement 1:1.
+pub fn compute_cursor_draw_rect(
+    vp: VideoViewportRect,
+    remote_w: u32,
+    remote_h: u32,
+    cursor_meta: (u32, u32, u32, u32),
+    cursor_pos: (f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    let (cur_w, cur_h, hot_x, hot_y) = cursor_meta;
+    if remote_w == 0 || remote_h == 0 || cur_w == 0 || cur_h == 0 || vp.w <= 0.0 || vp.h <= 0.0 {
+        return None;
+    }
+    let rw = remote_w as f32;
+    let rh = remote_h as f32;
+    let left = vp.x + (cursor_pos.0 - hot_x as f32 / rw) * vp.w;
+    let top = vp.y + (cursor_pos.1 - hot_y as f32 / rh) * vp.h;
+    let width = (cur_w as f32 / rw) * vp.w;
+    let height = (cur_h as f32 / rh) * vp.h;
+    Some((left, top, left + width, top + height))
 }
 
 /// Choose the closest remote display resolution matching the local viewport size & aspect ratio.
@@ -1153,6 +1326,65 @@ mod tests {
         assert_eq!(hub.remote_dimensions(), (4, 2));
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(Arc::strong_count(&first), 3); // hub + first + second
+    }
+
+    #[test]
+    fn video_frame_hub_registry_waker_and_helpers_work_cleanly() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hub = Arc::new(VideoFrameHub::new());
+        let id = VideoFrameHub::register(&hub);
+        assert!(VideoFrameHub::lookup(id).is_some_and(|h| Arc::ptr_eq(&h, &hub)));
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w1 = Arc::clone(&wakes);
+        let tok1 = hub.set_external_waker(Arc::new(move || {
+            w1.fetch_add(1, Ordering::Relaxed);
+        }));
+        let frame = BgraFrame::from_tight(8, 4, vec![0x7f; 8 * 4 * 4]).expect("valid frame");
+        hub.push_frame(frame);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        // Replacing the waker protects the new registration when the old token clears.
+        let wakes2 = Arc::new(AtomicUsize::new(0));
+        let w2 = Arc::clone(&wakes2);
+        let tok2 = hub.set_external_waker(Arc::new(move || {
+            w2.fetch_add(1, Ordering::Relaxed);
+        }));
+        hub.clear_external_waker(tok1);
+        hub.request_redraw();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(wakes2.load(Ordering::Relaxed), 1);
+        hub.clear_external_waker(tok2);
+        hub.request_redraw();
+        assert_eq!(wakes2.load(Ordering::Relaxed), 1);
+
+        let snap = hub.snapshot_for_render(0, 0).expect("snapshot");
+        assert_eq!(snap.pending_frame.as_ref().map(|(g, _)| *g), Some(1));
+        assert!(hub.snapshot_for_render(1, 0).expect("snapshot2").pending_frame.is_none());
+
+        drop(hub);
+        assert!(VideoFrameHub::lookup(id).is_none());
+
+        // Premultiply straight-alpha BGRA pixels.
+        let mut out = Vec::new();
+        premultiply_bgra(&[200, 100, 50, 0, 200, 100, 50, 255, 200, 100, 50, 128], &mut out);
+        assert_eq!(out, vec![0, 0, 0, 0, 200, 100, 50, 255, 100, 50, 25, 128]);
+
+        // Cursor rect placement in Fit viewport.
+        let vp = VideoViewportRect {
+            x: 100.0,
+            y: 50.0,
+            w: 960.0,
+            h: 540.0,
+        };
+        let (l, t, r, b) = compute_cursor_draw_rect(vp, 1920, 1080, (32, 32, 4, 8), (0.5, 0.5))
+            .expect("valid cursor rect");
+        // Scale is 0.5x: center=(580, 320), hotspot=(-2, -4), size=(16, 16)
+        assert!((l - 578.0).abs() < 0.01);
+        assert!((t - 316.0).abs() < 0.01);
+        assert!((r - 594.0).abs() < 0.01);
+        assert!((b - 332.0).abs() < 0.01);
     }
 
     #[test]

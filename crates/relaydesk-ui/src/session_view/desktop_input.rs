@@ -2,12 +2,18 @@ use super::files_drawer::handle_file_drop;
 use crate::keymap::map_key_event_for_platform;
 use crate::mobile_controls::{MobileTouchUiState, apply_mobile_gesture_actions};
 use crate::state::{AppState, SessionTab, TerminalMode};
-use crate::video_renderer::{RemoteVideoRenderer, ScaleMode, VideoViewportRect};
+#[cfg(target_os = "windows")]
+use crate::video_renderer::{NATIVE_VIDEO_COMPONENT_NAME, VideoFrameHub};
+#[cfg(not(target_os = "windows"))]
+use crate::video_renderer::RemoteVideoRenderer;
+use crate::video_renderer::{ScaleMode, VideoViewportRect};
 use nsh_core::{TouchEvent, element::desktop::current_window, prelude::*};
+#[cfg(not(target_os = "windows"))]
 use nsh_gpu::GpuViewExt;
 use relaydesk_proto::{ControlMsg, MouseButton as ProtoMouseButton, UnifiedKeyCode};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+#[cfg(not(target_os = "windows"))]
 use std::sync::Arc;
 
 /// Tracks desktop mouse button and keyboard down/up state across NSH input events so:
@@ -646,14 +652,30 @@ pub(super) fn video_surface(
                 mt.dispatch_touch(&t_touch, None, ev);
             }
         })
-        // Underlying wgpu zero-readback GPU surface
-        .child(
-            gpu_view()
-                .flex_1()
-                .w_full()
-                .h_full()
-                .renderer(move || RemoteVideoRenderer::new(Arc::clone(&hub))),
-        )
+        // Underlying video presentation surface:
+        // - Windows: native Direct2D `NativeComponent` drawing BGRA frames directly onto the
+        //   window's D3D11/Direct2D device (works on 100% of Windows GPUs including non-D3D12
+        //   cards like Glenfly, avoids headless OpenGL readback, and eliminates ~1s wgpu cold init).
+        // - Android / Linux: zero-readback NSH `wgpu` surface.
+        .child({
+            #[cfg(target_os = "windows")]
+            {
+                let hub_id = VideoFrameHub::register(&hub);
+                native(NATIVE_VIDEO_COMPONENT_NAME)
+                    .prop("hub_id", nsh_core::JsonValue::from(hub_id.to_string()))
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                gpu_view()
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .renderer(move || RemoteVideoRenderer::new(Arc::clone(&hub)))
+            }
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

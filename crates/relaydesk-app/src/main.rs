@@ -3,6 +3,8 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(target_os = "windows")]
+mod d2d_video;
 mod key_grab;
 
 use anyhow::Result;
@@ -636,25 +638,28 @@ fn run_desktop_gui(initial_dark: bool) -> Result<()> {
         all(target_os = "linux", feature = "linux-gui")
     ))]
     {
+        let options = desktop_platform::AppOptions {
+            title: "RelayDesk".to_owned(),
+            app_id: "io.relaydesk.app".to_owned(),
+            #[cfg(target_os = "windows")]
+            icon: windows_runtime_icon_path(),
+            single_instance: true,
+            size: (1160, 740),
+            appearance: if initial_dark {
+                desktop_platform::Appearance::Dark
+            } else {
+                desktop_platform::Appearance::Light
+            },
+            limits: desktop_platform::Limits::standalone(),
+            ..Default::default()
+        };
+        #[cfg(target_os = "windows")]
+        d2d_video::register(&options.components);
         let _ = desktop_platform::run_app(
             desktop_platform::AppSource::Rust(desktop_platform::Root::of::<
                 relaydesk_ui::RelayDeskApp,
             >()),
-            desktop_platform::AppOptions {
-                title: "RelayDesk".to_owned(),
-                app_id: "io.relaydesk.app".to_owned(),
-                #[cfg(target_os = "windows")]
-                icon: windows_runtime_icon_path(),
-                single_instance: true,
-                size: (1160, 740),
-                appearance: if initial_dark {
-                    desktop_platform::Appearance::Dark
-                } else {
-                    desktop_platform::Appearance::Light
-                },
-                limits: desktop_platform::Limits::standalone(),
-                ..Default::default()
-            },
+            options,
         );
         Ok(())
     }
