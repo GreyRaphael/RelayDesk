@@ -1,5 +1,31 @@
 # 更新日志 (Changelog)
 
+## v0.7.5
+
+发布 **RelayDesk v0.7.5**（2026-12-31）—— 彻底修复 Windows 非 D3D12 显卡（如 Glenfly Arise1020、老旧核显、虚拟机/RDP）作为控制端连接时画面黑屏的问题，消除首会话 `wgpu` 渲染器 ~0.7–1.0 秒冷启动卡顿，并修复 Windows 硬件解码低延迟属性与纯软件模式解码 H.264 High Profile 兼容性。
+
+### Windows 控制端原生 Direct2D 内联视频渲染（`88846b3`）
+
+- **替换 Windows 端 `gpu_view` (`wgpu`) 为原生 Direct2D `NativeComponent` (`relaydesk.video`)**：
+  - 在非 D3D12 显卡（如 Glenfly Arise1020）上，`wgpu` 会回退到隐藏 WGL OpenGL 4.5 + PBO `glReadPixels` 回读路径，导致解码正常（`12–19 fps`、0 报错）却输出全黑画面，且首次会话冷启动卡顿 **735–1075 ms**；
+  - 新方案直接在 NSH 主窗口已有的 Direct2D / D3D11 `ID2D1DeviceContext` 上复用 `ID2D1Bitmap1`（`DXGI_FORMAT_B8G8R8A8_UNORM` 原生零格式转换），按需合并防抖重绘，并自动处理 GPU 设备丢失重建与 Per-Monitor DPI 视口对齐；
+  - 内联参与 Direct2D 绘制（无子 HWND 层级遮挡问题），全 Windows 显卡通用（零厂商硬编码），在 D3D12 显卡上亦省去一层跨设备共享纹理与显存占用；Android 与 Linux 保持现有 `wgpu` `gpu_view()` 不变。
+
+### Windows MF 解码器低延迟修复与纯软件 High Profile 兼容（`9929880`）
+
+- **修复 `CMSH264DecoderMFT` 低延迟属性类型错误**：`CODECAPI_AVLowLatencyMode` 改为优先传 `VT_UI4(1)`（失败再回退 `VT_BOOL`），消除 `0x80070057 (VT_UI4 != pValue->vt)` 报错，确保 Windows DXVA/CPU 解码低延迟模式真正生效。
+- **Windows 纯软件解码支持 H.264 High Profile**：新增 `SW: MediaFoundation`（不绑定 `SET_D3D_MANAGER` 的系统内置 `CMSH264DecoderMFT` 纯 CPU 解码模式），在 `Software (CPU)` 偏好及硬件解码运行期兜底回退时优先启用（仍保留 `SW: OpenH264` 二级兜底），彻底解决此前 `OpenH264` 解码 Windows 硬件编码器 High Profile 码流报 `Native:16384` / `0.0 fps` 的问题。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.7.5-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（与 `v0.7.3` / `v0.7.4` 服务端完全兼容，已升级者无需重复部署） |
+| `relaydesk-app-v0.7.5-windows-x86_64.zip` | Windows 10/11 客户端（推荐升级：原生 Direct2D 视频渲染彻底解决非 D3D12 显卡控制端黑屏与首会话冷启动延迟，并支持 `SW: MediaFoundation` 软解 High Profile） |
+| `relaydesk-app-v0.7.5-linux-x86_64.tar.gz` | Linux 客户端（同步升级至 `v0.7.5`） |
+| `relaydesk-app-v0.7.5-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）控制端（同步升级至 `v0.7.5`，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.7.4
 
 发布 **RelayDesk v0.7.4**（2026-12-30）—— 以 **100% 普适、零显卡厂商硬编码** 的行为检测与自愈机制解决硬件 H.265 编码器 `ForceKeyFrame` 失效与全屏滚动 CBR 码控失守问题，同时加速重连首帧、消除静止桌面编码空转与首次滚动 VBV 瞬时过冲。
