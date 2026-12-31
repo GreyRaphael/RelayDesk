@@ -80,7 +80,7 @@ impl Tr {
     pub fn codec_label_value(self, pref: CodecPreference) -> &'static str {
         match pref {
             CodecPreference::Auto => self.pick("自动（优先硬解）", "Auto (HW -> SW)"),
-            CodecPreference::SoftwareOnly => self.pick("仅软件 (OpenH264)", "Software (OpenH264)"),
+            CodecPreference::SoftwareOnly => self.pick("仅软件 (CPU)", "Software (CPU)"),
             CodecPreference::HardwareOnly => self.pick("仅硬件加速", "Hardware Only"),
         }
     }

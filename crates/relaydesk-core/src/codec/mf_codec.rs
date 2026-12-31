@@ -872,9 +872,7 @@ fn create_sample_from_bytes(
 /// `GetCurrentLength == 0`.
 fn decode_nv12_sample_to_bgra(
     sample: &IMFSample,
-    device: &ID3D11Device,
-    context: &ID3D11DeviceContext,
-    staging_cache: &mut Option<(ID3D11Texture2D, u32, u32, u32)>,
+    dxva: Option<&mut MfDecoderDxva>,
     layout: Nv12SurfaceLayout,
     uv_scratch: &mut Vec<u8>,
 ) -> Result<Option<BgraFrame>, CodecError> {
@@ -891,7 +889,9 @@ fn decode_nv12_sample_to_bgra(
         // backed by a `D3D11_USAGE_DEFAULT` NV12 texture array; copy the decoded subresource
         // into a CPU-readable `D3D11_USAGE_STAGING` texture before mapping.
         if let Ok(first_buf) = sample.GetBufferByIndex(0) {
-            if let Ok(dxgi_buf) = first_buf.cast::<IMFDXGIBuffer>() {
+            if let Some(dxva) = dxva
+                && let Ok(dxgi_buf) = first_buf.cast::<IMFDXGIBuffer>()
+            {
                 let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
                 if dxgi_buf
                     .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
@@ -913,7 +913,7 @@ fn decode_nv12_sample_to_bgra(
                     }
                     let fmt_raw = desc.Format.0 as u32;
 
-                    let need_new = staging_cache.as_ref().is_none_or(|(_, sw, sh, sf)| {
+                    let need_new = dxva.staging_cache.as_ref().is_none_or(|(_, sw, sh, sf)| {
                         *sw != desc.Width || *sh != desc.Height || *sf != fmt_raw
                     });
                     if need_new {
@@ -933,7 +933,7 @@ fn decode_nv12_sample_to_bgra(
                             MiscFlags: 0,
                         };
                         let mut stg: Option<ID3D11Texture2D> = None;
-                        device
+                        dxva.device
                             .CreateTexture2D(&stg_desc, None, Some(&mut stg))
                             .map_err(|e| {
                                 CodecError::H264(format!(
@@ -943,19 +943,24 @@ fn decode_nv12_sample_to_bgra(
                         let stg = stg.ok_or_else(|| {
                             CodecError::H264("null DXVA staging texture".into())
                         })?;
-                        *staging_cache = Some((stg, desc.Width, desc.Height, fmt_raw));
+                        dxva.staging_cache = Some((stg, desc.Width, desc.Height, fmt_raw));
                     }
 
-                    let (stg, stg_w, stg_h, _) = staging_cache
+                    let (stg, stg_w, stg_h, _) = dxva
+                        .staging_cache
                         .as_ref()
                         .ok_or_else(|| CodecError::H264("missing DXVA staging texture".into()))?;
-                    context.CopySubresourceRegion(stg, 0, 0, 0, 0, &src_tex, subresource, None);
+                    dxva.context
+                        .CopySubresourceRegion(stg, 0, 0, 0, 0, &src_tex, subresource, None);
 
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    context
+                    dxva.context
                         .Map(stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                         .map_err(|e| CodecError::H264(format!("DXVA staging Map failed: {e}")))?;
-                    let _unmap = MappedTextureUnmapGuard { context, tex: stg };
+                    let _unmap = MappedTextureUnmapGuard {
+                        context: &dxva.context,
+                        tex: stg,
+                    };
 
                     if mapped.pData.is_null() {
                         return Err(CodecError::H264(
@@ -2184,14 +2189,20 @@ unsafe fn pull_encoded_output(
     )))
 }
 
-/// Hardware-accelerated H.264 decoder backed by Windows Media Foundation (`CMSH264DecoderMFT` + DXVA).
-pub struct MfH264Decoder {
-    // Drop MFT transform and staging texture BEFORE releasing D3D11 device/context/manager.
-    transform: IMFTransform,
+struct MfDecoderDxva {
+    // Drop staging texture BEFORE releasing D3D11 device/context/manager.
     staging_cache: Option<(ID3D11Texture2D, u32, u32, u32)>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     _manager: IMFDXGIDeviceManager,
+}
+
+/// Video decoder backed by Windows Media Foundation (`CMSH264DecoderMFT` / `CLSID_MSH265DecoderMFT`),
+/// supporting both DXVA hardware decoding and pure-CPU software H.264 decoding (including High Profile).
+pub struct MfH264Decoder {
+    // Drop MFT transform BEFORE releasing any attached DXVA D3D11 resources.
+    transform: IMFTransform,
+    dxva: Option<MfDecoderDxva>,
     provides_samples: bool,
     output_buf_size: u32,
     width: u32,
@@ -2202,7 +2213,7 @@ pub struct MfH264Decoder {
     display_height: u32,
     stride: u32,
     sample_index: i64,
-    /// Reusable tightly-packed UV scratch buffer for strided DXVA surfaces (avoids per-frame 1MB alloc).
+    /// Reusable tightly-packed UV scratch buffer for strided NV12 surfaces (avoids per-frame 1MB alloc).
     uv_scratch: Vec<u8>,
 }
 
@@ -2215,9 +2226,11 @@ impl Drop for MfH264Decoder {
             let _ = self
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            let _ = self
-                .transform
-                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            if self.dxva.is_some() {
+                let _ = self
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
             if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
                 let _ = shutdown.Shutdown();
             }
@@ -2231,9 +2244,24 @@ impl MfH264Decoder {
     }
 
     pub fn new_for(codec: VideoCodec) -> Result<Self, CodecError> {
+        Self::new_inner(codec, true)
+    }
+
+    /// Create a pure CPU software Media Foundation decoder (no DXVA / D3D11 device bound).
+    /// Supports full H.264 Baseline, Main, and High Profile (including 8x8 DCT), unlike OpenH264.
+    pub fn new_software(codec: VideoCodec) -> Result<Self, CodecError> {
+        if codec != VideoCodec::H264 {
+            return Err(CodecError::HardwareUnavailable(format!(
+                "software Media Foundation decoder is only available for H.264 (not {})",
+                codec.label()
+            )));
+        }
+        Self::new_inner(codec, false)
+    }
+
+    fn new_inner(codec: VideoCodec, use_dxva: bool) -> Result<Self, CodecError> {
         ensure_com_and_mf()?;
         unsafe {
-            let (device, context, manager) = create_dxgi_manager()?;
             let clsid = match codec {
                 VideoCodec::H264 => &CMSH264DecoderMFT,
                 VideoCodec::H265 => &CLSID_MSH265DecoderMFT,
@@ -2250,28 +2278,48 @@ impl MfH264Decoder {
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
             if let Ok(api) = transform.cast::<ICodecAPI>() {
-                let _ = set_codec_bool(
+                // `CMSH264DecoderMFT` expects `VT_UI4` (1) for `CODECAPI_AVLowLatencyMode`
+                // and rejects `VT_BOOL` with `E_INVALIDARG`; fall back to `VT_BOOL` if needed.
+                if !set_codec_u32(
                     &api,
                     &CODECAPI_AVLowLatencyMode,
                     "DecoderLowLatencyMode",
-                    true,
-                );
+                    1,
+                ) {
+                    let _ = set_codec_bool(
+                        &api,
+                        &CODECAPI_AVLowLatencyMode,
+                        "DecoderLowLatencyMode",
+                        true,
+                    );
+                }
             }
 
-            let manager_unknown: windows::core::IUnknown = manager
-                .cast()
-                .map_err(|e| CodecError::HardwareUnavailable(e.to_string()))?;
-            transform
-                .ProcessMessage(
-                    MFT_MESSAGE_SET_D3D_MANAGER,
-                    manager_unknown.as_raw() as usize,
-                )
-                .map_err(|e| {
-                    CodecError::HardwareUnavailable(format!(
-                        "DXVA D3D manager bind failed on MF {} decoder: {e}",
-                        codec.label()
-                    ))
-                })?;
+            let dxva = if use_dxva {
+                let (device, context, manager) = create_dxgi_manager()?;
+                let manager_unknown: windows::core::IUnknown = manager
+                    .cast()
+                    .map_err(|e| CodecError::HardwareUnavailable(e.to_string()))?;
+                transform
+                    .ProcessMessage(
+                        MFT_MESSAGE_SET_D3D_MANAGER,
+                        manager_unknown.as_raw() as usize,
+                    )
+                    .map_err(|e| {
+                        CodecError::HardwareUnavailable(format!(
+                            "DXVA D3D manager bind failed on MF {} decoder: {e}",
+                            codec.label()
+                        ))
+                    })?;
+                Some(MfDecoderDxva {
+                    staging_cache: None,
+                    device,
+                    context,
+                    _manager: manager,
+                })
+            } else {
+                None
+            };
 
             let in_type = MFCreateMediaType()
                 .map_err(|e| CodecError::H264(format!("MFCreateMediaType dec in failed: {e}")))?;
@@ -2287,10 +2335,7 @@ impl MfH264Decoder {
 
             let mut dec = Self {
                 transform,
-                staging_cache: None,
-                device,
-                context,
-                _manager: manager,
+                dxva,
                 provides_samples: true,
                 output_buf_size: 4 * 1024 * 1024,
                 width: 0,
@@ -2311,10 +2356,17 @@ impl MfH264Decoder {
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .map_err(|e| CodecError::H264(e.to_string()))?;
 
-            info!(
-                codec = codec.label(),
-                "Windows Media Foundation DXVA hardware decoder initialized"
-            );
+            if use_dxva {
+                info!(
+                    codec = codec.label(),
+                    "Windows Media Foundation DXVA hardware decoder initialized"
+                );
+            } else {
+                info!(
+                    codec = codec.label(),
+                    "Windows Media Foundation CPU software decoder initialized"
+                );
+            }
             Ok(dec)
         }
     }
@@ -2447,9 +2499,7 @@ impl MfH264Decoder {
                             };
                             if let Some(frame) = decode_nv12_sample_to_bgra(
                                 &sample,
-                                &self.device,
-                                &self.context,
-                                &mut self.staging_cache,
+                                self.dxva.as_mut(),
                                 layout,
                                 &mut self.uv_scratch,
                             )? {

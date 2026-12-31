@@ -1354,9 +1354,9 @@ impl StaticRefinementTracker {
             crate::codec::CodecBackend::MediaFoundation | crate::codec::CodecBackend::Vaapi => {
                 Self::HW_CLARITY_BUDGET
             }
-            crate::codec::CodecBackend::OpenH264 | crate::codec::CodecBackend::MediaCodec => {
-                Self::SW_CLARITY_BUDGET
-            }
+            crate::codec::CodecBackend::OpenH264
+            | crate::codec::CodecBackend::MediaFoundationSoftware
+            | crate::codec::CodecBackend::MediaCodec => Self::SW_CLARITY_BUDGET,
         }
     }
 

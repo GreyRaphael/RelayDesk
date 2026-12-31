@@ -1058,7 +1058,7 @@ impl VideoDecodeWorker {
     }
 
     fn needs_async_poll(&self) -> bool {
-        self.backend != CodecBackend::OpenH264
+        !self.backend.is_software()
             && (self.hw_pending_since.is_some()
                 || (!self.decoded_any && self.silent_packets_without_frame > 0))
     }
@@ -1112,7 +1112,7 @@ impl VideoDecodeWorker {
         }));
     }
 
-    fn switch_to_openh264(
+    fn switch_to_software_decoder(
         &mut self,
         reason: &str,
         replay_nal: Option<bytes::Bytes>,
@@ -1124,15 +1124,24 @@ impl VideoDecodeWorker {
             self.fallback_from_h265_to_h264(reason, event_tx, cmd_tx);
             return;
         }
-        warn!(
-            decoder = self.backend.label(),
-            reason,
-            "hardware H.264 decoder failed to produce frames; falling back to OpenH264"
-        );
-        if let Ok(sw) = OpenH264Decoder::new() {
-            self.decoder = Box::new(sw);
+        // Hardware -> platform software H.264 decoder (SW: MediaFoundation on Windows for full
+        // High Profile support; SW: OpenH264 elsewhere); if SW: MediaFoundation ever fails, step
+        // down once more to SW: OpenH264.
+        let next = if self.backend == CodecBackend::MediaFoundationSoftware {
+            OpenH264Decoder::new().map(|d| (Box::new(d) as Box<dyn VideoDecoder>, CodecBackend::OpenH264))
+        } else {
+            crate::codec::create_software_h264_decoder()
+        };
+        if let Ok((sw_dec, sw_backend)) = next {
+            warn!(
+                decoder = self.backend.label(),
+                fallback = sw_backend.label(),
+                reason,
+                "H.264 decoder failed to produce frames; switching to software fallback"
+            );
+            self.decoder = sw_dec;
             self.active_codec = VideoCodec::H264;
-            self.backend = CodecBackend::OpenH264;
+            self.backend = sw_backend;
             self.consecutive_errors = 0;
             self.silent_packets_without_frame = 0;
             self.stalled_hw_since = None;
@@ -1162,7 +1171,7 @@ impl VideoDecodeWorker {
                         .is_some_and(|t| t.elapsed() >= self.stall_fallback_timeout);
                     if self.codec_pref == CodecPreference::Auto && timed_out {
                         let replay = self.last_idr_nal.clone();
-                        self.switch_to_openh264(
+                        self.switch_to_software_decoder(
                             "stalled initial keyframe (0 frames after timeout)",
                             replay,
                             event_tx,
@@ -1181,7 +1190,13 @@ impl VideoDecodeWorker {
                 if self.codec_pref == CodecPreference::Auto {
                     let reason = format!("async output poll error: {e}");
                     let replay = self.last_idr_nal.clone();
-                    self.switch_to_openh264(&reason, replay, event_tx, cmd_tx, frames_decoded);
+                    self.switch_to_software_decoder(
+                        &reason,
+                        replay,
+                        event_tx,
+                        cmd_tx,
+                        frames_decoded,
+                    );
                 } else {
                     warn!(error = %e, "HW decoder async output poll error");
                     self.hw_pending_since = None;
@@ -1252,7 +1267,7 @@ impl VideoDecodeWorker {
         {
             Ok(Some(bgra)) => self.emit_frame(bgra, event_tx, frames_decoded),
             Ok(None) => {
-                if self.backend != CodecBackend::OpenH264 {
+                if !self.backend.is_software() {
                     self.hw_pending_since.get_or_insert_with(Instant::now);
                 }
                 if !self.decoded_any {
@@ -1268,7 +1283,7 @@ impl VideoDecodeWorker {
                             || (self.silent_packets_without_frame >= 5 && stalled_long_enough))
                     {
                         let replay = self.last_idr_nal.clone();
-                        self.switch_to_openh264(
+                        self.switch_to_software_decoder(
                             "consecutive packets produced no output frame",
                             replay,
                             event_tx,
@@ -1280,7 +1295,8 @@ impl VideoDecodeWorker {
             }
             Err(e) => {
                 self.consecutive_errors = self.consecutive_errors.saturating_add(1);
-                let should_fallback = self.codec_pref == CodecPreference::Auto
+                let should_fallback = (self.codec_pref == CodecPreference::Auto
+                    || self.backend == CodecBackend::MediaFoundationSoftware)
                     && self.backend != CodecBackend::OpenH264
                     && ((!self.decoded_any && self.consecutive_errors >= 3)
                         || self.consecutive_errors >= 6);
@@ -1295,7 +1311,13 @@ impl VideoDecodeWorker {
                     } else {
                         None
                     };
-                    self.switch_to_openh264(&reason, replay, event_tx, cmd_tx, frames_decoded);
+                    self.switch_to_software_decoder(
+                        &reason,
+                        replay,
+                        event_tx,
+                        cmd_tx,
+                        frames_decoded,
+                    );
                 } else {
                     warn!(
                         codec = self.active_codec.label(),
@@ -2715,15 +2737,18 @@ mod tests {
         worker.decode_packet(h264_input(real_idr.clone(), true), &ev_tx, &cmd_tx, &frames);
         worker.decode_packet(h264_input(non_idr.clone(), false), &ev_tx, &cmd_tx, &frames);
         worker.decode_packet(h264_input(non_idr, false), &ev_tx, &cmd_tx, &frames);
-        assert_eq!(worker.backend, CodecBackend::OpenH264);
-        assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::DecoderChanged("SW: OpenH264"))));
+        assert!(worker.backend.is_software());
+        assert!(matches!(
+            ev_rx.try_recv(),
+            Ok(ViewerEvent::DecoderChanged(label)) if label.starts_with("SW: ")
+        ));
         assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (320, 180)));
         assert!(matches!(
             cmd_rx.try_recv(),
             Ok(ViewerCommand::SendControl(ControlMsg::RequestKeyframe))
         ));
 
-        // Case B: Initial stall timeout falls back to OpenH264 and replays stored IDR.
+        // Case B: Initial stall timeout falls back to software decoder and replays stored IDR.
         let stalled_hw = MockAsyncHwDecoder {
             decode_responses: VecDeque::from([Ok(None)]),
             poll_responses: VecDeque::from([Ok(None)]),
@@ -2739,11 +2764,44 @@ mod tests {
         let (cmd_tx2, _cmd_rx2) = mpsc::channel(8);
         let frames2 = AtomicU64::new(0);
 
-        stalled_worker.decode_packet(h264_input(real_idr, true), &ev_tx2, &cmd_tx2, &frames2);
+        stalled_worker.decode_packet(h264_input(real_idr.clone(), true), &ev_tx2, &cmd_tx2, &frames2);
         stalled_worker.poll_async_output(&ev_tx2, &cmd_tx2, &frames2);
-        assert_eq!(stalled_worker.backend, CodecBackend::OpenH264);
-        assert!(matches!(ev_rx2.try_recv(), Ok(ViewerEvent::DecoderChanged("SW: OpenH264"))));
+        assert!(stalled_worker.backend.is_software());
+        assert!(matches!(
+            ev_rx2.try_recv(),
+            Ok(ViewerEvent::DecoderChanged(label)) if label.starts_with("SW: ")
+        ));
         assert!(matches!(ev_rx2.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (320, 180)));
+
+        // Case C: If `SW: MediaFoundation` fails repeatedly under `SoftwareOnly`, step down once
+        // more to `SW: OpenH264` and replay stored IDR.
+        let failing_sw_mf = MockAsyncHwDecoder {
+            decode_responses: VecDeque::from([
+                Err(crate::codec::CodecError::H264("sw mf err1".into())),
+                Err(crate::codec::CodecError::H264("sw mf err2".into())),
+                Err(crate::codec::CodecError::H264("sw mf err3".into())),
+            ]),
+            poll_responses: VecDeque::new(),
+        };
+        let mut sw_mf_worker = VideoDecodeWorker::new(
+            Box::new(failing_sw_mf),
+            VideoCodec::H264,
+            CodecBackend::MediaFoundationSoftware,
+            CodecPreference::SoftwareOnly,
+        );
+        let (ev_tx3, mut ev_rx3) = mpsc::channel(8);
+        let (cmd_tx3, _cmd_rx3) = mpsc::channel(8);
+        let frames3 = AtomicU64::new(0);
+        let non_idr3 = bytes::Bytes::from_static(&[0, 0, 0, 1, 0x41, 0x9A]);
+        sw_mf_worker.decode_packet(h264_input(real_idr, true), &ev_tx3, &cmd_tx3, &frames3);
+        sw_mf_worker.decode_packet(h264_input(non_idr3.clone(), false), &ev_tx3, &cmd_tx3, &frames3);
+        sw_mf_worker.decode_packet(h264_input(non_idr3, false), &ev_tx3, &cmd_tx3, &frames3);
+        assert_eq!(sw_mf_worker.backend, CodecBackend::OpenH264);
+        assert!(matches!(
+            ev_rx3.try_recv(),
+            Ok(ViewerEvent::DecoderChanged("SW: OpenH264"))
+        ));
+        assert!(matches!(ev_rx3.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (320, 180)));
     }
 
     #[test]
@@ -2805,7 +2863,7 @@ mod tests {
         // 1. Abandoned prewarmed decoder (e.g. connect failed) exits its OS thread cleanly on Drop.
         let mut abandoned = PrewarmedDecoder::spawn(VideoCodec::H264, CodecPreference::SoftwareOnly);
         let label = abandoned.label_rx.take().unwrap().await.unwrap();
-        assert_eq!(label, "SW: OpenH264");
+        assert!(label.starts_with("SW: "), "got {label}");
         let thread = abandoned.thread.take().unwrap();
         drop(abandoned);
         tokio::task::spawn_blocking(move || thread.join().unwrap())
@@ -2831,7 +2889,8 @@ mod tests {
             cmd_tx,
             frames_decoded: Arc::clone(&frames),
         });
-        assert_eq!(label_rx.await.unwrap(), "SW: OpenH264");
+        let attached_label = label_rx.await.unwrap();
+        assert!(attached_label.starts_with("SW: "), "got {attached_label}");
         raw_tx
             .send(EncodedVideoInput {
                 codec: pkt.codec,

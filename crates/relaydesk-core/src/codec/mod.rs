@@ -101,7 +101,7 @@ impl CodecPreference {
         match self {
             Self::Auto => "Auto (HW -> SW)",
             Self::HardwareOnly => "Hardware Only",
-            Self::SoftwareOnly => "Software (OpenH264)",
+            Self::SoftwareOnly => "Software (CPU)",
         }
     }
 
@@ -119,6 +119,7 @@ pub enum CodecBackend {
     OpenH264,
     Vaapi,
     MediaFoundation,
+    MediaFoundationSoftware,
     MediaCodec,
 }
 
@@ -128,8 +129,13 @@ impl CodecBackend {
             Self::OpenH264 => "SW: OpenH264",
             Self::Vaapi => "HW: VA-API",
             Self::MediaFoundation => "HW: MediaFoundation",
+            Self::MediaFoundationSoftware => "SW: MediaFoundation",
             Self::MediaCodec => "HW: MediaCodec",
         }
+    }
+
+    pub const fn is_software(self) -> bool {
+        matches!(self, Self::OpenH264 | Self::MediaFoundationSoftware)
     }
 }
 
@@ -999,6 +1005,21 @@ pub fn create_decoder(
     create_decoder_for(VideoCodec::H264, pref)
 }
 
+/// Create the best available CPU software H.264 decoder for this platform.
+/// On Windows, prefers built-in `CMSH264DecoderMFT` in pure CPU mode (no DXVA) so High Profile
+/// H.264 streams decode cleanly without `OpenH264` profile/DPB rejections, falling back to
+/// `OpenH264Decoder` if Media Foundation is unavailable.
+pub(crate) fn create_software_h264_decoder()
+-> Result<(Box<dyn VideoDecoder>, CodecBackend), CodecError> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(dec) = MfH264Decoder::new_software(VideoCodec::H264) {
+            return Ok((Box::new(dec), CodecBackend::MediaFoundationSoftware));
+        }
+    }
+    Ok((Box::new(OpenH264Decoder::new()?), CodecBackend::OpenH264))
+}
+
 /// Create the best available decoder for `codec` according to `pref`.
 pub fn create_decoder_for(
     codec: VideoCodec,
@@ -1013,15 +1034,12 @@ pub fn create_decoder_for(
         return try_create_hw_decoder_for(VideoCodec::H265);
     }
     match pref {
-        CodecPreference::SoftwareOnly => Ok((
-            Box::new(OpenH264Decoder::new()?),
-            CodecBackend::OpenH264,
-        )),
+        CodecPreference::SoftwareOnly => create_software_h264_decoder(),
         CodecPreference::Auto => {
             if let Ok(hw) = try_create_hw_decoder_for(VideoCodec::H264) {
                 return Ok(hw);
             }
-            Ok((Box::new(OpenH264Decoder::new()?), CodecBackend::OpenH264))
+            create_software_h264_decoder()
         }
         CodecPreference::HardwareOnly => try_create_hw_decoder_for(VideoCodec::H264),
     }
@@ -1535,7 +1553,7 @@ mod tests {
     }
 
     #[test]
-    fn factory_auto_selects_working_codec_and_software_only_uses_openh264() {
+    fn factory_auto_selects_working_codec_and_software_only_uses_software_backend() {
         let (_, sw_enc) = create_encoder(EncoderConfig {
             preference: CodecPreference::SoftwareOnly,
             ..Default::default()
@@ -1543,6 +1561,8 @@ mod tests {
         .unwrap();
         let (_, sw_dec) = create_decoder(CodecPreference::SoftwareOnly).unwrap();
         assert_eq!(sw_enc, CodecBackend::OpenH264);
+        assert!(sw_dec.is_software());
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(sw_dec, CodecBackend::OpenH264);
 
         let (_, auto_enc) = create_encoder(EncoderConfig::default()).unwrap();
@@ -1556,6 +1576,7 @@ mod tests {
             CodecBackend::OpenH264
                 | CodecBackend::Vaapi
                 | CodecBackend::MediaFoundation
+                | CodecBackend::MediaFoundationSoftware
                 | CodecBackend::MediaCodec
         ));
     }
