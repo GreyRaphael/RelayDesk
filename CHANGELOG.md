@@ -1,5 +1,29 @@
 # 更新日志 (Changelog)
 
+## v0.8.1
+
+发布 **RelayDesk v0.8.1**（2027-01-01）—— 针对多并发远程会话与首帧切换耗时发布 3 项通用可靠性修复（零显卡厂商硬编码、无协议变更）：泛化硬编 CBR 失控自愈并按丢包前编码码率检测、`SessionHello` 到达后立即预切解码器、避免并发 DXGI 同输出无效重探。
+
+> **升级提示**：
+> 1. 通信协议保持 `v3`（与 `v0.7.3–v0.8.0` 服务端及客户端完全兼容，VPS 无需强制重部署）；
+> 2. Windows 客户端仍依赖同目录必选 `relaydesk_ffdec.dll`（与 `v0.8.0` 完全一致）。
+
+### 通用可靠性与首帧优化（`1592cdb`）
+
+- **泛化硬编 CBR 失控自愈（`host.rs`）**：将 `H265HealthMonitor` 扩展为通用 `HwEncoderHealthMonitor`，并改为统计 **TX 发送队列丢包前**的编码包数与码率（避免 3–4 Mbps 中继拥塞丢包掩盖 35–83 Mbps 的硬编失控）。连续 2 个 2s 窗口满足 `packets >= 8`、`encoded_bps >= 10 Mbps` 且 `encoded_bps > 4 × effective_bps` 时：H.265 保持现有回退 H.264 流程；H.264 仅将**当前会话**热切换至 `OpenH264Encoder` 软编（不全局禁用硬编），立即将失控码率压回目标范围并输出 Baseline Profile，避免软件解码端死锁在 `0.0 fps`。
+- **首帧前提前预切解码器（`viewer.rs`）**：收到 `ControlMsg::SessionHello` 确定宿主协商编码后，立即向解码线程发送 `DecodeWorkItem::PrepareCodec(video_codec)`（保持 `ViewerEvent::Connected` 先行上报），与首帧 IDR 传输并行完成解码器切换，消除等到首包到达才重建解码器的额外延迟；同时确保退出路径在 `decode_thread.join()` 前释放全部发送端克隆与 `video_task`。
+- **消除并发 DXGI 同输出无效重探（`windows.rs`）**：通过按输出索引计数的 RAII `DxgiDuplicationLease`（置于 `DuplicationState` 末尾确保先释放 COM 接口再减计数）跟踪进程内已占用的 DXGI 输出；同输出已被其他会话占用时，跳过初始重复 `DuplicateOutput`（不误触发自动 VDD）与每 3 秒的无效 D3D11 建毁重探，待占用会话退出后自动无感升回 DXGI。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.8.1-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（与 `v0.7.3–v0.8.0` 服务端完全兼容，已升级者无需重复部署；随包附带 `LICENSE`） |
+| `relaydesk-app-v0.8.1-windows-x86_64.zip` | Windows 10/11 客户端（推荐升级：内置必选 `relaydesk_ffdec.dll`，含硬编 CBR 失控自愈与并发 DXGI 优化，随包附带 `LICENSE`） |
+| `relaydesk-app-v0.8.1-linux-x86_64.tar.gz` | Linux 客户端（同步升级至 `v0.8.1`：含硬编 CBR 失控自愈与提前预切解码器，随包附带 `LICENSE`） |
+| `relaydesk-app-v0.8.1-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）控制端（同步升级至 `v0.8.1`：含 `SessionHello` 提前预切解码器优化，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.8.0
 
 发布 **RelayDesk v0.8.0**（2027-01-01）—— Windows 10+ 控制端全面切换为独立精简 FFmpeg 解码动态库 **`relaydesk_ffdec.dll`**（原生支持 H.264 / H.265 `D3D11VA → DXVA2` 硬解与低延迟软解，清理旧 MF 解码器死代码），并按**被控编码 / 观看解码**重构设置页、新增本机编解码能力探针与确切降级去向提示。
