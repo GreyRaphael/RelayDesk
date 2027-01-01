@@ -1,0 +1,8 @@
+LIBRARY relaydesk_ffdec
+EXPORTS
+    ffdec_abi_version
+    ffdec_probe_hw
+    ffdec_create
+    ffdec_decode
+    ffdec_flush
+    ffdec_destroy

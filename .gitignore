@@ -9,3 +9,5 @@
 .DS_Store
 .env
 *.log
+/tools/ffdec-dll/.build
+/tools/ffdec-dll/out
