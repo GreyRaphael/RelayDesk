@@ -3,8 +3,8 @@ use crate::clipboard::{
 };
 use crate::now_ms;
 use crate::codec::{
-    BgraFrame, CodecBackend, CodecPreference, OpenH264Decoder, VideoCodec, VideoCodecPreference,
-    VideoDecoder, create_decoder_for, supported_viewer_codecs,
+    BgraFrame, CodecBackend, CodecPreference, VideoCodec, VideoCodecPreference, VideoDecoder,
+    create_decoder_for, supported_viewer_codecs,
 };
 use crate::file_transfer::{FileTransferEngine, TransferEvent, next_clipboard_batch_id};
 use crate::transport::{
@@ -1120,39 +1120,79 @@ impl VideoDecodeWorker {
         cmd_tx: &mpsc::Sender<ViewerCommand>,
         frames_decoded: &AtomicU64,
     ) {
-        if self.active_codec == VideoCodec::H265 {
-            self.fallback_from_h265_to_h264(reason, event_tx, cmd_tx);
-            return;
-        }
-        // Hardware -> platform software H.264 decoder (SW: MediaFoundation on Windows for full
-        // High Profile support; SW: OpenH264 elsewhere); if SW: MediaFoundation ever fails, step
-        // down once more to SW: OpenH264.
-        let next = if self.backend == CodecBackend::MediaFoundationSoftware {
-            OpenH264Decoder::new().map(|d| (Box::new(d) as Box<dyn VideoDecoder>, CodecBackend::OpenH264))
-        } else {
-            crate::codec::create_software_h264_decoder()
-        };
-        if let Ok((sw_dec, sw_backend)) = next {
-            warn!(
-                decoder = self.backend.label(),
-                fallback = sw_backend.label(),
-                reason,
-                "H.264 decoder failed to produce frames; switching to software fallback"
-            );
-            self.decoder = sw_dec;
-            self.active_codec = VideoCodec::H264;
-            self.backend = sw_backend;
-            self.consecutive_errors = 0;
-            self.silent_packets_without_frame = 0;
-            self.stalled_hw_since = None;
-            self.hw_pending_since = None;
-            let _ = event_tx.try_send(ViewerEvent::DecoderChanged(self.backend.label()));
-            if let Some(nal) = replay_nal
-                && let Ok(Some(bgra)) = self.decoder.decode(&nal)
-            {
-                self.emit_frame(bgra, event_tx, frames_decoded);
+        #[cfg(target_os = "windows")]
+        {
+            if self.backend.is_software() {
+                if self.active_codec == VideoCodec::H265 {
+                    self.fallback_from_h265_to_h264(reason, event_tx, cmd_tx);
+                }
+                return;
             }
-            let _ = cmd_tx.try_send(ViewerCommand::SendControl(ControlMsg::RequestKeyframe));
+            match create_decoder_for(self.active_codec, CodecPreference::SoftwareOnly) {
+                Ok((sw_dec, sw_backend)) => {
+                    warn!(
+                        codec = self.active_codec.label(),
+                        decoder = self.backend.label(),
+                        fallback = sw_backend.label(),
+                        reason,
+                        "hardware decoder failed to produce frames; switching to FFmpeg software fallback"
+                    );
+                    self.decoder = sw_dec;
+                    self.backend = sw_backend;
+                    self.consecutive_errors = 0;
+                    self.silent_packets_without_frame = 0;
+                    self.stalled_hw_since = None;
+                    self.hw_pending_since = None;
+                    let _ = event_tx.try_send(ViewerEvent::DecoderChanged(self.backend.label()));
+                    if let Some(nal) = replay_nal
+                        && let Ok(Some(bgra)) = self.decoder.decode(&nal)
+                    {
+                        self.emit_frame(bgra, event_tx, frames_decoded);
+                    }
+                    let _ =
+                        cmd_tx.try_send(ViewerCommand::SendControl(ControlMsg::RequestKeyframe));
+                }
+                Err(e) => {
+                    warn!(
+                        codec = self.active_codec.label(),
+                        error = %e,
+                        "FFmpeg software decoder fallback failed"
+                    );
+                    if self.active_codec == VideoCodec::H265 {
+                        self.fallback_from_h265_to_h264(reason, event_tx, cmd_tx);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if self.active_codec == VideoCodec::H265 {
+                self.fallback_from_h265_to_h264(reason, event_tx, cmd_tx);
+                return;
+            }
+            let next = crate::codec::create_software_h264_decoder();
+            if let Ok((sw_dec, sw_backend)) = next {
+                warn!(
+                    decoder = self.backend.label(),
+                    fallback = sw_backend.label(),
+                    reason,
+                    "H.264 decoder failed to produce frames; switching to software fallback"
+                );
+                self.decoder = sw_dec;
+                self.active_codec = VideoCodec::H264;
+                self.backend = sw_backend;
+                self.consecutive_errors = 0;
+                self.silent_packets_without_frame = 0;
+                self.stalled_hw_since = None;
+                self.hw_pending_since = None;
+                let _ = event_tx.try_send(ViewerEvent::DecoderChanged(self.backend.label()));
+                if let Some(nal) = replay_nal
+                    && let Ok(Some(bgra)) = self.decoder.decode(&nal)
+                {
+                    self.emit_frame(bgra, event_tx, frames_decoded);
+                }
+                let _ = cmd_tx.try_send(ViewerCommand::SendControl(ControlMsg::RequestKeyframe));
+            }
         }
     }
 
@@ -1254,17 +1294,27 @@ impl VideoDecodeWorker {
             }
         }
 
-        if self.active_codec == VideoCodec::H264
+        let cache_idr = cfg!(target_os = "windows") || self.active_codec == VideoCodec::H264;
+        if cache_idr
             && !self.decoded_any
-            && (self.last_idr_nal.is_none() || pkt.keyframe || is_idr_annex_b(&pkt.data))
+            && (self.last_idr_nal.is_none()
+                || pkt.keyframe
+                || (self.active_codec == VideoCodec::H264 && is_idr_annex_b(&pkt.data)))
         {
             self.last_idr_nal = Some(pkt.data.clone());
         }
 
-        match self
+        let decode_res = self
             .decoder
-            .decode_with_dims(&pkt.data, pkt.width, pkt.height)
+            .decode_with_dims(&pkt.data, pkt.width, pkt.height);
+        if let Some(actual) = self.decoder.active_backend()
+            && actual != self.backend
         {
+            self.backend = actual;
+            let _ = event_tx.try_send(ViewerEvent::DecoderChanged(actual.label()));
+        }
+
+        match decode_res {
             Ok(Some(bgra)) => self.emit_frame(bgra, event_tx, frames_decoded),
             Ok(None) => {
                 if !self.backend.is_software() {
@@ -1278,7 +1328,7 @@ impl VideoDecodeWorker {
                         .stalled_hw_since
                         .is_some_and(|t| t.elapsed() >= self.silent_grace);
                     if self.codec_pref == CodecPreference::Auto
-                        && self.backend != CodecBackend::OpenH264
+                        && !self.backend.is_software()
                         && (self.silent_packets_without_frame >= 10
                             || (self.silent_packets_without_frame >= 5 && stalled_long_enough))
                     {
@@ -1295,15 +1345,21 @@ impl VideoDecodeWorker {
             }
             Err(e) => {
                 self.consecutive_errors = self.consecutive_errors.saturating_add(1);
-                let should_fallback = (self.codec_pref == CodecPreference::Auto
-                    || self.backend == CodecBackend::MediaFoundationSoftware)
-                    && self.backend != CodecBackend::OpenH264
+                let is_fallback_target = self.backend != CodecBackend::OpenH264
+                    && !(self.backend == CodecBackend::FfmpegSoftware
+                        && self.active_codec == VideoCodec::H264);
+                let should_fallback = self.codec_pref == CodecPreference::Auto
+                    && is_fallback_target
                     && ((!self.decoded_any && self.consecutive_errors >= 3)
                         || self.consecutive_errors >= 6);
                 if should_fallback {
                     let reason = format!("decode error: {e}");
-                    let replay = if self.active_codec == VideoCodec::H264 {
-                        if pkt.keyframe || is_idr_annex_b(&pkt.data) {
+                    let replay = if cfg!(target_os = "windows")
+                        || self.active_codec == VideoCodec::H264
+                    {
+                        if pkt.keyframe
+                            || (self.active_codec == VideoCodec::H264 && is_idr_annex_b(&pkt.data))
+                        {
                             Some(pkt.data)
                         } else {
                             self.last_idr_nal.clone().or(Some(pkt.data))
@@ -1831,22 +1887,24 @@ struct DecodeLoopParams {
 }
 
 /// Dedicated OS decode thread pre-spawned alongside network connection handshakes so platform
-/// decoder creation (`MediaCodec`, `MediaFoundation`, `VA-API`) completes off the critical path
+/// decoder creation (`MediaCodec`, `FFmpeg`, `VA-API`) completes off the critical path
 /// while keeping the decoder strictly affine to one OS thread.
 struct PrewarmedDecoder {
-    label_rx: Option<tokio::sync::oneshot::Receiver<&'static str>>,
+    init_rx: Option<tokio::sync::oneshot::Receiver<Result<&'static str, String>>>,
     start_tx: Option<std::sync::mpsc::SyncSender<DecodeLoopParams>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PrewarmedDecoder {
     fn spawn(initial_codec: VideoCodec, codec_pref: CodecPreference) -> Self {
-        let (label_tx, label_rx) = tokio::sync::oneshot::channel::<&'static str>();
+        let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Result<&'static str, String>>();
         let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<DecodeLoopParams>(1);
         let thread = std::thread::spawn(move || {
             let init = match create_decoder_for(initial_codec, codec_pref) {
                 Ok((dec, backend)) => Ok((dec, initial_codec, backend)),
-                Err(_) if initial_codec == VideoCodec::H265 => {
+                Err(crate::codec::CodecError::HardwareUnavailable(_))
+                    if initial_codec == VideoCodec::H265 =>
+                {
                     create_decoder_for(VideoCodec::H264, codec_pref)
                         .map(|(dec, backend)| (dec, VideoCodec::H264, backend))
                 }
@@ -1859,7 +1917,7 @@ impl PrewarmedDecoder {
                         decoder = backend.label(),
                         "viewer video decoder initialized"
                     );
-                    let _ = label_tx.send(backend.label());
+                    let _ = init_tx.send(Ok(backend.label()));
                     let Ok(params) = start_rx.recv() else {
                         return;
                     };
@@ -1872,12 +1930,12 @@ impl PrewarmedDecoder {
                 }
                 Err(e) => {
                     warn!(error = %e, "failed to initialize requested decoder");
-                    let _ = label_tx.send("Unavailable");
+                    let _ = init_tx.send(Err(e.to_string()));
                 }
             }
         });
         Self {
-            label_rx: Some(label_rx),
+            init_rx: Some(init_rx),
             start_tx: Some(start_tx),
             thread: Some(thread),
         }
@@ -1887,21 +1945,21 @@ impl PrewarmedDecoder {
         mut self,
         params: DecodeLoopParams,
     ) -> (
-        tokio::sync::oneshot::Receiver<&'static str>,
+        tokio::sync::oneshot::Receiver<Result<&'static str, String>>,
         std::thread::JoinHandle<()>,
     ) {
         if let Some(tx) = self.start_tx.take() {
             let _ = tx.send(params);
         }
-        let label_rx = self
-            .label_rx
+        let init_rx = self
+            .init_rx
             .take()
             .expect("PrewarmedDecoder attached only once");
         let thread = self
             .thread
             .take()
             .expect("PrewarmedDecoder attached only once");
-        (label_rx, thread)
+        (init_rx, thread)
     }
 }
 
@@ -1991,7 +2049,7 @@ async fn run_viewer_transport(
         std::sync::mpsc::sync_channel::<EncodedVideoInput>(VIDEO_DECODE_QUEUE_CAP);
     let prewarmed =
         prewarmed_decoder.unwrap_or_else(|| PrewarmedDecoder::spawn(preferred_codec, codec_pref));
-    let (label_rx, decode_thread) = prewarmed.attach(DecodeLoopParams {
+    let (init_rx, decode_thread) = prewarmed.attach(DecodeLoopParams {
         raw_nal_rx,
         event_tx: event_tx.clone(),
         cmd_tx: cmd_tx.clone(),
@@ -2028,7 +2086,27 @@ async fn run_viewer_transport(
         }
     });
 
-    let decoder_label = label_rx.await.unwrap_or("Unavailable");
+    let decoder_label = match init_rx.await {
+        Ok(Ok(label)) => label,
+        Ok(Err(err)) => {
+            ctrl_tx.close().await;
+            video_task.abort();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = decode_thread.join();
+            })
+            .await;
+            return TransportExit::fatal(format!("视频解码器初始化失败：{err}"));
+        }
+        Err(_) => {
+            ctrl_tx.close().await;
+            video_task.abort();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = decode_thread.join();
+            })
+            .await;
+            return TransportExit::fatal("视频解码器初始化失败：解码线程意外退出");
+        }
+    };
 
     // Control + Ping + Stats + ABR + Stall Watchdog + Coalesced Mouse + Background Clipboard + File Transfer loop
     let mut ping_tick = tokio::time::interval(Duration::from_secs(2));
@@ -2772,36 +2850,6 @@ mod tests {
             Ok(ViewerEvent::DecoderChanged(label)) if label.starts_with("SW: ")
         ));
         assert!(matches!(ev_rx2.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (320, 180)));
-
-        // Case C: If `SW: MediaFoundation` fails repeatedly under `SoftwareOnly`, step down once
-        // more to `SW: OpenH264` and replay stored IDR.
-        let failing_sw_mf = MockAsyncHwDecoder {
-            decode_responses: VecDeque::from([
-                Err(crate::codec::CodecError::H264("sw mf err1".into())),
-                Err(crate::codec::CodecError::H264("sw mf err2".into())),
-                Err(crate::codec::CodecError::H264("sw mf err3".into())),
-            ]),
-            poll_responses: VecDeque::new(),
-        };
-        let mut sw_mf_worker = VideoDecodeWorker::new(
-            Box::new(failing_sw_mf),
-            VideoCodec::H264,
-            CodecBackend::MediaFoundationSoftware,
-            CodecPreference::SoftwareOnly,
-        );
-        let (ev_tx3, mut ev_rx3) = mpsc::channel(8);
-        let (cmd_tx3, _cmd_rx3) = mpsc::channel(8);
-        let frames3 = AtomicU64::new(0);
-        let non_idr3 = bytes::Bytes::from_static(&[0, 0, 0, 1, 0x41, 0x9A]);
-        sw_mf_worker.decode_packet(h264_input(real_idr, true), &ev_tx3, &cmd_tx3, &frames3);
-        sw_mf_worker.decode_packet(h264_input(non_idr3.clone(), false), &ev_tx3, &cmd_tx3, &frames3);
-        sw_mf_worker.decode_packet(h264_input(non_idr3, false), &ev_tx3, &cmd_tx3, &frames3);
-        assert_eq!(sw_mf_worker.backend, CodecBackend::OpenH264);
-        assert!(matches!(
-            ev_rx3.try_recv(),
-            Ok(ViewerEvent::DecoderChanged("SW: OpenH264"))
-        ));
-        assert!(matches!(ev_rx3.try_recv(), Ok(ViewerEvent::Frame(f)) if (f.width, f.height) == (320, 180)));
     }
 
     #[test]
@@ -2814,10 +2862,15 @@ mod tests {
             ]),
             poll_responses: VecDeque::new(),
         };
+        let initial_backend = if cfg!(target_os = "windows") {
+            CodecBackend::FfmpegSoftware
+        } else {
+            CodecBackend::MediaCodec
+        };
         let mut worker = VideoDecodeWorker::new(
             Box::new(failing_hevc),
             VideoCodec::H265,
-            CodecBackend::MediaCodec,
+            initial_backend,
             CodecPreference::Auto,
         );
         let (ev_tx, mut ev_rx) = mpsc::channel(8);
@@ -2856,13 +2909,58 @@ mod tests {
         assert!(saw_switch, "H.265 fallback must instruct host to switch to H.264");
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn video_decode_worker_h265_hw_falls_back_to_ffmpeg_sw_before_h264() {
+        let failing_hw = MockAsyncHwDecoder {
+            decode_responses: VecDeque::from([
+                Err(crate::codec::CodecError::H264("hw hevc err1".into())),
+                Err(crate::codec::CodecError::H264("hw hevc err2".into())),
+                Err(crate::codec::CodecError::H264("hw hevc err3".into())),
+            ]),
+            poll_responses: VecDeque::new(),
+        };
+        let mut worker = VideoDecodeWorker::new(
+            Box::new(failing_hw),
+            VideoCodec::H265,
+            CodecBackend::FfmpegD3d11va,
+            CodecPreference::Auto,
+        );
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let frames = AtomicU64::new(0);
+        let hevc_pkt = || EncodedVideoInput {
+            codec: VideoCodec::H265,
+            width: 640,
+            height: 360,
+            keyframe: true,
+            data: bytes::Bytes::from_static(&[0, 0, 0, 1, 0x26, 0x01]),
+        };
+
+        worker.decode_packet(hevc_pkt(), &ev_tx, &cmd_tx, &frames);
+        worker.decode_packet(hevc_pkt(), &ev_tx, &cmd_tx, &frames);
+        worker.decode_packet(hevc_pkt(), &ev_tx, &cmd_tx, &frames);
+
+        assert_eq!(worker.active_codec, VideoCodec::H265);
+        assert_eq!(worker.backend, CodecBackend::FfmpegSoftware);
+        assert!(!worker.h265_fallback_requested);
+        assert!(matches!(
+            ev_rx.try_recv(),
+            Ok(ViewerEvent::DecoderChanged("SW: FFmpeg"))
+        ));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(ViewerCommand::SendControl(ControlMsg::RequestKeyframe))
+        ));
+    }
+
     #[tokio::test]
     async fn prewarmed_decoder_drops_cleanly_and_attaches_to_decode_frames() {
         use crate::codec::{EncoderConfig, OpenH264Encoder, VideoEncoder};
 
         // 1. Abandoned prewarmed decoder (e.g. connect failed) exits its OS thread cleanly on Drop.
         let mut abandoned = PrewarmedDecoder::spawn(VideoCodec::H264, CodecPreference::SoftwareOnly);
-        let label = abandoned.label_rx.take().unwrap().await.unwrap();
+        let label = abandoned.init_rx.take().unwrap().await.unwrap().unwrap();
         assert!(label.starts_with("SW: "), "got {label}");
         let thread = abandoned.thread.take().unwrap();
         drop(abandoned);
@@ -2889,7 +2987,7 @@ mod tests {
             cmd_tx,
             frames_decoded: Arc::clone(&frames),
         });
-        let attached_label = label_rx.await.unwrap();
+        let attached_label = label_rx.await.unwrap().unwrap();
         assert!(attached_label.starts_with("SW: "), "got {attached_label}");
         raw_tx
             .send(EncodedVideoInput {

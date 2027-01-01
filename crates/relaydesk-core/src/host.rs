@@ -1351,11 +1351,12 @@ impl StaticRefinementTracker {
 
     fn budget_for(backend: crate::codec::CodecBackend) -> u16 {
         match backend {
-            crate::codec::CodecBackend::MediaFoundation | crate::codec::CodecBackend::Vaapi => {
-                Self::HW_CLARITY_BUDGET
-            }
+            crate::codec::CodecBackend::MediaFoundation
+            | crate::codec::CodecBackend::Vaapi
+            | crate::codec::CodecBackend::FfmpegD3d11va
+            | crate::codec::CodecBackend::FfmpegDxva2 => Self::HW_CLARITY_BUDGET,
             crate::codec::CodecBackend::OpenH264
-            | crate::codec::CodecBackend::MediaFoundationSoftware
+            | crate::codec::CodecBackend::FfmpegSoftware
             | crate::codec::CodecBackend::MediaCodec => Self::SW_CLARITY_BUDGET,
         }
     }

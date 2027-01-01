@@ -2,8 +2,8 @@
 
 use crate::codec::{
     AnnexBParamSetInjector, BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoCodec,
-    VideoDecoder, VideoEncoder, WallClockPtsTracker, bgra_to_nv12_packed, mf_encoder_min_qp,
-    nv12_to_bgra_with_scratch, recommended_mf_output_buf_size, update_if_changed,
+    VideoEncoder, WallClockPtsTracker, bgra_to_nv12_packed, mf_encoder_min_qp,
+    recommended_mf_output_buf_size, update_if_changed,
 };
 use bytes::Bytes;
 use std::collections::VecDeque;
@@ -11,47 +11,34 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
-use windows::Win32::Foundation::{HMODULE, VARIANT_BOOL};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-    ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use tracing::{debug, info};
+use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH265DecoderMFT, CMSH264DecoderMFT, CODECAPI_AVEncCommonBufferSize,
-    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
-    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMinQP,
-    CODECAPI_AVLowLatencyMode, CODECAPI_AVScenarioInfo, ICodecAPI, IMF2DBuffer, IMF2DBuffer2,
-    IMFActivate, IMFAsyncCallback, IMFAsyncResult, IMFDXGIBuffer, IMFDXGIDeviceManager,
-    IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown,
-    IMFTransform, MEError, METransformHaveOutput, METransformNeedInput, MF_E_BUFFERTOOSMALL,
-    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode,
+    CODECAPI_AVScenarioInfo, ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncResult,
+    IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFSample, IMFTransform, MEError, METransformHaveOutput,
+    METransformNeedInput, MF_E_BUFFERTOOSMALL, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
-    MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-    MF2DBuffer_LockFlags_Read, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET,
+    MFSampleExtension_CleanPoint, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
     eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Base,
     eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
     eAVScenarioInfo_DisplayRemoting,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
 };
@@ -71,14 +58,13 @@ const STANDBY_PRIME_BITRATE_BPS: u32 = 1_500_000;
 #[cfg(feature = "host")]
 const STANDBY_PRIME_FPS: f32 = 30.0;
 
-/// Controlled `Send` wrapper for MTA (`COINIT_MULTITHREADED`) COM interfaces that are either
-/// free-threaded/agile (`IMFDXGIDeviceManager`, `IMFAsyncResult`, unactivated `IMFActivate`)
-/// or protected via `ID3D11Multithread::SetMultithreadProtected(true)` (`ID3D11Device`,
-/// `ID3D11DeviceContext`). Always synchronized by a `Mutex` or transferred exclusively.
+/// Controlled `Send` wrapper for MTA (`COINIT_MULTITHREADED`) COM interfaces that are
+/// free-threaded/agile (`IMFAsyncResult`, unactivated `IMFActivate`) or transferred exclusively
+/// with the standby pre-primed encoder.
 struct SendCom<T>(T);
 
 // SAFETY: Every interface wrapped in `SendCom` is initialized in MTA (`ensure_com_and_mf`) and
-// either multithread-protected (D3D11) or free-threaded by Media Foundation contract.
+// free-threaded or exclusively owned by the Media Foundation contract.
 unsafe impl<T> Send for SendCom<T> {}
 
 type AsyncEventSlot = Arc<(Mutex<Option<SendCom<IMFAsyncResult>>>, Condvar)>;
@@ -541,11 +527,6 @@ fn pack_u64(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
-#[inline]
-fn unpack_u64(v: u64) -> (u32, u32) {
-    ((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32)
-}
-
 fn variant_bool(v: bool) -> VARIANT {
     VARIANT {
         Anonymous: VARIANT_0 {
@@ -594,51 +575,6 @@ fn ensure_com_and_mf() -> Result<(), CodecError> {
         *started = true;
     }
     Ok(())
-}
-
-fn create_dxgi_manager()
--> Result<(ID3D11Device, ID3D11DeviceContext, IMFDXGIDeviceManager), CodecError> {
-    unsafe {
-        let mut device: Option<ID3D11Device> = None;
-        let mut context: Option<ID3D11DeviceContext> = None;
-        let levels = [D3D_FEATURE_LEVEL_11_0];
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            Some(&levels),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )
-        .map_err(|e| CodecError::HardwareUnavailable(format!("D3D11CreateDevice failed: {e}")))?;
-
-        let device = device
-            .ok_or_else(|| CodecError::HardwareUnavailable("null D3D11 hardware device".into()))?;
-        let context = context
-            .ok_or_else(|| CodecError::HardwareUnavailable("null D3D11 immediate context".into()))?;
-
-        // MSDN requires multithread protection on any D3D11 device shared with IMFDXGIDeviceManager.
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            let _ = mt.SetMultithreadProtected(true);
-        }
-
-        let mut reset_token = 0u32;
-        let mut manager: Option<IMFDXGIDeviceManager> = None;
-        MFCreateDXGIDeviceManager(&mut reset_token, &mut manager).map_err(|e| {
-            CodecError::HardwareUnavailable(format!("MFCreateDXGIDeviceManager failed: {e}"))
-        })?;
-        let manager = manager
-            .ok_or_else(|| CodecError::HardwareUnavailable("null IMFDXGIDeviceManager".into()))?;
-
-        manager
-            .ResetDevice(&device, reset_token)
-            .map_err(|e| CodecError::HardwareUnavailable(format!("ResetDevice failed: {e}")))?;
-
-        Ok((device, context, manager))
-    }
 }
 
 fn enumerate_hw_encoder_activate(codec: VideoCodec) -> Result<IMFActivate, CodecError> {
@@ -700,29 +636,6 @@ impl Drop for MediaBufferUnlockGuard<'_> {
     }
 }
 
-struct Buffer2DUnlockGuard<'a>(&'a IMF2DBuffer);
-
-impl Drop for Buffer2DUnlockGuard<'_> {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self.0.Unlock2D();
-        }
-    }
-}
-
-struct MappedTextureUnmapGuard<'a> {
-    context: &'a ID3D11DeviceContext,
-    tex: &'a ID3D11Texture2D,
-}
-
-impl Drop for MappedTextureUnmapGuard<'_> {
-    fn drop(&mut self) {
-        unsafe {
-            self.context.Unmap(self.tex, 0);
-        }
-    }
-}
-
 struct ActivateShutdownGuard(Option<IMFActivate>);
 
 impl ActivateShutdownGuard {
@@ -741,84 +654,6 @@ impl Drop for ActivateShutdownGuard {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Nv12CropRect {
-    offset_x: u32,
-    offset_y: u32,
-    width: u32,
-    height: u32,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Nv12SurfaceLayout {
-    width: u32,
-    height: u32,
-    stride: u32,
-    crop: Nv12CropRect,
-}
-
-fn convert_cropped_nv12_planes(
-    y: &[u8],
-    uv: &[u8],
-    pitch: u32,
-    plane_dims: (u32, u32),
-    crop: Nv12CropRect,
-    uv_scratch: &mut Vec<u8>,
-) -> Result<Option<BgraFrame>, CodecError> {
-    let (plane_w, plane_h) = plane_dims;
-    if plane_w == 0 || plane_h == 0 {
-        return Ok(None);
-    }
-    if pitch < plane_w {
-        return Err(CodecError::H264(format!(
-            "invalid NV12 row pitch ({pitch} < surface width {plane_w})"
-        )));
-    }
-
-    // Align aperture origin to even pixels for NV12 4:2:0 subsampling.
-    let ox_aligned = align_even(crop.offset_x);
-    let oy_aligned = align_even(crop.offset_y);
-    let (ox, oy) = if ox_aligned < plane_w && oy_aligned < plane_h {
-        (ox_aligned, oy_aligned)
-    } else {
-        (0, 0)
-    };
-    let max_w = plane_w - ox;
-    let max_h = plane_h - oy;
-    let w = align_even(if crop.width > 0 {
-        crop.width.min(max_w)
-    } else {
-        max_w
-    });
-    let h = align_even(if crop.height > 0 {
-        crop.height.min(max_h)
-    } else {
-        max_h
-    });
-    if w == 0 || h == 0 {
-        return Ok(None);
-    }
-
-    let pitch_usize = pitch as usize;
-    let y_off = (oy as usize)
-        .checked_mul(pitch_usize)
-        .and_then(|v| v.checked_add(ox as usize))
-        .ok_or_else(|| CodecError::H264("NV12 Y aperture offset overflow".into()))?;
-    let uv_off = ((oy as usize) / 2)
-        .checked_mul(pitch_usize)
-        .and_then(|v| v.checked_add(ox as usize))
-        .ok_or_else(|| CodecError::H264("NV12 UV aperture offset overflow".into()))?;
-    if y_off > y.len() || uv_off > uv.len() {
-        return Err(CodecError::H264(format!(
-            "NV12 aperture offset out of bounds (y_off={y_off}/{}, uv_off={uv_off}/{})",
-            y.len(),
-            uv.len()
-        )));
-    }
-
-    nv12_to_bgra_with_scratch(&y[y_off..], pitch, &uv[uv_off..], pitch, w, h, uv_scratch).map(Some)
 }
 
 fn create_sample_from_bytes(
@@ -864,297 +699,6 @@ fn create_sample_from_bytes(
         let _ = sample.SetSampleTime(sample_time_hns);
         let _ = sample.SetSampleDuration(duration_hns);
         Ok(sample)
-    }
-}
-
-/// Convert a Media Foundation NV12 output sample (either DXVA GPU `IMFDXGIBuffer` or CPU
-/// `IMF2DBuffer2` / `IMF2DBuffer` / contiguous buffer) to BGRA without losing frames when
-/// `GetCurrentLength == 0`.
-fn decode_nv12_sample_to_bgra(
-    sample: &IMFSample,
-    dxva: Option<&mut MfDecoderDxva>,
-    layout: Nv12SurfaceLayout,
-    uv_scratch: &mut Vec<u8>,
-) -> Result<Option<BgraFrame>, CodecError> {
-    let surface_width = layout.width;
-    let surface_height = layout.height;
-    let crop = layout.crop;
-    let stride = layout.stride;
-    if surface_width == 0 || surface_height == 0 {
-        return Ok(None);
-    }
-
-    unsafe {
-        // 1. Hardware DXVA path: `CMSH264DecoderMFT` with D3D manager outputs `IMFDXGIBuffer`
-        // backed by a `D3D11_USAGE_DEFAULT` NV12 texture array; copy the decoded subresource
-        // into a CPU-readable `D3D11_USAGE_STAGING` texture before mapping.
-        if let Ok(first_buf) = sample.GetBufferByIndex(0) {
-            if let Some(dxva) = dxva
-                && let Ok(dxgi_buf) = first_buf.cast::<IMFDXGIBuffer>()
-            {
-                let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
-                if dxgi_buf
-                    .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
-                    .is_ok()
-                    && !raw_tex.is_null()
-                {
-                    let src_tex = ID3D11Texture2D::from_raw(raw_tex);
-                    let subresource = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    src_tex.GetDesc(&mut desc);
-                    if desc.Format != DXGI_FORMAT_NV12 {
-                        return Err(CodecError::H264(format!(
-                            "unexpected DXVA decoded texture format: {:?} (expected DXGI_FORMAT_NV12)",
-                            desc.Format
-                        )));
-                    }
-                    if desc.Width == 0 || desc.Height == 0 {
-                        return Ok(None);
-                    }
-                    let fmt_raw = desc.Format.0 as u32;
-
-                    let need_new = dxva.staging_cache.as_ref().is_none_or(|(_, sw, sh, sf)| {
-                        *sw != desc.Width || *sh != desc.Height || *sf != fmt_raw
-                    });
-                    if need_new {
-                        let stg_desc = D3D11_TEXTURE2D_DESC {
-                            Width: desc.Width,
-                            Height: desc.Height,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: desc.Format,
-                            SampleDesc: DXGI_SAMPLE_DESC {
-                                Count: 1,
-                                Quality: 0,
-                            },
-                            Usage: D3D11_USAGE_STAGING,
-                            BindFlags: 0,
-                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                            MiscFlags: 0,
-                        };
-                        let mut stg: Option<ID3D11Texture2D> = None;
-                        dxva.device
-                            .CreateTexture2D(&stg_desc, None, Some(&mut stg))
-                            .map_err(|e| {
-                                CodecError::H264(format!(
-                                    "CreateTexture2D DXVA staging failed: {e}"
-                                ))
-                            })?;
-                        let stg = stg.ok_or_else(|| {
-                            CodecError::H264("null DXVA staging texture".into())
-                        })?;
-                        dxva.staging_cache = Some((stg, desc.Width, desc.Height, fmt_raw));
-                    }
-
-                    let (stg, stg_w, stg_h, _) = dxva
-                        .staging_cache
-                        .as_ref()
-                        .ok_or_else(|| CodecError::H264("missing DXVA staging texture".into()))?;
-                    dxva.context
-                        .CopySubresourceRegion(stg, 0, 0, 0, 0, &src_tex, subresource, None);
-
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    dxva.context
-                        .Map(stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                        .map_err(|e| CodecError::H264(format!("DXVA staging Map failed: {e}")))?;
-                    let _unmap = MappedTextureUnmapGuard {
-                        context: &dxva.context,
-                        tex: stg,
-                    };
-
-                    if mapped.pData.is_null() {
-                        return Err(CodecError::H264(
-                            "DXVA staging Map returned null pData".into(),
-                        ));
-                    }
-                    let pitch = mapped.RowPitch;
-                    if pitch < *stg_w {
-                        return Err(CodecError::H264(format!(
-                            "DXVA staging Map returned invalid RowPitch ({pitch} < width {})",
-                            *stg_w
-                        )));
-                    }
-                    let y_bytes = (pitch as usize)
-                        .checked_mul(*stg_h as usize)
-                        .ok_or_else(|| CodecError::H264("DXVA NV12 Y plane size overflow".into()))?;
-                    let uv_bytes = (pitch as usize)
-                        .checked_mul((*stg_h as usize) / 2)
-                        .ok_or_else(|| CodecError::H264("DXVA NV12 UV plane size overflow".into()))?;
-                    let total_bytes = y_bytes
-                        .checked_add(uv_bytes)
-                        .ok_or_else(|| CodecError::H264("DXVA NV12 total size overflow".into()))?;
-                    let raw = std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
-                    let (y, uv) = raw.split_at(y_bytes);
-                    return convert_cropped_nv12_planes(
-                        y,
-                        uv,
-                        pitch,
-                        (*stg_w, *stg_h),
-                        crop,
-                        uv_scratch,
-                    );
-                }
-            }
-
-            // 2a. Prefer `IMF2DBuffer2::Lock2DSize` so we get the authoritative backing buffer
-            // bounds (`buf_start`, `buf_len`) alongside `scanline0` and `pitch`.
-            if let Ok(buf_2d2) = first_buf.cast::<IMF2DBuffer2>() {
-                let mut scanline0: *mut u8 = std::ptr::null_mut();
-                let mut pitch_i32 = 0i32;
-                let mut buf_start: *mut u8 = std::ptr::null_mut();
-                let mut buf_len = 0u32;
-                if buf_2d2
-                    .Lock2DSize(
-                        MF2DBuffer_LockFlags_Read,
-                        &mut scanline0,
-                        &mut pitch_i32,
-                        &mut buf_start,
-                        &mut buf_len,
-                    )
-                    .is_ok()
-                {
-                    let _unlock = Buffer2DUnlockGuard(&buf_2d2);
-                    if !scanline0.is_null() && !buf_start.is_null() && pitch_i32 > 0 {
-                        let pitch = pitch_i32 as u32;
-                        if pitch >= surface_width
-                            && let Some(y_bytes) =
-                                (pitch as usize).checked_mul(surface_height as usize)
-                            && let Some(uv_bytes) =
-                                (pitch as usize).checked_mul((surface_height as usize) / 2)
-                            && let Some(total_bytes) = y_bytes.checked_add(uv_bytes)
-                            && (scanline0 as usize) >= (buf_start as usize)
-                        {
-                            let start_off = (scanline0 as usize) - (buf_start as usize);
-                            if start_off
-                                .checked_add(total_bytes)
-                                .is_some_and(|end| end <= buf_len as usize)
-                            {
-                                let raw = std::slice::from_raw_parts(scanline0, total_bytes);
-                                let (y, uv) = raw.split_at(y_bytes);
-                                return convert_cropped_nv12_planes(
-                                    y,
-                                    uv,
-                                    pitch,
-                                    (surface_width, surface_height),
-                                    crop,
-                                    uv_scratch,
-                                );
-                            }
-                        }
-                    }
-                    debug!(
-                        null_ptr = scanline0.is_null() || buf_start.is_null(),
-                        pitch = pitch_i32,
-                        buf_len,
-                        surface_width,
-                        surface_height,
-                        "IMF2DBuffer2::Lock2DSize bounds rejected; falling back to contiguous copy"
-                    );
-                }
-            }
-
-            // 2b. Legacy 2D system-memory buffer path (`IMF2DBuffer::Lock2D` succeeds even when
-            // `GetCurrentLength()` is 0 and gives the authoritative row pitch).
-            if let Ok(buf_2d) = first_buf.cast::<IMF2DBuffer>() {
-                let mut scanline0: *mut u8 = std::ptr::null_mut();
-                let mut pitch_i32 = 0i32;
-                if buf_2d.Lock2D(&mut scanline0, &mut pitch_i32).is_ok() {
-                    let _unlock = Buffer2DUnlockGuard(&buf_2d);
-                    if !scanline0.is_null() && pitch_i32 > 0 {
-                        let pitch = pitch_i32 as u32;
-                        if pitch >= surface_width
-                            && let Some(y_bytes) =
-                                (pitch as usize).checked_mul(surface_height as usize)
-                            && let Some(uv_bytes) =
-                                (pitch as usize).checked_mul((surface_height as usize) / 2)
-                            && let Some(total_bytes) = y_bytes.checked_add(uv_bytes)
-                        {
-                            let max_ok = match first_buf.GetMaxLength() {
-                                Ok(max_len) if max_len > 0 => (max_len as usize) >= total_bytes,
-                                _ => true,
-                            };
-                            let contig_min = (surface_width as usize)
-                                .checked_mul(surface_height as usize)
-                                .and_then(|y_min| {
-                                    (surface_width as usize)
-                                        .checked_mul((surface_height as usize) / 2)
-                                        .and_then(|uv_min| y_min.checked_add(uv_min))
-                                });
-                            let contig_ok = match (buf_2d.GetContiguousLength(), contig_min) {
-                                (Ok(clen), Some(min_req)) if clen > 0 => {
-                                    (clen as usize) >= min_req
-                                }
-                                _ => true,
-                            };
-                            if max_ok && contig_ok {
-                                let raw = std::slice::from_raw_parts(scanline0, total_bytes);
-                                let (y, uv) = raw.split_at(y_bytes);
-                                return convert_cropped_nv12_planes(
-                                    y,
-                                    uv,
-                                    pitch,
-                                    (surface_width, surface_height),
-                                    crop,
-                                    uv_scratch,
-                                );
-                            }
-                        }
-                    }
-                    debug!(
-                        null_ptr = scanline0.is_null(),
-                        pitch = pitch_i32,
-                        surface_width,
-                        surface_height,
-                        "IMF2DBuffer::Lock2D bounds rejected; falling back to contiguous copy"
-                    );
-                }
-            }
-        }
-
-        // 3. Contiguous memory buffer fallback.
-        let buffer = sample
-            .ConvertToContiguousBuffer()
-            .map_err(|e| CodecError::H264(format!("ConvertToContiguousBuffer failed: {e}")))?;
-        let mut ptr = std::ptr::null_mut();
-        let mut max_len = 0u32;
-        let mut cur_len = 0u32;
-        buffer
-            .Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
-            .map_err(|e| CodecError::H264(format!("output buffer Lock failed: {e}")))?;
-        let _unlock = MediaBufferUnlockGuard(&buffer);
-
-        if ptr.is_null() || cur_len == 0 {
-            return Ok(None);
-        }
-        if max_len > 0 && cur_len > max_len {
-            return Err(CodecError::H264(format!(
-                "MF contiguous buffer cur_len ({cur_len}) exceeds max_len ({max_len})"
-            )));
-        }
-
-        let stride = stride.max(surface_width);
-        let y_bytes = (stride as usize)
-            .checked_mul(surface_height as usize)
-            .ok_or_else(|| CodecError::H264("MF NV12 Y plane size overflow".into()))?;
-        let uv_bytes = (stride as usize)
-            .checked_mul((surface_height as usize) / 2)
-            .ok_or_else(|| CodecError::H264("MF NV12 UV plane size overflow".into()))?;
-        let total_bytes = y_bytes
-            .checked_add(uv_bytes)
-            .ok_or_else(|| CodecError::H264("MF NV12 total size overflow".into()))?;
-        if (cur_len as usize) < total_bytes {
-            return Ok(None);
-        }
-        let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
-        let (y, uv) = raw.split_at(y_bytes);
-        convert_cropped_nv12_planes(
-            y,
-            &uv[..uv_bytes],
-            stride,
-            (surface_width, surface_height),
-            crop,
-            uv_scratch,
-        )
     }
 }
 
@@ -1819,11 +1363,6 @@ pub(crate) fn supports_hw_h265_encoder() -> bool {
     })
 }
 
-pub(crate) fn supports_hw_h265_decoder() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| MfH264Decoder::new_for(VideoCodec::H265).is_ok())
-}
-
 impl MfH264Encoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self, CodecError> {
         Self::new_for(VideoCodec::H264, cfg)
@@ -2187,392 +1726,4 @@ unsafe fn pull_encoded_output(
     Err(CodecError::H264(format!(
         "MFT ProcessOutput exceeded max output buffer size ({MAX_MF_OUTPUT_BUF_SIZE} bytes)"
     )))
-}
-
-struct MfDecoderDxva {
-    // Drop staging texture BEFORE releasing D3D11 device/context/manager.
-    staging_cache: Option<(ID3D11Texture2D, u32, u32, u32)>,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    _manager: IMFDXGIDeviceManager,
-}
-
-/// Video decoder backed by Windows Media Foundation (`CMSH264DecoderMFT` / `CLSID_MSH265DecoderMFT`),
-/// supporting both DXVA hardware decoding and pure-CPU software H.264 decoding (including High Profile).
-pub struct MfH264Decoder {
-    // Drop MFT transform BEFORE releasing any attached DXVA D3D11 resources.
-    transform: IMFTransform,
-    dxva: Option<MfDecoderDxva>,
-    provides_samples: bool,
-    output_buf_size: u32,
-    width: u32,
-    height: u32,
-    display_offset_x: u32,
-    display_offset_y: u32,
-    display_width: u32,
-    display_height: u32,
-    stride: u32,
-    sample_index: i64,
-    /// Reusable tightly-packed UV scratch buffer for strided NV12 surfaces (avoids per-frame 1MB alloc).
-    uv_scratch: Vec<u8>,
-}
-
-impl Drop for MfH264Decoder {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self
-                .transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            let _ = self
-                .transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            if self.dxva.is_some() {
-                let _ = self
-                    .transform
-                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-            }
-            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
-                let _ = shutdown.Shutdown();
-            }
-        }
-    }
-}
-
-impl MfH264Decoder {
-    pub fn new() -> Result<Self, CodecError> {
-        Self::new_for(VideoCodec::H264)
-    }
-
-    pub fn new_for(codec: VideoCodec) -> Result<Self, CodecError> {
-        Self::new_inner(codec, true)
-    }
-
-    /// Create a pure CPU software Media Foundation decoder (no DXVA / D3D11 device bound).
-    /// Supports full H.264 Baseline, Main, and High Profile (including 8x8 DCT), unlike OpenH264.
-    pub fn new_software(codec: VideoCodec) -> Result<Self, CodecError> {
-        if codec != VideoCodec::H264 {
-            return Err(CodecError::HardwareUnavailable(format!(
-                "software Media Foundation decoder is only available for H.264 (not {})",
-                codec.label()
-            )));
-        }
-        Self::new_inner(codec, false)
-    }
-
-    fn new_inner(codec: VideoCodec, use_dxva: bool) -> Result<Self, CodecError> {
-        ensure_com_and_mf()?;
-        unsafe {
-            let clsid = match codec {
-                VideoCodec::H264 => &CMSH264DecoderMFT,
-                VideoCodec::H265 => &CLSID_MSH265DecoderMFT,
-            };
-            let transform: IMFTransform =
-                CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER).map_err(|e| {
-                    CodecError::HardwareUnavailable(format!(
-                        "CoCreateInstance MF {} decoder failed: {e}",
-                        codec.label()
-                    ))
-                })?;
-
-            if let Ok(attrs) = transform.GetAttributes() {
-                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
-            }
-            if let Ok(api) = transform.cast::<ICodecAPI>() {
-                // `CMSH264DecoderMFT` expects `VT_UI4` (1) for `CODECAPI_AVLowLatencyMode`
-                // and rejects `VT_BOOL` with `E_INVALIDARG`; fall back to `VT_BOOL` if needed.
-                if !set_codec_u32(
-                    &api,
-                    &CODECAPI_AVLowLatencyMode,
-                    "DecoderLowLatencyMode",
-                    1,
-                ) {
-                    let _ = set_codec_bool(
-                        &api,
-                        &CODECAPI_AVLowLatencyMode,
-                        "DecoderLowLatencyMode",
-                        true,
-                    );
-                }
-            }
-
-            let dxva = if use_dxva {
-                let (device, context, manager) = create_dxgi_manager()?;
-                let manager_unknown: windows::core::IUnknown = manager
-                    .cast()
-                    .map_err(|e| CodecError::HardwareUnavailable(e.to_string()))?;
-                transform
-                    .ProcessMessage(
-                        MFT_MESSAGE_SET_D3D_MANAGER,
-                        manager_unknown.as_raw() as usize,
-                    )
-                    .map_err(|e| {
-                        CodecError::HardwareUnavailable(format!(
-                            "DXVA D3D manager bind failed on MF {} decoder: {e}",
-                            codec.label()
-                        ))
-                    })?;
-                Some(MfDecoderDxva {
-                    staging_cache: None,
-                    device,
-                    context,
-                    _manager: manager,
-                })
-            } else {
-                None
-            };
-
-            let in_type = MFCreateMediaType()
-                .map_err(|e| CodecError::H264(format!("MFCreateMediaType dec in failed: {e}")))?;
-            in_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|e| CodecError::H264(e.to_string()))?;
-            in_type
-                .SetGUID(&MF_MT_SUBTYPE, &mf_subtype_for(codec))
-                .map_err(|e| CodecError::H264(e.to_string()))?;
-            transform
-                .SetInputType(0, &in_type, 0)
-                .map_err(|e| CodecError::H264(format!("decoder SetInputType failed: {e}")))?;
-
-            let mut dec = Self {
-                transform,
-                dxva,
-                provides_samples: true,
-                output_buf_size: 4 * 1024 * 1024,
-                width: 0,
-                height: 0,
-                display_offset_x: 0,
-                display_offset_y: 0,
-                display_width: 0,
-                display_height: 0,
-                stride: 0,
-                sample_index: 0,
-                uv_scratch: Vec::new(),
-            };
-            dec.select_nv12_output_type()?;
-            dec.transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
-                .map_err(|e| CodecError::H264(e.to_string()))?;
-            dec.transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-                .map_err(|e| CodecError::H264(e.to_string()))?;
-
-            if use_dxva {
-                info!(
-                    codec = codec.label(),
-                    "Windows Media Foundation DXVA hardware decoder initialized"
-                );
-            } else {
-                info!(
-                    codec = codec.label(),
-                    "Windows Media Foundation CPU software decoder initialized"
-                );
-            }
-            Ok(dec)
-        }
-    }
-
-    fn select_nv12_output_type(&mut self) -> Result<(), CodecError> {
-        unsafe {
-            let mut idx = 0u32;
-            let chosen: IMFMediaType = loop {
-                let candidate = self
-                    .transform
-                    .GetOutputAvailableType(0, idx)
-                    .map_err(|e| {
-                        CodecError::H264(format!("no NV12 output type on H.264 decoder: {e}"))
-                    })?;
-                if candidate.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12) {
-                    break candidate;
-                }
-                idx += 1;
-            };
-
-            self.transform
-                .SetOutputType(0, &chosen, 0)
-                .map_err(|e| CodecError::H264(format!("decoder SetOutputType NV12 failed: {e}")))?;
-
-            let current = self.transform.GetOutputCurrentType(0).unwrap_or(chosen);
-            self.display_offset_x = 0;
-            self.display_offset_y = 0;
-            if let Ok(packed) = current.GetUINT64(&MF_MT_FRAME_SIZE) {
-                let (w, h) = unpack_u64(packed);
-                self.width = w;
-                self.height = h;
-                self.display_width = w;
-                self.display_height = h;
-            }
-            // Honor macroblock crop aperture including non-zero `OffsetX` / `OffsetY`
-            // (e.g. 1920x1088 surface displaying 1920x1080 or shifted crop window).
-            let mut area = MFVideoArea::default();
-            let area_slice = std::slice::from_raw_parts_mut(
-                (&mut area as *mut MFVideoArea).cast::<u8>(),
-                std::mem::size_of::<MFVideoArea>(),
-            );
-            if current
-                .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, area_slice, None)
-                .is_ok()
-                && area.Area.cx > 0
-                && area.Area.cy > 0
-            {
-                let ox = align_even(area.OffsetX.value.max(0) as u32);
-                let oy = align_even(area.OffsetY.value.max(0) as u32);
-                if self.width == 0 || self.height == 0 || (ox < self.width && oy < self.height) {
-                    self.display_offset_x = ox;
-                    self.display_offset_y = oy;
-                    self.display_width = area.Area.cx as u32;
-                    self.display_height = area.Area.cy as u32;
-                }
-            }
-            self.stride = current
-                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                .ok()
-                .map(|s| (s as i32).unsigned_abs())
-                .filter(|&s| s >= self.width)
-                .unwrap_or(self.width);
-
-            if let Ok(info) = self.transform.GetOutputStreamInfo(0) {
-                self.provides_samples = (info.dwFlags
-                    & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
-                    != 0;
-                if info.cbSize > 0 {
-                    self.output_buf_size = info.cbSize;
-                }
-            }
-            debug!(
-                w = self.width,
-                h = self.height,
-                ox = self.display_offset_x,
-                oy = self.display_offset_y,
-                disp_w = self.display_width,
-                disp_h = self.display_height,
-                stride = self.stride,
-                "MF decoder output type set"
-            );
-            Ok(())
-        }
-    }
-
-    fn drain_outputs(&mut self, max_iters: usize) -> Result<Option<BgraFrame>, CodecError> {
-        let mut latest_frame: Option<BgraFrame> = None;
-        unsafe {
-            for _ in 0..max_iters {
-                let pre_sample = if self.provides_samples {
-                    None
-                } else {
-                    let s = MFCreateSample()
-                        .map_err(|e| CodecError::H264(format!("MFCreateSample dec out: {e}")))?;
-                    let b = MFCreateMemoryBuffer(self.output_buf_size).map_err(|e| {
-                        CodecError::H264(format!("MFCreateMemoryBuffer dec out: {e}"))
-                    })?;
-                    s.AddBuffer(&b)
-                        .map_err(|e| CodecError::H264(format!("AddBuffer dec out: {e}")))?;
-                    Some(s)
-                };
-
-                let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
-                    dwStreamID: 0,
-                    pSample: ManuallyDrop::new(pre_sample),
-                    dwStatus: 0,
-                    pEvents: ManuallyDrop::new(None),
-                }];
-                let mut status = 0u32;
-
-                let res = self.transform.ProcessOutput(0, &mut out_buf, &mut status);
-                let [out] = out_buf;
-                let sample_opt = ManuallyDrop::into_inner(out.pSample);
-                let _events_opt = ManuallyDrop::into_inner(out.pEvents);
-
-                match res {
-                    Ok(()) => {
-                        if let Some(sample) = sample_opt {
-                            let layout = Nv12SurfaceLayout {
-                                width: self.width,
-                                height: self.height,
-                                stride: self.stride,
-                                crop: Nv12CropRect {
-                                    offset_x: self.display_offset_x,
-                                    offset_y: self.display_offset_y,
-                                    width: self.display_width,
-                                    height: self.display_height,
-                                },
-                            };
-                            if let Some(frame) = decode_nv12_sample_to_bgra(
-                                &sample,
-                                self.dxva.as_mut(),
-                                layout,
-                                &mut self.uv_scratch,
-                            )? {
-                                latest_frame = Some(frame);
-                            }
-                        }
-                    }
-                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        self.select_nv12_output_type()?;
-                    }
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
-                    Err(e) => {
-                        return Err(CodecError::H264(format!(
-                            "MF decoder ProcessOutput failed: {e}"
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(latest_frame)
-    }
-}
-
-impl VideoDecoder for MfH264Decoder {
-    fn decode(&mut self, nal_annex_b: &[u8]) -> Result<Option<BgraFrame>, CodecError> {
-        if nal_annex_b.is_empty() {
-            return Ok(None);
-        }
-        let duration_hns = 333_333i64;
-        let sample_time = self.sample_index * duration_hns;
-        self.sample_index += 1;
-
-        let input = create_sample_from_bytes(nal_annex_b, sample_time, duration_hns)?;
-        let mut latest_frame: Option<BgraFrame> = None;
-
-        let mut fed = false;
-        for _ in 0..4 {
-            match unsafe { self.transform.ProcessInput(0, &input, 0) } {
-                Ok(()) => {
-                    fed = true;
-                    break;
-                }
-                Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                    // Output queue is full: drain pending decoded frames and retry ProcessInput
-                    // instead of flushing/dropping the H.264 packet.
-                    if let Some(frame) = self.drain_outputs(16)? {
-                        latest_frame = Some(frame);
-                    }
-                }
-                Err(e) => {
-                    warn!(error = %e, "MF decoder ProcessInput rejected; flushing");
-                    unsafe {
-                        let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                    }
-                    return Err(CodecError::H264(format!(
-                        "MF decoder ProcessInput failed: {e}"
-                    )));
-                }
-            }
-        }
-        if !fed {
-            return Err(CodecError::H264(
-                "MF decoder remained MF_E_NOTACCEPTING after draining output".into(),
-            ));
-        }
-
-        if let Some(frame) = self.drain_outputs(16)? {
-            latest_frame = Some(frame);
-        }
-        Ok(latest_frame)
-    }
-
-    fn poll_output(&mut self) -> Result<Option<BgraFrame>, CodecError> {
-        self.drain_outputs(8)
-    }
 }

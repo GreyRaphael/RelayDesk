@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+mod ffmpeg_codec;
 #[cfg(any(target_os = "android", test))]
 mod mediacodec_codec;
 #[cfg(target_os = "windows")]
@@ -6,10 +8,12 @@ mod openh264_codec;
 #[cfg(target_os = "linux")]
 mod vaapi_codec;
 
+#[cfg(target_os = "windows")]
+pub use ffmpeg_codec::FfmpegVideoDecoder;
 #[cfg(target_os = "android")]
 pub use mediacodec_codec::{MediaCodecH264Decoder, MediaCodecVideoDecoder};
 #[cfg(target_os = "windows")]
-pub use mf_codec::{MfH264Decoder, MfH264Encoder};
+pub use mf_codec::MfH264Encoder;
 pub use openh264_codec::{OpenH264Decoder, OpenH264Encoder};
 pub use relaydesk_proto::VideoCodec;
 #[cfg(target_os = "linux")]
@@ -119,8 +123,10 @@ pub enum CodecBackend {
     OpenH264,
     Vaapi,
     MediaFoundation,
-    MediaFoundationSoftware,
     MediaCodec,
+    FfmpegD3d11va,
+    FfmpegDxva2,
+    FfmpegSoftware,
 }
 
 impl CodecBackend {
@@ -129,13 +135,15 @@ impl CodecBackend {
             Self::OpenH264 => "SW: OpenH264",
             Self::Vaapi => "HW: VA-API",
             Self::MediaFoundation => "HW: MediaFoundation",
-            Self::MediaFoundationSoftware => "SW: MediaFoundation",
             Self::MediaCodec => "HW: MediaCodec",
+            Self::FfmpegD3d11va => "HW: FFmpeg D3D11VA",
+            Self::FfmpegDxva2 => "HW: FFmpeg DXVA2",
+            Self::FfmpegSoftware => "SW: FFmpeg",
         }
     }
 
     pub const fn is_software(self) -> bool {
-        matches!(self, Self::OpenH264 | Self::MediaFoundationSoftware)
+        matches!(self, Self::OpenH264 | Self::FfmpegSoftware)
     }
 }
 
@@ -775,6 +783,7 @@ pub(crate) struct AnnexBParamSetInjector {
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl AnnexBParamSetInjector {
+    #[cfg(any(feature = "host", test))]
     pub(crate) fn has_cached_param_sets(&self) -> bool {
         self.cached_param_sets.is_some()
     }
@@ -852,6 +861,12 @@ pub trait VideoDecoder {
     fn poll_output(&mut self) -> Result<Option<BgraFrame>, CodecError> {
         Ok(None)
     }
+
+    /// Report the active backend if it may switch dynamically at runtime (e.g. FFmpeg falling
+    /// back from D3D11VA/DXVA2 to software on unsupported stream profiles).
+    fn active_backend(&self) -> Option<CodecBackend> {
+        None
+    }
 }
 
 /// Probe whether this platform has a working hardware H.265 (HEVC) decoder.
@@ -866,7 +881,7 @@ pub fn supports_hw_h265_decoder() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        mf_codec::supports_hw_h265_decoder()
+        ffmpeg_codec::supports_hw_h265_decoder()
     }
     #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
     {
@@ -921,13 +936,33 @@ pub fn supported_viewer_codecs(
     pref: CodecPreference,
     video_pref: VideoCodecPreference,
 ) -> Vec<VideoCodec> {
-    if pref != CodecPreference::SoftwareOnly
-        && video_pref == VideoCodecPreference::Auto
-        && supports_hw_h265_decoder()
+    #[cfg(target_os = "windows")]
     {
-        vec![VideoCodec::H265, VideoCodec::H264]
-    } else {
-        vec![VideoCodec::H264]
+        if video_pref == VideoCodecPreference::H264Only {
+            return vec![VideoCodec::H264];
+        }
+        let allow_h265 = match pref {
+            CodecPreference::HardwareOnly => supports_hw_h265_decoder(),
+            CodecPreference::Auto | CodecPreference::SoftwareOnly => {
+                ffmpeg_codec::is_dll_available()
+            }
+        };
+        if allow_h265 {
+            vec![VideoCodec::H265, VideoCodec::H264]
+        } else {
+            vec![VideoCodec::H264]
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if pref != CodecPreference::SoftwareOnly
+            && video_pref == VideoCodecPreference::Auto
+            && supports_hw_h265_decoder()
+        {
+            vec![VideoCodec::H265, VideoCodec::H264]
+        } else {
+            vec![VideoCodec::H264]
+        }
     }
 }
 
@@ -1005,43 +1040,44 @@ pub fn create_decoder(
     create_decoder_for(VideoCodec::H264, pref)
 }
 
-/// Create the best available CPU software H.264 decoder for this platform.
-/// On Windows, prefers built-in `CMSH264DecoderMFT` in pure CPU mode (no DXVA) so High Profile
-/// H.264 streams decode cleanly without `OpenH264` profile/DPB rejections, falling back to
-/// `OpenH264Decoder` if Media Foundation is unavailable.
+/// Create the best available CPU software H.264 decoder on non-Windows platforms.
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn create_software_h264_decoder()
 -> Result<(Box<dyn VideoDecoder>, CodecBackend), CodecError> {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(dec) = MfH264Decoder::new_software(VideoCodec::H264) {
-            return Ok((Box::new(dec), CodecBackend::MediaFoundationSoftware));
-        }
-    }
     Ok((Box::new(OpenH264Decoder::new()?), CodecBackend::OpenH264))
 }
 
 /// Create the best available decoder for `codec` according to `pref`.
+/// On Windows, decoding exclusively uses `relaydesk_ffdec.dll` (no MF or OpenH264 fallback).
 pub fn create_decoder_for(
     codec: VideoCodec,
     pref: CodecPreference,
 ) -> Result<(Box<dyn VideoDecoder>, CodecBackend), CodecError> {
-    if codec == VideoCodec::H265 {
-        if pref == CodecPreference::SoftwareOnly {
-            return Err(CodecError::HardwareUnavailable(
-                "software H.265 decoder is not available; use H.264".into(),
-            ));
-        }
-        return try_create_hw_decoder_for(VideoCodec::H265);
+    #[cfg(target_os = "windows")]
+    {
+        let (dec, backend) = FfmpegVideoDecoder::new(codec, pref)?;
+        Ok((Box::new(dec), backend))
     }
-    match pref {
-        CodecPreference::SoftwareOnly => create_software_h264_decoder(),
-        CodecPreference::Auto => {
-            if let Ok(hw) = try_create_hw_decoder_for(VideoCodec::H264) {
-                return Ok(hw);
+    #[cfg(not(target_os = "windows"))]
+    {
+        if codec == VideoCodec::H265 {
+            if pref == CodecPreference::SoftwareOnly {
+                return Err(CodecError::HardwareUnavailable(
+                    "software H.265 decoder is not available; use H.264".into(),
+                ));
             }
-            create_software_h264_decoder()
+            return try_create_hw_decoder_for(VideoCodec::H265);
         }
-        CodecPreference::HardwareOnly => try_create_hw_decoder_for(VideoCodec::H264),
+        match pref {
+            CodecPreference::SoftwareOnly => create_software_h264_decoder(),
+            CodecPreference::Auto => {
+                if let Ok(hw) = try_create_hw_decoder_for(VideoCodec::H264) {
+                    return Ok(hw);
+                }
+                create_software_h264_decoder()
+            }
+            CodecPreference::HardwareOnly => try_create_hw_decoder_for(VideoCodec::H264),
+        }
     }
 }
 
@@ -1072,9 +1108,10 @@ fn try_create_hw_encoder_for(
     ))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn try_create_hw_decoder_for(
     #[cfg_attr(
-        not(any(target_os = "android", target_os = "linux", target_os = "windows")),
+        not(any(target_os = "android", target_os = "linux")),
         allow(unused_variables)
     )]
     codec: VideoCodec,
@@ -1089,12 +1126,7 @@ fn try_create_hw_decoder_for(
         let dec = VaapiVideoDecoder::new_for(codec)?;
         Ok((Box::new(dec), CodecBackend::Vaapi))
     }
-    #[cfg(target_os = "windows")]
-    {
-        let dec = MfH264Decoder::new_for(codec)?;
-        Ok((Box::new(dec), CodecBackend::MediaFoundation))
-    }
-    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
     Err(CodecError::HardwareUnavailable(
         "no hardware video decoder registered for this platform".into(),
     ))
@@ -1402,6 +1434,117 @@ pub fn nv12_to_bgra_with_scratch(
     })
 }
 
+/// Borrowed planar YUV420 view with per-plane row strides.
+#[cfg(target_os = "windows")]
+pub(crate) struct Yuv420Planes<'a> {
+    pub(crate) y: &'a [u8],
+    pub(crate) y_stride: u32,
+    pub(crate) u: &'a [u8],
+    pub(crate) u_stride: u32,
+    pub(crate) v: &'a [u8],
+    pub(crate) v_stride: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) full_range: bool,
+}
+
+/// Reusable tight-row scratch buffers for strided YUV420 decoding.
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+pub(crate) struct Yuv420Scratch {
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+/// Convert planar YUV420 (`y`, `u`, `v`) with arbitrary row strides to tightly packed BGRA.
+#[cfg(target_os = "windows")]
+pub(crate) fn yuv420_to_bgra_planes(
+    planes: Yuv420Planes<'_>,
+    scratch: &mut Yuv420Scratch,
+) -> Result<BgraFrame, CodecError> {
+    use yuvutils_rs::{YuvPlanarImage, yuv420_to_bgra};
+    let w = planes.width & !1;
+    let h = planes.height & !1;
+    if w == 0 || h == 0 {
+        return Err(CodecError::InvalidDimensions {
+            width: planes.width,
+            height: planes.height,
+        });
+    }
+    let row_w = w as usize;
+    let y_rows = h as usize;
+    let uv_row_w = row_w / 2;
+    let uv_rows = y_rows / 2;
+
+    let (y_plane, eff_y_stride) = prepare_nv12_plane(
+        planes.y,
+        planes.y_stride,
+        row_w,
+        y_rows,
+        false,
+        "Y",
+        Some(&mut scratch.y),
+    )?;
+    let (u_plane, eff_u_stride) = prepare_nv12_plane(
+        planes.u,
+        planes.u_stride,
+        uv_row_w,
+        uv_rows,
+        true,
+        "U",
+        Some(&mut scratch.u),
+    )?;
+    let (v_plane, eff_v_stride) = prepare_nv12_plane(
+        planes.v,
+        planes.v_stride,
+        uv_row_w,
+        uv_rows,
+        true,
+        "V",
+        Some(&mut scratch.v),
+    )?;
+
+    let planar = YuvPlanarImage {
+        y_plane: y_plane.as_ref(),
+        y_stride: eff_y_stride,
+        u_plane: u_plane.as_ref(),
+        u_stride: eff_u_stride,
+        v_plane: v_plane.as_ref(),
+        v_stride: eff_v_stride,
+        width: w,
+        height: h,
+    };
+
+    let bgra_stride = row_w
+        .checked_mul(4)
+        .ok_or_else(|| CodecError::YuvConversion("BGRA stride overflow".into()))?;
+    let bgra_len = bgra_stride
+        .checked_mul(y_rows)
+        .ok_or_else(|| CodecError::YuvConversion("BGRA buffer size overflow".into()))?;
+    let mut bgra = vec![0u8; bgra_len];
+    let range = if planes.full_range {
+        YuvRange::Full
+    } else {
+        YuvRange::Limited
+    };
+    yuv420_to_bgra(
+        &planar,
+        &mut bgra,
+        bgra_stride as u32,
+        range,
+        YuvStandardMatrix::Bt601,
+    )
+    .map_err(|e| CodecError::YuvConversion(format!("{e:?}")))?;
+
+    Ok(BgraFrame {
+        width: w,
+        height: h,
+        stride: bgra_stride,
+        data: bgra,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1562,6 +1705,8 @@ mod tests {
         let (_, sw_dec) = create_decoder(CodecPreference::SoftwareOnly).unwrap();
         assert_eq!(sw_enc, CodecBackend::OpenH264);
         assert!(sw_dec.is_software());
+        #[cfg(target_os = "windows")]
+        assert_eq!(sw_dec, CodecBackend::FfmpegSoftware);
         #[cfg(not(target_os = "windows"))]
         assert_eq!(sw_dec, CodecBackend::OpenH264);
 
@@ -1575,10 +1720,102 @@ mod tests {
             auto_dec,
             CodecBackend::OpenH264
                 | CodecBackend::Vaapi
-                | CodecBackend::MediaFoundation
-                | CodecBackend::MediaFoundationSoftware
                 | CodecBackend::MediaCodec
+                | CodecBackend::FfmpegD3d11va
+                | CodecBackend::FfmpegDxva2
+                | CodecBackend::FfmpegSoftware
         ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_ffmpeg_missing_dll_fails_without_fallback() {
+        let missing = std::path::Path::new("Z:\\__nonexistent__\\relaydesk_ffdec.dll");
+        let err = ffmpeg_codec::load_api_from_path(missing)
+            .err()
+            .expect("missing relaydesk_ffdec.dll must return Err");
+        assert!(
+            err.contains("未找到"),
+            "unexpected missing-DLL error message: {err}"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_ffmpeg_decodes_h264_and_h265_auto_and_sw() {
+        let make_green = |w: u32, h: u32| -> BgraFrame {
+            let stride = (w as usize) * 4;
+            let mut data = vec![0u8; stride * (h as usize)];
+            let (chunks, _) = data.as_chunks_mut::<4>();
+            for px in chunks {
+                *px = [30, 200, 40, 255];
+            }
+            BgraFrame {
+                width: w,
+                height: h,
+                stride,
+                data,
+            }
+        };
+        let assert_green = |f: &BgraFrame| {
+            let mid = (f.height as usize / 2) * f.stride + (f.width as usize / 2) * 4;
+            let px = &f.data[mid..mid + 4];
+            assert!(
+                px[1] > 160 && px[0] < 80 && px[2] < 80,
+                "expected green center pixel, got BGRA={px:?}"
+            );
+        };
+
+        // 1. H.264 from OpenH264 -> FFmpeg Auto & SoftwareOnly
+        let frame = make_green(640, 360);
+        let mut h264_enc = OpenH264Encoder::new(EncoderConfig {
+            preference: CodecPreference::SoftwareOnly,
+            skip_identical_frames: false,
+            ..Default::default()
+        });
+        let h264_pkt = h264_enc.encode(&frame, true).unwrap().unwrap();
+        for pref in [CodecPreference::Auto, CodecPreference::SoftwareOnly] {
+            let (mut dec, backend) = create_decoder_for(VideoCodec::H264, pref).unwrap();
+            let decoded = dec.decode(&h264_pkt.data).unwrap().expect("H.264 frame decoded");
+            assert_eq!((decoded.width, decoded.height), (640, 360));
+            assert_green(&decoded);
+            eprintln!("H.264 pref={pref:?} -> initial={} active={:?}", backend.label(), dec.active_backend());
+        }
+
+        // 2. H.264 & H.265 from MediaFoundation HW encoder (when present on host GPU)
+        for codec in [VideoCodec::H264, VideoCodec::H265] {
+            let Ok(mut mf_enc) = MfH264Encoder::new_for(
+                codec,
+                EncoderConfig {
+                    bitrate_bps: 2_000_000,
+                    max_fps: 30.0,
+                    skip_identical_frames: false,
+                    preference: CodecPreference::HardwareOnly,
+                },
+            ) else {
+                eprintln!("skipping MF {codec:?} encode->FFmpeg decode (no HW encoder)");
+                continue;
+            };
+            let pkt = mf_enc.encode(&frame, true).unwrap().expect("MF IDR emitted");
+            for pref in [CodecPreference::Auto, CodecPreference::SoftwareOnly] {
+                let (mut dec, backend) = create_decoder_for(codec, pref).unwrap();
+                let mut decoded = dec.decode(&pkt.data).unwrap();
+                if decoded.is_none() {
+                    let pkt2 = mf_enc.encode(&frame, false).unwrap();
+                    if let Some(p2) = pkt2 {
+                        decoded = dec.decode(&p2.data).unwrap();
+                    }
+                }
+                let decoded = decoded.expect("MF stream decoded by FFmpeg");
+                assert_eq!((decoded.width, decoded.height), (640, 360));
+                assert_green(&decoded);
+                eprintln!(
+                    "MF {codec:?} pref={pref:?} -> initial={} active={:?}",
+                    backend.label(),
+                    dec.active_backend()
+                );
+            }
+        }
     }
 
     #[test]
