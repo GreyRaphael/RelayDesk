@@ -1,4 +1,4 @@
-use crate::codec::{CodecPreference, VideoCodecPreference};
+use crate::codec::{CodecPreference, HostEncodeMode, VideoCodecPreference};
 use crate::viewer::QualityPreset;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -126,12 +126,15 @@ pub struct AppConfig {
     pub wayland_restore_token: Option<String>,
     pub bitrate_bps: u32,
     pub max_fps: u8,
-    /// Hardware/software codec backend preference (defaults to `Auto`).
+    /// Host-side screen encoding mode (desktop hosts only).
     #[serde(default)]
-    pub codec_preference: CodecPreference,
-    /// Video compression standard preference: `Auto` (prefer H.265) or `H264Only`.
+    pub host_encode_mode: HostEncodeMode,
+    /// Viewer-side preferred video codec format (`Auto` = prefer H.265, or `H264Only`).
     #[serde(default)]
-    pub video_codec_preference: VideoCodecPreference,
+    pub viewer_video_codec: VideoCodecPreference,
+    /// Viewer-side hardware/software decode mode (defaults to `Auto`).
+    #[serde(default)]
+    pub viewer_decode_mode: CodecPreference,
     /// Default viewer video quality preset (defaults to `AutoAbr`).
     #[serde(default)]
     pub quality_preset: QualityPreset,
@@ -173,8 +176,9 @@ impl Default for AppConfig {
             wayland_restore_token: None,
             bitrate_bps: 3_000_000,
             max_fps: 30,
-            codec_preference: CodecPreference::Auto,
-            video_codec_preference: VideoCodecPreference::Auto,
+            host_encode_mode: HostEncodeMode::Auto,
+            viewer_video_codec: VideoCodecPreference::Auto,
+            viewer_decode_mode: CodecPreference::Auto,
             quality_preset: QualityPreset::AutoAbr,
             minimize_to_tray: true,
             saved_devices: Vec::new(),
@@ -203,6 +207,7 @@ impl AppConfig {
     /// Convert persisted desktop config into a runtime [`HostConfig`](crate::host::HostConfig).
     #[cfg(feature = "host")]
     pub fn to_host_config(&self) -> crate::host::HostConfig {
+        let (enc_pref, vcodec_pref) = self.host_encode_mode.to_encoder_prefs();
         crate::host::HostConfig {
             device_id: self.device_id.clone(),
             device_name: self.device_name.clone(),
@@ -214,9 +219,9 @@ impl AppConfig {
                 bitrate_bps: self.bitrate_bps,
                 max_fps: self.max_fps as f32,
                 skip_identical_frames: true,
-                preference: self.codec_preference,
+                preference: enc_pref,
             },
-            video_codec_preference: self.video_codec_preference,
+            video_codec_preference: vcodec_pref,
             enable_lan_discovery: true,
             advertise_lan: true,
             privacy_blackout: self.privacy_blackout,
@@ -892,33 +897,46 @@ mod tests {
         obj.insert("privacy_blackout".into(), serde_json::json!(true));
         obj.insert("virtual_display".into(), serde_json::json!(false));
         obj.remove("quality_preset");
-        obj.remove("video_codec_preference");
+        obj.remove("host_encode_mode");
+        obj.remove("viewer_video_codec");
+        obj.remove("viewer_decode_mode");
         let cfg: AppConfig =
             serde_json::from_value(val).expect("legacy config with virtual_display should parse");
         assert_eq!(cfg.device_name, "win-box");
         assert!(cfg.privacy_blackout);
         assert_eq!(cfg.quality_preset, QualityPreset::AutoAbr);
-        assert_eq!(cfg.video_codec_preference, VideoCodecPreference::Auto);
+        assert_eq!(cfg.host_encode_mode, HostEncodeMode::Auto);
+        assert_eq!(cfg.viewer_video_codec, VideoCodecPreference::Auto);
+        assert_eq!(cfg.viewer_decode_mode, CodecPreference::Auto);
     }
 
     #[test]
-    fn quality_preset_and_video_codec_preference_roundtrip_in_config_json() {
-        for preset in [
-            QualityPreset::AutoAbr,
-            QualityPreset::Smooth,
-            QualityPreset::Balanced,
-            QualityPreset::High,
+    fn host_and_viewer_codec_settings_roundtrip_in_config_json() {
+        for host_mode in [
+            HostEncodeMode::Auto,
+            HostEncodeMode::H264Only,
+            HostEncodeMode::SoftwareOnly,
         ] {
             for vcodec in [VideoCodecPreference::Auto, VideoCodecPreference::H264Only] {
-                let cfg = AppConfig {
-                    quality_preset: preset,
-                    video_codec_preference: vcodec,
-                    ..Default::default()
-                };
-                let json = serde_json::to_string(&cfg).unwrap();
-                let parsed: AppConfig = serde_json::from_str(&json).unwrap();
-                assert_eq!(parsed.quality_preset, preset);
-                assert_eq!(parsed.video_codec_preference, vcodec);
+                for dmode in [
+                    CodecPreference::Auto,
+                    CodecPreference::HardwareOnly,
+                    CodecPreference::SoftwareOnly,
+                ] {
+                    let cfg = AppConfig {
+                        quality_preset: QualityPreset::Balanced,
+                        host_encode_mode: host_mode,
+                        viewer_video_codec: vcodec,
+                        viewer_decode_mode: dmode,
+                        ..Default::default()
+                    };
+                    let json = serde_json::to_string(&cfg).unwrap();
+                    let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+                    assert_eq!(parsed.quality_preset, QualityPreset::Balanced);
+                    assert_eq!(parsed.host_encode_mode, host_mode);
+                    assert_eq!(parsed.viewer_video_codec, vcodec);
+                    assert_eq!(parsed.viewer_decode_mode, dmode);
+                }
             }
         }
     }

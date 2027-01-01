@@ -27,6 +27,7 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
     let st_close_btn = st.clone();
     let st_name_submit = st.clone();
     let st_privacy = st.clone();
+    let st_host_enc = st.clone();
     let st_server = st.clone();
     let st_video = st.clone();
     let st_win = st.clone();
@@ -203,6 +204,73 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                     st_p.reload_running_host();
                                                 },
                                             )
+                                        }))
+                                        .child(dynamic(move || {
+                                            use relaydesk_core::codec::{
+                                                HostEncodeMode, probe_local_capabilities,
+                                            };
+                                            let pal = Palette::for_dark(st_host_enc.dark_mode.get());
+                                            let tr = st_host_enc.tr();
+                                            let cfg = st_host_enc.get_config();
+                                            let cur_mode = cfg.host_encode_mode;
+                                            let modes = [
+                                                HostEncodeMode::Auto,
+                                                HostEncodeMode::H264Only,
+                                                HostEncodeMode::SoftwareOnly,
+                                            ];
+                                            let caps = probe_local_capabilities();
+                                            let status = caps
+                                                .encode
+                                                .as_ref()
+                                                .map(|e| tr.host_encode_status(cur_mode, e));
+                                            view()
+                                                .gap_2()
+                                                .py(px(4.0))
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            text(tr.host_encode_label())
+                                                                .text_size(px(13.0))
+                                                                .text_color(pal.fg),
+                                                        )
+                                                        .child(
+                                                            text(tr.host_encode_detail(cur_mode))
+                                                                .text_size(px(11.5))
+                                                                .text_color(pal.muted),
+                                                        ),
+                                                )
+                                                .child(
+                                                    view().flex_row().gap_1().children(
+                                                        modes.into_iter().map(|m| {
+                                                            let active = m == cur_mode;
+                                                            let st_m = st_host_enc.clone();
+                                                            action_btn(
+                                                                tr.host_encode_short(m),
+                                                                if active {
+                                                                    pal.primary
+                                                                } else {
+                                                                    pal.surface_alt
+                                                                },
+                                                                if active {
+                                                                    pal.primary_fg
+                                                                } else {
+                                                                    pal.fg
+                                                                },
+                                                                (!active).then_some(pal.border),
+                                                                move || st_m.set_host_encode_mode(m),
+                                                            )
+                                                            .flex_1()
+                                                        }),
+                                                    ),
+                                                )
+                                                .children(status.map(|(msg, tone)| {
+                                                    capability_note(msg, tone, pal)
+                                                }))
                                         })),
                                     dark,
                                 )
@@ -288,15 +356,19 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                     pal,
                                 )
                             }))
-                            // Section 3: Video & Appearance (All platforms)
+                            // Section 3: Viewer Decode & Appearance (All platforms)
                             .child(dynamic(move || {
-                                use relaydesk_core::codec::VideoCodecPreference;
+                                use relaydesk_core::codec::{
+                                    CodecPreference, VideoCodecPreference, probe_local_capabilities,
+                                };
                                 use relaydesk_core::viewer::QualityPreset;
                                 let pal = Palette::for_dark(st_video.dark_mode.get());
                                 let tr = st_video.tr();
                                 let cfg = st_video.get_config();
                                 let cur_quality = cfg.quality_preset;
-                                let cur_vcodec = cfg.video_codec_preference;
+                                let cur_vcodec = cfg.viewer_video_codec;
+                                let cur_dmode = cfg.viewer_decode_mode;
+                                let decode_caps = probe_local_capabilities().decode;
                                 let presets = [
                                     QualityPreset::AutoAbr,
                                     QualityPreset::Smooth,
@@ -307,7 +379,13 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                     VideoCodecPreference::Auto,
                                     VideoCodecPreference::H264Only,
                                 ];
-                                let st_codec = st_video.clone();
+                                let dmode_opts = [
+                                    CodecPreference::Auto,
+                                    CodecPreference::HardwareOnly,
+                                    CodecPreference::SoftwareOnly,
+                                ];
+                                let (decode_status_msg, decode_status_tone) =
+                                    tr.viewer_decode_status(cur_vcodec, cur_dmode, &decode_caps);
                                 let st_dark = st_video.clone();
                                 let st_lang = st_video.clone();
                                 let st_tray = st_video.clone();
@@ -374,20 +452,31 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                         .justify_between()
                                                         .gap_2()
                                                         .child(
-                                                            text(tr.video_codec_label())
+                                                            text(tr.viewer_codec_label())
                                                                 .text_size(px(13.0))
                                                                 .text_color(pal.fg),
                                                         )
                                                         .child(
-                                                            text(tr.video_codec_detail(cur_vcodec))
-                                                                .text_size(px(11.5))
-                                                                .text_color(pal.muted),
+                                                            text(tr.viewer_codec_detail(
+                                                                cur_vcodec,
+                                                                cur_dmode,
+                                                                &decode_caps,
+                                                            ))
+                                                            .text_size(px(11.5))
+                                                            .text_color(pal.muted),
                                                         ),
                                                 )
                                                 .child(
                                                     view().flex_row().gap_1().children(
                                                         vcodec_opts.into_iter().map(|opt| {
                                                             let active = opt == cur_vcodec;
+                                                            let h265_unavailable_sw = opt
+                                                                == VideoCodecPreference::Auto
+                                                                && cur_dmode
+                                                                    == CodecPreference::SoftwareOnly
+                                                                && decode_caps
+                                                                    .sw_h265_backend
+                                                                    .is_none();
                                                             let st_vc = st_video.clone();
                                                             action_btn(
                                                                 tr.video_codec_short(opt),
@@ -403,11 +492,14 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                                 },
                                                                 (!active).then_some(pal.border),
                                                                 move || {
-                                                                    st_vc.set_video_codec_preference(
+                                                                    st_vc.set_viewer_video_codec(
                                                                         opt,
                                                                     )
                                                                 },
                                                             )
+                                                            .when(h265_unavailable_sw, |v| {
+                                                                v.opacity(0.6)
+                                                            })
                                                             .flex_1()
                                                         }),
                                                     ),
@@ -415,21 +507,58 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                         )
                                         .child(
                                             view()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_between()
+                                                .gap_2()
                                                 .py(px(4.0))
                                                 .child(
-                                                    text(tr.codec_label())
-                                                        .text_size(px(13.0))
-                                                        .text_color(pal.fg),
+                                                    view()
+                                                        .flex_row()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            text(tr.viewer_decode_label())
+                                                                .text_size(px(13.0))
+                                                                .text_color(pal.fg),
+                                                        )
+                                                        .child(
+                                                            text(tr.viewer_decode_detail(cur_dmode))
+                                                                .text_size(px(11.5))
+                                                                .text_color(pal.muted),
+                                                        ),
                                                 )
-                                                .child(action_btn(
-                                                    tr.codec_label_value(cfg.codec_preference),
-                                                    pal.surface_alt,
-                                                    pal.fg,
-                                                    Some(pal.border),
-                                                    move || st_codec.cycle_codec_preference(),
+                                                .child(
+                                                    view().flex_row().gap_1().children(
+                                                        dmode_opts.into_iter().map(|opt| {
+                                                            let active = opt == cur_dmode;
+                                                            let st_dm = st_video.clone();
+                                                            action_btn(
+                                                                tr.viewer_decode_short(opt),
+                                                                if active {
+                                                                    pal.primary
+                                                                } else {
+                                                                    pal.surface_alt
+                                                                },
+                                                                if active {
+                                                                    pal.primary_fg
+                                                                } else {
+                                                                    pal.fg
+                                                                },
+                                                                (!active).then_some(pal.border),
+                                                                move || {
+                                                                    st_dm.set_viewer_decode_mode(
+                                                                        opt,
+                                                                    )
+                                                                },
+                                                            )
+                                                            .flex_1()
+                                                        }),
+                                                    ),
+                                                )
+                                                .child(capability_note(
+                                                    decode_status_msg,
+                                                    decode_status_tone,
+                                                    pal,
                                                 )),
                                         )
                                         .child(toggle_row(
@@ -713,6 +842,38 @@ fn windows_integration_group(st: AppState, pal: Palette) -> impl IntoElement {
             })),
         pal,
     )
+}
+
+fn capability_note(
+    msg: String,
+    tone: crate::i18n::StatusTone,
+    pal: Palette,
+) -> AnyElement {
+    use crate::i18n::StatusTone;
+    match tone {
+        StatusTone::Danger => view()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(pal.danger_bg)
+            .border_1()
+            .border_color(pal.danger)
+            .child(text(msg).text_size(px(11.0)).text_color(pal.danger))
+            .into_element(),
+        StatusTone::Warn => view()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(pal.surface_alt)
+            .border_1()
+            .border_color(pal.border)
+            .child(text(msg).text_size(px(11.0)).text_color(pal.fg))
+            .into_element(),
+        StatusTone::Normal => text(msg)
+            .text_size(px(11.0))
+            .text_color(pal.muted)
+            .into_element(),
+    }
 }
 
 fn settings_group(

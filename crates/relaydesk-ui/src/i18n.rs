@@ -1,9 +1,18 @@
 use relaydesk_core::{
-    codec::{CodecPreference, VideoCodecPreference},
+    codec::{
+        CodecPreference, HostEncodeMode, LocalDecodeCaps, LocalEncodeCaps, VideoCodecPreference,
+    },
     config::UiLanguage,
     transport::TransportKind,
     viewer::QualityPreset,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    Normal,
+    Warn,
+    Danger,
+}
 
 /// Lightweight bilingual UI copy helper (Simplified Chinese default + English).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,12 +86,100 @@ impl Tr {
         }
     }
 
-    pub fn codec_label_value(self, pref: CodecPreference) -> &'static str {
-        match pref {
-            CodecPreference::Auto => self.pick("自动（优先硬解）", "Auto (HW -> SW)"),
-            CodecPreference::SoftwareOnly => self.pick("仅软件 (CPU)", "Software (CPU)"),
-            CodecPreference::HardwareOnly => self.pick("仅硬件加速", "Hardware Only"),
+    pub fn host_encode_short(self, mode: HostEncodeMode) -> &'static str {
+        match mode {
+            HostEncodeMode::Auto => self.pick("自动 (含 H.265)", "Auto (H.265)"),
+            HostEncodeMode::H264Only => self.pick("仅 H.264", "H.264 Only"),
+            HostEncodeMode::SoftwareOnly => self.pick("仅软编", "CPU Only"),
         }
+    }
+
+    pub fn host_encode_detail(self, mode: HostEncodeMode) -> &'static str {
+        match mode {
+            HostEncodeMode::Auto => {
+                self.pick("优先 H.265 硬编，异常依次降级", "H.265 HW -> H.264 HW -> CPU")
+            }
+            HostEncodeMode::H264Only => {
+                self.pick("优先 H.264 硬编，异常降级软编", "H.264 HW -> CPU")
+            }
+            HostEncodeMode::SoftwareOnly => {
+                self.pick("强制 CPU 软编 (OpenH264)", "Force OpenH264 CPU")
+            }
+        }
+    }
+
+    pub fn host_encode_status(self, mode: HostEncodeMode, caps: &LocalEncodeCaps) -> (String, StatusTone) {
+        let hw = caps.hw_name.unwrap_or("HW");
+        let msg = match mode {
+            HostEncodeMode::SoftwareOnly => return (
+                self.pick(
+                    "当前生效：H.264 软编 (SW: OpenH264)",
+                    "Active: H.264 software (SW: OpenH264)",
+                )
+                .to_string(),
+                StatusTone::Normal,
+            ),
+            HostEncodeMode::Auto if caps.hw_h265_degraded => {
+                let target = if caps.hw_h264 {
+                    format!("H.264 硬编 (HW: {hw})")
+                } else {
+                    "H.264 软编 (SW: OpenH264)".to_string()
+                };
+                let target_en = if caps.hw_h264 {
+                    format!("H.264 HW (HW: {hw})")
+                } else {
+                    "H.264 SW (SW: OpenH264)".to_string()
+                };
+                let text = if self.is_zh() {
+                    format!("本机编码：H.265 硬编不可靠，已自动降级至 {target}")
+                } else {
+                    format!("Host encode: H.265 HW unreliable, degraded to {target_en}")
+                };
+                return (text, StatusTone::Warn);
+            }
+            HostEncodeMode::Auto if caps.hw_h265 => {
+                let text = if self.is_zh() {
+                    format!("本机编码：优先 H.265 硬编，兼容 H.264 硬编 (HW: {hw})")
+                } else {
+                    format!("Host encode: H.265 HW preferred, H.264 HW ready (HW: {hw})")
+                };
+                return (text, StatusTone::Normal);
+            }
+            HostEncodeMode::Auto if caps.hw_h264 => {
+                let text = if self.is_zh() {
+                    format!("本机编码：无 H.265 硬编，自动降级至 H.264 硬编 (HW: {hw})")
+                } else {
+                    format!("Host encode: no H.265 HW, falling back to H.264 HW (HW: {hw})")
+                };
+                return (text, StatusTone::Warn);
+            }
+            HostEncodeMode::Auto => {
+                return (
+                    self.pick(
+                        "本机编码：无可用硬编，自动降级至 H.264 软编 (SW: OpenH264)",
+                        "Host encode: no HW encoder, falling back to H.264 SW (SW: OpenH264)",
+                    )
+                    .to_string(),
+                    StatusTone::Warn,
+                );
+            }
+            HostEncodeMode::H264Only if caps.hw_h264 => {
+                let text = if self.is_zh() {
+                    format!("本机编码：H.264 硬编 (HW: {hw})，异常降级至 SW: OpenH264")
+                } else {
+                    format!("Host encode: H.264 HW (HW: {hw}), fallback to SW: OpenH264")
+                };
+                return (text, StatusTone::Normal);
+            }
+            HostEncodeMode::H264Only => {
+                self.pick(
+                    "本机编码：无可用硬编，自动降级至 H.264 软编 (SW: OpenH264)",
+                    "Host encode: no HW encoder, falling back to H.264 SW (SW: OpenH264)",
+                )
+                .to_string()
+            }
+        };
+        (msg, StatusTone::Warn)
     }
 
     pub fn video_codec_short(self, pref: VideoCodecPreference) -> &'static str {
@@ -92,14 +189,213 @@ impl Tr {
         }
     }
 
-    pub fn video_codec_detail(self, pref: VideoCodecPreference) -> &'static str {
-        match pref {
-            VideoCodecPreference::Auto => {
-                self.pick("两端支持时用 H.265，否则回退 H.264", "Uses H.265 when supported")
+    pub fn viewer_codec_detail(
+        self,
+        vcodec: VideoCodecPreference,
+        dmode: CodecPreference,
+        caps: &LocalDecodeCaps,
+    ) -> String {
+        if vcodec == VideoCodecPreference::H264Only {
+            return self
+                .pick("强制 H.264 兼容模式", "Force H.264 compatibility")
+                .to_string();
+        }
+        if dmode == CodecPreference::SoftwareOnly
+            && caps.sw_h265_backend.is_none()
+            && let Some(sw) = caps.sw_h264_backend
+        {
+            return if self.is_zh() {
+                format!("仅软解不支持 H.265，已降级至 H.264 ({})", sw.label())
+            } else {
+                format!("No H.265 SW decode; degraded to H.264 ({})", sw.label())
+            };
+        }
+        if dmode == CodecPreference::HardwareOnly
+            && caps.hw_h265_backend.is_none()
+            && let Some(hw) = caps.hw_h264_backend
+        {
+            return if self.is_zh() {
+                format!("无 H.265 硬解，已降级至 H.264 ({})", hw.label())
+            } else {
+                format!("No H.265 HW decode; degraded to H.264 ({})", hw.label())
+            };
+        }
+        self.pick("两端支持时优先 H.265", "Uses H.265 when supported")
+            .to_string()
+    }
+
+    pub fn viewer_decode_short(self, mode: CodecPreference) -> &'static str {
+        match mode {
+            CodecPreference::Auto => self.pick("自动", "Auto"),
+            CodecPreference::HardwareOnly => self.pick("仅硬解", "HW Only"),
+            CodecPreference::SoftwareOnly => self.pick("仅软解", "SW Only"),
+        }
+    }
+
+    pub fn viewer_decode_detail(self, mode: CodecPreference) -> &'static str {
+        match mode {
+            CodecPreference::Auto => self.pick("优先硬解，异常自动降级软解", "HW first, SW fallback"),
+            CodecPreference::HardwareOnly => self.pick("强制硬解，不降级软解", "Force HW, no SW fallback"),
+            CodecPreference::SoftwareOnly => self.pick("仅使用 CPU 软解", "CPU software decode only"),
+        }
+    }
+
+    pub fn viewer_decode_status(
+        self,
+        vcodec: VideoCodecPreference,
+        dmode: CodecPreference,
+        caps: &LocalDecodeCaps,
+    ) -> (String, StatusTone) {
+        if caps.missing_dll_error.is_some() {
+            return (
+                self.pick(
+                    "缺少 relaydesk_ffdec.dll，控制端无法解码（无回退方案）",
+                    "Missing relaydesk_ffdec.dll; viewer cannot decode (no fallback)",
+                )
+                .to_string(),
+                StatusTone::Danger,
+            );
+        }
+        let sw_h264 = caps
+            .sw_h264_backend
+            .map(|b| b.label())
+            .unwrap_or("SW");
+        let sw_h265 = caps.sw_h265_backend.map(|b| b.label());
+        let hw_h264 = caps.hw_h264_backend.map(|b| b.label());
+        let hw_h265 = caps.hw_h265_backend.map(|b| b.label());
+
+        match (dmode, vcodec) {
+            (CodecPreference::Auto, VideoCodecPreference::Auto) => match (hw_h265, hw_h264, sw_h265) {
+                (Some(h265), _, sw) => {
+                    let sw_target = sw.unwrap_or(sw_h264);
+                    let msg = if self.is_zh() {
+                        format!("本机解码：H.265 / H.264 优先 {h265}，异常自动降级至 {sw_target}")
+                    } else {
+                        format!("Decode: H.265 / H.264 prefer {h265}, fallback to {sw_target}")
+                    };
+                    (msg, StatusTone::Normal)
+                }
+                (None, Some(h264), Some(sw265)) => {
+                    let msg = if self.is_zh() {
+                        format!("本机解码：H.264 用 {h264}；H.265 无硬解，自动降级至 {sw265}")
+                    } else {
+                        format!("Decode: H.264 via {h264}; no H.265 HW, degraded to {sw265}")
+                    };
+                    (msg, StatusTone::Warn)
+                }
+                (None, Some(h264), None) => {
+                    let msg = if self.is_zh() {
+                        format!("本机解码：无 H.265 硬解，自动降级至 H.264 ({h264})")
+                    } else {
+                        format!("Decode: no H.265 HW, degraded to H.264 ({h264})")
+                    };
+                    (msg, StatusTone::Warn)
+                }
+                (None, None, Some(sw265)) => {
+                    let msg = if self.is_zh() {
+                        format!("本机解码：无可用硬解，自动降级至 H.265 / H.264 软解 ({sw265})")
+                    } else {
+                        format!("Decode: no HW decode, degraded to H.265 / H.264 SW ({sw265})")
+                    };
+                    (msg, StatusTone::Warn)
+                }
+                (None, None, None) => {
+                    let msg = if self.is_zh() {
+                        format!("本机解码：无可用硬解，自动降级至 H.264 软解 ({sw_h264})")
+                    } else {
+                        format!("Decode: no HW decode, degraded to H.264 SW ({sw_h264})")
+                    };
+                    (msg, StatusTone::Warn)
+                }
+            },
+            (CodecPreference::Auto, VideoCodecPreference::H264Only) => match hw_h264 {
+                Some(h264) => {
+                    let msg = if self.is_zh() {
+                        format!("本机解码：H.264 优先 {h264}，异常自动降级至 {sw_h264}")
+                    } else {
+                        format!("Decode: H.264 prefer {h264}, fallback to {sw_h264}")
+                    };
+                    (msg, StatusTone::Normal)
+                }
+                None => {
+                    let msg = if self.is_zh() {
+                        format!("本机解码：无 H.264 硬解，自动降级至 H.264 软解 ({sw_h264})")
+                    } else {
+                        format!("Decode: no H.264 HW, degraded to H.264 SW ({sw_h264})")
+                    };
+                    (msg, StatusTone::Warn)
+                }
+            },
+            (CodecPreference::SoftwareOnly, VideoCodecPreference::Auto) => match sw_h265 {
+                Some(sw265) => {
+                    let msg = if self.is_zh() {
+                        format!("本机解码：强制使用 H.265 / H.264 软解 ({sw265})")
+                    } else {
+                        format!("Decode: forcing H.265 / H.264 software ({sw265})")
+                    };
+                    (msg, StatusTone::Normal)
+                }
+                None => {
+                    let msg = if self.is_zh() {
+                        format!("本机解码：仅软解不支持 H.265，已自动降级至 H.264 软解 ({sw_h264})")
+                    } else {
+                        format!("Decode: no H.265 SW, degraded to H.264 SW ({sw_h264})")
+                    };
+                    (msg, StatusTone::Warn)
+                }
+            },
+            (CodecPreference::SoftwareOnly, VideoCodecPreference::H264Only) => {
+                let msg = if self.is_zh() {
+                    format!("本机解码：强制使用 H.264 软解 ({sw_h264})")
+                } else {
+                    format!("Decode: forcing H.264 software ({sw_h264})")
+                };
+                (msg, StatusTone::Normal)
             }
-            VideoCodecPreference::H264Only => {
-                self.pick("强制 H.264 兼容模式", "Force H.264 compatibility")
-            }
+            (CodecPreference::HardwareOnly, VideoCodecPreference::Auto) => match (hw_h265, hw_h264) {
+                (Some(h265), _) => {
+                    let msg = if self.is_zh() {
+                        format!("本机解码：强制硬解 H.265 / H.264 ({h265})，不降级软解")
+                    } else {
+                        format!("Decode: forcing HW H.265 / H.264 ({h265}), no SW fallback")
+                    };
+                    (msg, StatusTone::Normal)
+                }
+                (None, Some(h264)) => {
+                    let msg = if self.is_zh() {
+                        format!("本机解码：无 H.265 硬解，已自动降级至 H.264 硬解 ({h264})")
+                    } else {
+                        format!("Decode: no H.265 HW, degraded to H.264 HW ({h264})")
+                    };
+                    (msg, StatusTone::Warn)
+                }
+                (None, None) => (
+                    self.pick(
+                        "本机无可用硬件解码，仅硬解模式将无法连接",
+                        "No hardware decoder available; HW Only cannot connect",
+                    )
+                    .to_string(),
+                    StatusTone::Danger,
+                ),
+            },
+            (CodecPreference::HardwareOnly, VideoCodecPreference::H264Only) => match hw_h264 {
+                Some(h264) => {
+                    let msg = if self.is_zh() {
+                        format!("本机解码：强制硬解 H.264 ({h264})，不降级软解")
+                    } else {
+                        format!("Decode: forcing HW H.264 ({h264}), no SW fallback")
+                    };
+                    (msg, StatusTone::Normal)
+                }
+                None => (
+                    self.pick(
+                        "本机无可用 H.264 硬件解码，仅硬解模式将无法连接",
+                        "No H.264 hardware decoder available; HW Only cannot connect",
+                    )
+                    .to_string(),
+                    StatusTone::Danger,
+                ),
+            },
         }
     }
 
@@ -250,10 +546,11 @@ tr_strings! {
     save_settings => ("保存设置", "Save Settings"),
     group_server => ("中继服务器与账号", "Relay Server & Account"),
     not_signed_in => ("当前未登录中继服务器", "Not signed in to a relay server"),
-    group_video_system => ("画质与外观", "Video & Appearance"),
+    group_video_system => ("远程观看与外观", "Viewing & Appearance"),
     quality_preset_label => ("画质模式", "Video Quality"),
-    video_codec_label => ("视频编码格式", "Video Codec"),
-    codec_label => ("硬解 / 软解加速", "Codec Acceleration"),
+    host_encode_label => ("画面编码（共享本机）", "Screen Encoding (Host)"),
+    viewer_codec_label => ("解码格式", "Decode Format"),
+    viewer_decode_label => ("解码方式", "Decode Mode"),
     close_to_tray => ("关闭窗口时最小化到系统托盘", "Minimize to tray on close"),
     appearance_dark => ("深色外观", "Dark Appearance"),
     language_label => ("界面语言", "Language"),
@@ -386,5 +683,81 @@ mod tests {
 
         let relay_only = zh.format_device_lan_summary("", &[]);
         assert_eq!(relay_only, "未知系统 · 通过中继在线");
+    }
+
+    #[test]
+    fn host_and_viewer_status_messages_name_exact_degradation_targets() {
+        use relaydesk_core::codec::CodecBackend;
+
+        let zh = Tr(UiLanguage::Zh);
+        let en = Tr(UiLanguage::En);
+
+        // 1. Windows host H.265 probe degraded -> explicitly names MediaFoundation H.264
+        let degraded_host = LocalEncodeCaps {
+            hw_name: Some("MediaFoundation"),
+            hw_h264: true,
+            hw_h265: false,
+            hw_h265_degraded: true,
+            hw_h265_degraded_reason: Some("ForceKeyFrame ignored"),
+        };
+        let (msg, tone) = zh.host_encode_status(HostEncodeMode::Auto, &degraded_host);
+        assert_eq!(tone, StatusTone::Warn);
+        assert!(msg.contains("H.264 硬编") && msg.contains("MediaFoundation"), "got: {msg}");
+        let (msg_en, _) = en.host_encode_status(HostEncodeMode::Auto, &degraded_host);
+        assert!(msg_en.contains("H.264 HW") && msg_en.contains("MediaFoundation"), "got: {msg_en}");
+
+        // 2. Windows missing relaydesk_ffdec.dll -> Danger with no fallback
+        let missing_dll = LocalDecodeCaps {
+            missing_dll_error: Some("missing".into()),
+            hw_h265_backend: None,
+            hw_h264_backend: None,
+            sw_h265_backend: None,
+            sw_h264_backend: None,
+        };
+        let (msg, tone) =
+            zh.viewer_decode_status(VideoCodecPreference::Auto, CodecPreference::Auto, &missing_dll);
+        assert_eq!(tone, StatusTone::Danger);
+        assert!(msg.contains("relaydesk_ffdec.dll"), "got: {msg}");
+
+        // 3. Windows no H.265 HW -> explicitly names SW: FFmpeg target
+        let win_h264_hw_only = LocalDecodeCaps {
+            missing_dll_error: None,
+            hw_h265_backend: None,
+            hw_h264_backend: Some(CodecBackend::FfmpegD3d11va),
+            sw_h265_backend: Some(CodecBackend::FfmpegSoftware),
+            sw_h264_backend: Some(CodecBackend::FfmpegSoftware),
+        };
+        let (msg, tone) = zh.viewer_decode_status(
+            VideoCodecPreference::Auto,
+            CodecPreference::Auto,
+            &win_h264_hw_only,
+        );
+        assert_eq!(tone, StatusTone::Warn);
+        assert!(
+            msg.contains("HW: FFmpeg D3D11VA") && msg.contains("SW: FFmpeg"),
+            "got: {msg}"
+        );
+
+        // 4. Linux/Android SoftwareOnly + H.265 -> explicitly names SW: OpenH264
+        let mobile_caps = LocalDecodeCaps {
+            missing_dll_error: None,
+            hw_h265_backend: Some(CodecBackend::MediaCodec),
+            hw_h264_backend: Some(CodecBackend::MediaCodec),
+            sw_h265_backend: None,
+            sw_h264_backend: Some(CodecBackend::OpenH264),
+        };
+        let (msg, tone) = zh.viewer_decode_status(
+            VideoCodecPreference::Auto,
+            CodecPreference::SoftwareOnly,
+            &mobile_caps,
+        );
+        assert_eq!(tone, StatusTone::Warn);
+        assert!(msg.contains("SW: OpenH264"), "got: {msg}");
+        let detail = en.viewer_codec_detail(
+            VideoCodecPreference::Auto,
+            CodecPreference::SoftwareOnly,
+            &mobile_caps,
+        );
+        assert!(detail.contains("SW: OpenH264"), "got: {detail}");
     }
 }

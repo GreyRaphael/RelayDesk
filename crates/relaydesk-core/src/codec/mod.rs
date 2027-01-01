@@ -101,16 +101,7 @@ pub enum VideoCodecPreference {
     H264Only,
 }
 
-impl VideoCodecPreference {
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Auto => Self::H264Only,
-            Self::H264Only => Self::Auto,
-        }
-    }
-}
-
-/// User preference for hardware vs software encoding/decoding.
+/// User preference for hardware vs software decoding.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodecPreference {
@@ -120,26 +111,8 @@ pub enum CodecPreference {
     Auto,
     /// Require hardware codec; fail if unavailable.
     HardwareOnly,
-    /// Always use OpenH264 software codec.
+    /// Always use software decoding (FFmpeg on Windows, OpenH264 elsewhere).
     SoftwareOnly,
-}
-
-impl CodecPreference {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto (HW -> SW)",
-            Self::HardwareOnly => "Hardware Only",
-            Self::SoftwareOnly => "Software (CPU)",
-        }
-    }
-
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Auto => Self::SoftwareOnly,
-            Self::SoftwareOnly => Self::HardwareOnly,
-            Self::HardwareOnly => Self::Auto,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

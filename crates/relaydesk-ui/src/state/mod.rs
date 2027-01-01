@@ -28,7 +28,7 @@ use crate::video_renderer::{
 use nsh_core::prelude::*;
 use relaydesk_core::{
     HostStatus,
-    codec::{CodecPreference, VideoCodecPreference},
+    codec::{CodecPreference, HostEncodeMode, VideoCodecPreference},
     config::{AppConfig, SavedDeviceKind, UiLanguage},
     transport::{
         api_client::RelayApiClient,
@@ -437,20 +437,22 @@ impl AppState {
         self.save_config();
     }
 
-    pub fn cycle_codec_preference(&self) {
-        self.update_config(|c| c.codec_preference = c.codec_preference.next());
+    pub fn set_host_encode_mode(&self, mode: HostEncodeMode) {
+        self.update_config(|c| c.host_encode_mode = mode);
         self.save_config();
         if self.is_host_capable() {
             self.reload_running_host();
         }
     }
 
-    pub fn set_video_codec_preference(&self, pref: VideoCodecPreference) {
-        self.update_config(|c| c.video_codec_preference = pref);
+    pub fn set_viewer_video_codec(&self, pref: VideoCodecPreference) {
+        self.update_config(|c| c.viewer_video_codec = pref);
         self.save_config();
-        if self.is_host_capable() {
-            self.reload_running_host();
-        }
+    }
+
+    pub fn set_viewer_decode_mode(&self, pref: CodecPreference) {
+        self.update_config(|c| c.viewer_decode_mode = pref);
+        self.save_config();
     }
 
     pub fn set_quality_preset(&self, preset: relaydesk_core::viewer::QualityPreset) {
@@ -933,8 +935,8 @@ impl AppState {
             name,
             os,
             target,
-            cfg.codec_preference,
-            cfg.video_codec_preference,
+            cfg.viewer_decode_mode,
+            cfg.viewer_video_codec,
             cfg.quality_preset,
             None,
         );
@@ -1004,8 +1006,8 @@ impl AppState {
             title,
             resolved_os,
             target,
-            cfg.codec_preference,
-            cfg.video_codec_preference,
+            cfg.viewer_decode_mode,
+            cfg.viewer_video_codec,
             cfg.quality_preset,
             Some(key),
         );

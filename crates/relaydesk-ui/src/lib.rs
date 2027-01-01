@@ -823,6 +823,19 @@ pub(crate) mod tests {
         // Settings drawer has zero Save & Apply footer; all toggles apply immediately
         app.press("设置").expect("opens settings drawer");
         app.wait_for("应用设置").expect("shows settings title");
+        app.wait_for("远程观看与外观")
+            .expect("shows viewing & appearance section");
+        app.wait_for("解码格式").expect("shows viewer decode format");
+        app.wait_for("解码方式").expect("shows viewer decode mode");
+        app.wait_for("仅硬解").expect("shows HW-only decode option");
+        app.wait_for("仅软解").expect("shows SW-only decode option");
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("本机解码：")),
+            "Settings drawer must show local decode capability summary"
+        );
         app.wait_for("关于").expect("shows About section");
         app.wait_for(concat!("v", env!("CARGO_PKG_VERSION")))
             .expect("shows current app version in About");
@@ -894,6 +907,17 @@ pub(crate) mod tests {
         let mut app = Headless::start(cfg).expect("headless Android engine starts");
         app.wait_for("刷新")
             .expect("opens directly to LAN dashboard on Android");
+
+        app.press("设置").expect("opens Android settings drawer");
+        app.wait_for("解码格式").expect("Android shows decode format");
+        app.wait_for("解码方式").expect("Android shows decode mode");
+        let settings_texts = app.screen().texts();
+        assert!(
+            !settings_texts.iter().any(|t| t.contains("画面编码")),
+            "Android viewer must hide host encode setting; got: {settings_texts:?}"
+        );
+        app.press("关闭").expect("closes Android settings drawer");
+        app.wait_for("刷新").expect("back on Android dashboard");
 
         let texts = app.screen().texts();
         assert!(

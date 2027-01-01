@@ -453,6 +453,10 @@ pub(super) fn connection_info_popover(
             } else {
                 decoder_raw
             };
+            let fallback_row = t_body
+                .codec_fallback_reason
+                .get()
+                .filter(|s| !s.trim().is_empty());
             view()
                 .gap(px(6.0))
                 .child(kv_row(
@@ -461,6 +465,7 @@ pub(super) fn connection_info_popover(
                     pal,
                 ))
                 .child(kv_row(tr.conn_video_codec(), video_codec, pal))
+                .children(fallback_row.map(|fb| kv_row(tr.conn_codec_fallback(), fb, pal)))
                 .child(kv_row(tr.conn_decoder(), decoder, pal))
                 .child(kv_row(
                     tr.conn_quality(),
