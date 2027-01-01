@@ -1,5 +1,35 @@
 # 更新日志 (Changelog)
 
+## v0.8.2
+
+发布 **RelayDesk v0.8.2**（2027-01-01）—— 全面工程瘦身与结构整理版：Windows 端彻底剥离无用的 `wgpu`/`naga`/`nsh-gpu`（`shader`）依赖并统一 `windows` 绑定至 `0.62`（Windows 依赖 crate 总数由 **438 → 374**），清理 `codec/` 重复代码与遗留命名，拆分 6 个超大单文件，升级 CI Actions 至 Node 24 并清空个人默认服务器域名。
+
+> **升级提示**：
+> 1. 通信协议保持 `v3`（与 `v0.7.3–v0.8.1` 服务端及客户端完全兼容，VPS 无需强制重部署）；
+> 2. Windows 客户端仍依赖同目录必选 `relaydesk_ffdec.dll`（与 `v0.8.0`/`v0.8.1` 完全一致）；
+> 3. 新安装用户的默认 `server_host` 已改为空字符串（不影响已有 `config.json` 中已保存的服务器地址）。
+
+### 依赖瘦身与重复清理（`7c56c7a`、`123286c`、`30a3694`）
+
+- **Windows 端移除无用 `wgpu` / `naga` / `nsh-gpu` 与 `shader` feature（`7c56c7a`）**：`v0.7.5` 起 Windows 渲染已完全切换为原生 Direct2D，本次将 `nsh-gpu` 与 `nsh-core/shader` 改为仅在非 Windows（Linux / Android）启用，并移除 `nsh-platform-windows/shader`；Windows `relaydesk-app` 依赖数由 **438 → 385**，彻底消除 `wgpu`、`naga`、`ash`、`khronos-egl`、`gpu-allocator`、`spirv`、`renderdoc-sys` 等无用链接与编译开销。
+- **统一 `windows` / `windows-core` 绑定至 `0.62`（`123286c`）**：将 `relaydesk-core` 的 `windows` / `windows-core` 由 `0.61` 升级至 `0.62` 与 `nsh-platform-windows` 对齐，消除整套 `windows*` 重复 crate 编译，Windows `relaydesk-app` 依赖总数进一步降至 **374**（累计 **-64 个 crate**）。
+- **清理 `codec/` 重复实现与遗留命名（`30a3694`）**：统一 `align_even`、`split_annex_b_nals` 并新增 `is_h264_idr_annex_b`（移除 `mediacodec_codec.rs`、`viewer.rs` 等处重复代码）；将 Windows 已无运行期调用的 `OpenH264Decoder` 收紧为 `#[cfg(any(not(target_os = "windows"), test))]`；将 `MfH264Encoder` 更名为 `MfVideoEncoder` 并移除 `MediaCodecH264Decoder` / `VaapiH264Encoder` / `VaapiH264Decoder` 遗留别名。
+
+### 代码拆分与工程卫生（`92fc86b`、`21ae51e`）
+
+- **按职责拆分 6 个超大单文件（`92fc86b`）**：保持公开 API 100% 不变，将 `codec/mod.rs`（拆出 `annex_b.rs` / `yuv.rs`）、`platform/windows.rs`（拆为 `display.rs` / `capture.rs` / `input.rs`）、`viewer.rs`（拆为 `abr.rs` / `decode_worker.rs` / `tests.rs`）、`host.rs`（拆为 `pipeline.rs` / `tests.rs`）、`dashboard.rs`（拆为 `login.rs` / `pin_modal.rs` / `tests.rs`）及 `session_view/files_drawer.rs`（拆出 `files_helpers.rs`）整理为内聚子模块。
+- **CI Node 24 升级与默认域名清理（`21ae51e`）**：将 `.github/workflows/release.yml` 升级至 `actions/checkout@v7`、`actions/setup-java@v6`、`actions/upload-artifact@v7`、`actions/download-artifact@v8`、`softprops/action-gh-release@v3`；清空 `AppConfig::default().server_host` 并将占位示例域名统一改为 `relay.example.com`。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.8.2-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（与 `v0.7.3–v0.8.1` 服务端完全兼容，已升级者无需重复部署；随包附带 `LICENSE`） |
+| `relaydesk-app-v0.8.2-windows-x86_64.zip` | Windows 10/11 客户端（推荐升级：彻底移除无用 `wgpu`/`naga` 与重复 `windows 0.61`，体积显著精简，内置必选 `relaydesk_ffdec.dll` 与 `LICENSE`） |
+| `relaydesk-app-v0.8.2-linux-x86_64.tar.gz` | Linux 客户端（同步升级至 `v0.8.2`：含结构拆分与配置默认项清理，随包附带 `LICENSE`） |
+| `relaydesk-app-v0.8.2-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）控制端（同步升级至 `v0.8.2`，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.8.1
 
 发布 **RelayDesk v0.8.1**（2027-01-01）—— 针对多并发远程会话与首帧切换耗时发布 3 项通用可靠性修复（零显卡厂商硬编码、无协议变更）：泛化硬编 CBR 失控自愈并按丢包前编码码率检测、`SessionHello` 到达后立即预切解码器、避免并发 DXGI 同输出无效重探。
