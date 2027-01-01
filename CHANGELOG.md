@@ -1,5 +1,42 @@
 # 更新日志 (Changelog)
 
+## v0.8.0
+
+发布 **RelayDesk v0.8.0**（2027-01-01）—— Windows 10+ 控制端全面切换为独立精简 FFmpeg 解码动态库 **`relaydesk_ffdec.dll`**（原生支持 H.264 / H.265 `D3D11VA → DXVA2` 硬解与低延迟软解，清理旧 MF 解码器死代码），并按**被控编码 / 观看解码**重构设置页、新增本机编解码能力探针与确切降级去向提示。
+
+> **升级提示**：
+> 1. 通信协议保持 `v3`（与 `v0.7.3–v0.7.5` 服务端完全兼容，VPS 无需强制重部署）；
+> 2. Windows 客户端新增必选解码动态库 `relaydesk_ffdec.dll`，覆盖升级时请确保与 `relaydesk-app.exe` 位于同一目录（缺失时直接报错，不回退其他解码器）；
+> 3. `config.json` 编解码字段已拆分为被控端 `host_encode_mode` 与控制端 `viewer_video_codec` / `viewer_decode_mode`，旧版 `codec_preference` / `video_codec_preference` 将自动忽略并重置为默认 `Auto`（账号、设备列表、PIN、画质、外观等其余配置无损保留）。
+
+### Windows 精简 FFmpeg 解码库（`relaydesk_ffdec.dll`）与 MF 解码死代码清理（`2c5f32d`、`0a52b13`、`425580b`）
+
+- **独立可复现构建工具（`tools/ffdec-dll/`）**：基于 `vcpkg`（`x64-windows-static-md-release`）静态裁剪 FFmpeg（`libavcodec`、`libavutil`，**LGPL-2.1+**，未启用 GPL / version3），仅保留 H.264 / H.265 解码与 `D3D11VA` / `DXVA2` 硬件加速；产物 `relaydesk_ffdec.dll` 仅 **2.69 MB**、精确导出 6 个 `ffdec_*` C ABI 接口、零非系统外部 DLL 依赖。
+- **动态加载与 fail-fast 策略（`ffmpeg_codec.rs`）**：Windows 端通过 `LoadLibraryExW` 动态加载 `relaydesk_ffdec.dll`（优先 exe 同目录，回退环境变量 `RELAYDESK_FFDEC_DLL`），支持 `D3D11VA → DXVA2 → 低延迟 slice 多线程软解` 自动降级；无 DLL 时直接报错，不再隐式回退 MF 或 OpenH264。
+- **清理旧 Windows MF/DXVA 解码器死代码**：从 `mf_codec.rs` 中移除约 875 行旧解码器与 `CodecBackend::MediaFoundationSoftware` 逻辑，Media Foundation 仅保留用于 Windows 硬件编码。
+- **发行流水线集成**：Windows Release 任务从仓库固定 `ffdec-v1` Release 下载 `relaydesk_ffdec.dll` 并严格校验 SHA-256 后运行测试与打包。
+
+### 按角色重构设置页、本机能力探针与明确降级去向展示（`5104214`、`c57fbce`、`621bfe8`）
+
+- **设置页按角色拆分，消除无效组合**：
+  - 桌面被控端「本机与访问安全 → 画面编码（共享本机）」收敛为 3 档：`自动 (含 H.265)` / `仅 H.264` / `仅软编`；
+  - 跨平台控制端「远程观看与外观」拆分为独立的「解码格式」（`优先 H.265` / `仅 H.264`）与「解码方式」（`自动` / `仅硬解` / `仅软解`）；Android 纯控制端自动隐藏被控编码设置。
+- **本机编解码能力探针与显式降级提示**：新增 `probe_local_capabilities()`（覆盖 Windows MF + FFmpeg、Linux VA-API 与 Android `MediaCodec`），在设置页实时提示当前环境缺失硬编/硬解、H.265 不可靠或缺失 `relaydesk_ffdec.dll` 时的确切降级去向（如 `H.264 硬编 (HW: MediaFoundation)`、`SW: FFmpeg`、`H.264 / SW: OpenH264`）。
+- **连接详情与文档/合规补齐**：
+  - 「连接详情」卡片与复制报告同步展示编码/解码回退目标与原因（包括 FFmpeg 内部 HW→SW 动态降级）；
+  - 将 `CodecError::H264` 展示文案中性化为 `video codec error: {0}`；
+  - 同步更新 `README.md`（H.265/H.264、`relaydesk_ffdec.dll`、Direct2D、协议 v3、LGPL-2.1+ 构建说明），并在 Windows / Linux 发行包中随包附带 `LICENSE`。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.8.0-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（与 `v0.7.3–v0.7.5` 服务端完全兼容，已升级者无需重复部署；随包附带 `LICENSE`） |
+| `relaydesk-app-v0.8.0-windows-x86_64.zip` | Windows 10/11 客户端（推荐升级：内置必选 `relaydesk_ffdec.dll` 支持 H.264/H.265 `D3D11VA`/`DXVA2` 硬解与低延迟软解，含新版设置页与 `LICENSE`） |
+| `relaydesk-app-v0.8.0-linux-x86_64.tar.gz` | Linux 客户端（同步升级至 `v0.8.0`：按角色重构设置页与本机能力降级提示，随包附带 `LICENSE`） |
+| `relaydesk-app-v0.8.0-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）控制端（同步升级至 `v0.8.0`：按角色重构设置页与本机能力降级提示，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.7.5
 
 发布 **RelayDesk v0.7.5**（2026-12-31）—— 彻底修复 Windows 非 D3D12 显卡（如 Glenfly Arise1020、老旧核显、虚拟机/RDP）作为控制端连接时画面黑屏的问题，消除首会话 `wgpu` 渲染器 ~0.7–1.0 秒冷启动卡顿，并修复 Windows 硬件解码低延迟属性与纯软件模式解码 H.264 High Profile 兼容性。
