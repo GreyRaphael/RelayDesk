@@ -1,5 +1,6 @@
 mod desktop_input;
 mod files_drawer;
+mod files_helpers;
 mod popovers;
 mod terminal_panel;
 

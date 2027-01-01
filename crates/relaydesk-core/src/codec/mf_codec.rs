@@ -1,6 +1,7 @@
 #![cfg(target_os = "windows")]
 
 use crate::codec::{
+    align_even,
     AnnexBParamSetInjector, BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoCodec,
     VideoEncoder, WallClockPtsTracker, bgra_to_nv12_packed, mf_encoder_min_qp,
     recommended_mf_output_buf_size, update_if_changed,
@@ -1338,7 +1339,6 @@ fn encode_nv12_into_active(
     }
 }
 
-use super::align_even;
 /// Hardware H.264 / H.265 encoder backed by Windows Media Foundation (NVENC / QSV / AMF / Glenfly).
 pub struct MfVideoEncoder {
     codec: VideoCodec,
