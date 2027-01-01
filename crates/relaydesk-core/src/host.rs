@@ -1544,18 +1544,19 @@ impl SendBackpressureThrottle {
     }
 }
 
-/// Universal runtime health monitor for hardware H.265 encoders (vendor-agnostic).
+/// Universal runtime health monitor for hardware video encoders (vendor-agnostic).
 /// Detects two failure modes that break low-latency remote desktop over relay links:
 /// 1. Sustained CBR bitrate runaway (`>= 4x effective_bps` AND `>= 10 Mbps` across 2 consecutive
-///    2-second motion windows).
-/// 2. Silent runtime `ForceKeyFrame` failure (no IDR emitted within 3 output packets after an
-///    explicit post-startup keyframe request, tolerating up to 2 frames of async pipeline lag).
-struct H265HealthMonitor {
+///    2-second motion windows) on any hardware encoder (H.265 or H.264).
+/// 2. Silent runtime `ForceKeyFrame` failure on hardware H.265 encoders (no IDR emitted within 3
+///    output packets after an explicit post-startup keyframe request, tolerating up to 2 frames of
+///    async pipeline lag).
+struct HwEncoderHealthMonitor {
     cbr_runaway_streak: u8,
     pending_forced_idr_misses: Option<u8>,
 }
 
-impl H265HealthMonitor {
+impl HwEncoderHealthMonitor {
     const CBR_RUNAWAY_MIN_BPS: u64 = 10_000_000;
     const CBR_RUNAWAY_STREAK_LIMIT: u8 = 2;
     const MAX_FORCE_IDR_LAG_MISSES: u8 = 3;
@@ -1604,7 +1605,7 @@ impl H265HealthMonitor {
             self.cbr_runaway_streak = self.cbr_runaway_streak.saturating_add(1);
             if self.cbr_runaway_streak >= Self::CBR_RUNAWAY_STREAK_LIMIT {
                 self.cbr_runaway_streak = 0;
-                return Some("hardware H.265 encoder sustained runaway CBR bitrate");
+                return Some("hardware encoder sustained runaway CBR bitrate");
             }
         } else {
             self.cbr_runaway_streak = 0;
@@ -1629,7 +1630,7 @@ fn run_capture_encode_loop(
 ) {
     let mut applied_bitrate = initial_applied_bitrate;
     let mut backpressure = SendBackpressureThrottle::new();
-    let mut h265_health = H265HealthMonitor::new();
+    let mut hw_health = HwEncoderHealthMonitor::new();
     crate::codec::record_last_negotiated_host_codec(encoder.codec());
     let mut cached_frame: Option<crate::codec::BgraFrame> = preencoded.cached_frame;
     let mut emitted_any_packet = false;
@@ -1646,6 +1647,8 @@ fn run_capture_encode_loop(
     let mut diag_cap_us: u64 = 0;
     let mut diag_encodes: u32 = 0;
     let mut diag_enc_us: u64 = 0;
+    let mut diag_enc_packets: u32 = 0;
+    let mut diag_enc_bytes: u64 = 0;
     let mut diag_packets: u32 = 0;
     let mut diag_bytes: u64 = 0;
     let mut diag_max_bytes: usize = 0;
@@ -1662,6 +1665,8 @@ fn run_capture_encode_loop(
         if reports_idle {
             refinement.on_real_frame(now);
         }
+        diag_enc_packets = diag_enc_packets.saturating_add(1);
+        diag_enc_bytes = diag_enc_bytes.saturating_add(pkt_len as u64);
         let wf = WireFrame::Video(pkt.into_video_frame(now_ms()));
         if video_tx.try_send(wf).is_err() {
             diag_tx_drops = diag_tx_drops.saturating_add(1);
@@ -1707,7 +1712,7 @@ fn run_capture_encode_loop(
                         consecutive_encode_errors = 0;
                         prime_frames_left = 0;
                         refinement.reset();
-                        h265_health.reset();
+                        hw_health.reset();
                         ctrl.request_keyframe();
                         info!(
                             codec = encoder.codec().label(),
@@ -1920,7 +1925,7 @@ fn run_capture_encode_loop(
                     && effective_enc_cfg.preference == crate::codec::CodecPreference::Auto
                     && backend_kind != crate::codec::CodecBackend::OpenH264;
                 if monitor_h265 && idr && emitted_any_packet {
-                    h265_health.on_forced_idr_requested();
+                    hw_health.on_forced_idr_requested();
                 }
                 let use_repeat = !idr
                     && matches!(
@@ -1955,7 +1960,7 @@ fn run_capture_encode_loop(
                         encoder = Box::new(crate::codec::OpenH264Encoder::new(sw_cfg));
                         backend_kind = crate::codec::CodecBackend::OpenH264;
                         crate::codec::record_last_negotiated_host_codec(encoder.codec());
-                        h265_health.reset();
+                        hw_health.reset();
                         consecutive_encode_errors = 0;
                         prime_frames_left = 0;
                         encode_res = encoder.encode(bgra, true);
@@ -1974,7 +1979,7 @@ fn run_capture_encode_loop(
                         }
                         if monitor_h265
                             && encoder.codec() == VideoCodec::H265
-                            && let Some(reason) = h265_health.on_packet_emitted(pkt_is_idr)
+                            && let Some(reason) = hw_health.on_packet_emitted(pkt_is_idr)
                         {
                             crate::codec::mark_hw_h265_encoder_unreliable(reason);
                             ctrl.request_codec_switch(VideoCodec::H264);
@@ -1982,6 +1987,8 @@ fn run_capture_encode_loop(
                         if let Some(FrameOrigin::Refine(kind)) = frame_origin {
                             refinement.on_step_result(kind, Some(pkt_len), backend_kind);
                         }
+                        diag_enc_packets = diag_enc_packets.saturating_add(1);
+                        diag_enc_bytes = diag_enc_bytes.saturating_add(pkt_len as u64);
                         let ts = now_ms();
                         let wf = WireFrame::Video(pkt.into_video_frame(ts));
                         if video_tx.try_send(wf).is_err() {
@@ -2034,34 +2041,57 @@ fn run_capture_encode_loop(
                     .as_secs_f64()
                     .max(0.1);
                 let actual_bps = ((diag_bytes as f64 * 8.0) / elapsed_s) as u64;
+                let encoded_bps = ((diag_enc_bytes as f64 * 8.0) / elapsed_s) as u64;
                 // Bitrate overshoot guard: if sustained motion (>=8 frames / 2s) exceeds 2.5x the
                 // active bitrate target (e.g. a driver with loose CBR control), step down the
                 // encoder target to protect relay links without forcing an extra IDR.
-                if diag_packets >= 8
-                    && actual_bps > (applied_bitrate as u64).saturating_mul(5) / 2
+                if diag_enc_packets >= 8
+                    && encoded_bps > (applied_bitrate as u64).saturating_mul(5) / 2
                 {
                     backpressure.on_congestion(now_diag, applied_bitrate);
                     debug!(
                         codec = encoder.codec().label(),
-                        actual_kbps = (actual_bps / 1000) as u32,
+                        actual_kbps = (encoded_bps / 1000) as u32,
                         effective_bps = applied_bitrate,
                         capped_bps = backpressure.effective_bitrate(now_diag, desired_bps),
                         "host video bitrate overshoot detected; stepping down target bitrate"
                     );
                 }
-                if encoder.codec() == VideoCodec::H265
-                    && effective_enc_cfg.preference == crate::codec::CodecPreference::Auto
+                if effective_enc_cfg.preference == crate::codec::CodecPreference::Auto
                     && backend_kind != crate::codec::CodecBackend::OpenH264
                     && let Some(reason) =
-                        h265_health.on_telemetry_window(diag_packets, actual_bps, applied_bitrate)
+                        hw_health.on_telemetry_window(diag_enc_packets, encoded_bps, applied_bitrate)
                 {
-                    warn!(
-                        actual_kbps = (actual_bps / 1000) as u32,
-                        effective_bps = applied_bitrate,
-                        "hardware H.265 encoder failed CBR health check; switching session to H.264"
-                    );
-                    crate::codec::mark_hw_h265_encoder_unreliable(reason);
-                    ctrl.request_codec_switch(VideoCodec::H264);
+                    if encoder.codec() == VideoCodec::H265 {
+                        warn!(
+                            actual_kbps = (encoded_bps / 1000) as u32,
+                            effective_bps = applied_bitrate,
+                            "hardware H.265 encoder failed CBR health check; switching session to H.264"
+                        );
+                        crate::codec::mark_hw_h265_encoder_unreliable(reason);
+                        ctrl.request_codec_switch(VideoCodec::H264);
+                    } else {
+                        warn!(
+                            codec = encoder.codec().label(),
+                            encoder = backend_kind.label(),
+                            encoded_kbps = (encoded_bps / 1000) as u32,
+                            effective_bps = applied_bitrate,
+                            "hardware H.264 encoder failed CBR health check; falling back to OpenH264 for this session"
+                        );
+                        let mut sw_cfg = effective_enc_cfg;
+                        sw_cfg.bitrate_bps = applied_bitrate;
+                        encoder = Box::new(crate::codec::OpenH264Encoder::new(sw_cfg));
+                        if reports_idle {
+                            encoder.set_skip_identical_frames(false);
+                        }
+                        backend_kind = crate::codec::CodecBackend::OpenH264;
+                        crate::codec::record_last_negotiated_host_codec(encoder.codec());
+                        hw_health.reset();
+                        consecutive_encode_errors = 0;
+                        prime_frames_left = 0;
+                        refinement.reset();
+                        ctrl.request_keyframe();
+                    }
                 }
                 if tracing::enabled!(tracing::Level::DEBUG)
                     && (diag_captures > 0 || diag_encodes > 0 || diag_tx_drops > 0)
@@ -2101,6 +2131,8 @@ fn run_capture_encode_loop(
                 diag_cap_us = 0;
                 diag_encodes = 0;
                 diag_enc_us = 0;
+                diag_enc_packets = 0;
+                diag_enc_bytes = 0;
                 diag_packets = 0;
                 diag_bytes = 0;
                 diag_max_bytes = 0;
@@ -2564,15 +2596,17 @@ mod tests {
     }
 
     #[test]
-    fn h265_health_monitor_detects_cbr_runaway_and_broken_force_idr_with_async_lag_tolerance() {
-        let mut mon = H265HealthMonitor::new();
+    fn hw_encoder_health_monitor_detects_cbr_runaway_and_broken_force_idr_with_async_lag_tolerance() {
+        let mut mon = HwEncoderHealthMonitor::new();
 
         // Transient single-window spike or sub-10Mbps motion must NOT trip fallback.
         assert!(mon.on_telemetry_window(20, 18_000_000, 3_000_000).is_none());
         assert!(mon.on_telemetry_window(20, 3_500_000, 2_000_000).is_none());
         assert!(mon.on_telemetry_window(20, 9_500_000, 1_500_000).is_none());
 
-        // Two consecutive 2s motion windows >= 4x effective_bps AND >= 10 Mbps must trip.
+        // Reset clears a partial CBR runaway streak so two fresh consecutive windows are required.
+        assert!(mon.on_telemetry_window(20, 16_000_000, 2_700_000).is_none());
+        mon.reset();
         assert!(mon.on_telemetry_window(20, 16_000_000, 2_700_000).is_none());
         assert!(mon.on_telemetry_window(20, 25_000_000, 1_890_000).is_some());
 

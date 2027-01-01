@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -989,6 +989,38 @@ pub fn invoke_send_sas_local() -> Result<()> {
     Ok(())
 }
 
+const MAX_TRACKED_DXGI_OUTPUTS: usize = 16;
+static ACTIVE_DXGI_OUTPUTS: [AtomicUsize; MAX_TRACKED_DXGI_OUTPUTS] =
+    [const { AtomicUsize::new(0) }; MAX_TRACKED_DXGI_OUTPUTS];
+
+struct DxgiDuplicationLease {
+    output_index: usize,
+}
+
+impl DxgiDuplicationLease {
+    fn acquire(output_index: u32) -> Self {
+        let idx = output_index as usize;
+        if let Some(slot) = ACTIVE_DXGI_OUTPUTS.get(idx) {
+            slot.fetch_add(1, Ordering::AcqRel);
+        }
+        Self { output_index: idx }
+    }
+}
+
+impl Drop for DxgiDuplicationLease {
+    fn drop(&mut self) {
+        if let Some(slot) = ACTIVE_DXGI_OUTPUTS.get(self.output_index) {
+            slot.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn is_dxgi_output_held_in_process(output_index: u32) -> bool {
+    ACTIVE_DXGI_OUTPUTS
+        .get(output_index as usize)
+        .is_some_and(|slot| slot.load(Ordering::Acquire) > 0)
+}
+
 struct DuplicationState {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -1000,6 +1032,9 @@ struct DuplicationState {
     displays: Vec<DisplayInfo>,
     device_names: Vec<Vec<u16>>,
     active_index: u32,
+    // Keep last: Rust drops struct fields in declaration order so `duplication` is released
+    // before decrementing `ACTIVE_DXGI_OUTPUTS`.
+    _lease: DxgiDuplicationLease,
 }
 
 /// Shared active monitor rectangle updated by `WindowsDxgiCapturer` whenever the user
@@ -1082,7 +1117,13 @@ impl WindowsDxgiCapturer {
         // Keep DXGI capture on its own dedicated (cached) D3D11 device so `CopyResource` +
         // synchronous `Map(D3D11_MAP_READ)` never contend on `IMFDXGIDeviceManager` with the
         // async Media Foundation H.264 encoder, while avoiding ~120ms cold device creation.
-        let mut init_res = init_duplication(0, None);
+        let mut init_res = if is_dxgi_output_held_in_process(0) {
+            Err(anyhow::anyhow!(
+                "DXGI output 0 already held by another active session in this process"
+            ))
+        } else {
+            init_duplication(0, None)
+        };
         // Only auto-plug a virtual monitor when DXGI confirms zero attached outputs — never
         // on lock-screen `E_ACCESSDENIED` or RDP `DXGI_ERROR_UNSUPPORTED`.
         if init_res
@@ -1223,9 +1264,10 @@ impl WindowsDxgiCapturer {
             return true;
         }
         if self.gdi_fallback_active
-            && self
-                .last_dxgi_reprobe_at
-                .is_some_and(|t| t.elapsed() < DXGI_REPROBE_INTERVAL)
+            && (is_dxgi_output_held_in_process(self.active_index)
+                || self
+                    .last_dxgi_reprobe_at
+                    .is_some_and(|t| t.elapsed() < DXGI_REPROBE_INTERVAL))
         {
             return false;
         }
@@ -1601,6 +1643,7 @@ fn open_duplication_on_device(
             displays,
             device_names,
             active_index,
+            _lease: DxgiDuplicationLease::acquire(active_index),
         })
     }
 }
@@ -2713,5 +2756,29 @@ impl InputInjector for WindowsInputInjector {
         anyhow::bail!(
             "Ctrl+Alt+Del 需要被控端安装并运行 RelayDesk Windows 服务（请在被控端「设置」中一键安装服务）"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dxgi_duplication_lease_tracks_active_output_and_ignores_out_of_range() {
+        let test_idx = (MAX_TRACKED_DXGI_OUTPUTS - 1) as u32;
+        assert!(!is_dxgi_output_held_in_process(test_idx));
+        {
+            let _lease_a = DxgiDuplicationLease::acquire(test_idx);
+            assert!(is_dxgi_output_held_in_process(test_idx));
+            {
+                let _lease_b = DxgiDuplicationLease::acquire(test_idx);
+                assert!(is_dxgi_output_held_in_process(test_idx));
+            }
+            assert!(is_dxgi_output_held_in_process(test_idx));
+        }
+        assert!(!is_dxgi_output_held_in_process(test_idx));
+
+        let _oob = DxgiDuplicationLease::acquire(99);
+        assert!(!is_dxgi_output_held_in_process(99));
     }
 }

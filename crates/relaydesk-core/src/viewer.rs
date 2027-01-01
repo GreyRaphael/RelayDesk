@@ -1011,6 +1011,11 @@ struct EncodedVideoInput {
     data: bytes::Bytes,
 }
 
+enum DecodeWorkItem {
+    PrepareCodec(VideoCodec),
+    Packet(EncodedVideoInput),
+}
+
 /// Stateful H.264 / H.265 decode worker managing asynchronous HW decoders (e.g. Android MediaCodec),
 /// dynamic codec switching, steady-state `poll_output()` draining, and transparent fallback.
 struct VideoDecodeWorker {
@@ -1260,6 +1265,74 @@ impl VideoDecodeWorker {
         }
     }
 
+    fn ensure_codec(
+        &mut self,
+        codec: VideoCodec,
+        event_tx: &mpsc::Sender<ViewerEvent>,
+        cmd_tx: &mpsc::Sender<ViewerCommand>,
+    ) -> bool {
+        if codec == self.active_codec {
+            return true;
+        }
+        if codec == VideoCodec::H265 && self.h265_fallback_requested {
+            // Drop stale in-flight H.265 frames while waiting for host's H.264 IDR.
+            return false;
+        }
+        match create_decoder_for(codec, self.codec_pref) {
+            Ok((dec, backend)) => {
+                info!(
+                    codec = codec.label(),
+                    decoder = backend.label(),
+                    "switched viewer decoder to match incoming video stream"
+                );
+                self.decoder = dec;
+                self.active_codec = codec;
+                self.backend = backend;
+                self.decoded_any = false;
+                self.last_idr_nal = None;
+                self.consecutive_errors = 0;
+                self.silent_packets_without_frame = 0;
+                self.stalled_hw_since = None;
+                self.hw_pending_since = None;
+                let _ = event_tx.try_send(ViewerEvent::VideoCodecChanged(codec));
+                let _ = event_tx.try_send(ViewerEvent::DecoderChanged(backend.label()));
+                true
+            }
+            Err(e) => {
+                warn!(
+                    codec = codec.label(),
+                    error = %e,
+                    "failed to switch viewer decoder"
+                );
+                if codec == VideoCodec::H265 && !self.h265_fallback_requested {
+                    self.fallback_from_h265_to_h264(
+                        "H.265 decoder initialization failed",
+                        event_tx,
+                        cmd_tx,
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    fn handle_item(
+        &mut self,
+        item: DecodeWorkItem,
+        event_tx: &mpsc::Sender<ViewerEvent>,
+        cmd_tx: &mpsc::Sender<ViewerCommand>,
+        frames_decoded: &AtomicU64,
+    ) {
+        match item {
+            DecodeWorkItem::PrepareCodec(codec) => {
+                let _ = self.ensure_codec(codec, event_tx, cmd_tx);
+            }
+            DecodeWorkItem::Packet(pkt) => {
+                self.decode_packet(pkt, event_tx, cmd_tx, frames_decoded);
+            }
+        }
+    }
+
     fn decode_packet(
         &mut self,
         pkt: EncodedVideoInput,
@@ -1267,46 +1340,8 @@ impl VideoDecodeWorker {
         cmd_tx: &mpsc::Sender<ViewerCommand>,
         frames_decoded: &AtomicU64,
     ) {
-        if pkt.codec != self.active_codec {
-            if pkt.codec == VideoCodec::H265 && self.h265_fallback_requested {
-                // Drop stale in-flight H.265 frames while waiting for host's H.264 IDR.
-                return;
-            }
-            match create_decoder_for(pkt.codec, self.codec_pref) {
-                Ok((dec, backend)) => {
-                    info!(
-                        codec = pkt.codec.label(),
-                        decoder = backend.label(),
-                        "switched viewer decoder to match incoming video stream"
-                    );
-                    self.decoder = dec;
-                    self.active_codec = pkt.codec;
-                    self.backend = backend;
-                    self.decoded_any = false;
-                    self.last_idr_nal = None;
-                    self.consecutive_errors = 0;
-                    self.silent_packets_without_frame = 0;
-                    self.stalled_hw_since = None;
-                    self.hw_pending_since = None;
-                    let _ = event_tx.try_send(ViewerEvent::VideoCodecChanged(pkt.codec));
-                    let _ = event_tx.try_send(ViewerEvent::DecoderChanged(backend.label()));
-                }
-                Err(e) => {
-                    warn!(
-                        codec = pkt.codec.label(),
-                        error = %e,
-                        "failed to switch viewer decoder"
-                    );
-                    if pkt.codec == VideoCodec::H265 && !self.h265_fallback_requested {
-                        self.fallback_from_h265_to_h264(
-                            "H.265 decoder initialization failed",
-                            event_tx,
-                            cmd_tx,
-                        );
-                    }
-                    return;
-                }
-            }
+        if !self.ensure_codec(pkt.codec, event_tx, cmd_tx) {
+            return;
         }
 
         let cache_idr = cfg!(target_os = "windows") || self.active_codec == VideoCodec::H264;
@@ -1413,15 +1448,15 @@ impl VideoDecodeWorker {
 
     fn run_loop(
         mut self,
-        raw_nal_rx: std::sync::mpsc::Receiver<EncodedVideoInput>,
+        raw_nal_rx: std::sync::mpsc::Receiver<DecodeWorkItem>,
         event_tx: &mpsc::Sender<ViewerEvent>,
         cmd_tx: &mpsc::Sender<ViewerCommand>,
         frames_decoded: &AtomicU64,
     ) {
         loop {
-            let pkt = if self.needs_async_poll() {
+            let item = if self.needs_async_poll() {
                 match raw_nal_rx.recv_timeout(self.poll_interval) {
-                    Ok(pkt) => pkt,
+                    Ok(item) => item,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         self.poll_async_output(event_tx, cmd_tx, frames_decoded);
                         continue;
@@ -1430,11 +1465,11 @@ impl VideoDecodeWorker {
                 }
             } else {
                 match raw_nal_rx.recv() {
-                    Ok(pkt) => pkt,
+                    Ok(item) => item,
                     Err(_) => break,
                 }
             };
-            self.decode_packet(pkt, event_tx, cmd_tx, frames_decoded);
+            self.handle_item(item, event_tx, cmd_tx, frames_decoded);
         }
     }
 }
@@ -1442,6 +1477,7 @@ impl VideoDecodeWorker {
 struct ViewerControlState<'a> {
     kind: TransportKind,
     decoder_label: &'static str,
+    decode_tx: std::sync::mpsc::SyncSender<DecodeWorkItem>,
     event_tx: &'a mpsc::Sender<ViewerEvent>,
     cmd_tx: &'a mpsc::Sender<ViewerCommand>,
     latest_mouse: &'a Arc<Mutex<Option<(f32, f32)>>>,
@@ -1682,6 +1718,9 @@ async fn handle_host_control_msg(
                     video_codec,
                 })
                 .await;
+            let _ = st
+                .decode_tx
+                .try_send(DecodeWorkItem::PrepareCodec(video_codec));
         }
         ControlMsg::DisplayList {
             displays,
@@ -1904,7 +1943,7 @@ async fn handle_viewer_clipboard_change(
 }
 
 struct DecodeLoopParams {
-    raw_nal_rx: std::sync::mpsc::Receiver<EncodedVideoInput>,
+    raw_nal_rx: std::sync::mpsc::Receiver<DecodeWorkItem>,
     event_tx: mpsc::Sender<ViewerEvent>,
     cmd_tx: mpsc::Sender<ViewerCommand>,
     frames_decoded: Arc<AtomicU64>,
@@ -2070,7 +2109,8 @@ async fn run_viewer_transport(
     // Dedicated blocking video decode thread (reuses the pre-warmed decoder started alongside
     // network handshakes when available) and non-blocking video receive task started immediately.
     let (raw_nal_tx, raw_nal_rx) =
-        std::sync::mpsc::sync_channel::<EncodedVideoInput>(VIDEO_DECODE_QUEUE_CAP);
+        std::sync::mpsc::sync_channel::<DecodeWorkItem>(VIDEO_DECODE_QUEUE_CAP);
+    let decode_ctrl_tx = raw_nal_tx.clone();
     let prewarmed =
         prewarmed_decoder.unwrap_or_else(|| PrewarmedDecoder::spawn(preferred_codec, codec_pref));
     let (init_rx, decode_thread) = prewarmed.attach(DecodeLoopParams {
@@ -2098,7 +2138,7 @@ async fn run_viewer_transport(
                     keyframe: vf.keyframe,
                     data: vf.data,
                 };
-                if raw_nal_tx.try_send(input).is_err() {
+                if raw_nal_tx.try_send(DecodeWorkItem::Packet(input)).is_err() {
                     drops_v.fetch_add(1, Ordering::Relaxed);
                     if should_request_overflow_idr(&mut last_overflow_idr, Instant::now()) {
                         let _ = cmd_for_idr.try_send(ViewerCommand::SendControl(
@@ -2113,8 +2153,10 @@ async fn run_viewer_transport(
     let decoder_label = match init_rx.await {
         Ok(Ok(label)) => label,
         Ok(Err(err)) => {
+            drop(decode_ctrl_tx);
             ctrl_tx.close().await;
             video_task.abort();
+            let _ = video_task.await;
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = decode_thread.join();
             })
@@ -2122,8 +2164,10 @@ async fn run_viewer_transport(
             return TransportExit::fatal(format!("视频解码器初始化失败：{err}"));
         }
         Err(_) => {
+            drop(decode_ctrl_tx);
             ctrl_tx.close().await;
             video_task.abort();
+            let _ = video_task.await;
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = decode_thread.join();
             })
@@ -2148,6 +2192,7 @@ async fn run_viewer_transport(
     let mut st = ViewerControlState {
         kind,
         decoder_label,
+        decode_tx: decode_ctrl_tx,
         event_tx,
         cmd_tx,
         latest_mouse,
@@ -2312,8 +2357,10 @@ async fn run_viewer_transport(
     if let Ok(mut q) = pending_releases.lock() {
         q.clear();
     }
+    drop(st);
     ctrl_tx.close().await;
     video_task.abort();
+    let _ = video_task.await;
     let _ = tokio::task::spawn_blocking(move || {
         let _ = decode_thread.join();
     })
@@ -3014,13 +3061,13 @@ mod tests {
         let attached_label = label_rx.await.unwrap().unwrap();
         assert!(attached_label.starts_with("SW: "), "got {attached_label}");
         raw_tx
-            .send(EncodedVideoInput {
+            .send(DecodeWorkItem::Packet(EncodedVideoInput {
                 codec: pkt.codec,
                 width: pkt.width,
                 height: pkt.height,
                 keyframe: pkt.keyframe,
                 data: pkt.data,
-            })
+            }))
             .unwrap();
         let ev = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
             .await
@@ -3032,5 +3079,45 @@ mod tests {
         tokio::task::spawn_blocking(move || handle.join().unwrap())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn video_decode_worker_prepare_codec_preswitches_before_first_packet() {
+        let hevc_dec = MockAsyncHwDecoder {
+            decode_responses: VecDeque::new(),
+            poll_responses: VecDeque::new(),
+        };
+        let mut worker = VideoDecodeWorker::new(
+            Box::new(hevc_dec),
+            VideoCodec::H265,
+            CodecBackend::FfmpegSoftware,
+            CodecPreference::SoftwareOnly,
+        );
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let frames = AtomicU64::new(0);
+
+        worker.handle_item(
+            DecodeWorkItem::PrepareCodec(VideoCodec::H264),
+            &ev_tx,
+            &cmd_tx,
+            &frames,
+        );
+        assert_eq!(worker.active_codec, VideoCodec::H264);
+        assert!(matches!(
+            ev_rx.try_recv(),
+            Ok(ViewerEvent::VideoCodecChanged(VideoCodec::H264))
+        ));
+        assert!(matches!(ev_rx.try_recv(), Ok(ViewerEvent::DecoderChanged(_))));
+        assert!(ev_rx.try_recv().is_err());
+
+        // Re-preparing the already-active codec is a no-op emitting no extra events.
+        worker.handle_item(
+            DecodeWorkItem::PrepareCodec(VideoCodec::H264),
+            &ev_tx,
+            &cmd_tx,
+            &frames,
+        );
+        assert!(ev_rx.try_recv().is_err());
     }
 }
