@@ -266,12 +266,23 @@ impl Tr {
 
         match (dmode, vcodec) {
             (CodecPreference::Auto, VideoCodecPreference::Auto) => match (hw_h265, hw_h264, sw_h265) {
-                (Some(h265), _, sw) => {
-                    let sw_target = sw.unwrap_or(sw_h264);
+                (Some(h265), _, Some(sw265)) => {
                     let msg = if self.is_zh() {
-                        format!("本机解码：H.265 / H.264 优先 {h265}，异常自动降级至 {sw_target}")
+                        format!("本机解码：H.265 / H.264 优先 {h265}，异常自动降级至 {sw265}")
                     } else {
-                        format!("Decode: H.265 / H.264 prefer {h265}, fallback to {sw_target}")
+                        format!("Decode: H.265 / H.264 prefer {h265}, fallback to {sw265}")
+                    };
+                    (msg, StatusTone::Normal)
+                }
+                (Some(h265), _, None) => {
+                    let msg = if self.is_zh() {
+                        format!(
+                            "本机解码：H.265 / H.264 优先 {h265}，异常自动降级至 H.264 / {sw_h264}"
+                        )
+                    } else {
+                        format!(
+                            "Decode: H.265 / H.264 prefer {h265}, fallback to H.264 / {sw_h264}"
+                        )
                     };
                     (msg, StatusTone::Normal)
                 }
@@ -759,5 +770,24 @@ mod tests {
             &mobile_caps,
         );
         assert!(detail.contains("SW: OpenH264"), "got: {detail}");
+        let (auto_msg, auto_tone) = zh.viewer_decode_status(
+            VideoCodecPreference::Auto,
+            CodecPreference::Auto,
+            &mobile_caps,
+        );
+        assert_eq!(auto_tone, StatusTone::Normal);
+        assert!(
+            auto_msg.contains("H.264 / SW: OpenH264"),
+            "got: {auto_msg}"
+        );
+        let (auto_msg_en, _) = en.viewer_decode_status(
+            VideoCodecPreference::Auto,
+            CodecPreference::Auto,
+            &mobile_caps,
+        );
+        assert!(
+            auto_msg_en.contains("H.264 / SW: OpenH264"),
+            "got: {auto_msg_en}"
+        );
     }
 }

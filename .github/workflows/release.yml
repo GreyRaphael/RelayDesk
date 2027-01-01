@@ -102,12 +102,12 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           mkdir -p dist stage-app stage-server/deploy
-          cp target/release/relaydesk-app README.md stage-app/
+          cp target/release/relaydesk-app README.md LICENSE stage-app/
           cp crates/relaydesk-app/assets/io.relaydesk.app.png crates/relaydesk-app/assets/io.relaydesk.app.desktop stage-app/
           cp crates/relaydesk-ui/assets/icon.svg stage-app/io.relaydesk.app.svg
           tar -czf "dist/relaydesk-app-${TAG}-linux-x86_64.tar.gz" -C stage-app .
 
-          cp target/x86_64-unknown-linux-musl/release/relaydesk-server README.md stage-server/
+          cp target/x86_64-unknown-linux-musl/release/relaydesk-server README.md LICENSE stage-server/
           cp deploy/Caddyfile deploy/relaydesk-server.service stage-server/deploy/
           tar -czf "dist/relaydesk-server-${TAG}-linux-x86_64-musl.tar.gz" -C stage-server .
 
@@ -187,7 +187,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist, stage-app | Out-Null
-          Copy-Item target\release\relaydesk-app.exe, relaydesk_ffdec.dll, README.md -Destination stage-app\
+          Copy-Item target\release\relaydesk-app.exe, relaydesk_ffdec.dll, README.md, LICENSE -Destination stage-app\
           Copy-Item target\release\relaydesk-app-cli.exe -Destination stage-app\relaydesk-app.com
           Copy-Item crates\relaydesk-app\assets\icon.ico -Destination stage-app\icon.ico
           Copy-Item usbmmidd_v2 -Destination stage-app\usbmmidd_v2 -Recurse

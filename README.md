@@ -4,24 +4,25 @@
 
 - **原生 HTTPS / WSS 穿透**：被控端与控制端全部主动出站连接 `wss://remote.gewei.fun`（支持 `443` 或自定义端口如 `https://remote.gewei.fun:8443`，通过 VPS 上 Caddy 反代；启用 TLS 会话复用与 HTTP 长连接池），无需额外部署 `wstunnel` 或配置端口转发；同时支持企业 HTTP `CONNECT` 代理。
 - **智能局域网免中继直连**：服务端按被控端与控制端公网源 IP 自动比对过滤不可达内网候选（跨网 0 ms 直接发起 WSS 中继）；同公网/同网段下并发竞速直连 TCP（仅匹配本地子网时给予 35 ms 优先窗口，否则 0 ms 并发，400 ms 超时回落 WSS 中继），并支持纯局域网 UDP 发现及手动 `IP:Port` 直连。
-- **低首帧硬编硬解与自适应画质**：H.264 支持平台硬件加速（Windows Media Foundation NVENC/QSV/AMF/DXVA、Linux 运行时动态探测 VA-API、Android `MediaCodec` 硬解），不可用时自动无缝回落至 `OpenH264` + SIMD `yuvutils-rs` 软编软解。结合**跨会话 D3D11/MFT 预热缓存、握手期预抓预编首帧 IDR、控制端并行预创建解码器、相对 RTT 基准 ABR 与滚动静止后清晰度精修补帧**，大幅压低首帧与重连延迟。可在「设置 → 画质与外观」统一配置**默认画质模式**（`自动 / 流畅 / 均衡 / 高清`，持久化并实时生效）与**编解码后端**（`Auto (HW -> SW)` / `Software (OpenH264)` / `Hardware Only`）。
+- **低首帧 H.265/H.264 硬编硬解与自适应画质**：全链路支持 **H.265 (HEVC) 与 H.264** 自动协商与运行期回退——Windows 被控端采用 Media Foundation 硬编（H.265/H.264，内置待命行为验证与运行期健康自愈，异常依次降级至 H.264 硬编 / `OpenH264` 软编）；Windows 控制端通过独立精简 FFmpeg 解码库 `relaydesk_ffdec.dll` 解码（`D3D11VA → DXVA2` 硬解，支持 H.265/H.264，异常或指定时使用 FFmpeg 低延迟软解；缺失 DLL 时直接报错，不做隐式回退）；Linux 运行时动态探测 VA-API（H.265/H.264 硬编硬解）并辅以 `OpenH264` 软编软解；Android 使用 `MediaCodec` H.265/H.264 硬解（异常回退 `OpenH264`）。结合**跨会话预热缓存、握手期预抓预编首帧 IDR、控制端并行预创建解码器、相对 RTT 基准 ABR 与滚动静止后清晰度精修补帧**，大幅压低首帧与重连延迟。设置页按角色拆分：「本机与访问安全 → 画面编码（共享本机）」（`自动 (含 H.265)` / `仅 H.264` / `仅软编`）与「远程观看与外观 → 画质模式 / 解码格式 / 解码方式」，实时展示本机硬件能力与确切降级去向。
 - **桌面双平台互控 + Android 控制端**：
-  - **Windows 10+（控制端 + 被控端）**：DXGI Desktop Duplication 多显示器抓屏 + GDI 静止首帧/无头兜底 + 硬件光标同步渲染 + 虚拟桌面坐标 `SendInput` 注入；内置 **Windows 虚拟显示器（usbmmidd_v2，无头主机接入时自动启用）**、**被控端黑屏防偷窥**，并支持以 **Windows Service (`LocalSystem`)** 托管运行，实现**远程锁屏解锁、`Ctrl+Alt+Del` (`SendSAS`) 与 UAC 安全桌面穿透**。
+  - **Windows 10+（控制端 + 被控端）**：DXGI Desktop Duplication 多显示器抓屏 + GDI 静止首帧/无头兜底 + 硬件光标同步渲染 + 虚拟桌面坐标 `SendInput` 注入；控制端采用**原生 Direct2D 内联视频渲染**（全显卡通用，彻底解决非 D3D12 显卡黑屏与冷启动延迟），并随包附带必选解码库 **`relaydesk_ffdec.dll`**；内置 **Windows 虚拟显示器（usbmmidd_v2，无头主机接入时自动启用）**、**被控端黑屏防偷窥**，并支持以 **Windows Service (`LocalSystem`)** 托管运行，实现**远程锁屏解锁、`Ctrl+Alt+Del` (`SendSAS`) 与 UAC 安全桌面穿透**。
   - **Linux（控制端 + 被控端，X11 + 默认启用 Wayland PipeWire）**：基于 `xdg-desktop-portal`（`RemoteDesktop` + `ScreenCast` 多屏联合会话 + `restore_token` 持久化）+ 默认启用的 PipeWire 画面采集，以及 X11 `x11rb` 兜底，无需 root 权限。
-  - **Android（ARMv8 `arm64-v8a`，纯控制端）**：仅作为远程控制端（不包含任何被控端后台服务、抓屏或输入注入代码），支持 `MediaCodec` H.264 硬解与并行预热、鼠标模式（单指移动/轻触左键/长按右键/双击拖选/三指滚轮/双指缩放与平移、可选右侧滚轮与底部 L/R 键）与激活输入两态交互、多显示器切换、快捷组合键与 `Fn → F1–F12`、中文 IME 输入条、新版远端文件浏览（右侧竖三点操作菜单）与全屏远端原生终端。
+  - **Android（ARMv8 `arm64-v8a`，纯控制端）**：仅作为远程控制端（不包含任何被控端后台服务、抓屏或输入注入代码），支持 `MediaCodec` H.265/H.264 硬解与并行预热、鼠标模式（单指移动/轻触左键/长按右键/双击拖选/三指滚轮/双指缩放与平移、可选右侧滚轮与底部 L/R 键）与激活输入两态交互、多显示器切换、快捷组合键与 `Fn → F1–F12`、中文 IME 输入条、新版远端文件浏览（右侧竖三点操作菜单）与全屏远端原生终端。
 - **远程原生终端与 TCP 端口转发**：内嵌原生 PTY 终端（支持分屏/全屏及 Windows 原生 ConPTY / Linux PTY，自动处理重定向父进程 stdio 隔离与退出尾包刷新），桌面端内置远端 TCP 隧道转发（无需额外 SSH 客户端）。
-- **文件传输、富剪贴板与诊断信息**：内置折叠式远端文件浏览器（右侧竖三点行操作菜单支持下载/重命名/删除，以及上传/拖拽上传/目录递归传输/冲突策略/新建目录，64KB 流控分块不阻塞键鼠）；桌面端支持**文本、PNG 截图图片、以及跨机 `Ctrl+C` / `Ctrl+V` 文件剪贴板自动同步**；会话内「连接详情」支持**一键复制全部诊断信息**及文本选中，便于排查网络与编解码状态。
-- **纯 Rust 原生 GUI（`nsh` + `wgpu`）**：采用 [Native Shell (`nsh`)](https://github.com/longbridge/nsh) 构建统一纯 Rust UI（Windows 原生 Win32/Direct2D、Linux 原生 GTK 4、Android 原生 View + JNI），远端画面通过 `nsh-gpu` (`wgpu`) 直接在 GPU 渲染并叠加软件光标，无 QuickJS/WebView 运行时开销。
+- **文件传输、富剪贴板与诊断信息**：内置折叠式远端文件浏览器（右侧竖三点行操作菜单支持下载/重命名/删除，以及上传/拖拽上传/目录递归传输/冲突策略/新建目录，64KB 流控分块不阻塞键鼠）；桌面端支持**文本、PNG 截图图片、以及跨机 `Ctrl+C` / `Ctrl+V` 文件剪贴板自动同步**；会话内「连接详情」支持**一键复制全部诊断信息**及文本选中（发生编码或解码降级时同步展示具体降级去向与原因），便于排查网络与编解码状态。
+- **纯 Rust 原生 GUI（`nsh` + Direct2D / `wgpu`）**：采用 [Native Shell (`nsh`)](https://github.com/longbridge/nsh) 构建统一纯 Rust UI（Windows 原生 Win32/Direct2D、Linux 原生 GTK 4、Android 原生 View + JNI），Windows 端通过原生 Direct2D (`relaydesk.video`) 直接渲染，Linux 与 Android 端通过 `nsh-gpu` (`wgpu`) 在 GPU 渲染并叠加软件光标，无 QuickJS/WebView 运行时开销。
 
 ---
 
 ## 目录结构
 
-- `crates/relaydesk-proto` — 紧凑二进制帧协议（协议 v2 握手校验）、统一键码表、REST/WS 信令 DTO
-- `crates/relaydesk-server` — VPS 中继服务端（SQLite 账号管理、Argon2/JWT 认证、源 IP 比对过滤内网候选、双通道 `video`/`ctrl` WSS 转发与有界丢帧）
-- `crates/relaydesk-core` — 客户端核心（无 UI 依赖：WSS/LAN 并发竞速传输、OpenH264/MF/VA-API/MediaCodec 编解码与预热缓存、Win10/Wayland/X11 平台后端、Android 纯控制端适配、剪贴板、PTY、TCP 隧道、`HostEngine`/`ViewerSession`）
+- `crates/relaydesk-proto` — 紧凑二进制帧协议（协议 v3 握手校验，含 H.265/H.264 能力协商与运行期回退）、统一键码表、REST/WS 信令 DTO
+- `crates/relaydesk-server` — VPS 中继服务端（SQLite 账号管理、Argon2/JWT 认证、源 IP 比对过滤内网候选、双通道 `video`/`ctrl` WSS 直转透传 TCP 背压）
+- `crates/relaydesk-core` — 客户端核心（无 UI 依赖：WSS/LAN 并发竞速传输、FFmpeg DLL (`relaydesk_ffdec.dll`) / MF / VA-API / MediaCodec / OpenH264 编解码与预热缓存、Win10/Wayland/X11 平台后端、Android 纯控制端适配、剪贴板、PTY、TCP 隧道、`HostEngine`/`ViewerSession`）
 - `crates/relaydesk-ui` — 纯 Rust `nsh` 跨平台 UI 与 Android 打包入口（`nsh.json`、`wgpu` 视频画布、原生终端、文件管理、TCP 隧道、Desktop & Android 响应式界面）
-- `crates/relaydesk-app` — 桌面端入口（接入 `nsh-platform-{windows,linux}`、Windows `relaydesk-app.com` 控制台包装器、Windows Service/VDD/系统键捕获、以及 `--host-only` 无头被控模式）
+- `crates/relaydesk-app` — 桌面端入口（接入 `nsh-platform-{windows,linux}`、Windows Direct2D 视频组件、Windows `relaydesk-app.com` 控制台包装器、Windows Service/VDD/系统键捕获、以及 `--host-only` 无头被控模式）
+- `tools/ffdec-dll` — Windows 精简 FFmpeg（LGPL-2.1+）解码 DLL 构建脚本与 C ABI 封装
 - `deploy/Caddyfile` — Caddy 443 自动 HTTPS 反代配置示例
 
 ---
@@ -192,6 +193,8 @@ cargo build --release -p relaydesk-app
 .\target\release\relaydesk-app.exe
 ```
 
+> **Windows 解码运行库 `relaydesk_ffdec.dll`**：Windows 控制端运行与测试完全依赖 `relaydesk_ffdec.dll`（缺失时直接报错，不回退其他解码器）。官方 Windows 发行包已随包附带；自行编译运行时需将其放在与 `relaydesk-app.exe` 同一目录，或通过环境变量 `RELAYDESK_FFDEC_DLL` 指定路径。可从仓库 `ffdec-v1` Release 下载预构建 DLL，或使用 [tools/ffdec-dll/build.ps1](tools/ffdec-dll/build.ps1)（基于 `vcpkg`）本地可复现构建。
+
 > **便携配置（默认 Portable）**：客户端默认将配置文件保存在可执行文件同目录的 `config.json`（也可通过 `--config <路径>` 显式指定）。若程序位于只读或受保护的系统目录（如 `C:\Program Files`、`/usr/bin`），会自动回落至系统配置目录（Windows `%APPDATA%\relaydesk\config.json` / Windows Service `%ProgramData%\relaydesk\config.json`；Linux `~/.config/relaydesk/config.json`）。
 
 #### 启用远程锁屏解锁与 UAC 穿透（Windows Service 与虚拟显示器）
@@ -269,8 +272,18 @@ nsh package --target android --abi arm64-v8a --out ../../dist-android
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
+# Windows 运行测试前需确保 relaydesk_ffdec.dll 位于环境变量 RELAYDESK_FFDEC_DLL 指定路径（或 exe 同目录）
+# PowerShell: $env:RELAYDESK_FFDEC_DLL = "$PWD\tools\ffdec-dll\out\relaydesk_ffdec.dll"
+
 # 无 GTK 4 环境下可单独测试无头桌面入口及核心 crate
 cargo test -p relaydesk-proto -p relaydesk-core -p relaydesk-server -p relaydesk-ui --locked
 cargo test -p relaydesk-app --no-default-features --features wayland-pipewire --locked
 # 若未安装 libpipewire-0.3-dev，可用 `--no-default-features --features host` 测试 relaydesk-core，用 `--no-default-features` 测试 relaydesk-app
 ```
+
+---
+
+## 许可证与第三方说明
+
+- RelayDesk 本身采用 **GPL-2.0-only** 许可证开源（详见仓库根目录 [LICENSE](LICENSE)）。
+- Windows 发行包附带的 `relaydesk_ffdec.dll` 静态链接了精简编译的 **FFmpeg**（`libavcodec`、`libavutil`，**LGPL-2.1+**，未启用 GPL / version3 选项），与 GPL-2.0-only 完全兼容；完整可复现构建脚本与 C ABI 封装位于 [tools/ffdec-dll/build.ps1](tools/ffdec-dll/build.ps1)。

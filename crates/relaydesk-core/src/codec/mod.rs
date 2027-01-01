@@ -39,7 +39,7 @@ pub enum CodecError {
     #[error("YUV conversion failed: {0}")]
     YuvConversion(String),
 
-    #[error("H.264 codec error: {0}")]
+    #[error("video codec error: {0}")]
     H264(String),
 
     #[error("hardware codec unavailable: {0}")]

@@ -1325,8 +1325,17 @@ impl VideoDecodeWorker {
         if let Some(actual) = self.decoder.active_backend()
             && actual != self.backend
         {
+            let prev = self.backend;
             self.backend = actual;
             let _ = event_tx.try_send(ViewerEvent::DecoderChanged(actual.label()));
+            if !prev.is_software() && actual.is_software() {
+                let _ = event_tx.try_send(ViewerEvent::CodecFallback(format!(
+                    "{} {} -> {} (decoder internal fallback)",
+                    self.active_codec.label(),
+                    prev.label(),
+                    actual.label()
+                )));
+            }
         }
 
         match decode_res {
