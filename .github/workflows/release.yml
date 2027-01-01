@@ -22,7 +22,7 @@ jobs:
     name: Linux (x86_64 + musl server)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Determine release tag & verify versions
         id: meta
@@ -112,7 +112,7 @@ jobs:
           tar -czf "dist/relaydesk-server-${TAG}-linux-x86_64-musl.tar.gz" -C stage-server .
 
       - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-x86_64
           path: dist/*
@@ -122,7 +122,7 @@ jobs:
     name: Windows (x86_64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Determine release tag
         id: meta
@@ -194,7 +194,7 @@ jobs:
           Compress-Archive -Path stage-app\* -DestinationPath "dist\relaydesk-app-${env:TAG}-windows-x86_64.zip"
 
       - name: Upload Windows release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64
           path: dist/*
@@ -204,7 +204,7 @@ jobs:
     name: Android (arm64-v8a)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify Android release signing secrets are configured
         shell: bash
@@ -247,7 +247,7 @@ jobs:
           echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
           echo "Tag=${TAG}, AppVersion=${APP_VER}, BuildNumber=${BUILD_NUM}"
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -384,7 +384,7 @@ jobs:
           PY
 
       - name: Upload Android release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-android-arm64-v8a
           path: dist/*.apk
@@ -395,7 +395,7 @@ jobs:
     needs: [linux, windows, android]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Determine release tag
         id: meta
@@ -408,7 +408,7 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -442,7 +442,7 @@ jobs:
           PY
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: RelayDesk ${{ steps.meta.outputs.tag }}

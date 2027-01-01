@@ -93,7 +93,7 @@ impl SavedDevice {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// Relay server domain or host:port, e.g. `remote.gewei.fun` or `remote.gewei.fun:8443`.
+    /// Relay server domain or host:port, e.g. `relay.example.com` or `relay.example.com:8443`.
     pub server_host: String,
     /// Use HTTPS/WSS (true in production behind Caddy; false for local plain HTTP testing).
     pub use_tls: bool,
@@ -161,7 +161,7 @@ impl Default for AppConfig {
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "relaydesk-node".to_string());
         Self {
-            server_host: "remote.gewei.fun".to_string(),
+            server_host: String::new(),
             use_tls: true,
             username: String::new(),
             auth_token: None,

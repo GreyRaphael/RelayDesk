@@ -489,7 +489,7 @@ tr_strings! {
     // Onboarding / Login Card
     welcome_subtitle => ("连接你的中继服务器，跨内网远程控制 Windows 与 Linux 设备", "Connect to your relay server to control Windows & Linux devices anywhere"),
     server_address => ("服务器地址", "Server Address"),
-    server_placeholder => ("例如 remote.gewei.fun 或 https://域名:8443", "e.g. remote.gewei.fun or https://host:8443"),
+    server_placeholder => ("例如 relay.example.com 或 https://域名:8443", "e.g. relay.example.com or https://host:8443"),
     username => ("用户名", "Username"),
     password => ("密码", "Password"),
     http_proxy => ("HTTP 代理（可选）", "HTTP Proxy (Optional)"),
