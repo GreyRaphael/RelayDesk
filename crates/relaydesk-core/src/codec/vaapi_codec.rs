@@ -2,7 +2,7 @@
 
 use crate::codec::{
     BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoCodec, VideoDecoder, VideoEncoder,
-    bgra_to_nv12_packed, nv12_to_bgra, update_if_changed,
+    align_even, bgra_to_nv12_packed, nv12_to_bgra, update_if_changed,
 };
 use bytes::Bytes;
 use kodecs_vaapi::{
@@ -14,11 +14,6 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use tracing::{debug, info};
-
-#[inline]
-fn align_even(v: u32) -> u32 {
-    v & !1
-}
 
 fn to_va_codec(codec: VideoCodec) -> Codec {
     match codec {
@@ -89,8 +84,6 @@ pub struct VaapiVideoEncoder {
     nv12_buf: Vec<u8>,
     nv12_valid: bool,
 }
-
-pub type VaapiH264Encoder = VaapiVideoEncoder;
 
 impl VaapiVideoEncoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self, CodecError> {
@@ -289,8 +282,6 @@ pub struct VaapiVideoDecoder {
     pts: u64,
 }
 
-pub type VaapiH264Decoder = VaapiVideoDecoder;
-
 impl VaapiVideoDecoder {
     pub fn new() -> Result<Self, CodecError> {
         Self::new_for(VideoCodec::H264)
@@ -352,7 +343,7 @@ mod tests {
             skip_identical_frames: false,
             preference: crate::codec::CodecPreference::HardwareOnly,
         };
-        let (Ok(mut enc), Ok(mut dec)) = (VaapiH264Encoder::new(cfg), VaapiH264Decoder::new()) else {
+        let (Ok(mut enc), Ok(mut dec)) = (VaapiVideoEncoder::new(cfg), VaapiVideoDecoder::new()) else {
             // Expected on headless/WSL2/CI hosts without a VA-API DRM render node.
             return;
         };

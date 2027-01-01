@@ -5,7 +5,7 @@
 //! Pure Annex-B, SPS, and YUV plane-unpack helpers are compiled under `test` on all platforms
 //! so they stay unit-tested in Linux/Windows CI without requiring an Android NDK locally.
 
-use super::{BgraFrame, CodecError};
+use super::{BgraFrame, CodecError, split_annex_b_nals};
 use yuvutils_rs::{
     YuvBiPlanarImage, YuvConversionMode, YuvPlanarImage, YuvRange, YuvStandardMatrix,
     yuv_nv12_to_bgra, yuv420_to_bgra,
@@ -22,40 +22,6 @@ pub(crate) struct AnnexBPacketInfo {
     pub(crate) pps: Option<Vec<u8>>,
     pub(crate) has_idr: bool,
     pub(crate) has_slice: bool,
-}
-
-/// Split an H.264 Annex-B buffer into raw NAL payloads (without start codes).
-fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts: Vec<(usize, usize)> = Vec::new(); // (start_of_code, start_of_nal)
-    let mut i = 0;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                starts.push((i, i + 4));
-                i += 4;
-                continue;
-            }
-            if data[i + 2] == 1 {
-                starts.push((i, i + 3));
-                i += 3;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    let mut out = Vec::with_capacity(starts.len());
-    for idx in 0..starts.len() {
-        let (_, payload_start) = starts[idx];
-        let payload_end = starts
-            .get(idx + 1)
-            .map(|(next_code, _)| *next_code)
-            .unwrap_or(data.len());
-        if payload_start < payload_end {
-            out.push(&data[payload_start..payload_end]);
-        }
-    }
-    out
 }
 
 fn with_start_code(nal_payload: &[u8]) -> Vec<u8> {
@@ -1220,8 +1186,6 @@ mod imp {
 pub use imp::MediaCodecVideoDecoder;
 #[cfg(target_os = "android")]
 pub(crate) use imp::{supports_hw_h264_decoder, supports_hw_h265_decoder};
-#[cfg(target_os = "android")]
-pub type MediaCodecH264Decoder = MediaCodecVideoDecoder;
 
 #[cfg(test)]
 mod tests {

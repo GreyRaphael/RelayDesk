@@ -11,13 +11,15 @@ mod vaapi_codec;
 #[cfg(target_os = "windows")]
 pub use ffmpeg_codec::FfmpegVideoDecoder;
 #[cfg(target_os = "android")]
-pub use mediacodec_codec::{MediaCodecH264Decoder, MediaCodecVideoDecoder};
+pub use mediacodec_codec::MediaCodecVideoDecoder;
 #[cfg(target_os = "windows")]
-pub use mf_codec::MfH264Encoder;
-pub use openh264_codec::{OpenH264Decoder, OpenH264Encoder};
+pub use mf_codec::MfVideoEncoder;
+#[cfg(any(not(target_os = "windows"), test))]
+pub use openh264_codec::OpenH264Decoder;
+pub use openh264_codec::OpenH264Encoder;
 pub use relaydesk_proto::VideoCodec;
 #[cfg(target_os = "linux")]
-pub use vaapi_codec::{VaapiH264Decoder, VaapiH264Encoder, VaapiVideoDecoder, VaapiVideoEncoder};
+pub use vaapi_codec::{VaapiVideoDecoder, VaapiVideoEncoder};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -313,11 +315,13 @@ impl WallClockPtsTracker {
     }
 }
 
+/// Align a pixel dimension down to an even number (required by YUV420 / H.264 / H.265).
+#[inline]
+pub(crate) fn align_even(v: u32) -> u32 {
+    v & !1
+}
+
 /// Split an Annex-B bitstream (`00 00 01` or `00 00 00 01` start codes) into raw NAL payloads.
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "android", test)),
-    allow(dead_code)
-)]
 pub(crate) fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
@@ -349,6 +353,13 @@ pub(crate) fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
         }
     }
     out
+}
+
+/// Returns `true` when an H.264 Annex-B packet contains an IDR picture slice (NAL type 5).
+pub(crate) fn is_h264_idr_annex_b(data: &[u8]) -> bool {
+    split_annex_b_nals(data)
+        .into_iter()
+        .any(|nal| nal.first().is_some_and(|&hdr| (hdr & 0x1F) == 5))
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -1229,7 +1240,7 @@ fn try_create_hw_encoder_for(
     }
     #[cfg(target_os = "windows")]
     {
-        let enc = MfH264Encoder::new_for(codec, cfg)?;
+        let enc = MfVideoEncoder::new_for(codec, cfg)?;
         Ok((Box::new(enc), CodecBackend::MediaFoundation))
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -1914,7 +1925,7 @@ mod tests {
 
         // 2. H.264 & H.265 from MediaFoundation HW encoder (when present on host GPU)
         for codec in [VideoCodec::H264, VideoCodec::H265] {
-            let Ok(mut mf_enc) = MfH264Encoder::new_for(
+            let Ok(mut mf_enc) = MfVideoEncoder::new_for(
                 codec,
                 EncoderConfig {
                     bitrate_bps: 2_000_000,

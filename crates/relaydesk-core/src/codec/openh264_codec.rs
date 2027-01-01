@@ -1,8 +1,11 @@
 use crate::codec::{
-    BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoDecoder, VideoEncoder,
+    BgraFrame, CodecError, EncodedPacket, EncoderConfig, VideoEncoder, align_even,
     update_if_changed,
 };
+#[cfg(any(not(target_os = "windows"), test))]
+use crate::codec::VideoDecoder;
 use bytes::Bytes;
+#[cfg(any(not(target_os = "windows"), test))]
 use openh264::decoder::Decoder;
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig as Oh264Config, FrameRate, FrameType,
@@ -10,20 +13,13 @@ use openh264::encoder::{
 };
 use openh264::formats::YUVSource;
 use std::time::{Duration, Instant};
-use yuvutils_rs::{
-    YuvConversionMode, YuvPlanarImage, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
-    bgra_to_yuv420, yuv420_to_bgra,
-};
+use yuvutils_rs::{YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix, bgra_to_yuv420};
+#[cfg(any(not(target_os = "windows"), test))]
+use yuvutils_rs::{YuvPlanarImage, yuv420_to_bgra};
 
 /// Minimum interval between software OpenH264 encoder re-initializations on ABR bitrate tweaks
 /// so small adaptive adjustments do not trigger disruptive IDR spikes.
 const OPENH264_REINIT_COOLDOWN: Duration = Duration::from_secs(4);
-
-/// H.264 YUV420 requires even width and height.
-#[inline]
-fn align_even(v: u32) -> u32 {
-    v & !1
-}
 
 /// Zero-copy borrowed view over reusable Y/U/V planes for OpenH264 encoding.
 struct PlanarYuvRef<'a> {
@@ -282,10 +278,12 @@ impl VideoEncoder for OpenH264Encoder {
 }
 
 /// Software H.264 decoder backed by Cisco OpenH264 + SIMD `yuvutils-rs`.
+#[cfg(any(not(target_os = "windows"), test))]
 pub struct OpenH264Decoder {
     decoder: Decoder,
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 impl OpenH264Decoder {
     pub fn new() -> Result<Self, CodecError> {
         let decoder = Decoder::new()
@@ -294,6 +292,7 @@ impl OpenH264Decoder {
     }
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 impl VideoDecoder for OpenH264Decoder {
     fn decode(&mut self, nal_annex_b: &[u8]) -> Result<Option<BgraFrame>, CodecError> {
         let Some(yuv) = self

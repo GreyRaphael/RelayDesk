@@ -518,11 +518,6 @@ pub(crate) fn clear_host_hw_cache() {
 }
 
 #[inline]
-fn align_even(v: u32) -> u32 {
-    v & !1
-}
-
-#[inline]
 fn pack_u64(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
@@ -1343,8 +1338,9 @@ fn encode_nv12_into_active(
     }
 }
 
+use super::align_even;
 /// Hardware H.264 / H.265 encoder backed by Windows Media Foundation (NVENC / QSV / AMF / Glenfly).
-pub struct MfH264Encoder {
+pub struct MfVideoEncoder {
     codec: VideoCodec,
     cfg: EncoderConfig,
     /// Retained unactivated MFT from `new()` so first activation avoids repeating `MFTEnumEx`.
@@ -1370,7 +1366,7 @@ pub(crate) fn supports_hw_h265_encoder() -> bool {
     })
 }
 
-impl MfH264Encoder {
+impl MfVideoEncoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self, CodecError> {
         Self::new_for(VideoCodec::H264, cfg)
     }
@@ -1491,7 +1487,7 @@ impl MfH264Encoder {
     }
 }
 
-impl VideoEncoder for MfH264Encoder {
+impl VideoEncoder for MfVideoEncoder {
     fn codec(&self) -> VideoCodec {
         self.codec
     }

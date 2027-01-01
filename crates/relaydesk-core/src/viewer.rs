@@ -980,29 +980,6 @@ async fn connect_relay_or_lan(
     }
 }
 
-fn is_idr_annex_b(buf: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i + 3 < buf.len() {
-        if buf[i] == 0 && buf[i + 1] == 0 {
-            let start_len = if buf[i + 2] == 1 {
-                3
-            } else if i + 4 < buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
-                4
-            } else {
-                i += 1;
-                continue;
-            };
-            if i + start_len < buf.len() && (buf[i + start_len] & 0x1F) == 5 {
-                return true;
-            }
-            i += start_len;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
 struct EncodedVideoInput {
     codec: VideoCodec,
     width: u32,
@@ -1349,7 +1326,8 @@ impl VideoDecodeWorker {
             && !self.decoded_any
             && (self.last_idr_nal.is_none()
                 || pkt.keyframe
-                || (self.active_codec == VideoCodec::H264 && is_idr_annex_b(&pkt.data)))
+                || (self.active_codec == VideoCodec::H264
+                    && crate::codec::is_h264_idr_annex_b(&pkt.data)))
         {
             self.last_idr_nal = Some(pkt.data.clone());
         }
@@ -1417,7 +1395,8 @@ impl VideoDecodeWorker {
                         || self.active_codec == VideoCodec::H264
                     {
                         if pkt.keyframe
-                            || (self.active_codec == VideoCodec::H264 && is_idr_annex_b(&pkt.data))
+                            || (self.active_codec == VideoCodec::H264
+                                && crate::codec::is_h264_idr_annex_b(&pkt.data))
                         {
                             Some(pkt.data)
                         } else {
