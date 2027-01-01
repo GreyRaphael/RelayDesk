@@ -243,21 +243,34 @@ pub(crate) fn is_dll_available() -> bool {
     ffmpeg_api().is_ok()
 }
 
-pub(crate) fn supports_hw_h265_decoder() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        let Ok(api) = ffmpeg_api() else {
-            return false;
-        };
+pub(crate) fn dll_error() -> Option<String> {
+    ffmpeg_api().err()
+}
+
+pub(crate) fn probe_hw_backend(codec: VideoCodec) -> Option<CodecBackend> {
+    static H264: OnceLock<Option<CodecBackend>> = OnceLock::new();
+    static H265: OnceLock<Option<CodecBackend>> = OnceLock::new();
+    let slot = match codec {
+        VideoCodec::H264 => &H264,
+        VideoCodec::H265 => &H265,
+    };
+    *slot.get_or_init(|| {
+        let api = ffmpeg_api().ok()?;
         let mut backend_raw = FFDEC_BACKEND_SW;
-        let ok = unsafe { (api.probe_hw)(FFDEC_CODEC_H265, &mut backend_raw) } != 0;
+        let ok = unsafe { (api.probe_hw)(codec_id_for(codec), &mut backend_raw) } != 0;
+        let backend = ok.then(|| backend_from_raw(backend_raw));
         debug!(
+            codec = codec.label(),
             supported = ok,
-            backend = backend_from_raw(backend_raw).label(),
-            "probed FFmpeg H.265 hardware decode capability"
+            backend = backend.map(CodecBackend::label).unwrap_or("none"),
+            "probed FFmpeg hardware decode capability"
         );
-        ok
+        backend
     })
+}
+
+pub(crate) fn supports_hw_h265_decoder() -> bool {
+    probe_hw_backend(VideoCodec::H265).is_some()
 }
 
 /// Video decoder backed by dynamically loaded `relaydesk_ffdec.dll` (FFmpeg H.264/H.265

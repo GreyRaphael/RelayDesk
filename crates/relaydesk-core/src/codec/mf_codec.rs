@@ -1356,6 +1356,13 @@ pub struct MfH264Encoder {
     nv12_valid: bool,
 }
 
+pub(crate) fn supports_hw_h264_encoder() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        ensure_com_and_mf().is_ok() && enumerate_hw_encoder_activate(VideoCodec::H264).is_ok()
+    })
+}
+
 pub(crate) fn supports_hw_h265_encoder() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {

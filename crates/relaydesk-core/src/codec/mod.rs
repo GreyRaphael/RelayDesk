@@ -65,6 +65,30 @@ pub(crate) const fn mf_encoder_min_qp(codec: VideoCodec) -> Option<u32> {
     }
 }
 
+/// Host-side screen encoding mode (desktop hosts only).
+/// Eliminates invalid "H.265 software encode" states since all hosts encode H.265 on hardware only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostEncodeMode {
+    /// Prefer hardware H.265 -> hardware H.264 -> software OpenH264 H.264.
+    #[default]
+    Auto,
+    /// Force H.264 (prefer hardware H.264 -> software OpenH264).
+    H264Only,
+    /// Force software OpenH264 H.264 CPU encoding.
+    SoftwareOnly,
+}
+
+impl HostEncodeMode {
+    pub const fn to_encoder_prefs(self) -> (CodecPreference, VideoCodecPreference) {
+        match self {
+            Self::Auto => (CodecPreference::Auto, VideoCodecPreference::Auto),
+            Self::H264Only => (CodecPreference::Auto, VideoCodecPreference::H264Only),
+            Self::SoftwareOnly => (CodecPreference::SoftwareOnly, VideoCodecPreference::H264Only),
+        }
+    }
+}
+
 /// Global user preference for video compression standard (H.265 vs H.264).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -894,11 +918,13 @@ pub fn supports_hw_h265_decoder() -> bool {
 /// by [`supports_hw_h265_encoder`] and [`try_create_hw_encoder_for`] so negotiation and standby
 /// pre-warming fall back cleanly to H.264 without any GPU vendor name hardcoding.
 static HW_H265_ENCODER_UNRELIABLE: AtomicBool = AtomicBool::new(false);
+static HW_H265_ENCODER_UNRELIABLE_REASON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Mark this host's hardware H.265 encoder unreliable for the rest of the process lifetime so
 /// active/future sessions and standby pre-warming stay on H.264.
 #[cfg(feature = "host")]
 pub(crate) fn mark_hw_h265_encoder_unreliable(reason: &str) {
+    let _ = HW_H265_ENCODER_UNRELIABLE_REASON.set(reason.to_owned());
     if !HW_H265_ENCODER_UNRELIABLE.swap(true, Ordering::AcqRel) {
         tracing::warn!(
             reason,
@@ -907,9 +933,140 @@ pub(crate) fn mark_hw_h265_encoder_unreliable(reason: &str) {
     }
 }
 
+/// Returns the reason hardware H.265 encoding was disabled for this process, if any.
+pub fn hw_h265_encoder_unreliable_reason() -> Option<&'static str> {
+    HW_H265_ENCODER_UNRELIABLE_REASON.get().map(String::as_str)
+}
+
 /// Returns `true` if a behavioral check has disabled hardware H.265 encoding for this process.
 pub(crate) fn is_hw_h265_encoder_marked_unreliable() -> bool {
     HW_H265_ENCODER_UNRELIABLE.load(Ordering::Acquire)
+}
+
+/// Probe whether this platform has a working hardware H.264 encoder.
+pub fn supports_hw_h264_encoder() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        vaapi_codec::supports_hw_h264_encoder()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        mf_codec::supports_hw_h264_encoder()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Snapshot of local host encoding capabilities and runtime degradation status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalEncodeCaps {
+    pub hw_name: Option<&'static str>,
+    pub hw_h264: bool,
+    pub hw_h265: bool,
+    pub hw_h265_degraded: bool,
+    pub hw_h265_degraded_reason: Option<&'static str>,
+}
+
+/// Snapshot of local viewer decoding capabilities across hardware and software backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalDecodeCaps {
+    pub missing_dll_error: Option<String>,
+    pub hw_h265_backend: Option<CodecBackend>,
+    pub hw_h264_backend: Option<CodecBackend>,
+    pub sw_h265_backend: Option<CodecBackend>,
+    pub sw_h264_backend: Option<CodecBackend>,
+}
+
+/// Combined local encoding and decoding capability snapshot for UI transparency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCodecCapabilities {
+    pub encode: Option<LocalEncodeCaps>,
+    pub decode: LocalDecodeCaps,
+}
+
+/// Probe local hardware/software encoding and decoding capabilities (cached via `OnceLock`).
+pub fn probe_local_capabilities() -> LocalCodecCapabilities {
+    #[cfg(target_os = "windows")]
+    let encode = {
+        let hw_h264 = supports_hw_h264_encoder();
+        let hw_h265_degraded = is_hw_h265_encoder_marked_unreliable();
+        let hw_h265 = supports_hw_h265_encoder();
+        let hw_name = (hw_h264 || hw_h265 || hw_h265_degraded).then_some("MediaFoundation");
+        Some(LocalEncodeCaps {
+            hw_name,
+            hw_h264,
+            hw_h265,
+            hw_h265_degraded,
+            hw_h265_degraded_reason: hw_h265_encoder_unreliable_reason(),
+        })
+    };
+    #[cfg(target_os = "linux")]
+    let encode = {
+        let hw_h264 = supports_hw_h264_encoder();
+        let hw_h265_degraded = is_hw_h265_encoder_marked_unreliable();
+        let hw_h265 = supports_hw_h265_encoder();
+        let hw_name = (hw_h264 || hw_h265 || hw_h265_degraded).then_some("VA-API");
+        Some(LocalEncodeCaps {
+            hw_name,
+            hw_h264,
+            hw_h265,
+            hw_h265_degraded,
+            hw_h265_degraded_reason: hw_h265_encoder_unreliable_reason(),
+        })
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let encode = None;
+
+    #[cfg(target_os = "windows")]
+    let decode = {
+        if let Some(err) = ffmpeg_codec::dll_error() {
+            LocalDecodeCaps {
+                missing_dll_error: Some(err),
+                hw_h265_backend: None,
+                hw_h264_backend: None,
+                sw_h265_backend: None,
+                sw_h264_backend: None,
+            }
+        } else {
+            LocalDecodeCaps {
+                missing_dll_error: None,
+                hw_h265_backend: ffmpeg_codec::probe_hw_backend(VideoCodec::H265),
+                hw_h264_backend: ffmpeg_codec::probe_hw_backend(VideoCodec::H264),
+                sw_h265_backend: Some(CodecBackend::FfmpegSoftware),
+                sw_h264_backend: Some(CodecBackend::FfmpegSoftware),
+            }
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let decode = LocalDecodeCaps {
+        missing_dll_error: None,
+        hw_h265_backend: vaapi_codec::supports_hw_h265_decoder().then_some(CodecBackend::Vaapi),
+        hw_h264_backend: vaapi_codec::supports_hw_h264_decoder().then_some(CodecBackend::Vaapi),
+        sw_h265_backend: None,
+        sw_h264_backend: Some(CodecBackend::OpenH264),
+    };
+    #[cfg(target_os = "android")]
+    let decode = LocalDecodeCaps {
+        missing_dll_error: None,
+        hw_h265_backend: mediacodec_codec::supports_hw_h265_decoder()
+            .then_some(CodecBackend::MediaCodec),
+        hw_h264_backend: mediacodec_codec::supports_hw_h264_decoder()
+            .then_some(CodecBackend::MediaCodec),
+        sw_h265_backend: None,
+        sw_h264_backend: Some(CodecBackend::OpenH264),
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
+    let decode = LocalDecodeCaps {
+        missing_dll_error: None,
+        hw_h265_backend: None,
+        hw_h264_backend: None,
+        sw_h265_backend: None,
+        sw_h264_backend: Some(CodecBackend::OpenH264),
+    };
+
+    LocalCodecCapabilities { encode, decode }
 }
 
 /// Probe whether this platform has a working, reliable hardware H.265 (HEVC) encoder.

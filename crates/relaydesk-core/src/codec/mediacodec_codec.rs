@@ -587,6 +587,21 @@ mod imp {
         }
     }
 
+    pub(crate) fn supports_hw_h264_decoder() -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let codec = unsafe { AMediaCodec_createDecoderByType(c"video/avc".as_ptr()) };
+            if codec.is_null() {
+                false
+            } else {
+                unsafe {
+                    let _ = AMediaCodec_delete(codec);
+                }
+                true
+            }
+        })
+    }
+
     pub(crate) fn supports_hw_h265_decoder() -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
@@ -1204,7 +1219,7 @@ mod imp {
 #[cfg(target_os = "android")]
 pub use imp::MediaCodecVideoDecoder;
 #[cfg(target_os = "android")]
-pub(crate) use imp::supports_hw_h265_decoder;
+pub(crate) use imp::{supports_hw_h264_decoder, supports_hw_h265_decoder};
 #[cfg(target_os = "android")]
 pub type MediaCodecH264Decoder = MediaCodecVideoDecoder;
 

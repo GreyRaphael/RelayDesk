@@ -56,9 +56,19 @@ fn find_decode_device(codec: VideoCodec) -> bool {
     false
 }
 
+pub(crate) fn supports_hw_h264_encoder() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| find_encode_device(VideoCodec::H264).is_ok())
+}
+
 pub(crate) fn supports_hw_h265_encoder() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| find_encode_device(VideoCodec::H265).is_ok())
+}
+
+pub(crate) fn supports_hw_h264_decoder() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| find_decode_device(VideoCodec::H264))
 }
 
 pub(crate) fn supports_hw_h265_decoder() -> bool {

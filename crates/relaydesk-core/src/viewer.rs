@@ -1104,7 +1104,8 @@ impl VideoDecodeWorker {
             let _ = event_tx.try_send(ViewerEvent::VideoCodecChanged(VideoCodec::H264));
             let _ = event_tx.try_send(ViewerEvent::DecoderChanged(self.backend.label()));
             let _ = event_tx.try_send(ViewerEvent::CodecFallback(format!(
-                "H.265 -> H.264 ({reason})"
+                "H.265 -> H.264 [{}] ({reason})",
+                self.backend.label()
             )));
         }
         let _ = cmd_tx.try_send(ViewerCommand::SendControl(ControlMsg::SwitchVideoCodec {
@@ -1130,9 +1131,10 @@ impl VideoDecodeWorker {
             }
             match create_decoder_for(self.active_codec, CodecPreference::SoftwareOnly) {
                 Ok((sw_dec, sw_backend)) => {
+                    let prev_backend = self.backend;
                     warn!(
                         codec = self.active_codec.label(),
-                        decoder = self.backend.label(),
+                        decoder = prev_backend.label(),
                         fallback = sw_backend.label(),
                         reason,
                         "hardware decoder failed to produce frames; switching to FFmpeg software fallback"
@@ -1149,6 +1151,12 @@ impl VideoDecodeWorker {
                     {
                         self.emit_frame(bgra, event_tx, frames_decoded);
                     }
+                    let _ = event_tx.try_send(ViewerEvent::CodecFallback(format!(
+                        "{} {} -> {} ({reason})",
+                        self.active_codec.label(),
+                        prev_backend.label(),
+                        sw_backend.label()
+                    )));
                     let _ =
                         cmd_tx.try_send(ViewerCommand::SendControl(ControlMsg::RequestKeyframe));
                 }
@@ -1172,8 +1180,9 @@ impl VideoDecodeWorker {
             }
             let next = crate::codec::create_software_h264_decoder();
             if let Ok((sw_dec, sw_backend)) = next {
+                let prev_backend = self.backend;
                 warn!(
-                    decoder = self.backend.label(),
+                    decoder = prev_backend.label(),
                     fallback = sw_backend.label(),
                     reason,
                     "H.264 decoder failed to produce frames; switching to software fallback"
@@ -1191,6 +1200,12 @@ impl VideoDecodeWorker {
                 {
                     self.emit_frame(bgra, event_tx, frames_decoded);
                 }
+                let _ = event_tx.try_send(ViewerEvent::CodecFallback(format!(
+                    "{} {} -> {} ({reason})",
+                    self.active_codec.label(),
+                    prev_backend.label(),
+                    sw_backend.label()
+                )));
                 let _ = cmd_tx.try_send(ViewerCommand::SendControl(ControlMsg::RequestKeyframe));
             }
         }
