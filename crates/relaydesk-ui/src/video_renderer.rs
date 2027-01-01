@@ -1,5 +1,7 @@
+#[cfg(not(target_os = "windows"))]
 use nsh_gpu::{GpuContext, GpuFrame, GpuRenderer, GpuWaker, wgpu};
 use relaydesk_core::codec::BgraFrame;
+#[cfg(not(target_os = "windows"))]
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -162,7 +164,10 @@ impl VideoViewportRect {
 }
 
 type ExternalWakeCallback = Arc<dyn Fn() + Send + Sync>;
+#[cfg(not(target_os = "windows"))]
 type HubWakers = (Option<GpuWaker>, Option<ExternalWakeCallback>);
+#[cfg(target_os = "windows")]
+type HubWakers = Option<ExternalWakeCallback>;
 
 struct ExternalWaker {
     token: u64,
@@ -180,6 +185,7 @@ struct SharedVideoState {
     zoom: f32,
     pan_x: f32,
     pan_y: f32,
+    #[cfg(not(target_os = "windows"))]
     waker: Option<GpuWaker>,
     external_waker: Option<ExternalWaker>,
 }
@@ -233,6 +239,7 @@ impl VideoFrameHub {
                 zoom: 1.0,
                 pan_x: 0.0,
                 pan_y: 0.0,
+                #[cfg(not(target_os = "windows"))]
                 waker: None,
                 external_waker: None,
             }),
@@ -279,17 +286,31 @@ impl VideoFrameHub {
     }
 
     fn take_wakers(guard: &SharedVideoState) -> HubWakers {
-        (
-            guard.waker.clone(),
-            guard.external_waker.as_ref().map(|w| Arc::clone(&w.callback)),
-        )
+        #[cfg(not(target_os = "windows"))]
+        {
+            (
+                guard.waker.clone(),
+                guard.external_waker.as_ref().map(|w| Arc::clone(&w.callback)),
+            )
+        }
+        #[cfg(target_os = "windows")]
+        {
+            guard.external_waker.as_ref().map(|w| Arc::clone(&w.callback))
+        }
     }
 
     fn fire_wakers(wakers: HubWakers) {
-        if let Some(w) = wakers.0 {
-            w.wake();
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(w) = wakers.0 {
+                w.wake();
+            }
+            if let Some(cb) = wakers.1 {
+                cb();
+            }
         }
-        if let Some(cb) = wakers.1 {
+        #[cfg(target_os = "windows")]
+        if let Some(cb) = wakers {
             cb();
         }
     }
@@ -431,6 +452,7 @@ impl VideoFrameHub {
 }
 
 /// Uniform buffer passed to the remote-desktop WGSL shader (16-byte aligned).
+#[cfg(not(target_os = "windows"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct VideoUniforms {
@@ -444,6 +466,7 @@ struct VideoUniforms {
     mobile_dot: [f32; 4],
 }
 
+#[cfg(not(target_os = "windows"))]
 impl VideoUniforms {
     fn as_bytes(&self) -> &[u8] {
         unsafe {
@@ -455,6 +478,7 @@ impl VideoUniforms {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 const VIDEO_WGSL: &str = r#"
 struct Uniforms {
     rect: vec4<f32>,
@@ -536,6 +560,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 /// `nsh-gpu` renderer uploading decoded BGRA frames directly to a `wgpu::Texture`
 /// and presenting to the native surface (Android `TextureView`, Windows D3D12->D3D11, Linux Vulkan).
+#[cfg(not(target_os = "windows"))]
 pub struct RemoteVideoRenderer {
     hub: Arc<VideoFrameHub>,
     bind_group_layout: Option<wgpu::BindGroupLayout>,
@@ -554,6 +579,7 @@ pub struct RemoteVideoRenderer {
     has_cursor: bool,
 }
 
+#[cfg(not(target_os = "windows"))]
 impl RemoteVideoRenderer {
     pub fn new(hub: Arc<VideoFrameHub>) -> Self {
         Self {
@@ -673,6 +699,7 @@ impl RemoteVideoRenderer {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 impl GpuRenderer for RemoteVideoRenderer {
     fn prepare(&mut self, cx: &GpuContext<'_>) {
         if let Ok(mut g) = self.hub.inner.lock() {

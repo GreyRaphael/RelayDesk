@@ -7,14 +7,17 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 nsh-base = { version = "=0.11.1", default-features = false, features = ["term"] }
-nsh-core = { version = "=0.11.1", features = ["svg", "shader"] }
-nsh-gpu = "=0.11.1"
+nsh-core = { version = "=0.11.1", features = ["svg"] }
 relaydesk-core = { path = "../relaydesk-core", default-features = false }
 relaydesk-proto.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url = "2"
 uuid.workspace = true
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+nsh-core = { version = "=0.11.1", features = ["shader"] }
+nsh-gpu = "=0.11.1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 nsh-platform-android = { version = "=0.11.1", default-features = false, features = ["shader", "term", "svg"] }

@@ -35,7 +35,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 nsh-platform-linux = { version = "=0.11.1", default-features = false, features = ["shader", "term", "svg"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "=0.11.1", default-features = false, features = ["shader", "term", "svg"] }
+nsh-platform-windows = { version = "=0.11.1", default-features = false, features = ["term", "svg"] }
 serde_json.workspace = true
 
 [build-dependencies]
