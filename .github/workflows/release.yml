@@ -151,6 +151,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Download Windows FFmpeg decoder DLL (relaydesk_ffdec.dll)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://github.com/GreyRaphael/RelayDesk/releases/download/ffdec-v1/relaydesk_ffdec.dll -OutFile relaydesk_ffdec.dll
+          if ((Get-FileHash relaydesk_ffdec.dll -Algorithm SHA256).Hash -ne '0872C2C21AFF394B77030AD911914251ABE780EED103EEFCFFD8A2ED8CBABFF3') {
+            throw 'relaydesk_ffdec.dll: SHA-256 mismatch'
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "RELAYDESK_FFDEC_DLL=$PWD\relaydesk_ffdec.dll"
+
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -178,7 +187,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist, stage-app | Out-Null
-          Copy-Item target\release\relaydesk-app.exe, README.md -Destination stage-app\
+          Copy-Item target\release\relaydesk-app.exe, relaydesk_ffdec.dll, README.md -Destination stage-app\
           Copy-Item target\release\relaydesk-app-cli.exe -Destination stage-app\relaydesk-app.com
           Copy-Item crates\relaydesk-app\assets\icon.ico -Destination stage-app\icon.ico
           Copy-Item usbmmidd_v2 -Destination stage-app\usbmmidd_v2 -Recurse
