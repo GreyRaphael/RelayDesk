@@ -286,8 +286,9 @@ fn run_service_inner() -> Result<()> {
 
 static STOP_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Block until the parent `RelayDeskService` signals the named graceful-shutdown Win32 event.
-pub fn wait_for_stop_event(name: &str) {
+/// Block until the parent signals the named graceful-shutdown Win32 event.
+/// Returns `true` if the event was signaled, or `false` if opening/waiting failed.
+pub fn wait_for_stop_event(name: &str) -> bool {
     let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         if let Ok(handle) = OpenEventW(
@@ -295,8 +296,11 @@ pub fn wait_for_stop_event(name: &str) {
             false,
             PCWSTR(name_w.as_ptr()),
         ) {
-            let _ = WaitForSingleObject(handle, INFINITE);
+            let signaled = WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0;
             let _ = CloseHandle(handle);
+            signaled
+        } else {
+            false
         }
     }
 }

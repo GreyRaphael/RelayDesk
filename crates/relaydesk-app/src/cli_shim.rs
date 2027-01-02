@@ -31,6 +31,13 @@ fn should_wait_for_child(args: &[OsString]) -> bool {
     !args.is_empty()
 }
 
+/// Named Win32 manual-reset event signaled on Ctrl+C / Ctrl+Break / console close so a
+/// GUI-subsystem child (`relaydesk-app.exe`) wakes up reliably even when Windows Terminal /
+/// `conhost` does not forward `CTRL_C_EVENT` across `AttachConsole`.
+fn cli_stop_event_name(pid: u32) -> String {
+    format!("Local\\RelayDeskCliStop_{pid}")
+}
+
 #[cfg(target_os = "windows")]
 fn main() {
     use std::ffi::c_void;
@@ -40,6 +47,7 @@ fn main() {
 
     const CTRL_C_EVENT: u32 = 0;
     const CTRL_BREAK_EVENT: u32 = 1;
+    const CTRL_CLOSE_EVENT: u32 = 2;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 
@@ -88,12 +96,32 @@ fn main() {
         }
     }
 
+    struct EventGuard(*mut c_void);
+
+    impl Drop for EventGuard {
+        fn drop(&mut self) {
+            STOP_EVENT_HANDLE.store(0, Ordering::Release);
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetConsoleCtrlHandler(
             handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
             add: i32,
         ) -> i32;
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetEvent(h_event: *mut c_void) -> i32;
         fn CreateJobObjectW(security_attributes: *mut c_void, name: *const u16) -> *mut c_void;
         fn SetInformationJobObject(
             job: *mut c_void,
@@ -106,14 +134,34 @@ fn main() {
     }
 
     static CTRL_C_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static STOP_EVENT_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "system" fn handle_ctrl_c_and_break(ctrl_type: u32) -> i32 {
+        if matches!(
+            ctrl_type,
+            CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT
+        ) {
+            let ev = STOP_EVENT_HANDLE.load(Ordering::Acquire) as *mut c_void;
+            if !ev.is_null() {
+                unsafe {
+                    let _ = SetEvent(ev);
+                }
+            }
+        }
         if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
             // Keep the shim alive on the first Ctrl+C / Ctrl+Break so `relaydesk-app.exe` can
             // shut down gracefully and release ports before PowerShell reprints its prompt.
-            // A second Ctrl+C returns 0 so the OS terminates the shim + Job Object immediately.
+            // A watchdog ensures the shim never hangs if a subcommand ignores the stop event,
+            // and a second Ctrl+C terminates immediately via the OS + Kill-On-Close Job Object.
             let prev = CTRL_C_COUNT.fetch_add(1, Ordering::Relaxed);
-            return i32::from(prev == 0);
+            if prev == 0 {
+                let _ = std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    std::process::exit(130);
+                });
+                return 1;
+            }
+            return 0;
         }
         0
     }
@@ -179,11 +227,27 @@ fn main() {
         return;
     }
 
-    let mut child = match Command::new(&target_exe)
-        .args(&args)
-        .env("RELAYDESK_CLI_SHIM", "1")
-        .spawn()
-    {
+    let stop_event_name = cli_stop_event_name(std::process::id());
+    let stop_event_w: Vec<u16> = stop_event_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let raw_stop_event =
+        unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, stop_event_w.as_ptr()) };
+    let _stop_event_guard = if raw_stop_event.is_null() {
+        None
+    } else {
+        STOP_EVENT_HANDLE.store(raw_stop_event as usize, Ordering::Release);
+        Some(EventGuard(raw_stop_event))
+    };
+
+    let mut cmd = Command::new(&target_exe);
+    cmd.args(&args).env("RELAYDESK_CLI_SHIM", "1");
+    if _stop_event_guard.is_some() {
+        cmd.env("RELAYDESK_CLI_STOP_EVENT", &stop_event_name);
+    }
+
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
@@ -253,5 +317,10 @@ mod tests {
             OsString::from("--log-level"),
             OsString::from("debug"),
         ]));
+    }
+
+    #[test]
+    fn cli_stop_event_name_includes_pid() {
+        assert_eq!(cli_stop_event_name(1234), "Local\\RelayDeskCliStop_1234");
     }
 }
