@@ -1,5 +1,39 @@
 # 更新日志 (Changelog)
 
+## v0.9.0
+
+发布 **RelayDesk v0.9.0**（2027-01-02）—— 支持真正的 **无画面 `Ctrl-only` 单通道远程终端与文件传输**（参考 RustDesk 架构思路），同设备可同时打开独立「远程桌面 + 远程终端 + 文件传输」多标签页，并将主页设备行升级为**点击直连远程桌面 + 右侧 `⋮` 三竖点子菜单**。
+
+> **升级提示**：
+> 1. 通信协议版本号保持 `v3`（桌面连接与 `v0.8.x` 兼容）；**使用无画面独立终端与文件传输时，需将中继服务端及被控端同步升级至 `v0.9.0`**（旧版服务端会收到明确升级提示）；
+> 2. Windows 端观看远程桌面仍依赖同目录必选 `relaydesk_ffdec.dll`，但独立终端与文件传输会话**完全不加载解码器**，无该 DLL 或无显卡/无头 Linux 服务器均可直接使用；
+> 3. 本版同时包含 `v0.8.3` Linux CI `cli_shim.rs` 编译告警修复（`2cd99a8`）。
+
+### 无画面 `Ctrl-only` 单通道会话（`ef8aaac`）
+
+- **协议与中继服务端（`relaydesk-proto`、`relaydesk-server`）**：新增 `SessionMode`（`Desktop` / `Terminal` / `FileTransfer`，默认 `Desktop`，全部以 `#[serde(default)]` 扩展到 `CreateSessionRequest`、`CreateSessionResponse`、`SessionInvite`、`DirectHandshake`）；服务端对非桌面会话仅需 `ctrl` 通道即完成配对与回收，并直接以 `HTTP 400` 拒绝 `ch=video` 连接。
+- **传输层、Host 与 Viewer（`relaydesk-core`）**：`DualSessionTransport.video` 改为 `Option<FrameChannel>`，局域网直连与 WSS 中继在非桌面模式下均只建立单条 `ctrl` 连接；Host 端跳过屏幕采集、编解码、输入注入、防偷窥黑屏与剪贴板监听（直接进入 `run_host_control_only_session`）；Viewer 端跳过 `PrewarmedDecoder`（不加载 `relaydesk_ffdec.dll` / MediaCodec / VA-API）、解码线程、ABR 与视频卡死看门狗。
+
+### 同设备多标签页与独立全幅视图（`74a4c27`）
+
+- **按 `(target_key, mode)` 去重的多标签页模型**：同一台设备可同时打开独立的远程桌面、远程终端与文件传输标签页；顶部标签栏新增模式图标（显示器 / 终端 / 文件夹）便于区分，独立会话绝不触发系统键捕获或视频流暂停逻辑。
+- **无画面独立会话视图**：`Terminal` 模式直接全幅挂载远程 PTY 并自动开终端；`FileTransfer` 模式将文件面板全幅展开（无 380px 侧栏、遮罩与关闭按钮）并自动拉取目录；Android 硬件返回键按层级收起文件弹窗/重命名/新建目录并返回设备列表。
+
+### 主页交互升级（`2b51505`）
+
+- **整行点击直连 + 右侧 `⋮` 三竖点子菜单**：覆盖「收藏与最近使用」「我的在线设备」「局域网发现的设备」三组；点击设备左侧信息区直接连接/切换远程桌面，右侧 `⋮` 弹出顶层浮层子菜单（桌面端居中卡片支持 `Esc` 关闭，移动端为底部面板，避免分组卡片 `overflow_hidden` 裁切），提供「连接/切换至远程桌面」「远程终端」「文件传输」三项操作。
+- **离线态与 PIN 透传**：已知离线设备隐藏 `⋮` 并禁用行点击；设备行展示当前已打开的模式小徽标；局域网设备未保存 PIN 时通过 `⋮` 选择终端或文件传输会将目标 `SessionMode` 一并传入 PIN 弹窗。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.9.0-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（**建议同步升级**以支持无画面 `Ctrl-only` 单通道终端与文件传输；随包附带 `LICENSE`） |
+| `relaydesk-app-v0.9.0-windows-x86_64.zip` | Windows 10/11 客户端（推荐升级：含无画面独立终端/文件传输、三竖点子菜单与同设备多标签页；桌面观看内置必选 `relaydesk_ffdec.dll` 与 `LICENSE`） |
+| `relaydesk-app-v0.9.0-linux-x86_64.tar.gz` | Linux 客户端（同步升级至 `v0.9.0`：含无画面独立终端/文件传输、三竖点子菜单与 `cli_shim` Linux clippy 修复，随包附带 `LICENSE`） |
+| `relaydesk-app-v0.9.0-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）控制端（同步升级至 `v0.9.0`：支持无画面独立终端/文件传输与底部三竖点连接面板，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.8.3
 
 发布 **RelayDesk v0.8.3**（2027-01-02）—— 聚焦桌面输入体验、按天轮转日志与 Windows CLI 可靠性：PC 控制 PC 统一采用远端输入法并默认开启前台作用域系统键捕获，完善 `Win+*` / `Ctrl+Space` / `F10` / `Alt+F4` / 小键盘扫描码注入，新增 `config.json` 与设置页日志级别热更新，并将默认日志改为按天轮转文件（保留 7 天）且修复 `--host-only` `Ctrl+C` 退出问题。
