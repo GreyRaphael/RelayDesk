@@ -1,6 +1,6 @@
 use crate::db::Db;
 use axum::extract::ws::WebSocket;
-use relaydesk_proto::{DeviceInfo, ServerToAgent, SessionChannel};
+use relaydesk_proto::{DeviceInfo, ServerToAgent, SessionChannel, SessionMode};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::net::IpAddr;
@@ -66,6 +66,7 @@ pub struct PendingSession {
     pub owner: String,
     pub target_device_id: String,
     pub session_token: String,
+    pub mode: SessionMode,
     pub created_at: Instant,
     pub video: ChannelState,
     pub ctrl: ChannelState,
@@ -77,7 +78,11 @@ impl PendingSession {
     }
 
     pub fn is_fully_paired(&self) -> bool {
-        self.video.paired && self.ctrl.paired
+        if self.mode.uses_video() {
+            self.video.paired && self.ctrl.paired
+        } else {
+            self.ctrl.paired
+        }
     }
 
     pub fn channel_mut(&mut self, ch: SessionChannel) -> &mut ChannelState {

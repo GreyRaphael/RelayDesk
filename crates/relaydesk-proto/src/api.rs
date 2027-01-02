@@ -38,6 +38,9 @@ pub struct CreateSessionRequest {
     /// Ordered video codecs decodable by the viewer (optional for older clients/servers).
     #[serde(default)]
     pub supported_codecs: Vec<VideoCodec>,
+    /// Requested session mode (defaults to `Desktop` for older clients).
+    #[serde(default)]
+    pub mode: SessionMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +49,9 @@ pub struct CreateSessionResponse {
     pub session_token: String,
     pub target_lan_addrs: Vec<String>,
     pub target_direct_port: Option<u16>,
+    /// Negotiated session mode echoed by v0.9.0+ servers (defaults to `Desktop` on older servers).
+    #[serde(default)]
+    pub mode: SessionMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -53,6 +59,22 @@ pub struct CreateSessionResponse {
 pub enum SessionChannel {
     Video,
     Ctrl,
+}
+
+/// Requested session mode (desktop streaming vs headless control-only tools).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    #[default]
+    Desktop,
+    Terminal,
+    FileTransfer,
+}
+
+impl SessionMode {
+    pub const fn uses_video(self) -> bool {
+        matches!(self, Self::Desktop)
+    }
 }
 
 /// Control messages sent by a host agent over `/ws/agent`.
@@ -90,6 +112,9 @@ pub enum ServerToAgent {
         /// Ordered video codecs decodable by the inviting viewer (empty on older servers).
         #[serde(default)]
         viewer_codecs: Vec<VideoCodec>,
+        /// Requested session mode (defaults to `Desktop` on older servers).
+        #[serde(default)]
+        mode: SessionMode,
     },
     Pong,
     Error {
@@ -103,6 +128,9 @@ pub struct DirectHandshake {
     pub protocol_version: u8,
     pub session_token: String,
     pub channel: SessionChannel,
+    /// Requested session mode (defaults to `Desktop` for older clients).
+    #[serde(default)]
+    pub mode: SessionMode,
 }
 
 /// Machine-readable reason why a host rejected a direct LAN TCP connection.
@@ -193,6 +221,13 @@ mod tests {
         let req: CreateSessionRequest =
             serde_json::from_str(r#"{"target_device_id":"dev-1"}"#).unwrap();
         assert!(req.supported_codecs.is_empty());
+        assert_eq!(req.mode, SessionMode::Desktop);
+
+        let resp: CreateSessionResponse = serde_json::from_str(
+            r#"{"session_id":"s1","session_token":"t1","target_lan_addrs":[],"target_direct_port":null}"#,
+        )
+        .unwrap();
+        assert_eq!(resp.mode, SessionMode::Desktop);
 
         let invite: ServerToAgent = serde_json::from_str(
             r#"{"type":"session_invite","session_id":"s1","session_token":"t1","viewer_name":"u1"}"#,
@@ -200,7 +235,24 @@ mod tests {
         .unwrap();
         assert!(matches!(
             invite,
-            ServerToAgent::SessionInvite { viewer_codecs, .. } if viewer_codecs.is_empty()
+            ServerToAgent::SessionInvite {
+                viewer_codecs,
+                mode: SessionMode::Desktop,
+                ..
+            } if viewer_codecs.is_empty()
         ));
+
+        let hs: DirectHandshake = serde_json::from_str(
+            r#"{"protocol_version":3,"session_token":"t1","channel":"ctrl"}"#,
+        )
+        .unwrap();
+        assert_eq!(hs.mode, SessionMode::Desktop);
+
+        for mode in [SessionMode::Terminal, SessionMode::FileTransfer] {
+            assert!(!mode.uses_video());
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<SessionMode>(&json).unwrap(), mode);
+        }
+        assert!(SessionMode::Desktop.uses_video());
     }
 }

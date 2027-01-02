@@ -459,22 +459,49 @@ async fn connect_via_http_proxy(
     Ok(stream)
 }
 
-/// Open both `video` and `ctrl` relay WebSocket channels for a session.
+/// Open both `video` and `ctrl` relay WebSocket channels for a desktop session.
 pub async fn connect_relay_session(
     endpoint: &ServerEndpoint,
     session_id: &str,
     session_token: &str,
     role: &str,
 ) -> Result<DualSessionTransport> {
-    let video_path = format!(
-        "/ws/session/{session_id}?role={role}&ch={}&token={session_token}",
-        channel_str(SessionChannel::Video)
-    );
+    connect_relay_session_for_mode(
+        endpoint,
+        session_id,
+        session_token,
+        role,
+        relaydesk_proto::SessionMode::Desktop,
+    )
+    .await
+}
+
+/// Open relay WebSocket channel(s) for `mode` (`video + ctrl` for Desktop, `ctrl`-only otherwise).
+pub async fn connect_relay_session_for_mode(
+    endpoint: &ServerEndpoint,
+    session_id: &str,
+    session_token: &str,
+    role: &str,
+    mode: relaydesk_proto::SessionMode,
+) -> Result<DualSessionTransport> {
     let ctrl_path = format!(
         "/ws/session/{session_id}?role={role}&ch={}&token={session_token}",
         channel_str(SessionChannel::Ctrl)
     );
+    if !mode.uses_video() {
+        let ctrl_ws = connect_ws_endpoint(endpoint, &ctrl_path, None).await?;
+        return Ok(DualSessionTransport {
+            kind: TransportKind::RelayWss,
+            mode,
+            video: None,
+            ctrl: FrameChannel::from_ws(ctrl_ws),
+        });
+    }
 
+    let video_path = format!(
+        "/ws/session/{session_id}?role={role}&ch={}&token={session_token}",
+        channel_str(SessionChannel::Video)
+    );
     let (video_ws, ctrl_ws) = tokio::try_join!(
         connect_ws_endpoint(endpoint, &video_path, None),
         connect_ws_endpoint(endpoint, &ctrl_path, None),
@@ -482,7 +509,8 @@ pub async fn connect_relay_session(
 
     Ok(DualSessionTransport {
         kind: TransportKind::RelayWss,
-        video: FrameChannel::from_ws(video_ws),
+        mode,
+        video: Some(FrameChannel::from_ws(video_ws)),
         ctrl: FrameChannel::from_ws(ctrl_ws),
     })
 }

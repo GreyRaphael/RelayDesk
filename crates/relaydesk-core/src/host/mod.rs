@@ -12,13 +12,14 @@ use crate::terminal::HostTerminalManager;
 use crate::transport::{
     DualSessionTransport, FrameSender,
     lan::{DirectTcpListener, local_lan_ipv4s, spawn_lan_discovery_responder},
-    ws_client::{ServerEndpoint, connect_relay_session, connect_ws_endpoint},
+    ws_client::{ServerEndpoint, connect_relay_session_for_mode, connect_ws_endpoint},
 };
 use crate::tunnel::HostTunnelManager;
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use relaydesk_proto::{
-    AgentToServer, ControlMsg, FileTransferPurpose, PROTOCOL_VERSION, ServerToAgent, WireFrame,
+    AgentToServer, ControlMsg, FileTransferPurpose, PROTOCOL_VERSION, ServerToAgent, SessionMode,
+    WireFrame,
 };
 use std::sync::{
     Arc, Mutex,
@@ -249,25 +250,33 @@ impl HostEngine {
                                 .unwrap_or_else(|e| e.into_inner().clone());
                             let sess_sd = sd.clone();
                             tokio::spawn(async move {
+                                let mode = transport.mode;
                                 sc.fetch_add(1, Ordering::Relaxed);
-                                let (_privacy_guard, privacy_notice) = pc.acquire().await;
-                                if let Err(e) = run_host_session_with_shutdown(
-                                    transport,
-                                    b,
-                                    None,
-                                    cfg_enc,
-                                    cfg_vcodec,
-                                    None,
-                                    &hn,
-                                    privacy_notice,
-                                    sess_sd.clone(),
-                                )
-                                .await
+                                if mode.uses_video() {
+                                    let (_privacy_guard, privacy_notice) = pc.acquire().await;
+                                    if let Err(e) = run_host_session_with_shutdown(
+                                        transport,
+                                        b,
+                                        None,
+                                        cfg_enc,
+                                        cfg_vcodec,
+                                        None,
+                                        &hn,
+                                        privacy_notice,
+                                        sess_sd.clone(),
+                                    )
+                                    .await
+                                    {
+                                        warn!(error = %e, "LAN direct host session ended with error");
+                                    }
+                                } else if let Err(e) =
+                                    run_host_control_only_session(transport, &hn, sess_sd.clone())
+                                        .await
                                 {
-                                    warn!(error = %e, "LAN direct host session ended with error");
+                                    warn!(error = %e, ?mode, "LAN direct control-only session ended with error");
                                 }
                                 sc.fetch_sub(1, Ordering::Relaxed);
-                                if !*sess_sd.borrow() {
+                                if mode.uses_video() && !*sess_sd.borrow() {
                                     spawn_replenish_host_hw_caches(cfg_enc.preference, cfg_vcodec);
                                 }
                             });
@@ -463,6 +472,7 @@ struct InvitedSession {
     session_id: String,
     session_token: String,
     viewer_codecs: Vec<VideoCodec>,
+    mode: SessionMode,
     backend: Arc<dyn HostBackendFactory>,
     enc_cfg: EncoderConfig,
     video_codec_pref: VideoCodecPreference,
@@ -477,6 +487,7 @@ impl AgentLoopCtx {
         session_id: String,
         session_token: String,
         viewer_codecs: Vec<VideoCodec>,
+        mode: SessionMode,
     ) {
         let sc = Arc::clone(&self.active_sessions);
         let pc = Arc::clone(&self.privacy_coord);
@@ -489,13 +500,19 @@ impl AgentLoopCtx {
         let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
             sc.fetch_add(1, Ordering::Relaxed);
-            let (_privacy_guard, privacy_notice) = pc.acquire().await;
+            let (_privacy_guard, privacy_notice) = if mode.uses_video() {
+                let (g, n) = pc.acquire().await;
+                (Some(g), n)
+            } else {
+                (None, None)
+            };
             let invite = InvitedSession {
                 endpoint,
                 direct_listener,
                 session_id,
                 session_token,
                 viewer_codecs,
+                mode,
                 backend,
                 enc_cfg,
                 video_codec_pref,
@@ -504,10 +521,10 @@ impl AgentLoopCtx {
                 shutdown: shutdown.clone(),
             };
             if let Err(e) = accept_invited_session(invite).await {
-                warn!(error = %e, "invited session ended");
+                warn!(error = %e, ?mode, "invited session ended");
             }
             sc.fetch_sub(1, Ordering::Relaxed);
-            if !*shutdown.borrow() {
+            if mode.uses_video() && !*shutdown.borrow() {
                 spawn_replenish_host_hw_caches(enc_cfg.preference, video_codec_pref);
             }
         });
@@ -594,17 +611,20 @@ async fn run_agent_loop(mut ctx: AgentLoopCtx) {
                                             session_token,
                                             viewer_name,
                                             viewer_codecs,
+                                            mode,
                                         }) => {
                                             info!(
                                                 %session_id,
                                                 %viewer_name,
                                                 ?viewer_codecs,
+                                                ?mode,
                                                 "received session invite"
                                             );
                                             ctx.spawn_invited_session(
                                                 session_id,
                                                 session_token,
                                                 viewer_codecs,
+                                                mode,
                                             );
                                         }
                                         Ok(ServerToAgent::Error { message }) => {
@@ -650,31 +670,39 @@ use pipeline::{CaptureControl, HostSessionState, PrewarmedSession};
 /// Pre-warms both the capture/input backend and the H.264 encoder in parallel with
 /// network handshakes so DXGI and Media Foundation setup are hidden behind pairing RTT.
 async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
-    // Select prewarm codec immediately at `t = 0`: when the relay server forwarded `viewer_codecs`,
-    // use exact negotiation; on older servers (empty `viewer_codecs`), prewarm the host's preferred
-    // codec and re-verify once `SessionHello` arrives.
-    let prewarm_codec = if !invite.viewer_codecs.is_empty() {
-        negotiate_video_codec(
-            &invite.viewer_codecs,
-            invite.enc_cfg.preference,
-            invite.video_codec_pref,
-            supports_hw_h265_encoder(),
-        )
+    // Only prewarm capture/input/encoder pipelines for Desktop streaming sessions; headless
+    // Terminal / FileTransfer sessions run strictly on the `ctrl` channel with zero video overhead.
+    let prewarm = if invite.mode.uses_video() {
+        let prewarm_codec = if !invite.viewer_codecs.is_empty() {
+            negotiate_video_codec(
+                &invite.viewer_codecs,
+                invite.enc_cfg.preference,
+                invite.video_codec_pref,
+                supports_hw_h265_encoder(),
+            )
+        } else {
+            host_preferred_video_codec(invite.enc_cfg.preference, invite.video_codec_pref)
+        };
+        Some(PrewarmedSession::spawn(
+            Arc::clone(&invite.backend),
+            invite.enc_cfg,
+            prewarm_codec,
+        ))
     } else {
-        host_preferred_video_codec(invite.enc_cfg.preference, invite.video_codec_pref)
+        None
     };
-    let prewarm = PrewarmedSession::spawn(Arc::clone(&invite.backend), invite.enc_cfg, prewarm_codec);
 
     let lan_rx = invite
         .direct_listener
         .register_invite_token(invite.session_token.clone())
         .await;
 
-    let mut relay_transport = connect_relay_session(
+    let mut relay_transport = connect_relay_session_for_mode(
         &invite.endpoint,
         &invite.session_id,
         &invite.session_token,
         "host",
+        invite.mode,
     )
     .await?;
 
@@ -763,10 +791,14 @@ async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
         }
     };
 
+    if !chosen.mode.uses_video() {
+        return run_host_control_only_session(chosen, &invite.hostname, invite.shutdown).await;
+    }
+
     run_host_session_with_shutdown(
         chosen,
         invite.backend,
-        Some(prewarm),
+        prewarm,
         invite.enc_cfg,
         invite.video_codec_pref,
         viewer_codecs_hello,
@@ -775,6 +807,133 @@ async fn accept_invited_session(invite: InvitedSession) -> Result<()> {
         invite.shutdown,
     )
     .await
+}
+
+/// Lightweight host session for headless `Terminal` / `FileTransfer` modes: runs strictly over
+/// the single `ctrl` channel with zero screen capture, encoder, input injector, clipboard worker,
+/// or privacy blackout.
+async fn run_host_control_only_session(
+    transport: DualSessionTransport,
+    hostname: &str,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut ctrl_tx = transport.ctrl.tx;
+    let mut ctrl_rx = transport.ctrl.rx;
+
+    ctrl_tx
+        .send(&WireFrame::Control(ControlMsg::SessionHello {
+            protocol_version: PROTOCOL_VERSION,
+            width: 0,
+            height: 0,
+            hostname: hostname.to_string(),
+            os: std::env::consts::OS.to_string(),
+            supported_codecs: Vec::new(),
+        }))
+        .await?;
+
+    let (aux_ctrl_tx, mut aux_ctrl_rx) = mpsc::channel::<ControlMsg>(256);
+    let mut file_engine = FileTransferEngine::new();
+    let mut term_mgr = HostTerminalManager::new(aux_ctrl_tx.clone());
+    let mut tunnel_mgr = HostTunnelManager::new(aux_ctrl_tx);
+    let mut aux_ctrl_open = true;
+    let mut protocol_err: Option<String> = None;
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            incoming = ctrl_rx.recv() => {
+                match incoming {
+                    Ok(Some(WireFrame::Control(msg))) => match msg {
+                        ControlMsg::SessionHello { protocol_version, .. } => {
+                            if protocol_version != PROTOCOL_VERSION {
+                                let reason = format!(
+                                    "protocol version mismatch (viewer v{protocol_version}, host v{PROTOCOL_VERSION}); please upgrade RelayDesk on both sides"
+                                );
+                                let _ = ctrl_tx
+                                    .send(&WireFrame::Control(ControlMsg::HostNotice {
+                                        message: reason.clone(),
+                                    }))
+                                    .await;
+                                protocol_err = Some(reason);
+                                break;
+                            }
+                        }
+                        ControlMsg::Ping(ts) => {
+                            if ctrl_tx
+                                .send(&WireFrame::Control(ControlMsg::Pong(ts)))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        msg @ (ControlMsg::FileListRequest { .. }
+                        | ControlMsg::FileMkdirRequest { .. }
+                        | ControlMsg::FileRenameRequest { .. }
+                        | ControlMsg::FileDeleteRequest { .. }
+                        | ControlMsg::FileDownloadRequest { .. }
+                        | ControlMsg::FileTransferStart { .. }
+                        | ControlMsg::FileTransferChunk { .. }
+                        | ControlMsg::FileTransferAck { .. }
+                        | ControlMsg::FileTransferFinish { .. }
+                        | ControlMsg::FileTransferCancel { .. }) => {
+                            let (replies, _) = file_engine.handle_message(msg);
+                            let mut failed = false;
+                            for r in replies {
+                                if ctrl_tx.send(&WireFrame::Control(r)).await.is_err() {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            if failed {
+                                break;
+                            }
+                        }
+                        ControlMsg::TerminalOpen { id, cols, rows } => {
+                            term_mgr.open(id, cols, rows);
+                        }
+                        ControlMsg::TerminalInput { id, data } => {
+                            term_mgr.write(id, &data);
+                        }
+                        ControlMsg::TerminalResize { id, cols, rows } => {
+                            term_mgr.resize(id, cols, rows);
+                        }
+                        ControlMsg::TerminalClose { id } => {
+                            term_mgr.close(id);
+                        }
+                        msg @ (ControlMsg::TunnelOpen { .. }
+                        | ControlMsg::TunnelData { .. }
+                        | ControlMsg::TunnelClose { .. }) => {
+                            tunnel_mgr.handle_message(msg);
+                        }
+                        _ => {}
+                    },
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            maybe_aux = aux_ctrl_rx.recv(), if aux_ctrl_open => {
+                let Some(aux_msg) = maybe_aux else {
+                    aux_ctrl_open = false;
+                    continue;
+                };
+                if ctrl_tx.send(&WireFrame::Control(aux_msg)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    term_mgr.close_all();
+    ctrl_tx.close().await;
+    if let Some(reason) = protocol_err {
+        anyhow::bail!("{reason}");
+    }
+    Ok(())
 }
 
 
@@ -1028,12 +1187,15 @@ async fn run_host_session_with_shutdown(
             .await;
     }
 
+    let Some(video_ch) = transport.video else {
+        anyhow::bail!("desktop session missing video channel");
+    };
     let capture = CaptureControl::new(enc_cfg, prewarm.preencoded_idr_flag());
     let (video_tx, mut video_rx) = mpsc::channel::<WireFrame>(4);
     let (cap_ctrl_tx, mut cap_ctrl_rx) = mpsc::channel::<ControlMsg>(64);
     let capture_thread = prewarm.attach(Arc::clone(&capture), target_codec, video_tx, cap_ctrl_tx)?;
 
-    let mut video_sender = transport.video.tx;
+    let mut video_sender = video_ch.tx;
     let capture_for_tx = Arc::clone(&capture);
     let video_send_task = tokio::spawn(async move {
         while let Some(wf) = video_rx.recv().await {

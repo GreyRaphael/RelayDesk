@@ -67,6 +67,12 @@ pub async fn ws_session_handler(
         if !constant_time_eq(session.session_token.as_bytes(), query.token.as_bytes()) {
             return Err((StatusCode::UNAUTHORIZED, "invalid session token"));
         }
+        if query.ch == SessionChannel::Video && !session.mode.uses_video() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "video channel disabled for this session mode",
+            ));
+        }
         let ch_state = session.channel_mut(query.ch);
         if ch_state.paired || !ch_state.claim_role(role) {
             return Err((

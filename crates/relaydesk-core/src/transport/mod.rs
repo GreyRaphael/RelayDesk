@@ -8,7 +8,7 @@ use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
-use relaydesk_proto::{FRAME_HEADER_LEN, FrameType, MAX_FRAME_PAYLOAD, WireFrame};
+use relaydesk_proto::{FRAME_HEADER_LEN, FrameType, MAX_FRAME_PAYLOAD, SessionMode, WireFrame};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
@@ -177,11 +177,12 @@ impl FrameChannel {
     }
 }
 
-/// Unified dual-channel session transport (separate video and control channels)
-/// hiding whether the session is running over LAN Direct TCP or VPS WSS Relay.
+/// Unified session transport (dual video + control for desktop, or control-only for headless
+/// terminal / file transfer) hiding whether traffic flows over LAN Direct TCP or VPS WSS Relay.
 pub struct DualSessionTransport {
     pub kind: TransportKind,
-    pub video: FrameChannel,
+    pub mode: SessionMode,
+    pub video: Option<FrameChannel>,
     pub ctrl: FrameChannel,
 }
 

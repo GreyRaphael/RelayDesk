@@ -116,8 +116,13 @@ impl RelayApiClient {
         auth_token: &str,
         target_device_id: &str,
     ) -> Result<CreateSessionResponse> {
-        self.create_session_with_codecs(auth_token, target_device_id, Vec::new())
-            .await
+        self.create_session_with_options(
+            auth_token,
+            target_device_id,
+            Vec::new(),
+            relaydesk_proto::SessionMode::Desktop,
+        )
+        .await
     }
 
     pub async fn create_session_with_codecs(
@@ -126,9 +131,26 @@ impl RelayApiClient {
         target_device_id: &str,
         supported_codecs: Vec<relaydesk_proto::VideoCodec>,
     ) -> Result<CreateSessionResponse> {
+        self.create_session_with_options(
+            auth_token,
+            target_device_id,
+            supported_codecs,
+            relaydesk_proto::SessionMode::Desktop,
+        )
+        .await
+    }
+
+    pub async fn create_session_with_options(
+        &self,
+        auth_token: &str,
+        target_device_id: &str,
+        supported_codecs: Vec<relaydesk_proto::VideoCodec>,
+        mode: relaydesk_proto::SessionMode,
+    ) -> Result<CreateSessionResponse> {
         let body = CreateSessionRequest {
             target_device_id: target_device_id.to_string(),
             supported_codecs,
+            mode,
         };
         self.request_json("POST", "/api/sessions", Some(auth_token), Some(&body))
             .await

@@ -2,7 +2,7 @@ use crate::transport::{DualSessionTransport, FrameChannel, TransportKind};
 use anyhow::{Context, Result, bail};
 use relaydesk_proto::{
     DirectHandshake, DirectHandshakeReply, DirectRejectReason, LAN_DISCOVERY_PORT, LanBeacon,
-    PROTOCOL_VERSION, SessionChannel,
+    PROTOCOL_VERSION, SessionChannel, SessionMode,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -402,6 +402,25 @@ async fn handle_incoming_direct(
 
     write_handshake_reply(&mut stream, &DirectHandshakeReply::Ok).await?;
 
+    if !hs.mode.uses_video() {
+        if hs.channel != SessionChannel::Ctrl {
+            bail!("unexpected video channel handshake for {:?}", hs.mode);
+        }
+        let transport = DualSessionTransport {
+            kind: TransportKind::LanDirect,
+            mode: hs.mode,
+            video: None,
+            ctrl: FrameChannel::from_tcp(stream),
+        };
+        let invite_tx = registry.lock().await.pending_invites.remove(&hs.session_token);
+        if let Some(tx) = invite_tx {
+            let _ = tx.send(transport);
+        } else {
+            let _ = standalone_tx.send(transport).await;
+        }
+        return Ok(());
+    }
+
     let mut guard = registry.lock().await;
     // Sweep stale half-open pairs older than 15s.
     let now = Instant::now();
@@ -429,7 +448,8 @@ async fn handle_incoming_direct(
         };
         let transport = DualSessionTransport {
             kind: TransportKind::LanDirect,
-            video: FrameChannel::from_tcp(v),
+            mode: SessionMode::Desktop,
+            video: Some(FrameChannel::from_tcp(v)),
             ctrl: FrameChannel::from_tcp(c),
         };
         if let Some(invite_tx) = guard.pending_invites.remove(&hs.session_token) {
@@ -443,19 +463,31 @@ async fn handle_incoming_direct(
 }
 
 /// Attempt direct LAN TCP connections to all candidate `addrs` concurrently,
-/// returning the fastest successful dual-channel transport within `timeout`.
+/// returning the fastest successful desktop dual-channel transport within `timeout`.
 pub async fn connect_direct_lan(
     addrs: &[String],
     port: u16,
     session_token: &str,
     timeout: Duration,
 ) -> Result<DualSessionTransport> {
+    connect_direct_lan_for_mode(addrs, port, session_token, timeout, SessionMode::Desktop).await
+}
+
+/// Attempt direct LAN TCP connections to all candidate `addrs` concurrently for `mode`
+/// (`video + ctrl` for Desktop, single `ctrl` TCP stream for Terminal / FileTransfer).
+pub async fn connect_direct_lan_for_mode(
+    addrs: &[String],
+    port: u16,
+    session_token: &str,
+    timeout: Duration,
+    mode: SessionMode,
+) -> Result<DualSessionTransport> {
     if addrs.is_empty() {
         bail!("no LAN addresses available");
     }
     if addrs.len() == 1 {
         let target = format!("{}:{port}", addrs[0]);
-        return tokio::time::timeout(timeout, connect_direct_pair(&target, session_token))
+        return tokio::time::timeout(timeout, connect_direct_pair_for_mode(&target, session_token, mode))
             .await
             .map_err(|_| anyhow::anyhow!("LAN direct connect to {target} timed out"))?;
     }
@@ -464,7 +496,7 @@ pub async fn connect_direct_lan(
     for addr in addrs {
         let target = format!("{addr}:{port}");
         let tok = session_token.to_string();
-        set.spawn(async move { connect_direct_pair(&target, &tok).await });
+        set.spawn(async move { connect_direct_pair_for_mode(&target, &tok, mode).await });
     }
 
     let mut last_err = anyhow::anyhow!("all LAN direct attempts failed");
@@ -494,7 +526,32 @@ pub async fn connect_direct_lan(
     Err(last_err)
 }
 
-async fn connect_direct_pair(target: &str, session_token: &str) -> Result<DualSessionTransport> {
+async fn connect_direct_pair_for_mode(
+    target: &str,
+    session_token: &str,
+    mode: SessionMode,
+) -> Result<DualSessionTransport> {
+    if !mode.uses_video() {
+        let mut c = TcpStream::connect(target).await?;
+        let _ = c.set_nodelay(true);
+        let c_hs = DirectHandshake {
+            protocol_version: PROTOCOL_VERSION,
+            session_token: session_token.to_string(),
+            channel: SessionChannel::Ctrl,
+            mode,
+        };
+        write_handshake(&mut c, &c_hs).await?;
+        if let DirectHandshakeReply::Rejected { reason, message } = read_handshake_reply(&mut c).await? {
+            return Err(DirectConnectError::Rejected { reason, message }.into());
+        }
+        return Ok(DualSessionTransport {
+            kind: TransportKind::LanDirect,
+            mode,
+            video: None,
+            ctrl: FrameChannel::from_tcp(c),
+        });
+    }
+
     let (mut v, mut c) = tokio::try_join!(TcpStream::connect(target), TcpStream::connect(target))?;
     let _ = v.set_nodelay(true);
     let _ = c.set_nodelay(true);
@@ -503,11 +560,13 @@ async fn connect_direct_pair(target: &str, session_token: &str) -> Result<DualSe
         protocol_version: PROTOCOL_VERSION,
         session_token: session_token.to_string(),
         channel: SessionChannel::Video,
+        mode,
     };
     let c_hs = DirectHandshake {
         protocol_version: PROTOCOL_VERSION,
         session_token: session_token.to_string(),
         channel: SessionChannel::Ctrl,
+        mode,
     };
     tokio::try_join!(
         write_handshake(&mut v, &v_hs),
@@ -526,7 +585,8 @@ async fn connect_direct_pair(target: &str, session_token: &str) -> Result<DualSe
 
     Ok(DualSessionTransport {
         kind: TransportKind::LanDirect,
-        video: FrameChannel::from_tcp(v),
+        mode,
+        video: Some(FrameChannel::from_tcp(v)),
         ctrl: FrameChannel::from_tcp(c),
     })
 }
@@ -930,6 +990,37 @@ mod tests {
             ),
             Ipv4Addr::new(172, 29, 127, 255)
         );
+    }
+
+    #[tokio::test]
+    async fn ctrl_only_direct_lan_pairs_single_tcp_stream_without_video() {
+        let (listener, mut rx) = DirectTcpListener::bind(0, Some("ctrl-pin".into()))
+            .await
+            .unwrap();
+        let port = listener.port();
+
+        for mode in [SessionMode::Terminal, SessionMode::FileTransfer] {
+            let client = connect_direct_lan_for_mode(
+                &["127.0.0.1".to_string()],
+                port,
+                "ctrl-pin",
+                Duration::from_secs(2),
+                mode,
+            )
+            .await
+            .expect("single-stream ctrl-only LAN connect should succeed");
+            assert_eq!(client.kind, TransportKind::LanDirect);
+            assert_eq!(client.mode, mode);
+            assert!(client.video.is_none());
+
+            let server = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(server.mode, mode);
+            assert!(server.video.is_none());
+        }
+        listener.shutdown();
     }
 
     #[tokio::test]

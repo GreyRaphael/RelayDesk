@@ -138,6 +138,7 @@ async fn end_to_end_login_register_and_dual_channel_relay() {
                         relaydesk_proto::VideoCodec::H265,
                         relaydesk_proto::VideoCodec::H264,
                     ],
+                    mode: relaydesk_proto::SessionMode::Desktop,
                 })
                 .unwrap();
             assert_eq!(resp.status(), 200);
@@ -155,10 +156,12 @@ async fn end_to_end_login_register_and_dual_channel_relay() {
             session_token,
             viewer_name,
             viewer_codecs,
+            mode,
         } => {
             assert_eq!(session_id, session.session_id);
             assert_eq!(session_token, session.session_token);
             assert_eq!(viewer_name, "gewei");
+            assert_eq!(mode, relaydesk_proto::SessionMode::Desktop);
             assert_eq!(
                 viewer_codecs,
                 vec![
@@ -326,6 +329,7 @@ async fn tenant_isolation_prevents_cross_user_device_access() {
                 .send_json(&CreateSessionRequest {
                     target_device_id: "alice-pc".into(),
                     supported_codecs: Vec::new(),
+                    mode: relaydesk_proto::SessionMode::Desktop,
                 })
                 .unwrap()
                 .status()
@@ -1035,6 +1039,7 @@ async fn session_ttl_expiry_and_post_pair_replay_rejection() {
                 owner: "gewei".into(),
                 target_device_id: "dev-1".into(),
                 session_token: "expired-tok".into(),
+                mode: relaydesk_proto::SessionMode::Desktop,
                 created_at: Instant::now() - SESSION_TTL - Duration::from_secs(2),
                 video: ChannelState::default(),
                 ctrl: ChannelState::default(),
@@ -1094,6 +1099,7 @@ async fn session_ttl_expiry_and_post_pair_replay_rejection() {
                 .send_json(&CreateSessionRequest {
                     target_device_id: "dev-replay".into(),
                     supported_codecs: Vec::new(),
+                    mode: relaydesk_proto::SessionMode::Desktop,
                 })
                 .unwrap()
                 .body_mut()
@@ -1256,6 +1262,7 @@ async fn active_relay_bridges_terminated_on_kick_device_and_kick_user() {
                 .send_json(&CreateSessionRequest {
                     target_device_id: "dev-1".into(),
                     supported_codecs: Vec::new(),
+                    mode: relaydesk_proto::SessionMode::Desktop,
                 })
                 .unwrap()
                 .body_mut()
@@ -1362,6 +1369,7 @@ async fn active_relay_bridges_terminated_on_kick_device_and_kick_user() {
                 .send_json(&CreateSessionRequest {
                     target_device_id: "dev-2".into(),
                     supported_codecs: Vec::new(),
+                    mode: relaydesk_proto::SessionMode::Desktop,
                 })
                 .unwrap()
                 .body_mut()
@@ -1637,6 +1645,7 @@ async fn create_session_filters_lan_addrs_by_peer_public_ip() {
                 .send_json(&CreateSessionRequest {
                     target_device_id: "office-win10".into(),
                     supported_codecs: Vec::new(),
+                    mode: relaydesk_proto::SessionMode::Desktop,
                 })
                 .unwrap()
                 .body_mut()
@@ -1654,6 +1663,134 @@ async fn create_session_filters_lan_addrs_by_peer_public_ip() {
     let local_sess = create_from_ip("198.51.100.10").await.unwrap();
     assert_eq!(local_sess.target_lan_addrs, vec!["192.168.1.50".to_string()]);
     assert_eq!(local_sess.target_direct_port, Some(21121));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn ctrl_only_session_pairs_without_video_and_rejects_video_channel() {
+    let db = Db::open_in_memory().unwrap();
+    db.create_user("gewei", "GoodPass1").unwrap();
+    let state = Arc::new(ServerState::new(db, b"secret-key-for-ctrl-only-test".to_vec()));
+    let app = build_router(Arc::clone(&state));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        serve_http(listener, app, std::future::pending())
+            .await
+            .unwrap();
+    });
+
+    let base_http = format!("http://{addr}");
+    let base_ws = format!("ws://{addr}");
+    let http = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build(),
+    );
+
+    let login: LoginResponse = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/login");
+        tokio::task::spawn_blocking(move || {
+            http.post(&url)
+                .send_json(&LoginRequest {
+                    username: "gewei".into(),
+                    password: "GoodPass1".into(),
+                })
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+
+    let (mut agent_ws, _) = connect_async(format!("{base_ws}/ws/agent?token={}", login.token))
+        .await
+        .unwrap();
+    let reg = serde_json::to_string(&AgentToServer::Register {
+        device_id: "headless-linux".into(),
+        name: "Headless Linux".into(),
+        os: "linux".into(),
+        lan_addrs: Vec::new(),
+        direct_port: None,
+    })
+    .unwrap();
+    agent_ws.send(Message::Text(reg.into())).await.unwrap();
+    let _ack = agent_ws.next().await.unwrap().unwrap();
+
+    let sess: CreateSessionResponse = {
+        let http = http.clone();
+        let url = format!("{base_http}/api/sessions");
+        let auth = format!("Bearer {}", login.token);
+        tokio::task::spawn_blocking(move || {
+            http.post(&url)
+                .header("Authorization", &auth)
+                .send_json(&CreateSessionRequest {
+                    target_device_id: "headless-linux".into(),
+                    supported_codecs: Vec::new(),
+                    mode: relaydesk_proto::SessionMode::Terminal,
+                })
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(sess.mode, relaydesk_proto::SessionMode::Terminal);
+
+    let invite_raw = agent_ws.next().await.unwrap().unwrap();
+    let invite: ServerToAgent = serde_json::from_str(&invite_raw.into_text().unwrap()).unwrap();
+    assert!(matches!(
+        invite,
+        ServerToAgent::SessionInvite {
+            mode: relaydesk_proto::SessionMode::Terminal,
+            ..
+        }
+    ));
+
+    // Video channel must be rejected with HTTP 400 on ctrl-only sessions.
+    let video_err = connect_async(format!(
+        "{base_ws}/ws/session/{}?role=viewer&ch=video&token={}",
+        sess.session_id, sess.session_token
+    ))
+    .await
+    .expect_err("video channel must be rejected for Terminal mode");
+    match video_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), 400);
+        }
+        other => panic!("expected HTTP 400 for video channel, got {other:?}"),
+    }
+
+    // Pairing only `ctrl` completes pairing, relays messages, and evicts the pending session.
+    let (mut h_ctrl, _) = connect_async(format!(
+        "{base_ws}/ws/session/{}?role=host&ch=ctrl&token={}",
+        sess.session_id, sess.session_token
+    ))
+    .await
+    .unwrap();
+    let (mut v_ctrl, _) = connect_async(format!(
+        "{base_ws}/ws/session/{}?role=viewer&ch=ctrl&token={}",
+        sess.session_id, sess.session_token
+    ))
+    .await
+    .unwrap();
+
+    let ping = WireFrame::Control(ControlMsg::Ping(77))
+        .encode_bytes()
+        .unwrap();
+    v_ctrl.send(Message::Binary(ping.clone())).await.unwrap();
+    assert_eq!(h_ctrl.next().await.unwrap().unwrap().into_data(), ping);
+    assert!(
+        state.sessions.read().await.is_empty(),
+        "ctrl-only session should be evicted immediately once ctrl pairs"
+    );
 
     server_handle.abort();
 }

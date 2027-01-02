@@ -1334,7 +1334,8 @@ async fn e2e_session_hello_protocol_mismatch_disconnects_cleanly() {
 
     let viewer_transport = DualSessionTransport {
         kind: TransportKind::RelayWss,
-        video: FrameChannel::from_tcp(c_vid.unwrap()),
+        mode: relaydesk_proto::SessionMode::Desktop,
+        video: Some(FrameChannel::from_tcp(c_vid.unwrap())),
         ctrl: FrameChannel::from_tcp(c_ctrl.unwrap()),
     };
     let mut mock_host_ctrl = FrameChannel::from_tcp(s_ctrl.unwrap().0);
@@ -1621,4 +1622,122 @@ async fn e2e_download_path_honors_conflict_policy_overwrite_skip_rename() {
     handle.disconnect();
     host.stop_and_wait().await;
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_control_only_file_transfer_and_terminal_never_touch_video_backend() {
+    struct PanicBackendFactory;
+    impl HostBackendFactory for PanicBackendFactory {
+        fn create_session_io(
+            &self,
+        ) -> anyhow::Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>)> {
+            panic!("control-only session must never initialize capture/input backend");
+        }
+    }
+
+    let host = HostEngine::start(
+        HostConfig {
+            device_id: "headless-only-host".into(),
+            device_name: "Headless Only".into(),
+            server: None,
+            auth_token: None,
+            direct_port: 0,
+            direct_token: Some("ctrl-pin".into()),
+            encoder_cfg: EncoderConfig {
+                bitrate_bps: 1_000_000,
+                max_fps: 15.0,
+                skip_identical_frames: true,
+                preference: CodecPreference::SoftwareOnly,
+            },
+            video_codec_preference: Default::default(),
+            enable_lan_discovery: false,
+            advertise_lan: false,
+            privacy_blackout: true,
+        },
+        Arc::new(PanicBackendFactory),
+    )
+    .await
+    .unwrap();
+
+    // 1. FileTransfer mode connects over single TCP stream with 0x0 / empty decoder, and lists files.
+    let (ft_handle, mut ft_events) = ViewerSession::connect_once_control_only(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port: host.direct_port(),
+            direct_token: "ctrl-pin".into(),
+        },
+        relaydesk_proto::SessionMode::FileTransfer,
+    )
+    .await
+    .unwrap();
+
+    let tmp = std::env::temp_dir().join(format!("relaydesk-e2e-ctrlonly-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("hello.txt"), b"ok").unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let ViewerEvent::Connected {
+            width,
+            height,
+            decoder_backend,
+            ..
+        } = tokio::time::timeout_at(deadline, ft_events.recv())
+            .await
+            .expect("timed out waiting for FileTransfer Connected")
+            .unwrap()
+        {
+            assert_eq!((width, height), (0, 0));
+            assert!(decoder_backend.is_empty());
+            break;
+        }
+    }
+    ft_handle.list_files(tmp.to_string_lossy().to_string());
+    let mut found_hello = false;
+    while !found_hello {
+        if let ViewerEvent::FileList { entries, error, .. } =
+            tokio::time::timeout_at(deadline, ft_events.recv())
+                .await
+                .expect("timed out waiting for FileList")
+                .unwrap()
+        {
+            assert!(error.is_none(), "unexpected FileList error: {error:?}");
+            found_hello = entries.iter().any(|e| e.name == "hello.txt");
+        }
+    }
+    ft_handle.disconnect();
+
+    // 2. Terminal mode connects over single TCP stream without touching capture/input backend.
+    let (term_handle, mut term_events) = ViewerSession::connect_once_control_only(
+        ConnectTarget::DirectLan {
+            ip: "127.0.0.1".into(),
+            port: host.direct_port(),
+            direct_token: "ctrl-pin".into(),
+        },
+        relaydesk_proto::SessionMode::Terminal,
+    )
+    .await
+    .unwrap();
+
+    let mut term_connected = false;
+    while !term_connected {
+        if let ViewerEvent::Connected {
+            width,
+            height,
+            decoder_backend,
+            ..
+        } = tokio::time::timeout_at(deadline, term_events.recv())
+            .await
+            .expect("timed out waiting for Terminal Connected")
+            .unwrap()
+        {
+            assert_eq!((width, height), (0, 0));
+            assert!(decoder_backend.is_empty());
+            term_connected = true;
+        }
+    }
+    term_handle.disconnect();
+
+    host.stop_and_wait().await;
+    let _ = std::fs::remove_dir_all(&tmp);
 }

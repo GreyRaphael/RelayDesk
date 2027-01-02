@@ -1147,7 +1147,8 @@ mod tests {
 
             let client_transport = relaydesk_core::transport::DualSessionTransport {
                 kind: relaydesk_core::transport::TransportKind::LanDirect,
-                video: relaydesk_core::transport::FrameChannel::from_tcp(c_vid.unwrap()),
+                mode: relaydesk_proto::SessionMode::Desktop,
+                video: Some(relaydesk_core::transport::FrameChannel::from_tcp(c_vid.unwrap())),
                 ctrl: relaydesk_core::transport::FrameChannel::from_tcp(c_ctrl.unwrap()),
             };
             let mut server_ctrl =

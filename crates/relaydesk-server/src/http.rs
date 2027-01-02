@@ -261,6 +261,7 @@ pub async fn create_session(
                 owner: user.username.clone(),
                 target_device_id: req.target_device_id,
                 session_token: session_token.clone(),
+                mode: req.mode,
                 created_at: Instant::now(),
                 video: ChannelState::default(),
                 ctrl: ChannelState::default(),
@@ -273,6 +274,7 @@ pub async fn create_session(
         session_token: session_token.clone(),
         viewer_name: user.username,
         viewer_codecs: req.supported_codecs,
+        mode: req.mode,
     };
 
     if agent_tx.send(invite).await.is_err() {
@@ -285,6 +287,7 @@ pub async fn create_session(
         session_token,
         target_lan_addrs,
         target_direct_port,
+        mode: req.mode,
     }))
 }
 
