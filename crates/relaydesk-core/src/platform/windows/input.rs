@@ -57,6 +57,50 @@ fn resolve_vk_and_scan(code: UnifiedKeyCode) -> (u16, u16, bool) {
     (vk, scan, is_extended)
 }
 
+/// True for numpad digit/decimal keys whose physical meaning depends on the remote Host's live
+/// NumLock state. Injecting them as hardware Set-1 scan codes (`KEYEVENTF_SCANCODE`, `wVk = 0`)
+/// lets Windows `win32k` translate them to digits when NumLock is ON or navigation keys when OFF.
+const fn uses_hardware_scancode_only(code: UnifiedKeyCode) -> bool {
+    use UnifiedKeyCode::*;
+    matches!(
+        code,
+        Numpad0
+            | Numpad1
+            | Numpad2
+            | Numpad3
+            | Numpad4
+            | Numpad5
+            | Numpad6
+            | Numpad7
+            | Numpad8
+            | Numpad9
+            | NumpadDecimal
+    )
+}
+
+fn make_keyboard_input_for_code(code: UnifiedKeyCode, down: bool) -> INPUT {
+    if uses_hardware_scancode_only(code) {
+        let mut flags = KEYEVENTF_SCANCODE;
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        return INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: code.to_windows_scancode(),
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+    }
+    let (vk, scan, is_ext) = resolve_vk_and_scan(code);
+    make_keyboard_input(vk, scan, is_ext, down)
+}
+
 fn make_keyboard_input(vk: u16, scan: u16, is_extended: bool, down: bool) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if is_extended {
@@ -127,12 +171,10 @@ fn send_key_chord_atomic(keys: &[UnifiedKeyCode]) -> Result<()> {
         }
     }
     for &code in keys {
-        let (vk, scan, is_ext) = resolve_vk_and_scan(code);
-        batch.push(make_keyboard_input(vk, scan, is_ext, true));
+        batch.push(make_keyboard_input_for_code(code, true));
     }
     for &code in keys.iter().rev() {
-        let (vk, scan, is_ext) = resolve_vk_and_scan(code);
-        batch.push(make_keyboard_input(vk, scan, is_ext, false));
+        batch.push(make_keyboard_input_for_code(code, false));
     }
     send_input_batch(&batch)
 }
@@ -433,8 +475,7 @@ fn execute_win_input_task(task: WinInputTask) -> Result<()> {
             send_input_batch(&[input])
         }
         WinInputTask::KeyEvent { code, down } => {
-            let (vk, scan, is_extended) = resolve_vk_and_scan(code);
-            send_input_batch(&[make_keyboard_input(vk, scan, is_extended, down)])
+            send_input_batch(&[make_keyboard_input_for_code(code, down)])
         }
         WinInputTask::KeyChord { keys } => send_key_chord_atomic(&keys),
         WinInputTask::TextInput { text } => {
@@ -712,5 +753,43 @@ impl InputInjector for WindowsInputInjector {
         anyhow::bail!(
             "Ctrl+Alt+Del 需要被控端安装并运行 RelayDesk Windows 服务（请在被控端「设置」中一键安装服务）"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numpad_digits_and_decimal_use_scancode_only_while_other_keys_keep_vk() {
+        for (code, expected_scan) in [
+            (UnifiedKeyCode::Numpad4, 0x4B),
+            (UnifiedKeyCode::NumpadDecimal, 0x53),
+        ] {
+            let down = make_keyboard_input_for_code(code, true);
+            let up = make_keyboard_input_for_code(code, false);
+            let ki_d = unsafe { down.Anonymous.ki };
+            let ki_u = unsafe { up.Anonymous.ki };
+            assert_eq!(ki_d.wVk.0, 0);
+            assert_eq!(ki_d.wScan, expected_scan);
+            assert!(ki_d.dwFlags.contains(KEYEVENTF_SCANCODE));
+            assert!(!ki_d.dwFlags.contains(KEYEVENTF_KEYUP));
+            assert_eq!(ki_u.wVk.0, 0);
+            assert_eq!(ki_u.wScan, expected_scan);
+            assert!(ki_u.dwFlags.contains(KEYEVENTF_SCANCODE));
+            assert!(ki_u.dwFlags.contains(KEYEVENTF_KEYUP));
+        }
+
+        for code in [
+            UnifiedKeyCode::KeyA,
+            UnifiedKeyCode::PrintScreen,
+            UnifiedKeyCode::NumpadEnter,
+            UnifiedKeyCode::MetaLeft,
+        ] {
+            let down = make_keyboard_input_for_code(code, true);
+            let ki = unsafe { down.Anonymous.ki };
+            assert_ne!(ki.wVk.0, 0, "expected VK for {code:?}");
+            assert!(!ki.dwFlags.contains(KEYEVENTF_SCANCODE), "unexpected KEYEVENTF_SCANCODE for {code:?}");
+        }
     }
 }

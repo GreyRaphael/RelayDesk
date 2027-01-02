@@ -24,15 +24,19 @@ impl PhysicalModifiers {
     }
 }
 
-/// Ordered modifier `down: true` messages to emit immediately ahead of a grabbed non-modifier
-/// shortcut key (`Tab` / `Escape`) on the hook thread so it never races ahead of delayed
-/// UI-thread `WM_KEYDOWN`/`WM_SYSKEYDOWN` modifier events.
+/// Ordered modifier `down: true` messages to emit immediately ahead of any grabbed non-Win key
+/// (`Space` / `Tab` / `Escape` / `F4` / `F10` / `PrintScreen` / `Win+*`) on the hook thread so it
+/// never races ahead of delayed UI-thread `WM_KEYDOWN`/`WM_SYSKEYDOWN` modifier events.
 ///
 /// Repeating an already-down modifier is idempotent on Windows/Linux hosts; the matching
 /// key-up still flows cleanly from the UI thread (or `release_all` on blur).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub fn modifier_sync_prefix(vk: u32, down: bool, mods: PhysicalModifiers) -> Vec<UnifiedKeyCode> {
-    if !down || !matches!(vk, 0x09 | 0x1B) {
+pub fn modifier_sync_prefix(
+    code: UnifiedKeyCode,
+    down: bool,
+    mods: PhysicalModifiers,
+) -> Vec<UnifiedKeyCode> {
+    if !down || matches!(code, UnifiedKeyCode::MetaLeft | UnifiedKeyCode::MetaRight) {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(4);
@@ -57,44 +61,195 @@ pub fn modifier_sync_prefix(vk: u32, down: bool, mods: PhysicalModifiers) -> Vec
     out
 }
 
-/// Map Windows virtual-key codes that belong to OS-level system shortcuts to `UnifiedKeyCode`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub const fn vk_to_system_unified_key(vk: u32) -> Option<UnifiedKeyCode> {
-    match vk {
-        0x5B => Some(UnifiedKeyCode::MetaLeft),    // VK_LWIN
-        0x5C => Some(UnifiedKeyCode::MetaRight),   // VK_RWIN
-        0x09 => Some(UnifiedKeyCode::Tab),         // VK_TAB
-        0x1B => Some(UnifiedKeyCode::Escape),      // VK_ESCAPE
-        0x2C => Some(UnifiedKeyCode::PrintScreen), // VK_SNAPSHOT
-        0x5D => Some(UnifiedKeyCode::ContextMenu), // VK_APPS
-        _ => None,
-    }
+const fn is_non_win_modifier_vk(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const fn is_modifier_code(code: UnifiedKeyCode) -> bool {
+    use UnifiedKeyCode::*;
+    matches!(
+        code,
+        ControlLeft | ControlRight | AltLeft | AltRight | ShiftLeft | ShiftRight | MetaLeft | MetaRight
+    )
+}
+
+/// Map Win32 low-level hook `(vk, scan, extended)` to `UnifiedKeyCode`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const fn vk_to_unified_key(vk: u32, scan: u32, extended: bool) -> Option<UnifiedKeyCode> {
+    use UnifiedKeyCode::*;
+    Some(match vk {
+        0x03 | 0x13 => Pause, // VK_CANCEL (Ctrl+Break) / VK_PAUSE
+        0x08 => Backspace,
+        0x09 => Tab,
+        0x0D => {
+            if extended {
+                NumpadEnter
+            } else {
+                Enter
+            }
+        }
+        0x10 => {
+            if scan == 0x36 {
+                ShiftRight
+            } else {
+                ShiftLeft
+            }
+        }
+        0x11 => {
+            if extended {
+                ControlRight
+            } else {
+                ControlLeft
+            }
+        }
+        0x12 => {
+            if extended {
+                AltRight
+            } else {
+                AltLeft
+            }
+        }
+        0x14 => CapsLock,
+        0x1B => Escape,
+        0x20 => Space,
+        0x21 => PageUp,
+        0x22 => PageDown,
+        0x23 => End,
+        0x24 => Home,
+        0x25 => ArrowLeft,
+        0x26 => ArrowUp,
+        0x27 => ArrowRight,
+        0x28 => ArrowDown,
+        0x2C => PrintScreen,
+        0x2D => Insert,
+        0x2E => Delete,
+        0x30 => Digit0,
+        0x31 => Digit1,
+        0x32 => Digit2,
+        0x33 => Digit3,
+        0x34 => Digit4,
+        0x35 => Digit5,
+        0x36 => Digit6,
+        0x37 => Digit7,
+        0x38 => Digit8,
+        0x39 => Digit9,
+        0x41 => KeyA,
+        0x42 => KeyB,
+        0x43 => KeyC,
+        0x44 => KeyD,
+        0x45 => KeyE,
+        0x46 => KeyF,
+        0x47 => KeyG,
+        0x48 => KeyH,
+        0x49 => KeyI,
+        0x4A => KeyJ,
+        0x4B => KeyK,
+        0x4C => KeyL,
+        0x4D => KeyM,
+        0x4E => KeyN,
+        0x4F => KeyO,
+        0x50 => KeyP,
+        0x51 => KeyQ,
+        0x52 => KeyR,
+        0x53 => KeyS,
+        0x54 => KeyT,
+        0x55 => KeyU,
+        0x56 => KeyV,
+        0x57 => KeyW,
+        0x58 => KeyX,
+        0x59 => KeyY,
+        0x5A => KeyZ,
+        0x5B => MetaLeft,
+        0x5C => MetaRight,
+        0x5D => ContextMenu,
+        0x60 => Numpad0,
+        0x61 => Numpad1,
+        0x62 => Numpad2,
+        0x63 => Numpad3,
+        0x64 => Numpad4,
+        0x65 => Numpad5,
+        0x66 => Numpad6,
+        0x67 => Numpad7,
+        0x68 => Numpad8,
+        0x69 => Numpad9,
+        0x6A => NumpadMultiply,
+        0x6B => NumpadAdd,
+        0x6D => NumpadSubtract,
+        0x6E => NumpadDecimal,
+        0x6F => NumpadDivide,
+        0x70 => F1,
+        0x71 => F2,
+        0x72 => F3,
+        0x73 => F4,
+        0x74 => F5,
+        0x75 => F6,
+        0x76 => F7,
+        0x77 => F8,
+        0x78 => F9,
+        0x79 => F10,
+        0x7A => F11,
+        0x7B => F12,
+        0x90 => NumLock,
+        0x91 => ScrollLock,
+        0xA0 => ShiftLeft,
+        0xA1 => ShiftRight,
+        0xA2 => ControlLeft,
+        0xA3 => ControlRight,
+        0xA4 => AltLeft,
+        0xA5 => AltRight,
+        0xBA => Semicolon,
+        0xBB => Equal,
+        0xBC => Comma,
+        0xBD => Minus,
+        0xBE => Period,
+        0xBF => Slash,
+        0xC0 => Backquote,
+        0xDB => BracketLeft,
+        0xDC => Backslash,
+        0xDD => BracketRight,
+        0xDE => Quote,
+        _ => return None,
+    })
 }
 
 /// Decides whether an intercepted Windows low-level key event should be swallowed locally
 /// and forwarded to the active remote desktop session instead.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub const fn should_grab_windows_key(vk: u32, alt_down: bool, ctrl_down: bool) -> bool {
+pub const fn should_grab_windows_key(
+    vk: u32,
+    alt_down: bool,
+    ctrl_down: bool,
+    win_held: bool,
+) -> bool {
     match vk {
         // Windows keys (Start menu & Win+* combinations)
         0x5B | 0x5C => true,
+        // PrintScreen
+        0x2C => true,
+        // F10 (prevents NSH's `WM_SYSKEYUP(VK_F10) -> SC_KEYMENU` local menu focus trap)
+        0x79 => true,
+        // Ctrl+Space / Win+Space (remote IME toggle & language switch)
+        0x20 => ctrl_down || win_held,
         // Alt+Tab / Alt+Shift+Tab
         0x09 => alt_down,
         // Alt+Esc / Ctrl+Esc / Ctrl+Shift+Esc
         0x1B => alt_down || ctrl_down,
-        // PrintScreen
-        0x2C => true,
-        _ => false,
+        // Alt+F4 (prevents NSH's hardcoded `closes_window` from closing local RelayDesk)
+        0x73 => alt_down,
+        // Grab secondary keys of `Win+*` chords on the hook thread to avoid `Win up` overtaking them.
+        _ => win_held && !is_non_win_modifier_vk(vk),
     }
 }
 
 /// Tracks system keys whose key-down was swallowed by `WH_KEYBOARD_LL` so their matching
-/// key-up is ALWAYS swallowed and forwarded even if the user releases `Alt`/`Ctrl` before
-/// releasing `Tab`/`Esc` (preventing stuck keys on the remote host).
+/// key-up is ALWAYS swallowed and forwarded even if the user releases `Alt`/`Ctrl`/`Win` before
+/// releasing the secondary key (preventing stuck keys on the remote host).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Default)]
 pub struct GrabbedKeyTracker {
-    swallowed_mask: std::sync::atomic::AtomicU8,
+    swallowed_bits: [std::sync::atomic::AtomicU64; 2],
     synthesized_mod_mask: std::sync::atomic::AtomicU8,
 }
 
@@ -102,21 +257,17 @@ pub struct GrabbedKeyTracker {
 impl GrabbedKeyTracker {
     pub const fn new() -> Self {
         Self {
-            swallowed_mask: std::sync::atomic::AtomicU8::new(0),
+            swallowed_bits: [
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+            ],
             synthesized_mod_mask: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
-    const fn vk_bit(vk: u32) -> u8 {
-        match vk {
-            0x5B => 1 << 0, // VK_LWIN
-            0x5C => 1 << 1, // VK_RWIN
-            0x09 => 1 << 2, // VK_TAB
-            0x1B => 1 << 3, // VK_ESCAPE
-            0x2C => 1 << 4, // VK_SNAPSHOT
-            0x5D => 1 << 5, // VK_APPS
-            _ => 0,
-        }
+    const fn code_slot(code: UnifiedKeyCode) -> (usize, u64) {
+        let idx = code as usize;
+        (idx / 64, 1u64 << (idx % 64))
     }
 
     const fn mod_code_bit(code: UnifiedKeyCode) -> u8 {
@@ -131,18 +282,6 @@ impl GrabbedKeyTracker {
         }
     }
 
-    const fn mod_vk_bit(vk: u32) -> u8 {
-        match vk {
-            0xA2 => 1 << 0, // VK_LCONTROL
-            0xA3 => 1 << 1, // VK_RCONTROL
-            0xA4 => 1 << 2, // VK_LMENU
-            0xA5 => 1 << 3, // VK_RMENU
-            0xA0 => 1 << 4, // VK_LSHIFT
-            0xA1 => 1 << 5, // VK_RSHIFT
-            _ => 0,
-        }
-    }
-
     const ALL_MODS: [UnifiedKeyCode; 6] = [
         UnifiedKeyCode::ControlLeft,
         UnifiedKeyCode::ControlRight,
@@ -151,6 +290,16 @@ impl GrabbedKeyTracker {
         UnifiedKeyCode::ShiftLeft,
         UnifiedKeyCode::ShiftRight,
     ];
+
+    fn has_swallowed(&self, code: UnifiedKeyCode) -> bool {
+        let (word, bit) = Self::code_slot(code);
+        (self.swallowed_bits[word].load(std::sync::atomic::Ordering::Acquire) & bit) != 0
+    }
+
+    fn win_swallowed(&self) -> bool {
+        self.has_swallowed(UnifiedKeyCode::MetaLeft)
+            || self.has_swallowed(UnifiedKeyCode::MetaRight)
+    }
 
     /// Evaluate a low-level hook key event assuming the RelayDesk window is foreground.
     #[cfg(test)]
@@ -161,56 +310,45 @@ impl GrabbedKeyTracker {
         alt_down: bool,
         ctrl_down: bool,
     ) -> Option<UnifiedKeyCode> {
-        self.decide_with_focus(vk, down, alt_down, ctrl_down, true)
+        self.decide_with_focus(vk, 0, false, down, alt_down, ctrl_down, true)
     }
 
-    const ALL_TRACKED: [(u32, UnifiedKeyCode); 6] = [
-        (0x5B, UnifiedKeyCode::MetaLeft),
-        (0x5C, UnifiedKeyCode::MetaRight),
-        (0x09, UnifiedKeyCode::Tab),
-        (0x1B, UnifiedKeyCode::Escape),
-        (0x2C, UnifiedKeyCode::PrintScreen),
-        (0x5D, UnifiedKeyCode::ContextMenu),
-    ];
-
-    /// Inspect whether `(vk, down)` should be intercepted without mutating `swallowed_mask`.
+    /// Inspect whether `(vk, scan, extended, down)` should be intercepted without mutating state.
+    #[allow(clippy::too_many_arguments)]
     pub fn peek_with_focus(
         &self,
         vk: u32,
+        scan: u32,
+        extended: bool,
         down: bool,
         alt_down: bool,
         ctrl_down: bool,
         window_focused: bool,
     ) -> Option<UnifiedKeyCode> {
-        let code = vk_to_system_unified_key(vk)?;
-        let bit = Self::vk_bit(vk);
+        let code = vk_to_unified_key(vk, scan, extended)?;
+        let win_held = self.win_swallowed();
         if down {
-            if window_focused && should_grab_windows_key(vk, alt_down, ctrl_down) {
+            if window_focused && should_grab_windows_key(vk, alt_down, ctrl_down, win_held) {
                 return Some(code);
             }
             None
+        } else if self.has_swallowed(code)
+            || (window_focused && should_grab_windows_key(vk, alt_down, ctrl_down, win_held))
+        {
+            Some(code)
         } else {
-            let prev = self.swallowed_mask.load(std::sync::atomic::Ordering::Acquire);
-            if (prev & bit) != 0
-                || (window_focused && should_grab_windows_key(vk, alt_down, ctrl_down))
-            {
-                return Some(code);
-            }
             None
         }
     }
 
-    /// Record a successfully dispatched swallowed key transition in `swallowed_mask`.
-    pub fn commit(&self, vk: u32, down: bool) {
+    /// Record a successfully dispatched swallowed key transition in `swallowed_bits`.
+    pub fn commit(&self, code: UnifiedKeyCode, down: bool) {
         use std::sync::atomic::Ordering;
-        let bit = Self::vk_bit(vk);
-        if bit == 0 {
-            return;
-        }
+        let (word, bit) = Self::code_slot(code);
         if down {
-            self.swallowed_mask.fetch_or(bit, Ordering::AcqRel);
+            self.swallowed_bits[word].fetch_or(bit, Ordering::AcqRel);
         } else {
-            self.swallowed_mask.fetch_and(!bit, Ordering::AcqRel);
+            self.swallowed_bits[word].fetch_and(!bit, Ordering::AcqRel);
         }
     }
 
@@ -227,8 +365,8 @@ impl GrabbedKeyTracker {
     }
 
     /// Clear a synthesized modifier bit once the real physical modifier key-up passes through.
-    pub fn clear_synthesized_mod_vk(&self, vk: u32) {
-        let bit = Self::mod_vk_bit(vk);
+    pub fn clear_synthesized_mod_code(&self, code: UnifiedKeyCode) {
+        let bit = Self::mod_code_bit(code);
         if bit != 0 {
             self.synthesized_mod_mask
                 .fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
@@ -236,23 +374,34 @@ impl GrabbedKeyTracker {
     }
 
     /// Atomically drain every currently swallowed key and synthesized modifier (non-modifiers
-    /// first, then modifiers) so callers can emit `down: false` releases cleanly on teardown.
+    /// first, then `MetaLeft`/`MetaRight`, then synthesized modifiers) for clean teardown.
     pub fn drain_swallowed(&self) -> Vec<UnifiedKeyCode> {
-        let mask = self
-            .swallowed_mask
-            .swap(0, std::sync::atomic::Ordering::AcqRel);
-        let mod_mask = self
-            .synthesized_mod_mask
-            .swap(0, std::sync::atomic::Ordering::AcqRel);
-        if mask == 0 && mod_mask == 0 {
+        use std::sync::atomic::Ordering;
+        let lo = self.swallowed_bits[0].swap(0, Ordering::AcqRel);
+        let hi = self.swallowed_bits[1].swap(0, Ordering::AcqRel);
+        let mod_mask = self.synthesized_mod_mask.swap(0, Ordering::AcqRel);
+        if lo == 0 && hi == 0 && mod_mask == 0 {
             return Vec::new();
         }
-        let mut out: Vec<UnifiedKeyCode> = Self::ALL_TRACKED
-            .into_iter()
-            .filter_map(|(vk, code)| ((mask & Self::vk_bit(vk)) != 0).then_some(code))
-            .collect();
+        let words = [lo, hi];
+        let mut out = Vec::new();
+        for code in UnifiedKeyCode::ALL {
+            if is_modifier_code(code) {
+                continue;
+            }
+            let (w, bit) = Self::code_slot(code);
+            if (words[w] & bit) != 0 {
+                out.push(code);
+            }
+        }
+        for meta in [UnifiedKeyCode::MetaLeft, UnifiedKeyCode::MetaRight] {
+            let (w, bit) = Self::code_slot(meta);
+            if (words[w] & bit) != 0 {
+                out.push(meta);
+            }
+        }
         for code in Self::ALL_MODS {
-            if (mod_mask & Self::mod_code_bit(code)) != 0 {
+            if (mod_mask & Self::mod_code_bit(code)) != 0 && !out.contains(&code) {
                 out.push(code);
             }
         }
@@ -260,40 +409,43 @@ impl GrabbedKeyTracker {
     }
 
     /// Evaluate a low-level hook key event taking into account whether RelayDesk currently holds
-    /// the OS foreground window:
-    /// - Key-downs are ONLY intercepted while `window_focused == true` so switching to another
-    ///   local app (Chrome, VS Code, Taskbar) never hijacks local `Win` / `Alt+Tab` / `PrintScreen`.
-    /// - Matching key-ups for any key whose down WAS already swallowed are ALWAYS forwarded so
-    ///   the remote host never ends up with a stuck system key.
+    /// the OS foreground window.
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn decide_with_focus(
         &self,
         vk: u32,
+        scan: u32,
+        extended: bool,
         down: bool,
         alt_down: bool,
         ctrl_down: bool,
         window_focused: bool,
     ) -> Option<UnifiedKeyCode> {
-        let code = self.peek_with_focus(vk, down, alt_down, ctrl_down, window_focused)?;
-        self.commit(vk, down);
+        let code =
+            self.peek_with_focus(vk, scan, extended, down, alt_down, ctrl_down, window_focused)?;
+        self.commit(code, down);
         Some(code)
     }
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn clear(&self) {
-        self.swallowed_mask
-            .store(0, std::sync::atomic::Ordering::Release);
-        self.synthesized_mod_mask
-            .store(0, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        self.swallowed_bits[0].store(0, Ordering::Release);
+        self.swallowed_bits[1].store(0, Ordering::Release);
+        self.synthesized_mod_mask.store(0, Ordering::Release);
     }
 }
 
 /// Dispatch a low-level hook event through `send`, committing `tracker` ONLY when `send`
 /// actually succeeds (returns `true`). Returns `true` if the event should be swallowed.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_hook_key(
     tracker: &GrabbedKeyTracker,
     vk: u32,
+    scan: u32,
+    extended: bool,
     down: bool,
     mods: PhysicalModifiers,
     alt_flag: bool,
@@ -302,13 +454,17 @@ pub fn dispatch_hook_key(
 ) -> bool {
     let alt_down = alt_flag || mods.any_alt();
     let ctrl_down = mods.any_ctrl();
-    if !down {
-        tracker.clear_synthesized_mod_vk(vk);
+    if !down
+        && let Some(c) = vk_to_unified_key(vk, scan, extended)
+    {
+        tracker.clear_synthesized_mod_code(c);
     }
-    let Some(code) = tracker.peek_with_focus(vk, down, alt_down, ctrl_down, window_focused) else {
+    let Some(code) =
+        tracker.peek_with_focus(vk, scan, extended, down, alt_down, ctrl_down, window_focused)
+    else {
         return false;
     };
-    let prefix = modifier_sync_prefix(vk, down, mods);
+    let prefix = modifier_sync_prefix(code, down, mods);
     let mut batch = Vec::with_capacity(prefix.len() + 1);
     for &m in &prefix {
         batch.push(ControlMsg::KeyEvent {
@@ -319,7 +475,7 @@ pub fn dispatch_hook_key(
     batch.push(ControlMsg::KeyEvent { code, down });
     if send(&batch) {
         tracker.record_synthesized_mods(&prefix);
-        tracker.commit(vk, down);
+        tracker.commit(code, down);
         true
     } else {
         false
@@ -351,6 +507,7 @@ mod imp {
     const WM_SYSKEYUP: usize = 0x0105;
     const WM_QUIT: u32 = 0x0012;
     const PM_NOREMOVE: u32 = 0x0000;
+    const LLKHF_EXTENDED: u32 = 0x01;
     const LLKHF_INJECTED: u32 = 0x10;
     const LLKHF_ALTDOWN: u32 = 0x20;
     const VK_MENU: i32 = 0x12;
@@ -469,10 +626,13 @@ mod imp {
                     if !mods.any_alt() && (alt_flag || is_down(VK_MENU)) {
                         mods.alt_left = true;
                     }
+                    let extended = (kb.flags & LLKHF_EXTENDED) != 0;
                     let focused = unsafe { is_current_process_foreground() };
                     let swallowed = dispatch_hook_key(
                         &SWALLOWED_TRACKER,
                         kb.vk_code,
+                        kb.scan_code,
+                        extended,
                         down,
                         mods,
                         alt_flag,
@@ -607,20 +767,36 @@ mod tests {
 
     #[test]
     fn windows_system_key_grab_filter_matches_expected_shortcuts() {
-        assert_eq!(vk_to_system_unified_key(0x5B), Some(UnifiedKeyCode::MetaLeft));
-        assert_eq!(vk_to_system_unified_key(0x09), Some(UnifiedKeyCode::Tab));
-        assert_eq!(vk_to_system_unified_key(0x2C), Some(UnifiedKeyCode::PrintScreen));
+        assert_eq!(vk_to_unified_key(0x5B, 0x5B, true), Some(UnifiedKeyCode::MetaLeft));
+        assert_eq!(vk_to_unified_key(0x09, 0x0F, false), Some(UnifiedKeyCode::Tab));
+        assert_eq!(vk_to_unified_key(0x2C, 0x37, true), Some(UnifiedKeyCode::PrintScreen));
+        assert_eq!(vk_to_unified_key(0x03, 0x46, true), Some(UnifiedKeyCode::Pause));
+        assert_eq!(vk_to_unified_key(0x0D, 0x1C, true), Some(UnifiedKeyCode::NumpadEnter));
+        assert_eq!(vk_to_unified_key(0x0D, 0x1C, false), Some(UnifiedKeyCode::Enter));
 
-        // Win keys & PrintScreen are always grabbed when grab mode is enabled.
-        assert!(should_grab_windows_key(0x5B, false, false));
-        assert!(should_grab_windows_key(0x2C, false, false));
-        // Tab is ONLY grabbed with Alt (so plain Tab still goes through normal key path).
-        assert!(!should_grab_windows_key(0x09, false, false));
-        assert!(should_grab_windows_key(0x09, true, false));
+        // Win keys, PrintScreen, and F10 are always grabbed when grab mode is enabled.
+        assert!(should_grab_windows_key(0x5B, false, false, false));
+        assert!(should_grab_windows_key(0x2C, false, false, false));
+        assert!(should_grab_windows_key(0x79, false, false, false));
+        // Tab is ONLY grabbed with Alt (or while Win is held).
+        assert!(!should_grab_windows_key(0x09, false, false, false));
+        assert!(should_grab_windows_key(0x09, true, false, false));
         // Escape is only grabbed with Alt or Ctrl (Alt+Esc, Ctrl+Esc, Ctrl+Shift+Esc).
-        assert!(!should_grab_windows_key(0x1B, false, false));
-        assert!(should_grab_windows_key(0x1B, false, true));
-        assert!(should_grab_windows_key(0x1B, true, false));
+        assert!(!should_grab_windows_key(0x1B, false, false, false));
+        assert!(should_grab_windows_key(0x1B, false, true, false));
+        assert!(should_grab_windows_key(0x1B, true, false, false));
+        // Alt+F4 is grabbed; plain F4 is not.
+        assert!(!should_grab_windows_key(0x73, false, false, false));
+        assert!(should_grab_windows_key(0x73, true, false, false));
+        // Plain Space is not grabbed; Ctrl+Space and Win+Space are grabbed for remote IME switching.
+        assert!(!should_grab_windows_key(0x20, false, false, false));
+        assert!(should_grab_windows_key(0x20, false, true, false));
+        // While Win is held, secondary keys (e.g. R/Space/S) are grabbed, but Shift/Ctrl/Alt are not.
+        assert!(should_grab_windows_key(0x52, false, false, true));
+        assert!(should_grab_windows_key(0x20, false, false, true));
+        assert!(!should_grab_windows_key(0xA0, false, false, true));
+        assert!(!should_grab_windows_key(0xA2, false, false, true));
+        assert!(!should_grab_windows_key(0xA4, false, false, true));
     }
 
     #[test]
@@ -644,6 +820,17 @@ mod tests {
         // Subsequent plain Tab up is no longer swallowed.
         assert_eq!(tracker.decide(0x09, false, false, false), None);
 
+        // Ctrl+Space: releasing Ctrl before Space still swallows & releases Space cleanly.
+        assert_eq!(
+            tracker.decide(0x20, true, false, true),
+            Some(UnifiedKeyCode::Space)
+        );
+        assert_eq!(
+            tracker.decide(0x20, false, false, false),
+            Some(UnifiedKeyCode::Space)
+        );
+        assert_eq!(tracker.decide(0x20, false, false, false), None);
+
         // Same for Ctrl+Shift+Esc when Ctrl is released before Escape.
         assert_eq!(
             tracker.decide(0x1B, true, false, true),
@@ -655,23 +842,43 @@ mod tests {
         );
         assert_eq!(tracker.decide(0x1B, false, false, false), None);
 
-        // When RelayDesk is NOT the foreground window, Win / Alt+Tab / PrintScreen must pass
+        // Win+R / Win+Space: releasing Win before R still swallows & releases R cleanly.
+        assert_eq!(
+            tracker.decide(0x5B, true, false, false),
+            Some(UnifiedKeyCode::MetaLeft)
+        );
+        assert_eq!(
+            tracker.decide(0x52, true, false, false),
+            Some(UnifiedKeyCode::KeyR)
+        );
+        assert_eq!(
+            tracker.decide(0x5B, false, false, false),
+            Some(UnifiedKeyCode::MetaLeft)
+        );
+        assert_eq!(
+            tracker.decide(0x52, false, false, false),
+            Some(UnifiedKeyCode::KeyR)
+        );
+        assert_eq!(tracker.decide(0x52, false, false, false), None);
+
+        // When RelayDesk is NOT the foreground window, Win / Alt+Tab / PrintScreen / F10 pass
         // straight through to the local OS instead of being hijacked globally.
-        assert_eq!(tracker.decide_with_focus(0x5B, true, false, false, false), None);
-        assert_eq!(tracker.decide_with_focus(0x09, true, true, false, false), None);
-        assert_eq!(tracker.decide_with_focus(0x2C, true, false, false, false), None);
+        assert_eq!(tracker.decide_with_focus(0x5B, 0x5B, true, true, false, false, false), None);
+        assert_eq!(tracker.decide_with_focus(0x09, 0x0F, false, true, true, false, false), None);
+        assert_eq!(tracker.decide_with_focus(0x2C, 0x37, true, true, false, false, false), None);
+        assert_eq!(tracker.decide_with_focus(0x79, 0x44, false, true, false, false, false), None);
 
         // If Win went down while focused and focus then moved away before key-up, the matching
         // key-up must still be released cleanly so remote Win does not stick.
         assert_eq!(
-            tracker.decide_with_focus(0x5B, true, false, false, true),
+            tracker.decide_with_focus(0x5B, 0x5B, true, true, false, false, true),
             Some(UnifiedKeyCode::MetaLeft)
         );
         assert_eq!(
-            tracker.decide_with_focus(0x5B, false, false, false, false),
+            tracker.decide_with_focus(0x5B, 0x5B, true, false, false, false, false),
             Some(UnifiedKeyCode::MetaLeft)
         );
-        assert_eq!(tracker.decide_with_focus(0x5B, false, false, false, false), None);
+        assert_eq!(tracker.decide_with_focus(0x5B, 0x5B, true, false, false, false, false), None);
     }
 
     #[test]
@@ -683,9 +890,18 @@ mod tests {
             ..Default::default()
         };
 
-        // Failed dispatch (e.g. try_lock contention / target None) MUST NOT mutate swallowed_mask.
-        let swallowed =
-            dispatch_hook_key(&tracker, 0x1B, true, right_ctrl_shift, false, true, |_| false);
+        // Failed dispatch (e.g. try_lock contention / target None) MUST NOT mutate swallowed_bits.
+        let swallowed = dispatch_hook_key(
+            &tracker,
+            0x1B,
+            0x01,
+            false,
+            true,
+            right_ctrl_shift,
+            false,
+            true,
+            |_| false,
+        );
         assert!(!swallowed);
         assert!(tracker.drain_swallowed().is_empty());
 
@@ -694,6 +910,8 @@ mod tests {
         let swallowed = dispatch_hook_key(
             &tracker,
             0x1B,
+            0x01,
+            false,
             true,
             right_ctrl_shift,
             false,
@@ -722,10 +940,124 @@ mod tests {
             ]
         );
 
+        // Shift+F10 emits ShiftLeft ahead of F10.
+        sent.clear();
+        let shift_left = PhysicalModifiers {
+            shift_left: true,
+            ..Default::default()
+        };
+        assert!(dispatch_hook_key(
+            &tracker,
+            0x79,
+            0x44,
+            false,
+            true,
+            shift_left,
+            false,
+            true,
+            |msgs| {
+                sent.extend_from_slice(msgs);
+                true
+            },
+        ));
+        assert_eq!(
+            sent,
+            vec![
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::ShiftLeft,
+                    down: true,
+                },
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::F10,
+                    down: true,
+                },
+            ]
+        );
+        assert!(dispatch_hook_key(
+            &tracker,
+            0x79,
+            0x44,
+            false,
+            false,
+            PhysicalModifiers::default(),
+            false,
+            true,
+            |_| true,
+        ));
+        assert!(!dispatch_hook_key(
+            &tracker,
+            0xA0,
+            0x2A,
+            false,
+            false,
+            PhysicalModifiers::default(),
+            false,
+            true,
+            |_| false,
+        ));
+
+        // CtrlLeft+Space emits ControlLeft ahead of Space, then releases both cleanly.
+        sent.clear();
+        let ctrl_left = PhysicalModifiers {
+            ctrl_left: true,
+            ..Default::default()
+        };
+        assert!(dispatch_hook_key(
+            &tracker,
+            0x20,
+            0x39,
+            false,
+            true,
+            ctrl_left,
+            false,
+            true,
+            |msgs| {
+                sent.extend_from_slice(msgs);
+                true
+            },
+        ));
+        assert_eq!(
+            sent,
+            vec![
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::ControlLeft,
+                    down: true,
+                },
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::Space,
+                    down: true,
+                },
+            ]
+        );
+        assert!(dispatch_hook_key(
+            &tracker,
+            0x20,
+            0x39,
+            false,
+            false,
+            PhysicalModifiers::default(),
+            false,
+            true,
+            |_| true,
+        ));
+        assert!(!dispatch_hook_key(
+            &tracker,
+            0xA2,
+            0x1D,
+            false,
+            false,
+            PhysicalModifiers::default(),
+            false,
+            true,
+            |_| false,
+        ));
+
         // Failed key-up keeps the swallowed bit set so stop() can still release it.
         let up_swallowed = dispatch_hook_key(
             &tracker,
             0x1B,
+            0x01,
+            false,
             false,
             PhysicalModifiers::default(),
             false,
@@ -734,11 +1066,13 @@ mod tests {
         );
         assert!(!up_swallowed);
 
-        // Real ShiftRight key-up clears its synthesized bit; Win down + stop() then drains
-        // Escape, MetaLeft, and still-held ControlRight without double-releasing ShiftRight.
+        // Real ShiftRight key-up clears its synthesized bit; Win+S down + stop() then drains
+        // non-modifiers (Escape, KeyS), then MetaLeft, then still-held ControlRight.
         assert!(!dispatch_hook_key(
             &tracker,
             0xA1, // VK_RSHIFT
+            0x36,
+            false,
             false,
             PhysicalModifiers::default(),
             false,
@@ -748,6 +1082,19 @@ mod tests {
         assert!(dispatch_hook_key(
             &tracker,
             0x5B,
+            0x5B,
+            true,
+            true,
+            PhysicalModifiers::default(),
+            false,
+            true,
+            |_| true,
+        ));
+        assert!(dispatch_hook_key(
+            &tracker,
+            0x53, // Win+S
+            0x1F,
+            false,
             true,
             PhysicalModifiers::default(),
             false,
@@ -760,11 +1107,15 @@ mod tests {
             released,
             vec![
                 ControlMsg::KeyEvent {
-                    code: UnifiedKeyCode::MetaLeft,
+                    code: UnifiedKeyCode::Escape,
                     down: false,
                 },
                 ControlMsg::KeyEvent {
-                    code: UnifiedKeyCode::Escape,
+                    code: UnifiedKeyCode::KeyS,
+                    down: false,
+                },
+                ControlMsg::KeyEvent {
+                    code: UnifiedKeyCode::MetaLeft,
                     down: false,
                 },
                 ControlMsg::KeyEvent {

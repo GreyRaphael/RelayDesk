@@ -300,6 +300,7 @@ pub(super) fn desktop_shortcuts_bar(st: AppState, tab: SessionTab, pal: Palette)
             toolbar_btn(tr.grab_system_keys(), grab_on, false, move || {
                 t_grab.key_grab_enabled.update(|v| *v = !*v);
             })
+            .tooltip(tip(tr.tip_grab_system_keys()))
         }))
 }
 

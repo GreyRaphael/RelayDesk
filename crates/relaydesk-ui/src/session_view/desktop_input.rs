@@ -239,8 +239,11 @@ impl DesktopInputState {
     }
 
     fn on_key_up(&mut self, code: UnifiedKeyCode, out: &mut Vec<ControlMsg>) {
-        self.held_keys.retain(|k| *k != code);
-        out.push(ControlMsg::KeyEvent { code, down: false });
+        // Filter stray/unpaired key-ups (e.g., keys pressed before focus or swallowed externally).
+        if let Some(pos) = self.held_keys.iter().position(|k| *k == code) {
+            self.held_keys.remove(pos);
+            out.push(ControlMsg::KeyEvent { code, down: false });
+        }
     }
 
     /// Idempotently release every held mouse button and keyboard key (keys in LIFO order so
@@ -445,6 +448,8 @@ pub(super) fn video_surface(
                 Cursor::Default
             }
         })
+        // Without `.on_text_input` on the desktop canvas, NSH detaches the local IMM32/GTK IME
+        // context while keeping physical DOM key codes flowing straight to the remote PC's IME.
         .when(!mobile, |v| v.focusable(true).capture_keys(KeyCapture::All))
         .on_layout(move |b: &Bounds<Points>| {
             let w = b.size.width.0;
@@ -584,7 +589,7 @@ pub(super) fn video_surface(
             }
         })
         // Keyboard forwarding:
-        // - PC desktop uses remote OS's input method (forwards physical scan code even if local IME is active).
+        // - PC desktop forwards physical DOM codes straight to the remote OS's IME.
         // - Mobile uses client-side Android IME via `mobile_ime_bar` (skips composing key events here).
         .on_key_down(move |ev: &KeyEvent| {
             if let Some(code) = map_key_event_for_platform(ev, mobile) {
@@ -960,7 +965,9 @@ mod tests {
         // OS auto-repeat of KeyA must not duplicate entry in held_keys.
         st.on_key_down(UnifiedKeyCode::KeyA, &mut out);
         // Released Shift or KeyZ before blur shouldn't produce spurious release.
+        out.clear();
         st.on_key_up(UnifiedKeyCode::KeyZ, &mut out);
+        assert!(out.is_empty(), "unpaired key-up must emit zero messages");
 
         out.clear();
         st.release_all(&mut out);

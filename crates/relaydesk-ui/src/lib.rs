@@ -1437,7 +1437,7 @@ pub(crate) mod tests {
             assert_eq!(b.quality_preset.get_untracked(), QualityPreset::Smooth);
             assert_eq!(st.active_tab.get_untracked(), Some(b.id));
 
-            b.key_grab_enabled.set(true);
+            assert!(b.key_grab_enabled.get_untracked());
             // Before initial connection completes, grab & canvas focus stay blocked.
             assert!(!b.is_desktop_key_grab_eligible(false, true));
             assert!(!b.is_desktop_canvas_focus_eligible_untracked(false));
@@ -1447,6 +1447,9 @@ pub(crate) mod tests {
             assert!(!b.is_desktop_key_grab_eligible(true, true));
             assert!(b.is_desktop_canvas_focus_eligible_untracked(false));
             assert!(!b.is_desktop_canvas_focus_eligible_untracked(true));
+            b.key_grab_enabled.set(false);
+            assert!(!b.is_desktop_key_grab_eligible(false, true));
+            b.key_grab_enabled.set(true);
 
             // Each blocking overlay/drawer/popover/Full/reconnect/disconnect disables grab & focus.
             b.files.show_files.set(true);

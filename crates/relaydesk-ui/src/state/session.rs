@@ -215,7 +215,7 @@ impl SessionTab {
             show_shortcuts: signal(false),
             toolbar_collapsed: signal(false),
             fullscreen: signal(false),
-            key_grab_enabled: signal(false),
+            key_grab_enabled: signal(true),
             stream_paused_sent: Rc::new(Cell::new(false)),
             zoom: signal(1.0),
             pan_x: signal(0.0),

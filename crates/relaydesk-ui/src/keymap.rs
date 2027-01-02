@@ -220,7 +220,7 @@ pub fn map_logical_key(key: &str) -> Option<UnifiedKeyCode> {
         "F12" => F12,
         "PrintScreen" => PrintScreen,
         "ScrollLock" => ScrollLock,
-        "Pause" => Pause,
+        "Pause" | "Cancel" => Pause,
         "Insert" => Insert,
         "Home" => Home,
         "PageUp" => PageUp,
@@ -253,6 +253,7 @@ mod tests {
         assert_eq!(map_logical_key("Enter"), Some(UnifiedKeyCode::Enter));
         assert_eq!(map_logical_key("A"), Some(UnifiedKeyCode::KeyA));
         assert_eq!(map_logical_key("ArrowUp"), Some(UnifiedKeyCode::ArrowUp));
+        assert_eq!(map_logical_key("Cancel"), Some(UnifiedKeyCode::Pause));
     }
 
     #[test]

@@ -121,6 +121,117 @@ pub enum UnifiedKeyCode {
 }
 
 impl UnifiedKeyCode {
+    /// Every `UnifiedKeyCode` variant in exact declaration order (`repr(u16)` discriminant order).
+    pub const ALL: [Self; 104] = {
+        use UnifiedKeyCode::*;
+        [
+            Escape,
+            F1,
+            F2,
+            F3,
+            F4,
+            F5,
+            F6,
+            F7,
+            F8,
+            F9,
+            F10,
+            F11,
+            F12,
+            PrintScreen,
+            ScrollLock,
+            Pause,
+            Backquote,
+            Digit1,
+            Digit2,
+            Digit3,
+            Digit4,
+            Digit5,
+            Digit6,
+            Digit7,
+            Digit8,
+            Digit9,
+            Digit0,
+            Minus,
+            Equal,
+            Backspace,
+            Tab,
+            KeyQ,
+            KeyW,
+            KeyE,
+            KeyR,
+            KeyT,
+            KeyY,
+            KeyU,
+            KeyI,
+            KeyO,
+            KeyP,
+            BracketLeft,
+            BracketRight,
+            Backslash,
+            CapsLock,
+            KeyA,
+            KeyS,
+            KeyD,
+            KeyF,
+            KeyG,
+            KeyH,
+            KeyJ,
+            KeyK,
+            KeyL,
+            Semicolon,
+            Quote,
+            Enter,
+            ShiftLeft,
+            KeyZ,
+            KeyX,
+            KeyC,
+            KeyV,
+            KeyB,
+            KeyN,
+            KeyM,
+            Comma,
+            Period,
+            Slash,
+            ShiftRight,
+            ControlLeft,
+            MetaLeft,
+            AltLeft,
+            Space,
+            AltRight,
+            MetaRight,
+            ContextMenu,
+            ControlRight,
+            Insert,
+            Delete,
+            Home,
+            End,
+            PageUp,
+            PageDown,
+            ArrowUp,
+            ArrowDown,
+            ArrowLeft,
+            ArrowRight,
+            NumLock,
+            NumpadDivide,
+            NumpadMultiply,
+            NumpadSubtract,
+            NumpadAdd,
+            NumpadEnter,
+            NumpadDecimal,
+            Numpad0,
+            Numpad1,
+            Numpad2,
+            Numpad3,
+            Numpad4,
+            Numpad5,
+            Numpad6,
+            Numpad7,
+            Numpad8,
+            Numpad9,
+        ]
+    };
+
     /// Returns `(win32_vk, is_extended)` for `SendInput`.
     /// Navigation, right Ctrl/Alt, Windows/Menu, and numpad Enter/Divide require
     /// `KEYEVENTF_EXTENDEDKEY` so Windows apps and VM consoles handle them accurately.
@@ -504,5 +615,13 @@ mod tests {
         assert_eq!(KeyR.to_windows_scancode(), 0x13);
         assert_eq!(KeyL.to_windows_scancode(), 0x26);
         assert_eq!(Delete.to_windows_scancode(), 0x53);
+    }
+
+    #[test]
+    fn all_variants_match_declaration_discriminants() {
+        assert_eq!(UnifiedKeyCode::ALL.len(), 104);
+        for (i, &k) in UnifiedKeyCode::ALL.iter().enumerate() {
+            assert_eq!(k as usize, i, "mismatch at index {i}: {k:?}");
+        }
     }
 }
