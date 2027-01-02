@@ -1,5 +1,29 @@
 # 更新日志 (Changelog)
 
+## v0.8.3
+
+发布 **RelayDesk v0.8.3**（2027-01-02）—— 聚焦桌面输入体验、按天轮转日志与 Windows CLI 可靠性：PC 控制 PC 统一采用远端输入法并默认开启前台作用域系统键捕获，完善 `Win+*` / `Ctrl+Space` / `F10` / `Alt+F4` / 小键盘扫描码注入，新增 `config.json` 与设置页日志级别热更新，并将默认日志改为按天轮转文件（保留 7 天）且修复 `--host-only` `Ctrl+C` 退出问题。
+
+> **升级提示**：
+> 1. 通信协议保持 `v3`（与 `v0.7.3–v0.8.2` 服务端及客户端完全兼容，VPS 无需重部署）；
+> 2. Windows 客户端仍依赖同目录必选 `relaydesk_ffdec.dll`（与 `v0.8.0–v0.8.2` 完全一致）。
+
+### 输入捕获与日志改进
+
+- **Windows 特殊按键捕获与小键盘注入（`3f7e703`）**：PC 控制 PC 统一使用远端输入法（移除本地 IME 接管分支），会话聚焦且无遮挡时默认开启系统键捕获；扩展 `WH_KEYBOARD_LL` 捕获 `Win+*`、`Ctrl+Space`、`Alt+Tab`、`Alt/Ctrl+Esc`、`Alt+F4`、`F10`、`PrintScreen`，并以 128 位原子位图追踪防卡键；Win10 被控端小键盘数字键与小数点改用硬件扫描码注入，正确响应远端 NumLock；映射 `VK_CANCEL/Cancel` 至 `Pause`，并过滤桌面未配对 `key-up` 事件。
+- **`config.json` 与设置界面日志级别热更新（`a20f655`）**：在 `AppConfig` 新增 `log_level` 字段（默认 `info`，支持 `Off`/`Error`/`Warn`/`Info`/`Debug`/`Trace` 并兼容自定义 `RUST_LOG` 表达式），通过 `PlatformBridge` 与 `AppState` 支持运行期实时热更新（含 Windows 服务重载），并在桌面设置页新增 6 档日志级别切换。
+- **默认按天轮转文件日志与 `--host-only` Ctrl+C 修复（`09c4e15`）**：新增 `logging.rs` 实现默认按天轮转文件日志（`<config_dir>/logs/relaydesk-YYYY-MM-DD.log`，保留最近 7 天）及 `--log-output` 参数；修复 Windows `--host-only` 下 `Ctrl+C` 无法退出的问题（`cli_shim` 命名停止事件与看门狗、`SetConsoleCtrlHandler`、`wait_host_shutdown` 与停止超时保护）。
+
+### 发行包说明
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `relaydesk-server-v0.8.3-linux-x86_64-musl.tar.gz` | Linux VPS 全静态服务端（与 `v0.7.3–v0.8.2` 服务端完全兼容，已升级者无需重复部署；随包附带 `LICENSE`） |
+| `relaydesk-app-v0.8.3-windows-x86_64.zip` | Windows 10/11 客户端（推荐升级：含系统键捕获增强、默认按天文件日志、`log_level` 热更新与 `--host-only` Ctrl+C 修复，内置必选 `relaydesk_ffdec.dll` 与 `LICENSE`） |
+| `relaydesk-app-v0.8.3-linux-x86_64.tar.gz` | Linux 客户端（同步升级至 `v0.8.3`：含默认按天文件日志与 `log_level` 热更新，随包附带 `LICENSE`） |
+| `relaydesk-app-v0.8.3-android-arm64-v8a.apk` | Android 8.0–16 ARMv8（`arm64-v8a`）控制端（同步升级至 `v0.8.3`，持久签名可直接覆盖升级） |
+| `SHA256SUMS.txt` | 所有构建产物的 SHA256 校验值 |
+
 ## v0.8.2
 
 发布 **RelayDesk v0.8.2**（2027-01-01）—— 全面工程瘦身与结构整理版：Windows 端彻底剥离无用的 `wgpu`/`naga`/`nsh-gpu`（`shader`）依赖并统一 `windows` 绑定至 `0.62`（Windows 依赖 crate 总数由 **438 → 374**），清理 `codec/` 重复代码与遗留命名，拆分 6 个超大单文件，升级 CI Actions 至 Node 24 并清空个人默认服务器域名。
