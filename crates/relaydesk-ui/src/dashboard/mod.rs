@@ -6,6 +6,113 @@ use crate::theme::{
 };
 use nsh_core::prelude::*;
 use relaydesk_core::{HostStatus, config::SavedDeviceKind};
+use relaydesk_proto::SessionMode;
+
+/// Target device metadata captured when opening the dashboard `⋮` connection-mode submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeviceMenuTarget {
+    Relay {
+        key: String,
+        device_id: String,
+        name: String,
+        os: String,
+    },
+    DirectLan {
+        key: String,
+        ip: String,
+        port: u16,
+        name: String,
+        os: String,
+        saved_pin: Option<String>,
+        pin_configured: bool,
+    },
+}
+
+impl DeviceMenuTarget {
+    fn key(&self) -> &str {
+        match self {
+            Self::Relay { key, .. } | Self::DirectLan { key, .. } => key,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Relay { name, .. } | Self::DirectLan { name, .. } => name,
+        }
+    }
+
+    fn subtitle(&self, tr: crate::i18n::Tr) -> String {
+        match self {
+            Self::Relay { os, .. } => format!("{} · {}", tr.format_os(os), tr.badge_relay()),
+            Self::DirectLan { ip, port, os, .. } => {
+                format!("{} · {ip}:{port}", tr.format_os(os))
+            }
+        }
+    }
+}
+
+fn launch_device_target(
+    st: &AppState,
+    pin_prompt: &PinPromptState,
+    target: &DeviceMenuTarget,
+    mode: SessionMode,
+) {
+    if let Some(existing) = st
+        .sessions
+        .get_untracked()
+        .iter()
+        .find(|s| s.target_key == target.key() && s.mode == mode)
+    {
+        st.active_tab.set(Some(existing.id));
+        return;
+    }
+    match target {
+        DeviceMenuTarget::Relay {
+            device_id,
+            name,
+            os,
+            ..
+        } => {
+            st.connect_relay_with_mode(device_id.clone(), name.clone(), os.clone(), mode);
+        }
+        DeviceMenuTarget::DirectLan {
+            ip,
+            port,
+            name,
+            os,
+            saved_pin,
+            pin_configured,
+            ..
+        } => {
+            if !*pin_configured {
+                let tr_toast = crate::i18n::Tr(st.language.get_untracked());
+                st.show_toast(tr_toast.pick(
+                    "被控端未设置局域网 PIN，请先在被控端首页配置 PIN 码",
+                    "Remote host has no LAN PIN set; configure a PIN on its Devices page first",
+                ));
+                return;
+            }
+            if let Some(pin) = saved_pin.as_deref().filter(|p| !p.is_empty()) {
+                st.connect_lan_with_mode(
+                    ip.clone(),
+                    *port,
+                    pin.to_string(),
+                    Some(name.clone()),
+                    Some(os.clone()),
+                    mode,
+                );
+            } else {
+                pin_prompt.open_connect_lan(
+                    ip.clone(),
+                    *port,
+                    name.clone(),
+                    os.clone(),
+                    mode,
+                );
+            }
+        }
+    }
+}
 
 /// Cross-platform modal prompt state for LAN peer PIN entry and local host PIN editing
 /// (replaces `alert_dialog().input(...)`, which Linux GTK 4 does not render).
@@ -16,6 +123,7 @@ pub(crate) enum PinPrompt {
         port: u16,
         name: String,
         os: String,
+        mode: SessionMode,
     },
     EditLocal,
 }
@@ -47,11 +155,23 @@ impl PinPromptState {
         }
     }
 
-    pub(super) fn open_connect_lan(&self, ip: String, port: u16, name: String, os: String) {
+    pub(super) fn open_connect_lan(
+        &self,
+        ip: String,
+        port: u16,
+        name: String,
+        os: String,
+        mode: SessionMode,
+    ) {
         self.input.set(String::new());
         self.error.set(None);
-        self.prompt
-            .set(Some(PinPrompt::ConnectLan { ip, port, name, os }));
+        self.prompt.set(Some(PinPrompt::ConnectLan {
+            ip,
+            port,
+            name,
+            os,
+            mode,
+        }));
         self.open_sig.set(true);
     }
 
@@ -75,7 +195,13 @@ impl PinPromptState {
         };
         let tr = crate::i18n::Tr(st.language.get_untracked());
         match kind {
-            PinPrompt::ConnectLan { ip, port, name, os } => {
+            PinPrompt::ConnectLan {
+                ip,
+                port,
+                name,
+                os,
+                mode,
+            } => {
                 let pin = self.input.get_untracked().trim().to_string();
                 if pin.is_empty() {
                     self.error.set(Some(
@@ -85,7 +211,7 @@ impl PinPromptState {
                     return;
                 }
                 self.close();
-                st.connect_lan_with_os(ip, port, pin, Some(name), Some(os));
+                st.connect_lan_with_mode(ip, port, pin, Some(name), Some(os), mode);
             }
             PinPrompt::EditLocal => {
                 let val = self.input.get_untracked();
@@ -160,7 +286,9 @@ pub(super) fn devices_dashboard(st: AppState) -> impl IntoElement {
     let st_actions = st.clone();
     let st_dir_bar = st.clone();
     let st_lists = st.clone();
-    let ps_lists = pin_prompt;
+    let ps_lists = pin_prompt.clone();
+    let st_menu = st.clone();
+    let ps_menu = pin_prompt;
 
     view()
         .flex_1()
@@ -296,6 +424,7 @@ pub(super) fn devices_dashboard(st: AppState) -> impl IntoElement {
                                     false,
                                     dark,
                                 )
+                                .test_id("direct-ip-input")
                                 .flex_1()
                                 .min_w(px(190.0)),
                             )
@@ -343,6 +472,8 @@ pub(super) fn devices_dashboard(st: AppState) -> impl IntoElement {
                 })),
         ),
         )
+        // Lifted `⋮` connection-mode submenu overlay (sibling of scroll so section `overflow_hidden` never clips)
+        .child(device_action_menu_overlay(st_menu, ps_menu))
 }
 
 fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> impl IntoElement {
@@ -359,10 +490,9 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
         .cloned()
         .collect();
 
-    let devices_filtered: Vec<_> = st
-        .devices
-        .get()
-        .into_iter()
+    let all_devices = st.devices.get();
+    let devices_filtered: Vec<_> = all_devices
+        .iter()
         .filter(|d| {
             query.is_empty()
                 || d.name.to_ascii_lowercase().contains(&query)
@@ -371,6 +501,7 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                     .iter()
                     .any(|a| a.to_ascii_lowercase().contains(&query))
         })
+        .cloned()
         .collect();
 
     let lan_all = st.lan_peers.get();
@@ -399,11 +530,11 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                 .enumerate()
                 .map(|(idx, dev)| {
                     let is_last = idx + 1 == total;
-                    let existing_id = open_sessions
+                    let open_modes: Vec<SessionMode> = open_sessions
                         .iter()
-                        .find(|s| s.target_key == dev.key)
-                        .map(|s| s.id);
-                    let st_conn = st.clone();
+                        .filter(|s| s.target_key == dev.key)
+                        .map(|s| s.mode)
+                        .collect();
                     let st_fav = st.clone();
                     let st_rm = st.clone();
                     let key_fav = dev.key.clone();
@@ -430,22 +561,61 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                             format!("{} · {}", tr.format_os(&display_os), tr.badge_relay())
                         }
                     };
-                    let dev_kind = dev.kind.clone();
-                    let dev_name = name.clone();
-                    let dev_os = display_os;
-                    let dev_key = dev.key.clone();
-                    let ps_saved = pin_prompt.clone();
+                    let known_offline = match &dev.kind {
+                        SavedDeviceKind::Relay { device_id } => all_devices
+                            .iter()
+                            .any(|d| d.device_id == *device_id && !d.online),
+                        SavedDeviceKind::DirectLan { .. } => false,
+                    };
+                    let connectable = !known_offline;
+                    let mut badges = vec![if matches!(dev.kind, SavedDeviceKind::DirectLan { .. }) {
+                        (tr.badge_lan().to_string(), pal.badge_bg, pal.primary)
+                    } else {
+                        (tr.badge_relay().to_string(), pal.badge_bg, pal.muted)
+                    }];
+                    if known_offline {
+                        badges.push((tr.badge_offline().to_string(), pal.badge_bg, pal.muted));
+                    }
+                    let target = match &dev.kind {
+                        SavedDeviceKind::Relay { device_id } => DeviceMenuTarget::Relay {
+                            key: dev.key.clone(),
+                            device_id: device_id.clone(),
+                            name: name.clone(),
+                            os: display_os,
+                        },
+                        SavedDeviceKind::DirectLan { ip, port, pin } => {
+                            let saved_pin = if !pin.is_empty() {
+                                Some(pin.clone())
+                            } else {
+                                st.remembered_lan_pins
+                                    .borrow()
+                                    .get(&dev.key)
+                                    .cloned()
+                            };
+                            DeviceMenuTarget::DirectLan {
+                                key: dev.key.clone(),
+                                ip: ip.clone(),
+                                port: *port,
+                                name: name.clone(),
+                                os: display_os,
+                                saved_pin,
+                                pin_configured: true,
+                            }
+                        }
+                    };
+                    let menu_id = format!("saved-{}", dev.key);
 
                     device_row(
+                        st.clone(),
+                        pin_prompt.clone(),
                         name,
                         subtitle,
-                        vec![if matches!(dev.kind, SavedDeviceKind::DirectLan { .. }) {
-                            (tr.badge_lan().to_string(), pal.badge_bg, pal.primary)
-                        } else {
-                            (tr.badge_relay().to_string(), pal.badge_bg, pal.muted)
-                        }],
+                        badges,
+                        open_modes,
                         dev.favorite,
-                        existing_id,
+                        connectable,
+                        target,
+                        menu_id,
                         is_last,
                         tr,
                         pal,
@@ -459,49 +629,6 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                             st_rm.update_config(|c| c.remove_saved_device(&key_rm));
                             st_rm.save_config();
                         })),
-                        move || {
-                            if let Some(sid) = existing_id {
-                                st_conn.active_tab.set(Some(sid));
-                                return;
-                            }
-                            match &dev_kind {
-                                SavedDeviceKind::Relay { device_id } => {
-                                    st_conn.connect_relay(
-                                        device_id.clone(),
-                                        dev_name.clone(),
-                                        dev_os.clone(),
-                                    );
-                                }
-                                SavedDeviceKind::DirectLan { ip, port, pin } => {
-                                    let saved_pin = if !pin.is_empty() {
-                                        pin.clone()
-                                    } else {
-                                        st_conn
-                                            .remembered_lan_pins
-                                            .borrow()
-                                            .get(&dev_key)
-                                            .cloned()
-                                            .unwrap_or_default()
-                                    };
-                                    if saved_pin.is_empty() {
-                                        ps_saved.open_connect_lan(
-                                            ip.clone(),
-                                            *port,
-                                            dev_name.clone(),
-                                            dev_os.clone(),
-                                        );
-                                    } else {
-                                        st_conn.connect_lan_with_os(
-                                            ip.clone(),
-                                            *port,
-                                            saved_pin,
-                                            Some(dev_name.clone()),
-                                            Some(dev_os.clone()),
-                                        );
-                                    }
-                                }
-                            }
-                        },
                     )
                 })
                 .collect();
@@ -517,10 +644,11 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                     let is_last = idx + 1 == total;
                     let is_self = dev.device_id == cfg.device_id;
                     let key = format!("relay:{}", dev.device_id);
-                    let existing_id = open_sessions
+                    let open_modes: Vec<SessionMode> = open_sessions
                         .iter()
-                        .find(|s| s.target_key == key)
-                        .map(|s| s.id);
+                        .filter(|s| s.target_key == key)
+                        .map(|s| s.mode)
+                        .collect();
                     let mut badges = Vec::new();
                     if is_self {
                         badges.push((tr.this_pc_badge().to_string(), pal.badge_bg, pal.primary));
@@ -535,32 +663,29 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                         badges.push((tr.badge_offline().to_string(), pal.badge_bg, pal.muted));
                     }
                     let subtitle = tr.format_device_lan_summary(&dev.os, &dev.lan_addrs);
-                    let st_conn = st.clone();
-                    let dev_id = dev.device_id.clone();
-                    let dev_name = dev.name.clone();
-                    let dev_os = dev.os.clone();
+                    let menu_id = format!("relay-{}", dev.device_id);
+                    let target = DeviceMenuTarget::Relay {
+                        key,
+                        device_id: dev.device_id,
+                        name: dev.name.clone(),
+                        os: dev.os,
+                    };
                     device_row(
+                        st.clone(),
+                        pin_prompt.clone(),
                         dev.name,
                         subtitle,
                         badges,
+                        open_modes,
                         false,
-                        existing_id,
+                        dev.online,
+                        target,
+                        menu_id,
                         is_last,
                         tr,
                         pal,
                         None,
                         None,
-                        move || {
-                            if let Some(sid) = existing_id {
-                                st_conn.active_tab.set(Some(sid));
-                            } else {
-                                st_conn.connect_relay(
-                                    dev_id.clone(),
-                                    dev_name.clone(),
-                                    dev_os.clone(),
-                                );
-                            }
-                        },
                     )
                 })
                 .collect();
@@ -575,10 +700,11 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                 .map(|(idx, peer)| {
                     let is_last = idx + 1 == total;
                     let key = format!("lan:{}:{}", peer.ip, peer.direct_port);
-                    let existing_id = open_sessions
+                    let open_modes: Vec<SessionMode> = open_sessions
                         .iter()
-                        .find(|s| s.target_key == key)
-                        .map(|s| s.id);
+                        .filter(|s| s.target_key == key)
+                        .map(|s| s.mode)
+                        .collect();
                     let saved_pin = st.remembered_lan_pins.borrow().get(&key).cloned();
                     let pin_badge = if !peer.pin_configured {
                         (
@@ -605,57 +731,35 @@ fn device_sections(st: AppState, pin_prompt: PinPromptState, pal: Palette) -> im
                         peer.ip,
                         peer.direct_port
                     );
-                    let st_conn = st.clone();
-                    let ip = peer.ip.clone();
-                    let port = peer.direct_port;
-                    let name = peer.name.clone();
-                    let peer_os = peer.os.clone();
-                    let pin_ok = peer.pin_configured;
-                    let ps_lan = pin_prompt.clone();
+                    let menu_id = format!("lan-{}:{}", peer.ip, peer.direct_port);
+                    let target = DeviceMenuTarget::DirectLan {
+                        key,
+                        ip: peer.ip,
+                        port: peer.direct_port,
+                        name: peer.name.clone(),
+                        os: peer.os,
+                        saved_pin,
+                        pin_configured: peer.pin_configured,
+                    };
                     device_row(
+                        st.clone(),
+                        pin_prompt.clone(),
                         peer.name,
                         subtitle,
                         vec![
                             (tr.badge_lan().to_string(), pal.badge_bg, pal.primary),
                             pin_badge,
                         ],
+                        open_modes,
                         false,
-                        existing_id,
+                        true,
+                        target,
+                        menu_id,
                         is_last,
                         tr,
                         pal,
                         None,
                         None,
-                        move || {
-                            if let Some(sid) = existing_id {
-                                st_conn.active_tab.set(Some(sid));
-                                return;
-                            }
-                            if !pin_ok {
-                                let tr_toast = crate::i18n::Tr(st_conn.language.get_untracked());
-                                st_conn.show_toast(tr_toast.pick(
-                                    "被控端未设置局域网 PIN，请先在被控端首页配置 PIN 码",
-                                    "Remote host has no LAN PIN set; configure a PIN on its Devices page first",
-                                ));
-                                return;
-                            }
-                            if let Some(pin) = saved_pin.clone() {
-                                st_conn.connect_lan_with_os(
-                                    ip.clone(),
-                                    port,
-                                    pin,
-                                    Some(name.clone()),
-                                    Some(peer_os.clone()),
-                                );
-                            } else {
-                                ps_lan.open_connect_lan(
-                                    ip.clone(),
-                                    port,
-                                    name.clone(),
-                                    peer_os.clone(),
-                                );
-                            }
-                        },
                     )
                 })
                 .collect();
@@ -1054,53 +1158,89 @@ fn section_block(
 
 #[allow(clippy::too_many_arguments)]
 fn device_row(
+    st: AppState,
+    pin_prompt: PinPromptState,
     name: String,
     subtitle: String,
     badges: Vec<(String, Rgba, Rgba)>,
+    open_modes: Vec<SessionMode>,
     favorite: bool,
-    existing_tab_id: Option<u64>,
+    connectable: bool,
+    target: DeviceMenuTarget,
+    menu_id: String,
     is_last: bool,
     tr: crate::i18n::Tr,
     pal: Palette,
     on_fav: Option<Box<dyn Fn()>>,
     on_remove: Option<Box<dyn Fn()>>,
-    on_connect: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let st_open = st.clone();
+    let ps_open = pin_prompt;
+    let target_click = target.clone();
+    let st_menu = st;
+    let target_menu = target;
+    let row_label = name.clone();
+
+    let info_area = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(3.0))
+        .py(px(11.0))
+        .when(!connectable, |v| v.opacity(0.62))
+        .when(connectable, |v| {
+            v.cursor(Cursor::Pointer)
+                .role(AccessibilityRole::Button)
+                .label(row_label)
+                .active(|s| s.opacity(0.75))
+                .on_press(move |_: &PressEvent| {
+                    launch_device_target(&st_open, &ps_open, &target_click, SessionMode::Desktop);
+                })
+        })
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(icon_view(Icon::Monitor, 16.0, pal.muted))
+                .child(
+                    text(name)
+                        .text_size(px(14.0))
+                        .font_weight(WEIGHT_HEADING)
+                        .text_color(pal.fg),
+                )
+                .children(badges.into_iter().map(|(l, bg, fg)| badge(l, bg, fg)))
+                .children(open_modes.into_iter().map(|m| {
+                    let icon = match m {
+                        SessionMode::Desktop => Icon::Monitor,
+                        SessionMode::Terminal => Icon::Terminal,
+                        SessionMode::FileTransfer => Icon::Folder,
+                    };
+                    view()
+                        .size(px(20.0))
+                        .rounded(px(5.0))
+                        .bg(pal.badge_bg)
+                        .items_center()
+                        .justify_center()
+                        .child(icon_view(icon, 11.5, pal.primary))
+                })),
+        )
+        .child(text(subtitle).text_size(px(12.0)).text_color(pal.muted));
+
     view()
         .flex_row()
         .items_center()
         .justify_between()
         .gap_3()
         .px(px(14.0))
-        .py(px(11.0))
         .when(!is_last, |v| v.border_b_1().border_color(pal.border))
-        .hover(move |s| s.bg(pal.hover_surface))
-        .child(
-            view()
-                .flex_1()
-                .gap(px(3.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(icon_view(Icon::Monitor, 16.0, pal.muted))
-                        .child(
-                            text(name)
-                                .text_size(px(14.0))
-                                .font_weight(WEIGHT_HEADING)
-                                .text_color(pal.fg),
-                        )
-                        .children(badges.into_iter().map(|(l, bg, fg)| badge(l, bg, fg))),
-                )
-                .child(text(subtitle).text_size(px(12.0)).text_color(pal.muted)),
-        )
+        .when(connectable, |v| v.hover(move |s| s.bg(pal.hover_surface)))
+        .child(info_area)
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .children(on_fav.map(|cb| {
                     icon_btn(
                         if favorite { Icon::StarFilled } else { Icon::Star },
@@ -1125,16 +1265,177 @@ fn device_row(
                         cb,
                     )
                 }))
-                .child(action_btn(
-                    if existing_tab_id.is_some() {
-                        tr.switch_to_tab()
-                    } else {
-                        tr.connect()
-                    },
-                    pal.primary,
-                    pal.primary_fg,
-                    None,
-                    on_connect,
-                )),
+                .children(connectable.then(|| {
+                    icon_btn(
+                        Icon::MoreVertical,
+                        16.0,
+                        pal.muted,
+                        pal.surface_alt,
+                        Some(tr.tip_device_actions()),
+                        move || {
+                            st_menu.device_menu.set(Some(target_menu.clone()));
+                        },
+                    )
+                    .test_id(&format!("device-more-{menu_id}"))
+                })),
         )
+}
+
+fn device_action_menu_overlay(st: AppState, pin_prompt: PinPromptState) -> impl IntoElement {
+    let mobile = is_mobile();
+    let dark = st.dark_mode;
+    let lang = st.language;
+    let st_cond = st.clone();
+    let st_body = st;
+
+    when(
+        move || st_cond.device_menu.get().is_some(),
+        move || {
+            let Some(target) = st_body.device_menu.get_untracked() else {
+                return view().into_element();
+            };
+            let pal = Palette::for_dark(dark.get_untracked());
+            let tr = crate::i18n::Tr(lang.get_untracked());
+            let open_sessions = st_body.sessions.get_untracked();
+            let has_mode = |m: SessionMode| {
+                open_sessions
+                    .iter()
+                    .any(|s| s.target_key == target.key() && s.mode == m)
+            };
+            let st_bg = st_body.clone();
+            if !mobile {
+                let st_esc = st_body.clone();
+                nsh_core::element::on_key("escape", move |_| {
+                    st_esc.device_menu.set(None);
+                });
+            }
+
+            let items = [
+                (
+                    SessionMode::Desktop,
+                    Icon::Monitor,
+                    if has_mode(SessionMode::Desktop) {
+                        tr.menu_switch_desktop()
+                    } else {
+                        tr.menu_connect_desktop()
+                    },
+                ),
+                (
+                    SessionMode::Terminal,
+                    Icon::Terminal,
+                    if has_mode(SessionMode::Terminal) {
+                        tr.menu_switch_terminal()
+                    } else {
+                        tr.menu_open_terminal()
+                    },
+                ),
+                (
+                    SessionMode::FileTransfer,
+                    Icon::Folder,
+                    if has_mode(SessionMode::FileTransfer) {
+                        tr.menu_switch_files()
+                    } else {
+                        tr.menu_open_files()
+                    },
+                ),
+            ];
+
+            let st_cancel = st_body.clone();
+            let card = view()
+                .w_full()
+                .when(!mobile, |v| v.max_w(px(300.0)))
+                .when(mobile, |v| v.max_w(px(420.0)))
+                .p(px(14.0))
+                .rounded(px(14.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border)
+                .shadow_2xl()
+                .gap_2()
+                .child(
+                    view()
+                        .px(px(6.0))
+                        .pb(px(4.0))
+                        .gap(px(2.0))
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .child(
+                            text(target.name().to_string())
+                                .text_size(px(14.0))
+                                .font_weight(WEIGHT_HEADING)
+                                .text_color(pal.fg),
+                        )
+                        .child(
+                            text(target.subtitle(tr))
+                                .text_size(px(12.0))
+                                .text_color(pal.muted),
+                        ),
+                )
+                .children(items.into_iter().map(|(mode, icon, label)| {
+                    let st_act = st_body.clone();
+                    let ps_act = pin_prompt.clone();
+                    let t_act = target.clone();
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(10.0))
+                        .h(px(if mobile { 42.0 } else { 36.0 }))
+                        .rounded(px(9.0))
+                        .cursor(Cursor::Pointer)
+                        .hover(move |s| s.bg(pal.hover_surface))
+                        .active(|s| s.opacity(0.75))
+                        .role(AccessibilityRole::Button)
+                        .label(label)
+                        .on_press(move |_: &PressEvent| {
+                            st_act.device_menu.set(None);
+                            launch_device_target(&st_act, &ps_act, &t_act, mode);
+                        })
+                        .child(icon_view(icon, 16.0, pal.primary))
+                        .child(text(label).text_size(px(13.5)).text_color(pal.fg))
+                }))
+                .children(mobile.then(|| {
+                    view()
+                        .mt(px(2.0))
+                        .h(px(38.0))
+                        .rounded(px(9.0))
+                        .bg(pal.surface_alt)
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.opacity(0.72))
+                        .role(AccessibilityRole::Button)
+                        .on_press(move |_: &PressEvent| {
+                            st_cancel.device_menu.set(None);
+                        })
+                        .child(text(tr.cancel()).text_size(px(13.5)).text_color(pal.muted))
+                }));
+
+            view()
+                .absolute()
+                .inset_0()
+                .child(
+                    view()
+                        .test_id("device-menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000066))
+                        .on_press(move |_: &PressEvent| st_bg.device_menu.set(None)),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .when(mobile, |v| {
+                            v.justify_end()
+                                .items_center()
+                                .px(px(10.0))
+                                .pb_safe_area_plus(px(10.0))
+                        })
+                        .when(!mobile, |v| v.items_center().justify_center().p(px(16.0)))
+                        .pointer_events(PointerEvents::BoxNone)
+                        .child(card),
+                )
+                .into_element()
+        },
+    )
 }

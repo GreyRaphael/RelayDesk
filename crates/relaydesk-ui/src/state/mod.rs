@@ -67,6 +67,7 @@ pub struct AppState {
     pub settings_open: Signal<bool>,
     pub pin_prompt_open: Signal<bool>,
     pub(crate) pin_prompt: crate::dashboard::PinPromptState,
+    pub(crate) device_menu: Signal<Option<crate::dashboard::DeviceMenuTarget>>,
     pub active_tab: Signal<Option<u64>>, // None = Devices dashboard
     pub sessions: Signal<Vec<SessionTab>>,
     pub toast: Signal<Option<String>>,
@@ -152,6 +153,7 @@ impl AppState {
             settings_open: signal(false),
             pin_prompt_open,
             pin_prompt,
+            device_menu: signal(None),
             active_tab: signal(None),
             sessions: signal(Vec::new()),
             toast: signal(None),
@@ -264,6 +266,15 @@ impl AppState {
         self.pin_prompt.dismiss()
     }
 
+    pub fn dismiss_device_menu(&self) -> bool {
+        if self.device_menu.get_untracked().is_some() {
+            self.device_menu.set(None);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn dismiss_login(&self) {
         if self.show_login.get_untracked() || self.signing_in.get_untracked() {
             self.auth_gen.set(self.auth_gen.get().wrapping_add(1));
@@ -276,6 +287,7 @@ impl AppState {
     pub fn apply_auto_connect(&self, auto: AutoConnectRequest) {
         self.dismiss_login();
         self.settings_open.set(false);
+        self.dismiss_device_menu();
         self.dismiss_pin_prompt();
         match auto {
             AutoConnectRequest::Lan { ip, port, pin } => {

@@ -101,7 +101,7 @@ use super::*;
         let mut app = Headless::start(cfg).expect("headless engine starts");
 
         app.wait_for("Office PC").expect("shows discovered LAN peer");
-        app.press("连接").expect("opens LAN PIN modal");
+        app.press("Office PC").expect("opens LAN PIN modal");
         app.wait_for("输入 Office PC 的访问 PIN")
             .expect("shows cross-platform PIN modal title");
         app.wait_for("127.0.0.1:1").expect("shows peer address");
@@ -115,7 +115,7 @@ use super::*;
         );
 
         // Re-open and test empty submit validation.
-        app.press("连接").expect("re-opens LAN PIN modal");
+        app.press("Office PC").expect("re-opens LAN PIN modal");
         app.wait_for("输入 Office PC 的访问 PIN")
             .expect("shows cross-platform PIN modal title");
 
@@ -145,7 +145,7 @@ use super::*;
         );
 
         // Re-open, enter PIN, submit -> creates LAN session and remembers PIN.
-        app.press("连接").expect("re-opens LAN PIN modal");
+        app.press("Office PC").expect("re-opens LAN PIN modal");
         app.wait_for("输入 Office PC 的访问 PIN")
             .expect("modal re-opened");
         app.type_text("输入对方 PIN 码", "123456")
@@ -223,7 +223,7 @@ use super::*;
         app.wait_for("Lab PC").expect("seeded saved device visible");
 
         // 1. Open PIN modal; Escape closes it even with input auto-focused.
-        app.press("连接").expect("opens PIN prompt");
+        app.press("Lab PC").expect("opens PIN prompt");
         app.wait_for("输入 Lab PC 的访问 PIN").expect("modal open");
         app.press_key("Escape").expect("presses Escape");
         assert!(
@@ -235,7 +235,7 @@ use super::*;
         // 2. Re-open; top-bar Settings button must be physically occluded by the lifted
         //    `root_shell` modal backdrop, and clicking the backdrop over the top bar dismisses
         //    the modal without opening Settings.
-        app.press("连接").expect("re-opens PIN prompt");
+        app.press("Lab PC").expect("re-opens PIN prompt");
         app.wait_for("输入 Lab PC 的访问 PIN").expect("modal re-opened");
         let err = app
             .press("设置")
@@ -321,7 +321,7 @@ use super::*;
         app2.wait_for("Lab PC").expect("seeded saved device visible in root_shell");
 
         // Tab switch dismisses modal.
-        app2.press("连接").expect("opens PIN prompt in root_shell");
+        app2.press("Lab PC").expect("opens PIN prompt in root_shell");
         app2.wait_for("输入 Lab PC 的访问 PIN").expect("modal open before tab switch");
         assert_eq!(
             *DISMISS_OBS.lock().unwrap(),
@@ -343,7 +343,7 @@ use super::*;
         );
 
         // `apply_auto_connect` dismisses modal.
-        app2.press("连接").expect("re-opens PIN prompt before auto-connect");
+        app2.press("Lab PC").expect("re-opens PIN prompt before auto-connect");
         app2.wait_for("输入 Lab PC 的访问 PIN").expect("modal open before auto-connect");
         assert_eq!(*DISMISS_OBS.lock().unwrap(), Some((false, true)));
         app2.press("trigger-auto-connect").expect("triggers auto-connect");
@@ -474,5 +474,147 @@ use super::*;
             *FLASH_OBS.lock().unwrap(),
             (false, false),
             "copied_lan must reset to false after 2s when dashboard stays mounted"
+        );
+    }
+
+    #[test]
+    fn headless_device_three_dot_menu_opens_independent_tabs_and_hides_on_offline() {
+        let _guard = crate::tests::test_config_lock();
+        let _ = isolated_config_path("dashboard-three-dot-menu");
+
+        static SESS_OBS: Mutex<Vec<(String, SessionMode)>> = Mutex::new(Vec::new());
+        *SESS_OBS.lock().unwrap() = Vec::new();
+
+        #[component]
+        fn ThreeDotDashboardHarness() -> impl IntoElement {
+            let st = AppState::init();
+            st.set_config(AppConfig {
+                server_host: "relay.example.com".into(),
+                auth_token: Some("tok".into()),
+                ..Default::default()
+            });
+            st.devices.set(vec![
+                relaydesk_proto::DeviceInfo {
+                    device_id: "dev-online".into(),
+                    name: "Online Box".into(),
+                    os: "linux".into(),
+                    lan_addrs: Vec::new(),
+                    direct_port: None,
+                    online: true,
+                    last_seen_ms: 0,
+                },
+                relaydesk_proto::DeviceInfo {
+                    device_id: "dev-offline".into(),
+                    name: "Offline Box".into(),
+                    os: "windows".into(),
+                    lan_addrs: Vec::new(),
+                    direct_port: None,
+                    online: false,
+                    last_seen_ms: 0,
+                },
+            ]);
+            st.lan_peers.set(vec![DiscoveredLanPeer {
+                device_id: "lan-peer-2".into(),
+                name: "LAN Peer".into(),
+                os: "windows".into(),
+                ip: "127.0.0.1".into(),
+                direct_port: 2,
+                pin_configured: true,
+            }]);
+            let st_obs = st.clone();
+            effect(move || {
+                let items = st_obs
+                    .sessions
+                    .get()
+                    .into_iter()
+                    .map(|s| (s.target_key, s.mode))
+                    .collect();
+                *SESS_OBS.lock().unwrap() = items;
+            });
+            let st_home = st.clone();
+            let st_modal = st.clone();
+            view()
+                .flex_1()
+                .relative()
+                .child(devices_dashboard(st))
+                .child(pin_prompt_modal(st_modal))
+                .child(
+                    view()
+                        .test_id("reset-home-btn")
+                        .role(AccessibilityRole::Button)
+                        .on_press(move |_: &PressEvent| st_home.active_tab.set(None))
+                        .child(text("back-home")),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<ThreeDotDashboardHarness>());
+        cfg.environment.os = Os::Linux;
+        let mut app = Headless::start(cfg).expect("headless starts");
+        app.wait_for("Online Box").expect("online device visible");
+        app.wait_for("Offline Box").expect("offline device visible");
+        app.wait_for("LAN Peer").expect("lan peer visible");
+
+        // 1. Offline device hides `⋮` and clicking it does not open a session.
+        assert!(
+            app.press("id:device-more-relay-dev-offline").is_err(),
+            "offline device must hide three-dot menu button"
+        );
+        let _ = app.press("Offline Box");
+        assert!(SESS_OBS.lock().unwrap().is_empty());
+
+        // 2. Clicking the online device row directly connects Desktop.
+        app.press("Online Box").expect("row click opens Desktop");
+        assert_eq!(
+            *SESS_OBS.lock().unwrap(),
+            vec![("relay:dev-online".into(), SessionMode::Desktop)]
+        );
+
+        // 3. Open `⋮` menu on Online Box -> Escape dismisses, backdrop dismisses.
+        app.press("id:device-more-relay-dev-online")
+            .expect("opens three-dot menu");
+        app.wait_for("切换至远程桌面").expect("desktop shows switch label");
+        app.wait_for("远程终端").expect("shows terminal option");
+        app.wait_for("文件传输").expect("shows file transfer option");
+        app.press_key("Escape").expect("escape dismisses menu");
+        assert!(!app.screen().texts().contains(&"切换至远程桌面"));
+
+        app.press("id:device-more-relay-dev-online")
+            .expect("reopens three-dot menu");
+        app.wait_for("远程终端").expect("menu visible");
+        app.press_at("id:device-menu-backdrop", point(px(10.0), px(10.0)))
+            .expect("backdrop dismisses menu");
+        assert!(!app.screen().texts().contains(&"远程终端"));
+
+        // 4. Open Terminal and FileTransfer independently on the SAME device (3 concurrent tabs).
+        app.press("id:device-more-relay-dev-online")
+            .expect("opens menu for terminal");
+        app.press("远程终端").expect("launches standalone terminal");
+        app.press("id:device-more-relay-dev-online")
+            .expect("opens menu for file transfer");
+        app.press("文件传输").expect("launches standalone file transfer");
+        assert_eq!(
+            *SESS_OBS.lock().unwrap(),
+            vec![
+                ("relay:dev-online".into(), SessionMode::Desktop),
+                ("relay:dev-online".into(), SessionMode::Terminal),
+                ("relay:dev-online".into(), SessionMode::FileTransfer),
+            ]
+        );
+
+        // 5. LAN peer without saved PIN selecting Terminal via `⋮` passes mode through PIN modal.
+        app.press("id:device-more-lan-127.0.0.1:2")
+            .expect("opens LAN three-dot menu");
+        app.press("远程终端").expect("opens PIN modal for LAN terminal");
+        app.wait_for("输入 LAN Peer 的访问 PIN")
+            .expect("PIN modal visible");
+        app.type_text("输入对方 PIN 码", "654321")
+            .expect("types LAN PIN");
+        app.press("立即连接").expect("submits LAN terminal PIN");
+        assert!(
+            SESS_OBS
+                .lock()
+                .unwrap()
+                .contains(&("lan:127.0.0.1:2".into(), SessionMode::Terminal)),
+            "PIN modal must launch LAN session in Terminal mode"
         );
     }

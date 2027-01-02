@@ -358,11 +358,12 @@ fn root_shell(st: AppState) -> impl IntoElement {
     let st_bg_a11y = st.clone();
     let st_root_up = st.clone();
 
-    // Automatically dismiss any open dashboard PIN modal when switching to a session tab so a
-    // stale modal never pops back up upon returning to Devices.
+    // Automatically dismiss any open dashboard PIN modal or device action menu when switching to
+    // a session tab so a stale overlay never pops back up upon returning to Devices.
     let st_pin_tab = st.clone();
     effect(move || {
         if st_pin_tab.active_tab.get().is_some() {
+            st_pin_tab.dismiss_device_menu();
             st_pin_tab.dismiss_pin_prompt();
         }
     });
@@ -519,6 +520,9 @@ fn handle_android_back(st: &AppState) -> bool {
         if st.show_login.get_untracked() {
             st.dismiss_login();
             dismiss_keyboard();
+            return true;
+        }
+        if st.dismiss_device_menu() {
             return true;
         }
         if st.dismiss_pin_prompt() {
@@ -1365,8 +1369,8 @@ pub(crate) mod tests {
         // Open Session B (127.0.0.1:2): session A popover stays hidden.
         app.press("局域网直连").expect("opens direct connect form for B");
         app.wait_for("立即连接").expect("direct form visible for B");
-        app.clear("127.0.0.1:1").expect("clears previous target input");
-        app.type_text("输入对方 IP:端口（如 192.168.1.50:21121）", "127.0.0.1:2")
+        app.clear("id:direct-ip-input").expect("clears previous target input");
+        app.type_text("id:direct-ip-input", "127.0.0.1:2")
             .expect("types target B");
         app.press("立即连接").expect("opens session B");
         app.wait_for("127.0.0.1:2").expect("session B visible");
