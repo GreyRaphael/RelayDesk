@@ -279,7 +279,7 @@ fn main() {
 
 #[cfg(not(target_os = "windows"))]
 fn main() {
-    let _ = (resolve_sibling_exe, should_wait_for_child);
+    let _ = (resolve_sibling_exe, should_wait_for_child, cli_stop_event_name);
     eprintln!("relaydesk-app-cli is a Windows-only console wrapper; run `relaydesk-app` directly.");
     std::process::exit(1);
 }
