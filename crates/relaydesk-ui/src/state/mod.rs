@@ -464,6 +464,15 @@ impl AppState {
         }
     }
 
+    pub fn set_log_level(&self, level: relaydesk_core::config::LogLevel) {
+        self.update_config(|c| c.log_level = level.as_str().to_string());
+        self.save_config();
+        self.bridge.set_log_level(level.as_str());
+        if self.service_running.get_untracked() {
+            let _ = self.bridge.reload_windows_service();
+        }
+    }
+
     fn is_device_name_dirty_untracked(&self) -> bool {
         let cfg = self.get_config_untracked();
         self.device_name_input.get_untracked().trim() != cfg.device_name.trim()

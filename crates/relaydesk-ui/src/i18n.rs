@@ -2,7 +2,7 @@ use relaydesk_core::{
     codec::{
         CodecPreference, HostEncodeMode, LocalDecodeCaps, LocalEncodeCaps, VideoCodecPreference,
     },
-    config::UiLanguage,
+    config::{LogLevel, UiLanguage},
     transport::TransportKind,
     viewer::QualityPreset,
 };
@@ -436,6 +436,47 @@ impl Tr {
         }
     }
 
+    pub fn log_level_short(self, level: LogLevel) -> &'static str {
+        match level {
+            LogLevel::Off => {
+                if self.is_zh() {
+                    "关闭"
+                } else {
+                    "Off"
+                }
+            }
+            LogLevel::Error => "Error",
+            LogLevel::Warn => "Warn",
+            LogLevel::Info => "Info",
+            LogLevel::Debug => "Debug",
+            LogLevel::Trace => "Trace",
+        }
+    }
+
+    pub fn log_level_detail(self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        let parsed = if trimmed.is_empty() {
+            Some(LogLevel::Info)
+        } else {
+            LogLevel::parse(trimmed)
+        };
+        match parsed {
+            Some(LogLevel::Off) => self.pick("已关闭", "Disabled").to_string(),
+            Some(LogLevel::Error) => self.pick("仅错误", "Errors only").to_string(),
+            Some(LogLevel::Warn) => self.pick("警告及以上", "Warnings & errors").to_string(),
+            Some(LogLevel::Info) => self.pick("常规（默认）", "Standard (default)").to_string(),
+            Some(LogLevel::Debug) => self.pick("详细调试", "Verbose debug").to_string(),
+            Some(LogLevel::Trace) => self.pick("全量追踪", "Full trace").to_string(),
+            None => {
+                if self.is_zh() {
+                    format!("自定义：{trimmed}")
+                } else {
+                    format!("Custom: {trimmed}")
+                }
+            }
+        }
+    }
+
     pub fn format_os(self, os: &str) -> String {
         match os.trim().to_ascii_lowercase().as_str() {
             "windows" | "win32" | "win" => "Windows".to_string(),
@@ -565,6 +606,7 @@ tr_strings! {
     close_to_tray => ("关闭窗口时最小化到系统托盘", "Minimize to tray on close"),
     appearance_dark => ("深色外观", "Dark Appearance"),
     language_label => ("界面语言", "Language"),
+    log_level_label => ("日志级别", "Log Level"),
     group_windows_integration => ("Windows 增强功能", "Windows Integration"),
     windows_integration_hint => ("以下操作需要系统管理员（UAC）授权。", "These actions require administrator (UAC) approval."),
     windows_service_title => ("后台服务（锁屏 / UAC）", "Background Service (Lock Screen / UAC)"),

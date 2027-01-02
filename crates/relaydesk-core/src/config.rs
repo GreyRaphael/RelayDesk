@@ -14,6 +14,57 @@ fn default_true() -> bool {
     true
 }
 
+fn default_log_level() -> String {
+    LogLevel::Info.as_str().to_string()
+}
+
+/// Preset application log levels (persisted as lowercase strings in `config.json` so hand-edited
+/// uppercase values or custom `RUST_LOG` filter expressions continue loading cleanly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Error,
+        Self::Warn,
+        Self::Info,
+        Self::Debug,
+        Self::Trace,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "error" => Some(Self::Error),
+            "warn" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            "trace" => Some(Self::Trace),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiLanguage {
@@ -153,6 +204,9 @@ pub struct AppConfig {
     /// Black out the host's local monitor(s) while a remote viewer is connected (without locking).
     #[serde(default)]
     pub privacy_blackout: bool,
+    /// Log verbosity (`off`, `error`, `warn`, `info`, `debug`, `trace`) or custom `RUST_LOG` filter expression.
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
 }
 
 impl Default for AppConfig {
@@ -185,6 +239,7 @@ impl Default for AppConfig {
             dark_mode: false,
             language: UiLanguage::Zh,
             privacy_blackout: false,
+            log_level: default_log_level(),
         }
     }
 }
@@ -908,6 +963,24 @@ mod tests {
         assert_eq!(cfg.host_encode_mode, HostEncodeMode::Auto);
         assert_eq!(cfg.viewer_video_codec, VideoCodecPreference::Auto);
         assert_eq!(cfg.viewer_decode_mode, CodecPreference::Auto);
+        assert_eq!(cfg.log_level, "info");
+    }
+
+    #[test]
+    fn log_level_defaults_roundtrips_presets_and_custom_filters() {
+        assert_eq!(LogLevel::parse("DEBUG"), Some(LogLevel::Debug));
+        assert_eq!(LogLevel::parse("  off "), Some(LogLevel::Off));
+        assert_eq!(LogLevel::parse("relaydesk_core=trace,info"), None);
+
+        for raw in ["off", "error", "warn", "info", "debug", "trace", "relaydesk_core=trace,info"] {
+            let cfg = AppConfig {
+                log_level: raw.to_string(),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&cfg).unwrap();
+            let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.log_level, raw);
+        }
     }
 
     #[test]

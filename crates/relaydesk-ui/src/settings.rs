@@ -587,6 +587,61 @@ fn settings_sheet(st: AppState) -> impl IntoElement {
                                                     move || st_lang.toggle_language(),
                                                 )),
                                         )
+                                        .children((!mobile).then(|| {
+                                            use relaydesk_core::config::LogLevel;
+                                            let cur_level = if cfg.log_level.trim().is_empty() {
+                                                Some(LogLevel::Info)
+                                            } else {
+                                                LogLevel::parse(&cfg.log_level)
+                                            };
+                                            view()
+                                                .gap_2()
+                                                .py(px(4.0))
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            text(tr.log_level_label())
+                                                                .text_size(px(13.0))
+                                                                .text_color(pal.fg),
+                                                        )
+                                                        .child(
+                                                            text(tr.log_level_detail(
+                                                                &cfg.log_level,
+                                                            ))
+                                                            .text_size(px(11.5))
+                                                            .text_color(pal.muted),
+                                                        ),
+                                                )
+                                                .child(
+                                                    view().flex_row().gap_1().children(
+                                                        LogLevel::ALL.into_iter().map(|lvl| {
+                                                            let active = cur_level == Some(lvl);
+                                                            let st_lvl = st_video.clone();
+                                                            action_btn(
+                                                                tr.log_level_short(lvl),
+                                                                if active {
+                                                                    pal.primary
+                                                                } else {
+                                                                    pal.surface_alt
+                                                                },
+                                                                if active {
+                                                                    pal.primary_fg
+                                                                } else {
+                                                                    pal.fg
+                                                                },
+                                                                (!active).then_some(pal.border),
+                                                                move || st_lvl.set_log_level(lvl),
+                                                            )
+                                                            .flex_1()
+                                                        }),
+                                                    ),
+                                                )
+                                        }))
                                         .children(host_capable.then(|| {
                                             toggle_row(
                                                 tr.close_to_tray(),

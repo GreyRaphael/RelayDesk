@@ -178,6 +178,8 @@ pub trait PlatformBridge: Send + Sync + 'static {
 
     fn set_key_grab(&self, _handle: Option<ViewerHandle>) {}
 
+    fn set_log_level(&self, _level: &str) {}
+
     fn supports_windows_service(&self) -> bool {
         false
     }
