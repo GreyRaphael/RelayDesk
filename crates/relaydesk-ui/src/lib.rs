@@ -538,6 +538,33 @@ fn handle_android_back(st: &AppState) -> bool {
         return true;
     };
 
+    if tab.mode == relaydesk_proto::SessionMode::Terminal {
+        dismiss_keyboard();
+        st.active_tab.set(None);
+        return true;
+    }
+    if tab.mode == relaydesk_proto::SessionMode::FileTransfer {
+        if tab.files.action_menu_entry.get_untracked().is_some() {
+            tab.files.action_menu_entry.set(None);
+            return true;
+        }
+        if tab.files.renaming_path.get_untracked().is_some() {
+            dismiss_keyboard();
+            tab.files.renaming_path.set(None);
+            tab.files.rename_text.set(String::new());
+            return true;
+        }
+        if tab.files.show_mkdir.get_untracked() {
+            dismiss_keyboard();
+            tab.files.show_mkdir.set(false);
+            tab.files.mkdir_text.set(String::new());
+            return true;
+        }
+        dismiss_keyboard();
+        st.active_tab.set(None);
+        return true;
+    }
+
     if matches!(
         tab.active_popover.get_untracked(),
         Some(
@@ -665,6 +692,11 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                         let st_cls = st.clone();
                         let title = s.title.get();
                         let conn = s.connected.get();
+                        let mode_icon = match s.mode {
+                            relaydesk_proto::SessionMode::Desktop => Icon::Monitor,
+                            relaydesk_proto::SessionMode::Terminal => Icon::Terminal,
+                            relaydesk_proto::SessionMode::FileTransfer => Icon::Folder,
+                        };
                         view()
                             .flex_row()
                             .items_center()
@@ -690,6 +722,11 @@ fn top_chrome_bar(st: AppState, pal: Palette) -> impl IntoElement {
                             } else {
                                 pal.warning
                             }))
+                            .child(icon_view(
+                                mode_icon,
+                                13.0,
+                                if is_act { pal.primary } else { pal.muted },
+                            ))
                             .child(
                                 text(title)
                                     .text_size(px(12.5))

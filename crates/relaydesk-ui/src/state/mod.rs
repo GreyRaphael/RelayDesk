@@ -37,7 +37,7 @@ use relaydesk_core::{
     },
     viewer::{ConnectTarget, ViewerEvent, ViewerSession},
 };
-use relaydesk_proto::DeviceInfo;
+use relaydesk_proto::{DeviceInfo, SessionMode};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -902,12 +902,22 @@ impl AppState {
     }
 
     pub fn connect_relay(&self, device_id: String, name: String, os: String) {
+        self.connect_relay_with_mode(device_id, name, os, SessionMode::Desktop);
+    }
+
+    pub fn connect_relay_with_mode(
+        &self,
+        device_id: String,
+        name: String,
+        os: String,
+        mode: SessionMode,
+    ) {
         let key = format!("relay:{device_id}");
         if let Some(existing) = self
             .sessions
             .get_untracked()
             .iter()
-            .find(|s| s.target_key == key)
+            .find(|s| s.target_key == key && s.mode == mode)
         {
             self.active_tab.set(Some(existing.id));
             return;
@@ -941,6 +951,7 @@ impl AppState {
         };
         self.spawn_session(
             key,
+            mode,
             name,
             os,
             target,
@@ -952,7 +963,7 @@ impl AppState {
     }
 
     pub fn connect_lan(&self, ip: String, port: u16, pin: String, display_name: Option<String>) {
-        self.connect_lan_with_os(ip, port, pin, display_name, None);
+        self.connect_lan_with_mode(ip, port, pin, display_name, None, SessionMode::Desktop);
     }
 
     pub fn connect_lan_with_os(
@@ -963,12 +974,24 @@ impl AppState {
         display_name: Option<String>,
         os: Option<String>,
     ) {
+        self.connect_lan_with_mode(ip, port, pin, display_name, os, SessionMode::Desktop);
+    }
+
+    pub fn connect_lan_with_mode(
+        &self,
+        ip: String,
+        port: u16,
+        pin: String,
+        display_name: Option<String>,
+        os: Option<String>,
+        mode: SessionMode,
+    ) {
         let key = format!("lan:{ip}:{port}");
         if let Some(existing) = self
             .sessions
             .get_untracked()
             .iter()
-            .find(|s| s.target_key == key)
+            .find(|s| s.target_key == key && s.mode == mode)
         {
             self.active_tab.set(Some(existing.id));
             return;
@@ -1012,6 +1035,7 @@ impl AppState {
         };
         self.spawn_session(
             key.clone(),
+            mode,
             title,
             resolved_os,
             target,
@@ -1047,6 +1071,7 @@ impl AppState {
     fn spawn_session(
         &self,
         target_key: String,
+        mode: SessionMode,
         title: String,
         os: String,
         target: ConnectTarget,
@@ -1056,11 +1081,12 @@ impl AppState {
         lan_pin_key: Option<String>,
     ) {
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        let (handle, mut event_rx, driver_fut) = ViewerSession::prepare_managed_with_options(
+        let (handle, mut event_rx, driver_fut) = ViewerSession::prepare_managed_for_mode(
             target,
             codec_pref,
             video_codec_pref,
             quality_preset,
+            mode,
         );
         let video_hub = Arc::new(VideoFrameHub::new());
         video_hub.set_mobile_cursor_dot(crate::theme::is_mobile());
@@ -1073,6 +1099,7 @@ impl AppState {
                 SessionTab::new(
                     id,
                     target_key,
+                    mode,
                     title,
                     os,
                     handle,
@@ -1218,14 +1245,16 @@ fn handle_viewer_event(
             *headless_warned = false;
             tab.reconnecting.set(None);
             tab.disconnected.set(None);
-            let pause = should_pause_stream_for(
-                st.active_tab.get_untracked(),
-                tab.id,
-                tab.term.terminal_mode.get_untracked(),
-            );
-            tab.stream_paused_sent.set(pause);
-            if pause {
-                tab.handle.set_stream_paused(true);
+            if tab.mode == SessionMode::Desktop {
+                let pause = should_pause_stream_for(
+                    st.active_tab.get_untracked(),
+                    tab.id,
+                    tab.term.terminal_mode.get_untracked(),
+                );
+                tab.stream_paused_sent.set(pause);
+                if pause {
+                    tab.handle.set_stream_paused(true);
+                }
             }
             if tab.term.terminal_mode.get_untracked() != TerminalMode::Closed
                 && !tab.term.term_open_sent.get_untracked()
@@ -1234,7 +1263,11 @@ fn handle_viewer_event(
                 let r = tab.term.term_rows.get_untracked();
                 tab.open_or_restart_terminal(c, r);
             }
-            info!(session = tab.id, %hostname, width, height, "viewer connected");
+            if tab.mode == SessionMode::FileTransfer {
+                tab.files.files_loading.set(true);
+                tab.handle.list_files(tab.files.remote_path.get_untracked());
+            }
+            info!(session = tab.id, mode = ?tab.mode, %hostname, width, height, "viewer connected");
         }
         ViewerEvent::Frame(bgra) => {
             let (w, h) = (bgra.width, bgra.height);

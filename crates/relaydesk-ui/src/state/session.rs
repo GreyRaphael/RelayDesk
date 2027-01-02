@@ -14,7 +14,7 @@ use relaydesk_core::{
     tunnel::TunnelRuleInfo,
     viewer::{QualityPreset, ViewerHandle},
 };
-use relaydesk_proto::{DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry};
+use relaydesk_proto::{DisplayInfo, DisplayResolution, FileConflictPolicy, FileEntry, SessionMode};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -107,6 +107,7 @@ pub struct SessionTab {
     pub owner: Owner,
     pub id: u64,
     pub target_key: String,
+    pub mode: SessionMode,
     pub title: Signal<String>,
     pub remote_os: Signal<String>,
     pub handle: ViewerHandle,
@@ -174,9 +175,11 @@ impl PartialEq for SessionTab {
 
 impl SessionTab {
     /// Allocate a new session tab inside the currently active reactive `Owner`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         id: u64,
         target_key: String,
+        mode: SessionMode,
         title: String,
         remote_os: String,
         handle: ViewerHandle,
@@ -187,6 +190,7 @@ impl SessionTab {
             owner: Owner::current(),
             id,
             target_key,
+            mode,
             title: signal(title),
             remote_os: signal(remote_os),
             handle,
@@ -215,7 +219,7 @@ impl SessionTab {
             show_shortcuts: signal(false),
             toolbar_collapsed: signal(false),
             fullscreen: signal(false),
-            key_grab_enabled: signal(true),
+            key_grab_enabled: signal(mode == SessionMode::Desktop),
             stream_paused_sent: Rc::new(Cell::new(false)),
             zoom: signal(1.0),
             pan_x: signal(0.0),
@@ -226,7 +230,7 @@ impl SessionTab {
             desktop_mouse_up_hook: Rc::new(RefCell::new(None)),
             closing: Arc::new(AtomicBool::new(false)),
             files: FilesState {
-                show_files: signal(false),
+                show_files: signal(mode == SessionMode::FileTransfer),
                 remote_path: signal(String::new()),
                 remote_parent: signal(None),
                 remote_entries: signal(Vec::new()),
@@ -243,7 +247,11 @@ impl SessionTab {
                 staged_temp_uploads: Rc::new(RefCell::new(HashMap::new())),
             },
             term: TerminalState {
-                terminal_mode: signal(TerminalMode::Closed),
+                terminal_mode: signal(if mode == SessionMode::Terminal {
+                    TerminalMode::Full
+                } else {
+                    TerminalMode::Closed
+                }),
                 term_id: signal(0),
                 term_ref: component_ref(),
                 term_open_sent: signal(false),
@@ -321,10 +329,16 @@ impl SessionTab {
     }
 
     pub fn should_pause_stream(&self, active_tab_id: Option<u64>) -> bool {
+        if self.mode != SessionMode::Desktop {
+            return false;
+        }
         should_pause_stream_for(active_tab_id, self.id, self.term.terminal_mode.get_untracked())
     }
 
     pub fn sync_stream_paused(&self, active_tab_id: Option<u64>) {
+        if self.mode != SessionMode::Desktop {
+            return;
+        }
         let pause = self.should_pause_stream(active_tab_id);
         if self.stream_paused_sent.replace(pause) != pause {
             self.handle.set_stream_paused(pause);
@@ -569,14 +583,16 @@ impl SessionTab {
 
     /// True when the OS low-level `key_grab` hook should stay armed for this tab.
     pub fn is_desktop_key_grab_eligible(&self, settings_open: bool, window_focused: bool) -> bool {
-        window_focused
+        self.mode == SessionMode::Desktop
+            && window_focused
             && self.key_grab_enabled.get()
             && !self.has_desktop_blocking_overlay(settings_open)
     }
 
     /// True when the desktop video canvas may automatically grab keyboard focus (also excludes Split terminal).
     pub fn is_desktop_canvas_focus_eligible_untracked(&self, settings_open: bool) -> bool {
-        !self.has_desktop_blocking_overlay_untracked(settings_open)
+        self.mode == SessionMode::Desktop
+            && !self.has_desktop_blocking_overlay_untracked(settings_open)
             && self.term.terminal_mode.get_untracked() == TerminalMode::Closed
     }
 

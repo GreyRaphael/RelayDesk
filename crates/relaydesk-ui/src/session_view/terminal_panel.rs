@@ -9,6 +9,7 @@ use std::rc::Rc;
 pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
     let lang = st.language;
     let app_owner = st.app_owner;
+    let standalone = tab.mode == relaydesk_proto::SessionMode::Terminal;
     let mode_sig = tab.term.terminal_mode;
     let t_hdr = tab.clone();
     let t_data = tab.clone();
@@ -67,8 +68,7 @@ pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> imp
             }
         })
         .bg(rgb(0x0b0f17))
-        .border_t_1()
-        .border_color(rgb(0x263244))
+        .when(!standalone, |v| v.border_t_1().border_color(rgb(0x263244)))
         // Terminal header updates independently without touching the Terminal widget below
         .child(dynamic(move || {
             let tr = crate::i18n::Tr(lang.get());
@@ -82,8 +82,10 @@ pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> imp
                 .items_center()
                 .justify_between()
                 .px(px(10.0))
-                .when(mobile, |v| v.pt_safe_area_plus(px(6.0)).pb(px(6.0)))
-                .when(!mobile, |v| v.py(px(5.0)))
+                .when(mobile && !standalone, |v| {
+                    v.pt_safe_area_plus(px(6.0)).pb(px(6.0))
+                })
+                .when(!mobile || standalone, |v| v.py(px(5.0)))
                 .bg(rgb(0x111827))
                 .border_b_1()
                 .border_color(rgb(0x263244))
@@ -114,7 +116,7 @@ pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> imp
                             t_restart.open_or_restart_terminal(c, r);
                             t_restart.focus_terminal();
                         }))
-                        .children((!mobile).then(|| {
+                        .children((!mobile && !standalone).then(|| {
                             toolbar_btn(tr.terminal_full(full), full, false, move || {
                                 let next = if full {
                                     TerminalMode::Split
@@ -124,11 +126,13 @@ pub(super) fn terminal_panel(st: AppState, tab: SessionTab, mobile: bool) -> imp
                                 t_full.set_terminal_mode(next);
                             })
                         }))
-                        .child(toolbar_btn(tr.close(), false, false, move || {
-                            if mobile {
-                                dismiss_keyboard();
-                            }
-                            t_close.set_terminal_mode(TerminalMode::Closed);
+                        .children((!standalone).then(|| {
+                            toolbar_btn(tr.close(), false, false, move || {
+                                if mobile {
+                                    dismiss_keyboard();
+                                }
+                                t_close.set_terminal_mode(TerminalMode::Closed);
+                            })
                         })),
                 )
         }))

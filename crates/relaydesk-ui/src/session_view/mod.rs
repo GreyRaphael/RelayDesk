@@ -11,23 +11,243 @@ use crate::mobile_controls::{
     mobile_shortcut_and_ime_bar, reset_mobile_input_state,
 };
 use crate::state::{AppState, SessionPopover, SessionTab, TerminalMode};
-use crate::theme::{Palette, WEIGHT_REGULAR, action_btn, is_mobile, toolbar_btn};
+use crate::theme::{Palette, WEIGHT_HEADING, WEIGHT_REGULAR, action_btn, is_mobile, toolbar_btn};
 use desktop_input::video_surface;
-use files_drawer::files_drawer;
+use files_drawer::{files_drawer, files_full_view};
 use nsh_core::prelude::*;
 use popovers::{
     connection_info_popover, desktop_shortcuts_bar, desktop_toolbar, resolution_popover,
     tunnels_popover,
 };
+use relaydesk_proto::SessionMode;
 use std::cell::Cell;
 use std::rc::Rc;
 use terminal_panel::terminal_panel;
 
-/// Complete remote session view (Desktop & Android responsive).
+/// Complete remote session view (Desktop streaming or standalone Ctrl-only Terminal / FileTransfer).
 /// Uses fine-grained NSH reactivity so `gpu_view()` (`RemoteVideoRenderer`) and
 /// `nsh_base::terminal()` stay mounted across 1s FPS/RTT ticks, toasts, drawers, and popovers.
-pub fn session_view(st: AppState, tab: SessionTab) -> impl IntoElement {
+pub fn session_view(st: AppState, tab: SessionTab) -> AnyElement {
     let mobile = is_mobile();
+    if tab.mode != SessionMode::Desktop {
+        return standalone_session_view(st, tab, mobile).into_element();
+    }
+    desktop_session_view(st, tab, mobile).into_element()
+}
+
+fn standalone_session_view(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
+    let dark = st.dark_mode;
+    let is_terminal = tab.mode == SessionMode::Terminal;
+    let st_hdr = st.clone();
+    let t_hdr = tab.clone();
+    let st_rec = st.clone();
+    let t_rec = tab.clone();
+    let t_notice = tab.clone();
+    let st_disc = st.clone();
+    let t_disc = tab.clone();
+
+    view()
+        .flex_1()
+        .bg(move || Palette::for_dark(dark.get()).canvas_bg)
+        // Compact standalone header (zero video / codec / shortcut controls)
+        .child(dynamic(move || {
+            let pal = Palette::for_dark(st_hdr.dark_mode.get());
+            let tr = st_hdr.tr();
+            let title = t_hdr.title.get();
+            let connected = t_hdr.connected.get();
+            let rtt = t_hdr.rtt_ms.get();
+            let pill_color = if !connected {
+                rgb(0x94a3b8)
+            } else if rtt <= 40 {
+                rgb(0x22c55e)
+            } else if rtt <= 120 {
+                rgb(0xf59e0b)
+            } else {
+                rgb(0xef4444)
+            };
+            let st_back = st_hdr.clone();
+            let st_d = st_hdr.clone();
+            let disc_id = t_hdr.id;
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px(px(10.0))
+                .when(mobile, |v| v.pt_safe_area_plus(px(7.0)).pb(px(7.0)))
+                .when(!mobile, |v| v.py(px(7.0)))
+                .bg(pal.toolbar_bg)
+                .border_b_1()
+                .border_color(pal.toolbar_border)
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .children(mobile.then(|| {
+                            toolbar_btn(tr.tab_devices(), false, false, move || {
+                                dismiss_keyboard();
+                                st_back.active_tab.set(None);
+                            })
+                        }))
+                        .child(icon_view(
+                            if is_terminal {
+                                Icon::Terminal
+                            } else {
+                                Icon::Folder
+                            },
+                            15.0,
+                            rgb(0x93c5fd),
+                        ))
+                        .child(
+                            text(title)
+                                .text_size(px(13.0))
+                                .font_weight(WEIGHT_HEADING)
+                                .text_color(rgb(0xf8fafc)),
+                        )
+                        .children((!mobile).then(|| {
+                            text(if is_terminal {
+                                tr.standalone_mode_terminal()
+                            } else {
+                                tr.standalone_mode_files()
+                            })
+                            .text_size(px(11.5))
+                            .text_color(rgb(0x94a3b8))
+                        }))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .px(px(8.0))
+                                .h(px(24.0))
+                                .rounded(px(999.0))
+                                .bg(rgb(0x243044))
+                                .child(view().size(px(7.0)).rounded(px(999.0)).bg(pill_color))
+                                .child(
+                                    text(if connected {
+                                        format!("{rtt}ms")
+                                    } else {
+                                        tr.connecting().to_string()
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(0xe2e8f0)),
+                                ),
+                        ),
+                )
+                .child(toolbar_btn(tr.viewer_disconnect(), false, true, move || {
+                    if mobile {
+                        dismiss_keyboard();
+                    }
+                    st_d.close_session(disc_id);
+                }))
+        }))
+        // Reconnecting banner
+        .child(dynamic(move || {
+            let tr = st_rec.tr();
+            let t = t_rec.clone();
+            t_rec.reconnecting.get().map(|(attempt, delay_secs, reason)| {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .bg(rgb(0x92400e))
+                    .child(
+                        text(tr.reconnecting_banner(attempt, delay_secs, &reason))
+                            .flex_1()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xfef3c7)),
+                    )
+                    .child(toolbar_btn(tr.reconnect_now(), true, false, move || {
+                        t.handle.reconnect_now();
+                    }))
+            })
+        }))
+        // Session notice bar
+        .child(dynamic(move || {
+            let t = t_notice.clone();
+            t_notice.notice.get().map(|msg| {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .bg(rgb(0x1e3a5f))
+                    .child(
+                        text(msg)
+                            .flex_1()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xe0f2fe)),
+                    )
+                    .child(
+                        view()
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .cursor(Cursor::Pointer)
+                            .hover(|s| s.bg(rgba(0xffffff22)))
+                            .on_press(move |_: &PressEvent| t.notice.set(None))
+                            .child(icon_view(Icon::Close, 13.0, rgb(0xe0f2fe))),
+                    )
+            })
+        }))
+        // Full-area Terminal or FileTransfer workspace + Disconnected overlay
+        .child(
+            view()
+                .flex_1()
+                .relative()
+                .overflow_hidden()
+                .child(if is_terminal {
+                    terminal_panel(st.clone(), tab.clone(), mobile).into_element()
+                } else {
+                    files_full_view(st.clone(), tab.clone(), mobile)
+                })
+                .child(dynamic(move || {
+                    let pal = Palette::for_dark(st_disc.dark_mode.get());
+                    let tr = st_disc.tr();
+                    let st_c = st_disc.clone();
+                    let disc_id = t_disc.id;
+                    t_disc.disconnected.get().map(|reason| {
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .bg(rgba(0x090d16cc))
+                            .items_center()
+                            .justify_center()
+                            .p(px(20.0))
+                            .child(
+                                view()
+                                    .max_w(px(380.0))
+                                    .p(px(20.0))
+                                    .rounded(px(14.0))
+                                    .bg(pal.surface)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .shadow_xl()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(text(reason).text_size(px(13.5)).text_color(pal.fg))
+                                    .child(action_btn(
+                                        tr.close(),
+                                        pal.primary,
+                                        pal.primary_fg,
+                                        None,
+                                        move || st_c.close_session(disc_id),
+                                    )),
+                            )
+                    })
+                })),
+        )
+}
+
+fn desktop_session_view(st: AppState, tab: SessionTab, mobile: bool) -> impl IntoElement {
     let dark = st.dark_mode;
     let mobile_touch = mobile.then(|| MobileTouchUiState::new(Owner::current()));
 

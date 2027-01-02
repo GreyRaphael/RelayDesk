@@ -15,6 +15,14 @@ fn tab_is_closed(tab: &SessionTab) -> bool {
 }
 
 pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> AnyElement {
+    files_panel(st, tab, mobile, false)
+}
+
+pub(super) fn files_full_view(st: AppState, tab: SessionTab, mobile: bool) -> AnyElement {
+    files_panel(st, tab, mobile, true)
+}
+
+fn files_panel(st: AppState, tab: SessionTab, mobile: bool, full_page: bool) -> AnyElement {
     let app_owner = st.app_owner;
     let dark = st.dark_mode;
     let lang = st.language;
@@ -43,8 +51,9 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> AnyEl
 
     let drawer_panel = view()
         .relative()
-        .when(mobile, |v| v.w_full().max_w(px(460.0)))
-        .when(!mobile, |v| v.w(px(380.0)))
+        .when(full_page, |v| v.flex_1().w_full())
+        .when(!full_page && mobile, |v| v.w_full().max_w(px(460.0)))
+        .when(!full_page && !mobile, |v| v.w(px(380.0)))
         .h_full()
         .overflow_hidden()
         .pb(move || {
@@ -55,9 +64,11 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> AnyEl
             }
         })
         .bg(move || Palette::for_dark(dark.get()).surface)
-        .border_l_1()
-        .border_color(move || Palette::for_dark(dark.get()).border)
-        .shadow_xl()
+        .when(!full_page, |v| {
+            v.border_l_1()
+                .border_color(move || Palette::for_dark(dark.get()).border)
+                .shadow_xl()
+        })
         .on_file_drop(move |ev: &FileDropEvent| {
             handle_file_drop(&st_drop, &t_drop, &ev.uris, false);
         })
@@ -81,8 +92,10 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> AnyEl
                 .justify_between()
                 .gap_2()
                 .px(px(14.0))
-                .when(mobile, |v| v.pt_safe_area_plus(px(12.0)).pb(px(12.0)))
-                .when(!mobile, |v| v.py(px(11.0)))
+                .when(mobile && !full_page, |v| {
+                    v.pt_safe_area_plus(px(12.0)).pb(px(12.0))
+                })
+                .when(!mobile || full_page, |v| v.py(px(11.0)))
                 .border_b_1()
                 .border_color(pal.border)
                 .child(
@@ -148,14 +161,16 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> AnyEl
                                         .text_color(pal.muted),
                                 ),
                         )
-                        .child(icon_btn(
-                            Icon::Close,
-                            16.0,
-                            pal.muted,
-                            pal.hover_surface,
-                            Some(tr.close()),
-                            move || close_files_drawer(&t_close),
-                        )),
+                        .children((!full_page).then(|| {
+                            icon_btn(
+                                Icon::Close,
+                                16.0,
+                                pal.muted,
+                                pal.hover_surface,
+                                Some(tr.close()),
+                                move || close_files_drawer(&t_close),
+                            )
+                        })),
                 )
         }))
         // Compact navigation pill + primary actions + collapsible inline mkdir / rename bars
@@ -1395,7 +1410,7 @@ pub(super) fn files_drawer(st: AppState, tab: SessionTab, mobile: bool) -> AnyEl
             },
         ));
 
-    if mobile {
+    if mobile && !full_page {
         let t_backdrop = tab;
         view()
             .absolute()
